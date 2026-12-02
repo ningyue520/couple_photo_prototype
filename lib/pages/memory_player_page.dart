@@ -66,6 +66,7 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
   int? _outgoingIndex;
   int _fadeElapsedMs = _crossFadeMs;
   int _replayEpoch = 0;
+  int _warmupEpoch = 0;
 
   bool _userPaused = false;
   bool _holdPaused = false;
@@ -98,11 +99,7 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
       } else {
         _revealController.forward();
       }
-      _precachePhotoAt(0);
-      if (widget.album.photos.length > 1) {
-        _precachePhotoAt(1);
-      }
-      unawaited(PhotoWarmupService.warmupPolaroidTheater(context, widget.album));
+      _warmupPhotos();
     });
   }
 
@@ -162,17 +159,17 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
     }
   }
 
-  void _precachePhotoAt(int index) {
-    if (index < 0 || index >= widget.album.photos.length || !mounted) {
-      return;
-    }
-    final media = MediaQuery.of(context);
-    final provider = PhotoImageProviders.fullScreen(
-      widget.album.photos[index].assetPath,
-      logicalScreenWidth: media.size.width,
-      devicePixelRatio: media.devicePixelRatio,
-    );
-    unawaited(precacheImage(provider, context));
+  void _warmupPhotos() {
+    final epoch = ++_warmupEpoch;
+    unawaited(PhotoWarmupService.warmupPolaroidTheater(
+      context,
+      widget.album,
+      startingIndex: _currentIndex,
+      tier: _stylePreset == MemoryStylePreset.polaroid
+          ? PhotoDecodeTier.polaroidStage
+          : PhotoDecodeTier.fullHero,
+      isCurrent: () => mounted && epoch == _warmupEpoch,
+    ));
   }
 
   void _scheduleHudAutoHide({int delayMs = 2000}) {
@@ -225,7 +222,7 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
           _outgoingIndex = null;
           _fadeElapsedMs = _crossFadeMs;
           _playTransitionCue();
-          _precachePhotoAt(1);
+          _warmupPhotos();
           _scheduleHudAutoHide(delayMs: 2000);
         }
         return;
@@ -247,7 +244,7 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
           _stageElapsedMs = 0;
           _fadeElapsedMs = 0;
           _playTransitionCue();
-          _precachePhotoAt(_currentIndex + 1);
+          _warmupPhotos();
         } else {
           _outgoingIndex = null;
           _fadeElapsedMs = _crossFadeMs;
@@ -295,6 +292,7 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
       _stylePreset = preset;
       _hudVisible = true;
     });
+    _warmupPhotos();
     _scheduleHudAutoHide(delayMs: 3000);
   }
 
@@ -315,7 +313,7 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
       _lastTickElapsed = null;
     });
     _playTransitionCue();
-    _precachePhotoAt(nextIndex + 1);
+    _warmupPhotos();
   }
 
   void _replay() {
@@ -334,6 +332,7 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
       _replayEpoch += 1;
       _lastTickElapsed = null;
     });
+    _warmupPhotos();
     unawaited(SoundService.instance.resumeAmbient());
   }
 
@@ -962,8 +961,9 @@ class _SpeedRampCinemaLayerState extends State<_SpeedRampCinemaLayer>
 
   @override
   Widget build(BuildContext context) {
-    final provider = PhotoImageProviders.fullScreen(
+    final provider = PhotoImageProviders.forTier(
       widget.photo.assetPath,
+      tier: PhotoDecodeTier.fullHero,
       logicalScreenWidth: widget.logicalWidth,
       devicePixelRatio: widget.devicePixelRatio,
     );

@@ -42,6 +42,47 @@ void main() {
     messenger.setMockMethodCallHandler(media, null);
   });
 
+  test(
+    'restored palettes skip decoding and incomplete legacy palettes are filled',
+    () async {
+      final savedPhoto = photo.copyWith(
+        primaryAuraHex: '#314454',
+        secondaryAuraHex: '#4F3733',
+        highlightAuraHex: '#E2B887',
+        isLightTone: true,
+      );
+      final legacyJson = savedPhoto.toJson()
+        ..['id'] = 'legacy'
+        ..['assetPath'] = '/private/legacy.png'
+        ..remove('highlightAuraHex');
+      final snapshot = seed.toJson()
+        ..['photos'] = [savedPhoto.toJson(), legacyJson];
+      messenger.setMockMethodCallHandler(storage, (call) async {
+        return call.method == 'read'
+            ? jsonEncode({
+                'albums': [snapshot],
+              })
+            : true;
+      });
+      final decoded = <String>[];
+      final store = AlbumLibraryStore(
+        extractPalette: (path) async {
+          decoded.add(path);
+          return palette;
+        },
+      );
+      addTearDown(store.dispose);
+      await store.load();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(decoded, ['/private/legacy.png']);
+      final photos = store.albums.single.photos;
+      expect(photos.first.highlightAuraHex, '#E2B887');
+      expect(photos.last.highlightAuraHex, '#333333');
+      await store.flush();
+    },
+  );
+
   test('failed reads and malformed state are retryable without writes', () async {
     var attempts = 0;
     var writes = 0;

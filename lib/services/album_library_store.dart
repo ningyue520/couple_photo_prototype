@@ -37,6 +37,7 @@ class AlbumLibraryStore extends ChangeNotifier {
 
   final Future<ExtractedPhotoPalette> Function(String) _extractPalette;
   final Map<String, int> _pendingFileDeletions = <String, int>{};
+  final Set<String> _deletedLocalPhotoPaths = <String>{};
   Future<void>? _cleanupFuture;
 
   static const MethodChannel _channel = MethodChannel(
@@ -188,17 +189,15 @@ class AlbumLibraryStore extends ChangeNotifier {
     final targets = <({String albumId, PhotoItem photo})>[
       for (final album in _albums)
         for (final photo in album.photos)
-          (albumId: album.albumId, photo: photo),
+          if (photo.isLightTone == null)
+            (albumId: album.albumId, photo: photo),
     ];
     var changed = false;
     for (final target in targets) {
       final photo = target.photo;
-      if (photo.isLightTone != null &&
-          PhotoPaletteExtractor.cachedFor(photo.assetPath) != null) {
-        continue;
-      }
       final extracted = await _extractPalette(photo.assetPath);
       if (_disposed) return;
+      if (extracted.isFallback) continue;
       final ai = _albums.indexWhere((album) => album.albumId == target.albumId);
       if (ai < 0) continue;
       final album = _albums[ai];
@@ -207,20 +206,16 @@ class AlbumLibraryStore extends ChangeNotifier {
       );
       if (pi < 0) continue;
       final current = album.photos[pi];
-      if (current.isLightTone != extracted.isLight ||
-          current.primaryAuraHex != extracted.primaryHex ||
-          current.secondaryAuraHex != extracted.secondaryHex ||
-          current.highlightAuraHex != extracted.highlightHex) {
-        final photos = List<PhotoItem>.from(album.photos);
-        photos[pi] = current.copyWith(
-          primaryAuraHex: extracted.primaryHex,
-          secondaryAuraHex: extracted.secondaryHex,
-          highlightAuraHex: extracted.highlightHex,
-          isLightTone: extracted.isLight,
-        );
-        _albums[ai] = album.copyWith(photos: photos);
-        changed = true;
-      }
+      if (current.isLightTone != null) continue;
+      final photos = List<PhotoItem>.from(album.photos);
+      photos[pi] = current.copyWith(
+        primaryAuraHex: extracted.primaryHex,
+        secondaryAuraHex: extracted.secondaryHex,
+        highlightAuraHex: extracted.highlightHex,
+        isLightTone: extracted.isLight,
+      );
+      _albums[ai] = album.copyWith(photos: photos);
+      changed = true;
     }
     if (changed && !_disposed) {
       notifyListeners();
@@ -237,6 +232,11 @@ class AlbumLibraryStore extends ChangeNotifier {
 
   bool containsPhotoPath(String path) =>
       _albums.any((album) => album.photos.any((photo) => photo.assetPath == path));
+
+  bool _canAttachPhoto(PhotoItem photo) =>
+      !photo.isLocalFile ||
+      (!_pendingFileDeletions.containsKey(photo.assetPath) &&
+          !_deletedLocalPhotoPaths.contains(photo.assetPath));
 
   List<AlbumModel> albumsForCategory(String? category) {
     final all = albums;
@@ -359,7 +359,10 @@ class AlbumLibraryStore extends ChangeNotifier {
         ? _formatDate(now)
         : date.trim();
     final id = 'album_$nowMs';
-    final coverId = initialPhotos.isNotEmpty ? initialPhotos.first.id : '';
+    final photos = List<PhotoItem>.unmodifiable(
+      initialPhotos.where(_canAttachPhoto),
+    );
+    final coverId = photos.isNotEmpty ? photos.first.id : '';
     final album = AlbumModel(
       albumId: id,
       title: cleanTitle,
@@ -367,15 +370,15 @@ class AlbumLibraryStore extends ChangeNotifier {
       subtitle: subtitle.trim().isEmpty ? '记录这一天的光线与温度' : subtitle.trim(),
       coupleLabel: _coupleLabel,
       coverPhotoId: coverId,
-      closingLine: '这一次拍了 ${initialPhotos.length} 张，下一次去哪呢',
-      photos: List<PhotoItem>.unmodifiable(initialPhotos),
+      closingLine: '这一次拍了 ${photos.length} 张，下一次去哪呢',
+      photos: photos,
       category: cleanCat,
       createdAtMs: nowMs,
       isPinned: isPinned,
     );
     _albums.add(album);
     _recentlyAddedAlbumId = id;
-    for (final p in initialPhotos) {
+    for (final p in photos) {
       _recentlyAddedPhotoIds.add(p.id);
     }
     notifyListeners();
@@ -421,7 +424,6 @@ class AlbumLibraryStore extends ChangeNotifier {
     final idx = _albums.indexWhere((a) => a.albumId == albumId);
     if (idx < 0) return;
     final removed = _albums.removeAt(idx);
-    notifyListeners();
     _scheduleWrite();
     if (deleteLocalFiles) {
       for (final photo in removed.photos) {
@@ -430,6 +432,7 @@ class AlbumLibraryStore extends ChangeNotifier {
         }
       }
     }
+    notifyListeners();
     await _finishDeletion();
   }
 
@@ -465,20 +468,22 @@ class AlbumLibraryStore extends ChangeNotifier {
         ),
       );
     }
-    addPhotoItemsToAlbum(albumId, items);
-    return items;
+    final attachable = items.where(_canAttachPhoto).toList(growable: false);
+    addPhotoItemsToAlbum(albumId, attachable);
+    return attachable;
   }
 
   void addPhotoItemsToAlbum(String albumId, List<PhotoItem> items) {
-    if (items.isEmpty) return;
+    final attachable = items.where(_canAttachPhoto).toList(growable: false);
+    if (attachable.isEmpty) return;
     final idx = _albums.indexWhere((a) => a.albumId == albumId);
     if (idx < 0) return;
     final album = _albums[idx];
-    final updatedPhotos = <PhotoItem>[...album.photos, ...items];
+    final updatedPhotos = <PhotoItem>[...album.photos, ...attachable];
     final coverId = album.coverPhotoId.isNotEmpty
         ? album.coverPhotoId
         : updatedPhotos.first.id;
-    for (final p in items) {
+    for (final p in attachable) {
       _recentlyAddedPhotoIds.add(p.id);
     }
     _albums[idx] = album.copyWith(
@@ -601,7 +606,6 @@ class AlbumLibraryStore extends ChangeNotifier {
       coverPhotoId: nextCover,
       closingLine: '那天一共 ${remaining.length} 张，下一次去哪呢',
     );
-    notifyListeners();
     _scheduleWrite();
 
     if (deleteLocalFiles) {
@@ -609,6 +613,7 @@ class AlbumLibraryStore extends ChangeNotifier {
         if (p.isLocalFile) _pendingFileDeletions[p.pathIfLocal] = _version;
       }
     }
+    notifyListeners();
     await _finishDeletion();
   }
 
@@ -655,6 +660,7 @@ class AlbumLibraryStore extends ChangeNotifier {
       if (!await MediaImportService.instance.deleteLocalFile(entry.key)) {
         throw StateError('Unable to delete local photo');
       }
+      _deletedLocalPhotoPaths.add(entry.key);
       if (_pendingFileDeletions[entry.key] == entry.value) {
         _pendingFileDeletions.remove(entry.key);
       }

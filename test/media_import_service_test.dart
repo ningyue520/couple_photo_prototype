@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:couple_photo_prototype/models/album_model.dart';
 import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/media_import_service.dart';
@@ -27,6 +29,59 @@ void main() {
     messenger.setMockMethodCallHandler(channel, null);
     messenger.setMockMethodCallHandler(storage, null);
   });
+
+  test(
+    'a file being deleted cannot be reattached by a recovered import',
+    () async {
+      final deleteStarted = Completer<void>();
+      final finishDelete = Completer<bool>();
+      messenger.setMockMethodCallHandler(storage, (call) async {
+        return call.method == 'read' ? null : true;
+      });
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        expect(call.method, 'deletePhotoFile');
+        deleteStarted.complete();
+        return finishDelete.future;
+      });
+      const seed = AlbumModel(
+        albumId: 'album',
+        title: 'Recovery',
+        date: '',
+        subtitle: '',
+        coupleLabel: '',
+        coverPhotoId: '',
+        closingLine: '',
+        photos: [],
+      );
+      final store = AlbumLibraryStore(
+        extractPalette: (_) async => const ExtractedPhotoPalette(
+          primaryHex: '#314454',
+          secondaryHex: '#4F3733',
+          highlightHex: '#E2B887',
+          isLight: false,
+        ),
+      );
+      addTearDown(store.dispose);
+      await store.load(initialSeedAlbum: seed);
+      final imported = ImportedPhotoRecord.fromMap(
+        record,
+        operationId: 'op-remove',
+        itemIndex: 0,
+      );
+      await store.addPhotosToAlbum('album', [imported]);
+
+      final removing = store.deletePhotos(
+        albumId: 'album',
+        photoIds: [imported.stablePhotoId!],
+      );
+      await deleteStarted.future.timeout(const Duration(seconds: 2));
+      expect(await store.addPhotosToAlbum('album', [imported]), isEmpty);
+      finishDelete.complete(true);
+      await removing;
+      expect(await store.addPhotosToAlbum('album', [imported]), isEmpty);
+      expect(store.albumById('album')!.photos, isEmpty);
+    },
+  );
 
   testWidgets('a replay saves once and acknowledges only a durable write', (
     tester,

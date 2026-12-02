@@ -128,7 +128,7 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
           primaryAuraHex: palette.primaryHex,
           secondaryAuraHex: palette.secondaryHex,
           highlightAuraHex: palette.highlightHex,
-          isLightTone: palette.isLight,
+          isLightTone: palette.isFallback ? null : palette.isLight,
           exifTag: '${r.width}×${r.height} · Digital',
           initialHearts: 1,
           createdAtMs: r.createdAtMs,

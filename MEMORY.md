@@ -5,3 +5,5 @@
 - The Android interaction state is private to the app and stores hearts and whispers in `memories_state.json`. Keep existing JSON compatible during upgrades.
 - V3 preserves global notifications for legacy `addHeart` callers. Gesture-heavy UI should use `addHearts` and subscribe to the photo count or total count directly.
 - V3 UI should use the same decode tier and viewport parameters for rendering and warmup to share a cache entry. The Android host uses the system haptic setting and requires the main manifest's `VIBRATE` permission for custom waveforms.
+- V4 storage distinguishes an absent file from a failed read. Keep atomic writes and require an explicit write acknowledgment before deleting media or completing an import. Android import journals live in private storage and use per-item identities for idempotent recovery.
+- A saved adaptive palette uses its three hex values plus the light/dark flag. Regenerate incomplete palettes and avoid persisting decode fallbacks. Theater warmup uses the same decode provider as playback and limits its window to the active and next photo.

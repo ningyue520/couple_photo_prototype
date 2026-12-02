@@ -218,6 +218,14 @@ class PhotoItem {
 
   factory PhotoItem.fromJson(Map<String, dynamic> json) {
     final rawWhispers = json['presetWhispers'] as List<dynamic>?;
+    final hasStoredPalette = const [
+      'primaryAuraHex',
+      'secondaryAuraHex',
+      'highlightAuraHex',
+    ].every((key) {
+      final value = json[key];
+      return value is String && _auraHexPattern.hasMatch(value.trim());
+    });
     return PhotoItem(
       id: json['id'] as String,
       assetPath: json['assetPath'] as String,
@@ -244,9 +252,11 @@ class PhotoItem {
                 .toList(growable: false),
       dateLabel: (json['dateLabel'] as String?) ?? '2026.09.19',
       createdAtMs: (json['createdAtMs'] as num?)?.toInt() ?? 0,
-      isLightTone: json['isLightTone'] as bool?,
+      isLightTone: hasStoredPalette ? json['isLightTone'] as bool? : null,
     );
   }
+
+  static final _auraHexPattern = RegExp(r'^#?[0-9A-Fa-f]{6}$');
 
   static Color _parseHexColor(String hex, Color fallback) {
     final cleaned = hex.replaceFirst('#', '').trim();

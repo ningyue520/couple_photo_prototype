@@ -29,6 +29,7 @@ class MediaImportController(private val activity: Activity) {
     companion object {
         const val PICK_REQUEST = 4101
         const val CAPTURE_REQUEST = 4102
+        private const val MAX_IMPORT_PHOTOS = 30
         private const val STATE_OPERATION = "media_operation_id"
         private val worker = ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, ArrayBlockingQueue(8))
         private val main = Handler(Looper.getMainLooper())
@@ -75,7 +76,9 @@ class MediaImportController(private val activity: Activity) {
                     addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                Intent(MediaStore.ACTION_PICK_IMAGES).apply { putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, 30) }
+                Intent(MediaStore.ACTION_PICK_IMAGES).apply {
+                    putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, MAX_IMPORT_PHOTOS)
+                }
             } else documentIntent()
             @Suppress("DEPRECATION")
             try { activity.startActivityForResult(intent, if (capture) CAPTURE_REQUEST else PICK_REQUEST) }
@@ -125,7 +128,14 @@ class MediaImportController(private val activity: Activity) {
                 try {
                     if (capture) { items.add(importFile(id, 0, captureFile, null)); checkpoint(id, items) }
                     else if (uris.isEmpty()) items.add(itemError(0, "missing_data"))
-                    else uris.forEachIndexed { index, uri -> items.add(importFile(id, index, null, uri)); checkpoint(id, items) }
+                    else uris.forEachIndexed { index, uri ->
+                        if (index < MAX_IMPORT_PHOTOS) {
+                            items.add(importFile(id, index, null, uri))
+                            checkpoint(id, items)
+                        } else {
+                            items.add(itemError(index, "selection_limit"))
+                        }
+                    }
                     val successes = items.count { it.containsKey("record") }
                     finish(id, when { successes == items.size -> "success"; successes > 0 -> "partial"; else -> "failure" }, items)
                 } catch (_: Exception) {
@@ -231,7 +241,7 @@ class MediaImportController(private val activity: Activity) {
     fun pending(result: MethodChannel.Result) {
         submit(result) {
             synchronized(lock) {
-                journalDir.listFiles()?.mapNotNull { file ->
+                journalDir.listFiles()?.filter { it.extension == "json" }?.mapNotNull { file ->
                     val json = readJournal(file.nameWithoutExtension) ?: return@mapNotNull null
                     if (json.optString("state") == "working" && !running.contains(file.nameWithoutExtension)) {
                         val saved = json.optJSONArray("items") ?: JSONArray()
@@ -244,20 +254,50 @@ class MediaImportController(private val activity: Activity) {
                                 if (record != null) { saved.put(JSONObject(mapOf("index" to index, "record" to record))); known.add(index) }
                             }
                         }
+                        val isCapture = json.optBoolean("capture")
+                        val capture = File(photosDir, "${file.nameWithoutExtension}.capture.part.jpg")
+                        if (isCapture && 0 !in known && capture.isFile) {
+                            val item = importFile(file.nameWithoutExtension, 0, capture, null)
+                            saved.put(JSONObject(item))
+                            known.add(0)
+                        }
                         photosDir.listFiles()?.filter { it.name.startsWith("${file.nameWithoutExtension}.") && (it.name.endsWith(".part") || it.name.endsWith(".part.jpg")) }?.forEach { it.delete() }
                         if (saved.length() > 0 && (0 until saved.length()).any { saved.optJSONObject(it)?.has("record") == true }) {
-                            saved.put(JSONObject().put("index", (known.maxOrNull() ?: -1) + 1).put("errorCode", "interrupted"))
-                            json.put("status", "partial").put("state", "ready").put("items", saved)
+                            if (!isCapture) {
+                                saved.put(JSONObject().put("index", (known.maxOrNull() ?: -1) + 1).put("errorCode", "interrupted"))
+                            }
+                            json.put("status", if (isCapture) "success" else "partial")
+                                .put("state", "ready").put("items", saved)
                             writeJournal(file.nameWithoutExtension, json)
                         } else {
                             file.delete()
                         }
                     }
                     if (json.optString("state") != "ready") return@mapNotNull null
-                    jsonToMap(json).filterKeys { it != "state" }
+                    recoverableEnvelope(json)
                 } ?: emptyList()
             }
         }
+    }
+
+    private fun recoverableEnvelope(journal: JSONObject): Map<String, Any?>? {
+        val items = journal.optJSONArray("items") ?: return null
+        val available = (0 until items.length()).mapNotNull { index ->
+            val item = items.optJSONObject(index) ?: return@mapNotNull null
+            val record = item.optJSONObject("record")
+            if (record == null || File(record.optString("path")).isFile) {
+                jsonToMap(item)
+            } else {
+                itemError(item.optInt("index"), "missing_file")
+            }
+        }
+        val count = available.count { it.containsKey("record") }
+        if (count == 0) return null
+        return mapOf(
+            "operationId" to journal.optString("operationId"),
+            "status" to if (count == available.size) "success" else "partial",
+            "items" to available,
+        )
     }
 
     fun acknowledge(id: String?, result: MethodChannel.Result) {

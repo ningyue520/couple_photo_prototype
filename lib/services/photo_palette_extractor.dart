@@ -12,12 +12,14 @@ class ExtractedPhotoPalette {
     required this.secondaryHex,
     required this.highlightHex,
     required this.isLight,
+    this.isFallback = false,
   });
 
   final String primaryHex;
   final String secondaryHex;
   final String highlightHex;
   final bool isLight;
+  final bool isFallback;
 }
 
 class _HueBucket {
@@ -36,62 +38,88 @@ class PhotoPaletteExtractor {
   static final Map<String, ExtractedPhotoPalette> _cache =
       <String, ExtractedPhotoPalette>{};
 
+  static const int _maximumCacheEntries = 256;
+  static final Map<String, Future<ExtractedPhotoPalette>> _inFlight = {};
+
   static const ExtractedPhotoPalette _fallback = ExtractedPhotoPalette(
     primaryHex: '#314454',
     secondaryHex: '#4F3733',
     highlightHex: '#E2B887',
     isLight: false,
+    isFallback: true,
   );
 
   static void clearCache() => _cache.clear();
 
   static ExtractedPhotoPalette? cachedFor(String path) => _cache[path];
 
-  /// 异步提取指定路径图像的真实流光配色并缓存。
-  static Future<ExtractedPhotoPalette> extractFromPath(String path) async {
-    final existing = _cache[path];
-    if (existing != null) {
-      return existing;
+  /// Extracts a palette once per path while concurrent callers wait.
+  static Future<ExtractedPhotoPalette> extractFromPath(String path) {
+    final cached = _cache.remove(path);
+    if (cached != null) {
+      _cache[path] = cached;
+      return Future.value(cached);
     }
+    final pending = _inFlight[path];
+    if (pending != null) return pending;
+    final future = _extract(path).whenComplete(() {
+      _inFlight.remove(path);
+    });
+    _inFlight[path] = future;
+    return future;
+  }
 
+  static Future<ExtractedPhotoPalette> _extract(String path) async {
+    ui.ImmutableBuffer? buffer;
+    ui.ImageDescriptor? descriptor;
+    ui.Codec? codec;
+    ui.Image? image;
     try {
       final Uint8List bytes;
       if (path.startsWith('assets/')) {
         final data = await rootBundle.load(path);
-        bytes = data.buffer.asUint8List();
+        bytes = data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
       } else {
         final file = File(path);
-        if (!await file.exists()) {
-          return _fallback;
-        }
+        if (!await file.exists()) return _fallback;
         bytes = await file.readAsBytes();
       }
-
-      final codec = await ui.instantiateImageCodec(
-        bytes,
-        targetWidth: 48,
+      buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+      descriptor = await ui.ImageDescriptor.encoded(buffer);
+      final scale = math.min(
+        1.0,
+        48 / math.max(descriptor.width, descriptor.height),
       );
-      final frame = await codec.getNextFrame();
-      final byteData = await frame.image.toByteData(
+      codec = await descriptor.instantiateCodec(
+        targetWidth: math.max(1, (descriptor.width * scale).round()),
+        targetHeight: math.max(1, (descriptor.height * scale).round()),
+      );
+      image = (await codec.getNextFrame()).image;
+      final byteData = await image.toByteData(
         format: ui.ImageByteFormat.rawRgba,
       );
-      final width = frame.image.width;
-      final height = frame.image.height;
-      frame.image.dispose();
-      codec.dispose();
-
-      if (byteData == null) {
-        return _fallback;
-      }
+      if (byteData == null) return _fallback;
       final result = extractFromRgba(
-        byteData.buffer.asUint8List(),
-        width: width,
-        height: height,
+        byteData.buffer.asUint8List(
+          byteData.offsetInBytes,
+          byteData.lengthInBytes,
+        ),
+        width: image.width,
+        height: image.height,
       );
+      if (result.isFallback) return result;
+      if (_cache.length >= _maximumCacheEntries) {
+        _cache.remove(_cache.keys.first);
+      }
       _cache[path] = result;
       return result;
     } catch (_) {
       return _fallback;
+    } finally {
+      image?.dispose();
+      codec?.dispose();
+      descriptor?.dispose();
+      buffer?.dispose();
     }
   }
 
@@ -133,7 +161,8 @@ class PhotoPaletteExtractor {
       final color = Color.from(alpha: 1.0, red: r, green: g, blue: b);
       final hsl = HSLColor.fromColor(color);
       // 跳过接近纯黑/纯白的无效噪声像素入色相桶，但中低饱和彩度仍保留
-      if (hsl.saturation < 0.08 && (hsl.lightness < 0.12 || hsl.lightness > 0.92)) {
+      if (hsl.saturation < 0.08 &&
+          (hsl.lightness < 0.12 || hsl.lightness > 0.92)) {
         continue;
       }
 
@@ -222,13 +251,17 @@ class PhotoPaletteExtractor {
       rawSecondary = hsl.withHue((hsl.hue + 28.0) % 360.0).toColor();
     }
 
-    final Color tunedPrimary = _tuneSurfaceColor(rawPrimary, isLight: isLight, offset: 0.0);
-    final Color tunedSecondary = _tuneSurfaceColor(
+    final Color tunedPrimary = tuneSurfaceColor(
+      rawPrimary,
+      isLight: isLight,
+      offset: 0.0,
+    );
+    final Color tunedSecondary = tuneSurfaceColor(
       rawSecondary,
       isLight: isLight,
-      offset: isLight ? -0.05 : 0.04,
+      offset: isLight ? -0.02 : 0.03,
     );
-    final Color tunedHighlight = _tuneAccentColor(rawAccent, isLight: isLight);
+    final Color tunedHighlight = tuneAccentColor(rawAccent, isLight: isLight);
 
     return ExtractedPhotoPalette(
       primaryHex: _toHex(tunedPrimary),
@@ -243,44 +276,82 @@ class PhotoPaletteExtractor {
     return diff > 180.0 ? 360.0 - diff : diff;
   }
 
-  static Color _tuneSurfaceColor(
+  /// 高定防发脏表面调色：浅色为清透暖雾白底，深色为浓郁丝绒暗房。
+  static Color tuneSurfaceColor(
     Color color, {
     required bool isLight,
-    required double offset,
+    double offset = 0.0,
   }) {
     final hsl = HSLColor.fromColor(color);
     if (isLight) {
-      // 清透浅雾光感背景：高明度 + 优雅低中饱和度，保证深墨文字清晰锐利
-      final s = hsl.saturation.clamp(0.18, 0.46);
-      final l = (hsl.lightness + 0.14 + offset).clamp(0.80, 0.92);
-      return hsl.withSaturation(s).withLightness(l).toColor();
+      // 浅色态大幅收敛饱和度并向纯净暖雾白混入 35% 基底，彻底告别发灰发绿
+      final s = hsl.saturation.clamp(0.10, 0.24);
+      final l = (0.91 + (hsl.lightness - 0.5) * 0.06 + offset).clamp(0.90, 0.96);
+      final soft = hsl.withSaturation(s).withLightness(l).toColor();
+      return Color.lerp(soft, const Color(0xFFFAF7F3), 0.35)!;
     }
-    // 浓郁流光暗房背景：解禁暗灰上限，展现饱满情绪色彩同时保证雾白字对比度
-    final s = hsl.saturation.clamp(0.28, 0.66);
-    final l = (hsl.lightness + offset).clamp(0.20, 0.40);
+    // 深色态保持高定丝绒暗房质感
+    final s = hsl.saturation.clamp(0.18, 0.44);
+    final l = (hsl.lightness * 0.45 + 0.12 + offset).clamp(0.14, 0.28);
     return hsl.withSaturation(s).withLightness(l).toColor();
   }
 
-  static Color _tuneAccentColor(Color color, {required bool isLight}) {
+  /// 避开暗泥黄与脏绿区间的防脏色相映射。
+  static double refineAccentHue(double hue, double saturation) {
+    if (hue >= 34.0 && hue < 72.0) {
+      // 黄/土黄 -> 焦糖陶土 / 玫瑰琥珀
+      final t = (hue - 34.0) / 38.0;
+      return 18.0 + t * 12.0;
+    }
+    if (hue >= 72.0 && hue < 118.0) {
+      // 黄绿/泥绿 -> 莫兰迪鼠尾草 / 松针绿
+      final t = (hue - 72.0) / 46.0;
+      return 138.0 + t * 20.0;
+    }
+    return hue;
+  }
+
+  /// 高定防脏强调色提纯：低饱和灰回落玫瑰金，规避芥末泥黄与脏灰绿。
+  static Color tuneAccentColor(Color color, {required bool isLight}) {
     final hsl = HSLColor.fromColor(color);
+    if (hsl.saturation < 0.14) {
+      return isLight ? const Color(0xFFB55870) : const Color(0xFFDF8FA3);
+    }
+    final safeHue = refineAccentHue(hsl.hue, hsl.saturation);
+    final bool isGreenBand = safeHue >= 118.0 && safeHue <= 170.0;
     if (isLight) {
-      // 浅底上的点缀强调色：深邃饱和清晰
+      final double maxSat = isGreenBand ? 0.46 : 0.64;
+      final double minSat = isGreenBand ? 0.28 : 0.38;
       return hsl
-          .withSaturation(hsl.saturation.clamp(0.45, 0.82))
-          .withLightness(hsl.lightness.clamp(0.32, 0.46))
+          .withHue(safeHue)
+          .withSaturation(hsl.saturation.clamp(minSat, maxSat))
+          .withLightness(hsl.lightness.clamp(0.42, 0.54))
           .toColor();
     }
-    // 暗底上的点缀强调色：明亮柔和有光感
+    final double maxSat = isGreenBand ? 0.46 : 0.72;
     return hsl
-        .withSaturation(hsl.saturation.clamp(0.42, 0.85))
-        .withLightness(hsl.lightness.clamp(0.60, 0.76))
+        .withHue(safeHue)
+        .withSaturation(hsl.saturation.clamp(0.42, maxSat))
+        .withLightness(hsl.lightness.clamp(0.66, 0.78))
         .toColor();
   }
 
   static String _toHex(Color color) {
-    final r = (color.r * 255).round().clamp(0, 255).toRadixString(16).padLeft(2, '0');
-    final g = (color.g * 255).round().clamp(0, 255).toRadixString(16).padLeft(2, '0');
-    final b = (color.b * 255).round().clamp(0, 255).toRadixString(16).padLeft(2, '0');
+    final r = (color.r * 255)
+        .round()
+        .clamp(0, 255)
+        .toRadixString(16)
+        .padLeft(2, '0');
+    final g = (color.g * 255)
+        .round()
+        .clamp(0, 255)
+        .toRadixString(16)
+        .padLeft(2, '0');
+    final b = (color.b * 255)
+        .round()
+        .clamp(0, 255)
+        .toRadixString(16)
+        .padLeft(2, '0');
     return '#${(r + g + b).toUpperCase()}';
   }
 }
