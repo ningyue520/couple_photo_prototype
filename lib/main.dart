@@ -17,15 +17,15 @@ Future<void> main() async {
   SystemChrome.setSystemUIOverlayStyle(
     const SystemUiOverlayStyle(
       statusBarColor: Colors.transparent,
-      statusBarIconBrightness: Brightness.dark,
+      statusBarIconBrightness: Brightness.light,
       systemNavigationBarColor: AppTheme.pageBg,
-      systemNavigationBarIconBrightness: Brightness.dark,
+      systemNavigationBarIconBrightness: Brightness.light,
     ),
   );
   runApp(const CouplePhotoApp());
 }
 
-/// 《与你同框》光影胶片馆 × 液态玻璃旗舰版主入口。
+/// 《与你同框》V3 流光丝绸高定画册主入口。
 class CouplePhotoApp extends StatefulWidget {
   const CouplePhotoApp({
     super.key,
@@ -79,7 +79,7 @@ class _CouplePhotoAppState extends State<CouplePhotoApp> {
                   height: 24,
                   child: CircularProgressIndicator(
                     strokeWidth: 2,
-                    color: AppTheme.accentRose,
+                    color: AppTheme.accentGold,
                   ),
                 ),
               ),
