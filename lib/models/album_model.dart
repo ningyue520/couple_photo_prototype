@@ -93,10 +93,10 @@ class PhotoItem {
     this.chapterNote = '',
     this.location = '海边',
     this.weatherTag = '微风',
-    this.ambientHex = '#F5DEC8',
-    this.primaryAuraHex = '#4A332D',
-    this.secondaryAuraHex = '#243B4A',
-    this.highlightAuraHex = '#E0B488',
+    this.ambientHex = '#E8EEF5',
+    this.primaryAuraHex = '#232F40',
+    this.secondaryAuraHex = '#282336',
+    this.highlightAuraHex = '#B9CCE3',
     this.exifTag = '35mm · Film',
     this.initialHearts = 1,
     this.presetWhispers = const <WhisperNote>[],
@@ -130,16 +130,16 @@ class PhotoItem {
 
   bool get isLocalFile => !assetPath.startsWith('assets/');
 
-  Color get ambientColor => _parseHexColor(ambientHex, const Color(0xFFF5DEC8));
+  Color get ambientColor => _parseHexColor(ambientHex, const Color(0xFFE8EEF5));
 
   Color get primaryAuraColor =>
-      _parseHexColor(primaryAuraHex, const Color(0xFF4A332D));
+      _parseHexColor(primaryAuraHex, const Color(0xFF232F40));
 
   Color get secondaryAuraColor =>
-      _parseHexColor(secondaryAuraHex, const Color(0xFF243B4A));
+      _parseHexColor(secondaryAuraHex, const Color(0xFF282336));
 
   Color get highlightAuraColor =>
-      _parseHexColor(highlightAuraHex, const Color(0xFFE0B488));
+      _parseHexColor(highlightAuraHex, const Color(0xFFB9CCE3));
 
   AuraPalette get velvetAura => AuraPalette.velvetSafe(
     primary: primaryAuraColor,
@@ -237,10 +237,10 @@ class PhotoItem {
       chapterNote: (json['chapterNote'] as String?) ?? '',
       location: (json['location'] as String?) ?? '此刻',
       weatherTag: (json['weatherTag'] as String?) ?? '微风',
-      ambientHex: (json['ambientHex'] as String?) ?? '#F5DEC8',
-      primaryAuraHex: (json['primaryAuraHex'] as String?) ?? '#4A332D',
-      secondaryAuraHex: (json['secondaryAuraHex'] as String?) ?? '#243B4A',
-      highlightAuraHex: (json['highlightAuraHex'] as String?) ?? '#E0B488',
+      ambientHex: (json['ambientHex'] as String?) ?? '#E8EEF5',
+      primaryAuraHex: (json['primaryAuraHex'] as String?) ?? '#232F40',
+      secondaryAuraHex: (json['secondaryAuraHex'] as String?) ?? '#282336',
+      highlightAuraHex: (json['highlightAuraHex'] as String?) ?? '#B9CCE3',
       exifTag: (json['exifTag'] as String?) ?? '35mm · Film',
       initialHearts: (json['initialHearts'] as num?)?.toInt() ?? 1,
       presetWhispers: rawWhispers == null
@@ -306,9 +306,9 @@ class AlbumModel {
   AuraPalette auraAtPage(double page) {
     if (photos.isEmpty) {
       return AuraPalette.velvetSafe(
-        primary: const Color(0xFF4A332D),
-        secondary: const Color(0xFF243B4A),
-        highlight: const Color(0xFFE0B488),
+        primary: const Color(0xFF232F40),
+        secondary: const Color(0xFF282336),
+        highlight: const Color(0xFFB9CCE3),
       );
     }
     final value = page.isNaN

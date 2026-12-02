@@ -35,10 +35,10 @@ void main() {
   float waveB = 0.5 + 0.5 * cos(shifted.y * 2.1 - r.y * 1.25 - t * 0.5);
   float silkMix = smoothstep(0.15, 0.88, waveA * 0.62 + waveB * 0.38);
 
-  // 自适应明暗双重流光丝绸基底（暗态浓郁深邃丝绒 / 亮态纯净高定暖雾白 + 轻盈光晕）
+  // 自适应明暗双重流光丝绸基底（暗态暮蓝丝绒 / 亮态清透云雾冷白 + 轻盈光晕）
   vec3 silk = mix(uColorA, uColorB, silkMix);
-  vec3 darkBase = mix(vec3(0.068, 0.058, 0.080), silk, 0.56);
-  vec3 lightBase = mix(vec3(0.980, 0.969, 0.955), silk, 0.42);
+  vec3 darkBase = mix(vec3(0.067, 0.075, 0.102), silk, 0.56);
+  vec3 lightBase = mix(vec3(0.965, 0.973, 0.984), silk, 0.42);
   vec3 col = mix(darkBase, lightBase, clamp(uLightMode, 0.0, 1.0));
 
   // 柔和微光丝绸脊线
@@ -62,8 +62,8 @@ void main() {
   float vigWeight = mix(0.20, 0.04, uLightMode);
   col *= (1.0 - vigWeight + vigWeight * vignette);
 
-  // 平滑范围约束，保留清透亮雾与浓郁暗房色彩张力
-  col = clamp(col, vec3(0.04, 0.035, 0.045), vec3(0.975, 0.97, 0.965));
+  // 平滑范围约束，保留清透云雾冷白与暮蓝暗房色彩张力
+  col = clamp(col, vec3(0.038, 0.042, 0.055), vec3(0.968, 0.975, 0.985));
 
   fragColor = vec4(col, 1.0);
 }

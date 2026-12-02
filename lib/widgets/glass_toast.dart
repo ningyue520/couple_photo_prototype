@@ -104,9 +104,9 @@ class _GlassToastOverlayItemState extends State<_GlassToastOverlayItem>
     final double maxWidth = mathMaxWidth(media.size.width);
     final bool isLight = widget.theme.isLight;
     final Color pillBg =
-        isLight ? const Color(0xFF1F1B24) : const Color(0xFFFAF7F3);
+        isLight ? const Color(0xFF171B24) : const Color(0xFFF6F8FB);
     final Color pillFg =
-        isLight ? const Color(0xFFFAF7F3) : const Color(0xFF1A171C);
+        isLight ? const Color(0xFFF6F8FB) : const Color(0xFF151922);
     final Color pillIcon = isLight
         ? Color.lerp(widget.theme.accent, Colors.white, 0.32)!
         : widget.theme.accent;

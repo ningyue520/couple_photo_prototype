@@ -200,8 +200,8 @@ class _SilkShaderCanvasState extends State<SilkShaderCanvas>
   Widget build(BuildContext context) {
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
     final anchorBase = Color.lerp(
-      const Color(0xFF110E14),
-      const Color(0xFFFAF7F3),
+      const Color(0xFF11131A),
+      const Color(0xFFF6F8FB),
       _toLightFactor,
     )!;
 

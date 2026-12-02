@@ -8,27 +8,30 @@ import '../services/photo_palette_extractor.dart';
 class AppTheme {
   AppTheme._();
 
-  static const Color pageBg = Color(0xFF141116);
-  static const Color obsidianDeep = Color(0xFF0E0B10);
-  static const Color cardSurface = Color(0xFFFAF5F2);
-  static const Color cardBorder = Color(0x28FAF5F2);
+  static const Color pageBg = Color(0xFF11131A);
+  static const Color obsidianDeep = Color(0xFF0B0D13);
+  static const Color cardSurface = Color(0xFFF6F8FB);
+  static const Color cardBorder = Color(0x28F6F8FB);
 
-  static const Color textPrimary = Color(0xFFFAF5F2);
-  static const Color textSecondary = Color(0xFFC4BAC0);
-  static const Color textInkDark = Color(0xFF1A171C);
-  static const Color textInkMuted = Color(0xFF5D5560);
+  static const Color textPrimary = Color(0xFFF6F8FB);
+  static const Color textSecondary = Color(0xFFB8C0CE);
+  static const Color textInkDark = Color(0xFF171A21);
+  static const Color textInkMuted = Color(0xFF565E6E);
 
   static const Color accentRose = Color(0xFFA84E68);
   static const Color accentRoseGlow = Color(0xFFDF8FA3);
   static const Color accentRoseSoft = Color(0xFFF3E4E9);
-  static const Color accentGold = Color(0xFFE2B887);
+  static const Color accentMistBlue = Color(0xFF8FA8C8);
+  static const Color accentMoonlight = Color(0xFFC9D6E8);
+  static const Color accentMistBlueDeep = Color(0xFF5E7EA3);
+  static const Color accentGold = Color(0xFFB9CCE3);
   static const Color onAccent = Color(0xFFFFFFFF);
 
-  static const Color glassLightFill = Color(0x96FAF7F4);
-  static const Color glassDarkFill = Color(0x781B161E);
-  static const Color viewerBg = Color(0xFF120F14);
-  static const Color viewerFg = Color(0xFFFAF5F2);
-  static const Color viewerFgMuted = Color(0xFFBDB2B8);
+  static const Color glassLightFill = Color(0x9EF6F8FB);
+  static const Color glassDarkFill = Color(0x7C151923);
+  static const Color viewerBg = Color(0xFF0F1118);
+  static const Color viewerFg = Color(0xFFF6F8FB);
+  static const Color viewerFgMuted = Color(0xFFB2BAC8);
 
   static const double pageHorizontalPadding = 20.0;
   static const double coverCardRadius = 24.0;
@@ -80,7 +83,7 @@ class AppTheme {
     fontWeight: FontWeight.w300,
     letterSpacing: 1.0,
     height: 1.0,
-    color: Color(0x88E2B887),
+    color: Color(0x88B9CCE3),
   );
 
   static const TextStyle chapterTagStyle = TextStyle(
@@ -136,7 +139,7 @@ class AppTheme {
       colorScheme: const ColorScheme.dark(
         primary: accentRose,
         onPrimary: onAccent,
-        surface: Color(0xFF1C1720),
+        surface: Color(0xFF181C26),
         onSurface: textPrimary,
         secondary: accentGold,
         onSecondary: obsidianDeep,
@@ -191,38 +194,38 @@ class AdaptivePhotoTheme {
   final double lightFactor;
 
   Color get canvasBase => Color.lerp(
-    const Color(0xFF110E14),
-    const Color(0xFFFAF7F3),
+    const Color(0xFF11131A),
+    const Color(0xFFF6F8FB),
     lightFactor,
   )!;
 
   Color get controlActiveBg => Color.lerp(
-    const Color(0xFFFAF6F2),
-    const Color(0xFF1F1B24),
+    const Color(0xFFF4F7FB),
+    const Color(0xFF171B24),
     lightFactor,
   )!;
 
   Color get controlActiveFg => Color.lerp(
-    const Color(0xFF1A171E),
-    const Color(0xFFFAF7F3),
+    const Color(0xFF151922),
+    const Color(0xFFF6F8FB),
     lightFactor,
   )!;
 
   Color get cardSurfaceBg => Color.lerp(
-    const Color(0xCC1E1924),
-    const Color(0xD9FFFFFF),
+    const Color(0xCC181C26),
+    const Color(0xDEFFFFFF),
     lightFactor,
   )!;
 
   Color get cardBorderColor => Color.lerp(
     const Color(0x20FFFFFF),
-    const Color(0x141A171C),
+    const Color(0x14171A21),
     lightFactor,
   )!;
 
   Color get subtleShadowColor => Color.lerp(
     const Color(0x52000000),
-    const Color(0x141A171C),
+    const Color(0x14171A21),
     lightFactor,
   )!;
 
@@ -238,14 +241,14 @@ class AdaptivePhotoTheme {
       accent.computeLuminance() > 0.45 ? AppTheme.textInkDark : Colors.white;
 
   Color get glassFill => Color.lerp(
-    const Color(0x881B1620),
-    const Color(0xB8FFFFFF),
+    const Color(0x8A151923),
+    const Color(0xBCFFFFFF),
     lightFactor,
   )!;
 
   Color get glassFillElevated => Color.lerp(
-    const Color(0xDE221C28),
-    const Color(0xECFFFDFB),
+    const Color(0xE21A1F2B),
+    const Color(0xF0F9FBFD),
     lightFactor,
   )!;
 
@@ -254,7 +257,7 @@ class AdaptivePhotoTheme {
       : Colors.white.withValues(alpha: 0.12);
 
   Color get photoShadowColor => isLight
-      ? const Color(0x1E1A171C)
+      ? const Color(0x1E171A21)
       : Colors.black.withValues(alpha: 0.48);
 
   Color get photoAmbientGlowColor => surfacePrimary.withValues(
@@ -274,17 +277,17 @@ class AdaptivePhotoTheme {
   );
 
   static const AdaptivePhotoTheme fallbackDark = AdaptivePhotoTheme(
-    surfacePrimary: Color(0xFF281F26),
-    surfaceSecondary: Color(0xFF1A2632),
-    accent: Color(0xFFDF8FA3),
+    surfacePrimary: Color(0xFF1D2433),
+    surfaceSecondary: Color(0xFF231D2D),
+    accent: Color(0xFFB9CCE3),
     isLight: false,
     lightFactor: 0.0,
   );
 
   static const AdaptivePhotoTheme fallbackLight = AdaptivePhotoTheme(
-    surfacePrimary: Color(0xFFF6F1EC),
-    surfaceSecondary: Color(0xFFEBE4DE),
-    accent: Color(0xFFB55870),
+    surfacePrimary: Color(0xFFF1F5FA),
+    surfaceSecondary: Color(0xFFE7EEF6),
+    accent: Color(0xFF5E7EA3),
     isLight: true,
     lightFactor: 1.0,
   );

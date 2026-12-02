@@ -155,10 +155,10 @@ class _SparkleBurstOverlayState extends State<SparkleBurstOverlay>
   double _wandHoldTime = 0.0;
 
   static const List<Color> _palette = <Color>[
-    AppTheme.accentGold,
-    Color(0xFFFFF8EE),
+    AppTheme.accentMoonlight,
+    Color(0xFFF4F8FF),
     AppTheme.accentRoseGlow,
-    Color(0xFFFFD8AC),
+    AppTheme.accentMistBlue,
   ];
 
   @override
@@ -213,7 +213,7 @@ class _SparkleBurstOverlayState extends State<SparkleBurstOverlay>
               const Color(0xFFFF5C8A),
               0.55,
             )!,
-            secondaryColor: const Color(0xFFFFC196),
+            secondaryColor: AppTheme.accentMoonlight,
           ),
         );
       }

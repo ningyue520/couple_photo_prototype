@@ -631,7 +631,7 @@ void main() {
       final yellowHue = HSLColor.fromColor(yellowAccent).hue;
       expect(yellowHue < 34.0 || yellowHue >= 72.0, isTrue);
 
-      // 2. 构造无彩中灰像素块 -> 回退品牌干枯玫瑰色
+      // 2. 构造无彩中灰像素块 -> 回退品牌雾蓝月光银（浅底 #5E7EA3）
       final grayRgba = Uint8List(8 * 8 * 4);
       for (var i = 0; i < 8 * 8; i++) {
         grayRgba[i * 4] = 180;
@@ -644,7 +644,7 @@ void main() {
         width: 8,
         height: 8,
       );
-      expect(grayExtracted.highlightHex, '#B55870');
+      expect(grayExtracted.highlightHex, '#5E7EA3');
 
       // 3. 强制浅色晨光 / 深色暗房模式
       const samplePhoto = PhotoItem(

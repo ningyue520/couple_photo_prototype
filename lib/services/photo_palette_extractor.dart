@@ -42,9 +42,9 @@ class PhotoPaletteExtractor {
   static final Map<String, Future<ExtractedPhotoPalette>> _inFlight = {};
 
   static const ExtractedPhotoPalette _fallback = ExtractedPhotoPalette(
-    primaryHex: '#314454',
-    secondaryHex: '#4F3733',
-    highlightHex: '#E2B887',
+    primaryHex: '#253244',
+    secondaryHex: '#2B2438',
+    highlightHex: '#B9CCE3',
     isLight: false,
     isFallback: true,
   );
@@ -276,46 +276,56 @@ class PhotoPaletteExtractor {
     return diff > 180.0 ? 360.0 - diff : diff;
   }
 
-  /// 高定防发脏表面调色：浅色为清透暖雾白底，深色为浓郁丝绒暗房。
+  /// 高定防发脏表面调色：浅色为清透云雾冷白，深色为暮蓝丝绒暗房，抑制发黄发泥。
   static Color tuneSurfaceColor(
     Color color, {
     required bool isLight,
     double offset = 0.0,
   }) {
     final hsl = HSLColor.fromColor(color);
+    final bool isYellowBand = hsl.hue >= 28.0 && hsl.hue < 76.0;
     if (isLight) {
-      // 浅色态大幅收敛饱和度并向纯净暖雾白混入 35% 基底，彻底告别发灰发绿
-      final s = hsl.saturation.clamp(0.10, 0.24);
+      // 浅色态抑制暖黄并向清透云雾冷白混入 42% 基底，彻底告别发黄发灰
+      final s = isYellowBand
+          ? hsl.saturation.clamp(0.05, 0.13)
+          : hsl.saturation.clamp(0.08, 0.22);
       final l = (0.91 + (hsl.lightness - 0.5) * 0.06 + offset).clamp(0.90, 0.96);
       final soft = hsl.withSaturation(s).withLightness(l).toColor();
-      return Color.lerp(soft, const Color(0xFFFAF7F3), 0.35)!;
+      return Color.lerp(soft, const Color(0xFFF6F8FB), 0.42)!;
     }
-    // 深色态保持高定丝绒暗房质感
-    final s = hsl.saturation.clamp(0.18, 0.44);
+    // 深色态保持暮蓝丝绒暗房质感，并抑制暗泥黄
+    final s = isYellowBand
+        ? hsl.saturation.clamp(0.16, 0.28)
+        : hsl.saturation.clamp(0.18, 0.44);
     final l = (hsl.lightness * 0.45 + 0.12 + offset).clamp(0.14, 0.28);
     return hsl.withSaturation(s).withLightness(l).toColor();
   }
 
-  /// 避开暗泥黄与脏绿区间的防脏色相映射。
+  /// 避开暖黄、暗泥黄与脏绿区间的防脏色相映射。
   static double refineAccentHue(double hue, double saturation) {
-    if (hue >= 34.0 && hue < 72.0) {
-      // 黄/土黄 -> 焦糖陶土 / 玫瑰琥珀
-      final t = (hue - 34.0) / 38.0;
-      return 18.0 + t * 12.0;
+    if (hue >= 34.0 && hue < 52.0) {
+      // 暖橙黄 -> 克制烟粉玫瑰
+      final t = (hue - 34.0) / 18.0;
+      return 344.0 + t * 10.0;
     }
-    if (hue >= 72.0 && hue < 118.0) {
+    if (hue >= 52.0 && hue < 76.0) {
+      // 明黄/土黄 -> 清冷雾蓝月光银
+      final t = (hue - 52.0) / 24.0;
+      return 210.0 + t * 12.0;
+    }
+    if (hue >= 76.0 && hue < 118.0) {
       // 黄绿/泥绿 -> 莫兰迪鼠尾草 / 松针绿
-      final t = (hue - 72.0) / 46.0;
+      final t = (hue - 76.0) / 42.0;
       return 138.0 + t * 20.0;
     }
     return hue;
   }
 
-  /// 高定防脏强调色提纯：低饱和灰回落玫瑰金，规避芥末泥黄与脏灰绿。
+  /// 高定防脏强调色提纯：低饱和灰回落雾蓝月光银，规避暖黄与脏灰绿。
   static Color tuneAccentColor(Color color, {required bool isLight}) {
     final hsl = HSLColor.fromColor(color);
     if (hsl.saturation < 0.14) {
-      return isLight ? const Color(0xFFB55870) : const Color(0xFFDF8FA3);
+      return isLight ? const Color(0xFF5E7EA3) : const Color(0xFFB9CCE3);
     }
     final safeHue = refineAccentHue(hsl.hue, hsl.saturation);
     final bool isGreenBand = safeHue >= 118.0 && safeHue <= 170.0;

@@ -18,7 +18,7 @@
       "chapterNote": "摇下车窗的那一刻，周末才真正开始",
       "location": "滨海环岛公路",
       "weatherTag": "晴 · 微风 24°C",
-      "ambientHex": "#F5DEC8",
+      "ambientHex": "#E6EEF7",
       "initialHearts": 3,
       "presetWhispers": [
         {
@@ -32,9 +32,9 @@
           "timeLabel": "14:15"
         }
       ],
-      "primaryAuraHex": "#4A332D",
-      "secondaryAuraHex": "#243B4A",
-      "highlightAuraHex": "#E0B488",
+      "primaryAuraHex": "#243548",
+      "secondaryAuraHex": "#33293D",
+      "highlightAuraHex": "#B9CCE3",
       "exifTag": "35mm · Portra 400 · f/4"
     },
     {
@@ -48,7 +48,7 @@
       "chapterNote": "摇下车窗的那一刻，周末才真正开始",
       "location": "礁石边木桌小店",
       "weatherTag": "日光透明 · 26°C",
-      "ambientHex": "#F6DFC4",
+      "ambientHex": "#EBF0F6",
       "initialHearts": 2,
       "presetWhispers": [
         {
@@ -57,9 +57,9 @@
           "timeLabel": "14:50"
         }
       ],
-      "primaryAuraHex": "#523526",
-      "secondaryAuraHex": "#2F424D",
-      "highlightAuraHex": "#F0B982",
+      "primaryAuraHex": "#293A4C",
+      "secondaryAuraHex": "#3E2D3A",
+      "highlightAuraHex": "#C9D6E8",
       "exifTag": "35mm · Gold 200 · 1/500s"
     },
     {
@@ -128,7 +128,7 @@
       "chapterNote": "把城市的待办都留在岸上，只管吹风",
       "location": "海岸灯塔旁小摊",
       "weatherTag": "海盐风 · 23°C",
-      "ambientHex": "#E6E4E1",
+      "ambientHex": "#E5EDF4",
       "initialHearts": 2,
       "presetWhispers": [
         {
@@ -138,8 +138,8 @@
         }
       ],
       "primaryAuraHex": "#2D3D47",
-      "secondaryAuraHex": "#4D393A",
-      "highlightAuraHex": "#D7C4B8",
+      "secondaryAuraHex": "#3B3144",
+      "highlightAuraHex": "#AFC4DD",
       "exifTag": "35mm · Portra 400 · f/2"
     },
     {
@@ -183,7 +183,7 @@
       "chapterNote": "光斑和快门都慢下来，世界只剩肩并肩的温度",
       "location": "退潮细沙滩",
       "weatherTag": "落日余晖 · 21°C",
-      "ambientHex": "#F3C8B8",
+      "ambientHex": "#F2DCE2",
       "initialHearts": 3,
       "presetWhispers": [
         {
@@ -192,9 +192,9 @@
           "timeLabel": "17:36"
         }
       ],
-      "primaryAuraHex": "#533228",
-      "secondaryAuraHex": "#3B2834",
-      "highlightAuraHex": "#F2B488",
+      "primaryAuraHex": "#322A44",
+      "secondaryAuraHex": "#482D3B",
+      "highlightAuraHex": "#DF8FA3",
       "exifTag": "35mm · Gold 200 · 1/250s"
     },
     {
@@ -233,7 +233,7 @@
       "chapterNote": "晚霞褪进夜色里，回程的路灯刚好亮起来",
       "location": "海边回程小路",
       "weatherTag": "蓝调夜风 · 19°C",
-      "ambientHex": "#C8D0E4",
+      "ambientHex": "#D9E3F2",
       "initialHearts": 4,
       "presetWhispers": [
         {
@@ -243,8 +243,8 @@
         }
       ],
       "primaryAuraHex": "#1B243B",
-      "secondaryAuraHex": "#3A2B3B",
-      "highlightAuraHex": "#E6B87A",
+      "secondaryAuraHex": "#2F2B44",
+      "highlightAuraHex": "#B9CCE3",
       "exifTag": "35mm · Cinestill 800T · f/1.4"
     }
   ]

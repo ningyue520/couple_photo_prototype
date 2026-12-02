@@ -253,19 +253,19 @@ class _AnniversaryDatePickerDialogState
     final isLight = theme.isLight;
     final viewInsets = MediaQuery.viewInsetsOf(context);
     final Color surfaceBg =
-        isLight ? const Color(0xFFFFFFFF) : const Color(0xFF1E1924);
+        isLight ? const Color(0xFFFFFFFF) : const Color(0xFF181C26);
     final Color primaryInk =
-        isLight ? const Color(0xFF1C1917) : const Color(0xFFFAF7F3);
+        isLight ? const Color(0xFF171A21) : const Color(0xFFF6F8FB);
     final Color mutedInk =
-        isLight ? const Color(0xFF78716C) : const Color(0xFFA89FA8);
+        isLight ? const Color(0xFF6B7280) : const Color(0xFF9EA8B8);
     final Color borderSubtle =
-        isLight ? const Color(0xFFF5F5F4) : Colors.white.withValues(alpha: 0.10);
+        isLight ? const Color(0xFFF1F4F9) : Colors.white.withValues(alpha: 0.10);
     final Color primaryBtnBg =
-        isLight ? const Color(0xFF1C1917) : const Color(0xFFFAF7F3);
+        isLight ? const Color(0xFF171B24) : const Color(0xFFF6F8FB);
     final Color primaryBtnFg =
-        isLight ? Colors.white : const Color(0xFF1A171C);
+        isLight ? Colors.white : const Color(0xFF151922);
     final Color pillHoverBg =
-        isLight ? const Color(0xFFF5F5F4) : Colors.white.withValues(alpha: 0.08);
+        isLight ? const Color(0xFFF1F5F9) : Colors.white.withValues(alpha: 0.08);
 
     return SafeArea(
       child: AnimatedPadding(
@@ -721,18 +721,18 @@ class _AnniversaryDatePickerState extends State<AnniversaryDatePicker> {
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
 
     final Color primaryInk =
-        isLight ? const Color(0xFF1C1917) : const Color(0xFFFAF7F3);
+        isLight ? const Color(0xFF171A21) : const Color(0xFFF6F8FB);
     final Color secondaryInk =
-        isLight ? const Color(0xFF57534E) : const Color(0xFFC4BAC0);
+        isLight ? const Color(0xFF4B5563) : const Color(0xFFB8C0CE);
     final Color mutedInk =
-        isLight ? const Color(0xFFA8A29E) : const Color(0xFF8B828C);
+        isLight ? const Color(0xFF9CA3AF) : const Color(0xFF818B9C);
     final Color chipBg =
-        isLight ? const Color(0xFFF5F5F4) : Colors.white.withValues(alpha: 0.08);
+        isLight ? const Color(0xFFF1F5F9) : Colors.white.withValues(alpha: 0.08);
     final Color softCellBg =
-        isLight ? const Color(0xFFFAFAF9) : Colors.white.withValues(alpha: 0.05);
+        isLight ? const Color(0xFFF8FAFC) : Colors.white.withValues(alpha: 0.05);
     final Color activeBg =
-        isLight ? const Color(0xFF1C1917) : const Color(0xFFFAF7F3);
-    final Color activeFg = isLight ? Colors.white : const Color(0xFF1A171C);
+        isLight ? const Color(0xFF171B24) : const Color(0xFFF6F8FB);
+    final Color activeFg = isLight ? Colors.white : const Color(0xFF151922);
     final Color weekendRose =
         isLight ? const Color(0xFFFB7185) : const Color(0xFFDF8FA3);
     final Color todayFg =
