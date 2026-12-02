@@ -151,6 +151,27 @@ class AppTheme {
   }
 }
 
+/// 主题氛围模式：支持智能随图、强制浅色晨光、强制深色暗房。
+enum ThemeAtmosphere {
+  adaptive('adaptive', '智能随图'),
+  morningLight('light', '浅色晨光'),
+  velvetDark('dark', '深色暗房');
+
+  const ThemeAtmosphere(this.storageValue, this.label);
+
+  final String storageValue;
+  final String label;
+
+  static ThemeAtmosphere fromStorage(String? raw) {
+    for (final value in ThemeAtmosphere.values) {
+      if (value.storageValue == raw) {
+        return value;
+      }
+    }
+    return ThemeAtmosphere.adaptive;
+  }
+}
+
 /// V4 真·随图自适应明暗动态主题：
 /// 根据照片或相册封面的真实像素主色与平均亮度，实时派生清透浅雾或浓郁深邃两套高对比度配色。
 class AdaptivePhotoTheme {
@@ -167,6 +188,30 @@ class AdaptivePhotoTheme {
   final Color accent;
   final bool isLight;
   final double lightFactor;
+
+  Color get controlActiveBg => Color.lerp(
+    const Color(0xFFFAF6F2),
+    const Color(0xFF1F1B24),
+    lightFactor,
+  )!;
+
+  Color get controlActiveFg => Color.lerp(
+    const Color(0xFF1A171E),
+    const Color(0xFFFAF7F3),
+    lightFactor,
+  )!;
+
+  Color get cardSurfaceBg => Color.lerp(
+    const Color(0xCC1E1924),
+    const Color(0xD9FFFFFF),
+    lightFactor,
+  )!;
+
+  Color get cardBorderColor => Color.lerp(
+    const Color(0x20FFFFFF),
+    const Color(0x141A171C),
+    lightFactor,
+  )!;
 
   Color get textPrimary =>
       Color.lerp(AppTheme.textPrimary, AppTheme.textInkDark, lightFactor)!;

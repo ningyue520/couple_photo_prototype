@@ -670,19 +670,12 @@ class _HomeShellPageState extends State<HomeShellPage> {
             .add(entry.photo.id);
       }
     }
-    for (final kv in groupedByFrom.entries) {
-      if (!mounted) return;
-      final removed = await performAlbumDeletion(
-        context,
-        widget.libraryStore,
-        () => widget.libraryStore.deletePhotos(
-          albumId: kv.key,
-          photoIds: kv.value,
-        ),
-      );
-      if (!removed) return;
-    }
-    if (mounted) {
+    final removed = await performAlbumDeletion(
+      context,
+      widget.libraryStore,
+      () => widget.libraryStore.deletePhotoBatch(groupedByFrom),
+    );
+    if (removed && mounted) {
       setState(() {
         _selectedCompositeKeys.clear();
         _isTimelineSelecting = false;

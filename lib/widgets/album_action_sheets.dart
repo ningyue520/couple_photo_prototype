@@ -36,6 +36,13 @@ Future<bool> performAlbumDeletion(
       );
     }
     return error.committed;
+  } on ArgumentError {
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('照片列表已变化，请重新选择后删除。')),
+      );
+    }
+    return false;
   }
 }
 
@@ -140,7 +147,7 @@ Future<bool> saveImportedPhotos(
   List<ImportedPhotoRecord> records,
 ) async {
   try {
-    await store.flush();
+    await store.flushChanges();
     if (!records.every((photo) => store.containsPhotoPath(photo.path))) {
       throw StateError('Missing an imported photo reference');
     }
@@ -530,31 +537,120 @@ Future<void> showCoupleLabelDialog(
   BuildContext context, {
   required AlbumLibraryStore libraryStore,
   required AdaptivePhotoTheme theme,
-}) async {
-  final ctrl = TextEditingController(text: libraryStore.coupleLabel);
-  await showDialog<void>(
+}) {
+  return showDialog<void>(
     context: context,
-    builder: (dialogCtx) {
-      return Dialog(
-        backgroundColor: Colors.transparent,
-        insetPadding: const EdgeInsets.symmetric(horizontal: 26),
-        child: LiquidGlassContainer(
-          theme: theme,
-          fillColor: theme.glassFillElevated,
-          borderRadius: 24,
-          padding: const EdgeInsets.fromLTRB(22, 20, 22, 16),
+    builder: (dialogCtx) => _CoupleProfileDialog(
+      libraryStore: libraryStore,
+      theme: theme,
+    ),
+  );
+}
+
+class _CoupleProfileDialog extends StatefulWidget {
+  const _CoupleProfileDialog({
+    required this.libraryStore,
+    required this.theme,
+  });
+
+  final AlbumLibraryStore libraryStore;
+  final AdaptivePhotoTheme theme;
+
+  @override
+  State<_CoupleProfileDialog> createState() => _CoupleProfileDialogState();
+}
+
+class _CoupleProfileDialogState extends State<_CoupleProfileDialog> {
+  late final TextEditingController _nameCtrl;
+  late final TextEditingController _sigCtrl;
+  late String _dateText;
+  bool _saving = false;
+  String? _saveError;
+
+  @override
+  void initState() {
+    super.initState();
+    _nameCtrl = TextEditingController(text: widget.libraryStore.coupleLabel);
+    _sigCtrl = TextEditingController(text: widget.libraryStore.coupleSignature);
+    _dateText = widget.libraryStore.anniversaryDate;
+  }
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    _sigCtrl.dispose();
+    super.dispose();
+  }
+
+  DateTime _parseInitialDate(String raw) {
+    final parts = raw.trim().split(RegExp(r'[./-]'));
+    if (parts.length == 3) {
+      final y = int.tryParse(parts[0]);
+      final m = int.tryParse(parts[1]);
+      final d = int.tryParse(parts[2]);
+      if (y != null &&
+          m != null &&
+          d != null &&
+          m >= 1 &&
+          m <= 12 &&
+          d >= 1 &&
+          d <= 31) {
+        return DateTime(y, m, d);
+      }
+    }
+    final now = DateTime.now();
+    return DateTime(now.year - 1, now.month, now.day);
+  }
+
+  Future<void> _saveProfile() async {
+    if (_saving) return;
+    setState(() {
+      _saving = true;
+      _saveError = null;
+    });
+    try {
+      final store = widget.libraryStore;
+      store.updateCoupleProfile(
+        coupleLabel: _nameCtrl.text,
+        anniversaryDate: _dateText,
+        signature: _sigCtrl.text,
+      );
+      await store.flushChanges();
+      if (mounted) Navigator.of(context).pop();
+    } on FormatException {
+      if (mounted) setState(() => _saveError = '请选择有效的纪念日。');
+    } catch (_) {
+      if (mounted) setState(() => _saveError = '档案尚未保存，请重试。');
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = widget.theme;
+    final days = AlbumLibraryStore.civilDayCount(_dateText, DateTime.now());
+    return Dialog(
+      backgroundColor: Colors.transparent,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 22),
+      child: LiquidGlassContainer(
+        theme: theme,
+        fillColor: theme.glassFillElevated,
+        borderRadius: 24,
+        padding: const EdgeInsets.fromLTRB(22, 20, 22, 16),
+        child: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
               Text(
-                '自定义画册署名',
+                '双人档案与纪念日',
                 style: AppTheme.chapterQuoteStyle.copyWith(
-                  fontSize: 16.5,
+                  fontSize: 17,
                   color: theme.textPrimary,
                 ),
               ),
-              const SizedBox(height: 6),
+              const SizedBox(height: 5),
               Text(
                 '使用 & 连接两位名字，翻面写悄悄话会自动同步切换署名',
                 style: AppTheme.secondaryMetaStyle.copyWith(
@@ -564,10 +660,13 @@ Future<void> showCoupleLabelDialog(
               ),
               const SizedBox(height: 12),
               TextField(
-                controller: ctrl,
+                controller: _nameCtrl,
                 style: AppTheme.bodyStyle.copyWith(color: theme.textPrimary),
                 cursorColor: theme.accent,
                 decoration: InputDecoration(
+                  labelText: '情侣署名',
+                  labelStyle:
+                      TextStyle(color: theme.textSecondary, fontSize: 12.5),
                   hintText: '小满 & 阿泽',
                   hintStyle: TextStyle(color: theme.textSecondary),
                   enabledBorder: UnderlineInputBorder(
@@ -578,34 +677,169 @@ Future<void> showCoupleLabelDialog(
                   ),
                 ),
               ),
-              const SizedBox(height: 18),
+              const SizedBox(height: 14),
+              Text(
+                '在一起的日子',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: theme.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Row(
+                children: <Widget>[
+                  Expanded(
+                    child: SpringPressable(
+                      onTap: () async {
+                        final now = DateTime.now();
+                        final picked = await showDatePicker(
+                          context: context,
+                          initialDate: _parseInitialDate(_dateText),
+                          firstDate: DateTime(2000, 1, 1),
+                          lastDate: DateTime(now.year + 10, 12, 31),
+                          builder: (pickerCtx, child) {
+                            final base = theme.isLight
+                                ? ThemeData.light(useMaterial3: true)
+                                : ThemeData.dark(useMaterial3: true);
+                            return Theme(
+                              data: base.copyWith(
+                                colorScheme: base.colorScheme.copyWith(
+                                  primary: theme.controlActiveBg,
+                                  onPrimary: theme.controlActiveFg,
+                                ),
+                              ),
+                              child: child!,
+                            );
+                          },
+                        );
+                        if (picked != null && mounted) {
+                          final formatted =
+                              '${picked.year.toString().padLeft(4, '0')}.'
+                              '${picked.month.toString().padLeft(2, '0')}.'
+                              '${picked.day.toString().padLeft(2, '0')}';
+                          setState(() => _dateText = formatted);
+                        }
+                      },
+                      borderRadius: 12,
+                      rippleColor: theme.accent,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 10,
+                        ),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(12),
+                          color: theme.cardSurfaceBg,
+                          border: Border.all(color: theme.cardBorderColor),
+                        ),
+                        child: Row(
+                          children: <Widget>[
+                            Icon(
+                              Icons.calendar_today_outlined,
+                              size: 16,
+                              color: theme.accent,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                _dateText.isEmpty
+                                    ? '点此选择纪念日'
+                                    : (days != null
+                                          ? '$_dateText · 已相伴 $days 天'
+                                          : _dateText),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  color: theme.textPrimary,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                  if (_dateText.isNotEmpty) ...<Widget>[
+                    const SizedBox(width: 6),
+                    IconButton(
+                      tooltip: '清除日期',
+                      onPressed: () => setState(() => _dateText = ''),
+                      icon: Icon(
+                        Icons.close_rounded,
+                        size: 18,
+                        color: theme.textSecondary,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _sigCtrl,
+                maxLength: 32,
+                style: AppTheme.bodyStyle.copyWith(
+                  color: theme.textPrimary,
+                  fontSize: 14,
+                ),
+                cursorColor: theme.accent,
+                decoration: InputDecoration(
+                  labelText: '专属画册签名',
+                  labelStyle:
+                      TextStyle(color: theme.textSecondary, fontSize: 12.5),
+                  counterStyle: TextStyle(
+                    fontSize: 11,
+                    color: theme.textSecondary,
+                  ),
+                  enabledBorder: UnderlineInputBorder(
+                    borderSide: BorderSide(color: theme.dividerColor),
+                  ),
+                  focusedBorder: UnderlineInputBorder(
+                    borderSide: BorderSide(color: theme.accent),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+              if (_saveError case final error?) ...[
+                Text(
+                  error,
+                  style: AppTheme.secondaryMetaStyle.copyWith(
+                    color: theme.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 8),
+              ],
               Row(
                 mainAxisAlignment: MainAxisAlignment.end,
                 children: <Widget>[
                   TextButton(
-                    onPressed: () => Navigator.of(dialogCtx).pop(),
-                    child: Text('取消', style: TextStyle(color: theme.textSecondary)),
+                    onPressed: _saving ? null : () => Navigator.of(context).pop(),
+                    child: Text(
+                      '取消',
+                      style: TextStyle(color: theme.textSecondary),
+                    ),
                   ),
                   const SizedBox(width: 8),
                   SpringPressable(
-                    onTap: () {
-                      libraryStore.updateCoupleLabel(ctrl.text);
-                      Navigator.of(dialogCtx).pop();
-                    },
+                    onTap: _saving ? null : _saveProfile,
                     borderRadius: 999,
                     rippleColor: theme.accent,
                     child: Container(
                       padding: const EdgeInsets.symmetric(
                         horizontal: 18,
-                        vertical: 8,
+                        vertical: 9,
                       ),
                       decoration: BoxDecoration(
                         borderRadius: BorderRadius.circular(999),
-                        color: theme.accent,
+                        color: theme.controlActiveBg,
                       ),
                       child: Text(
-                        '保存',
-                        style: TextStyle(color: theme.onAccent, fontSize: 13.5),
+                        _saving ? '保存中…' : '保存',
+                        style: TextStyle(
+                          color: theme.controlActiveFg,
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w500,
+                        ),
                       ),
                     ),
                   ),
@@ -614,10 +848,9 @@ Future<void> showCoupleLabelDialog(
             ],
           ),
         ),
-      );
-    },
-  );
-  ctrl.dispose();
+      ),
+    );
+  }
 }
 
 class _SheetOptionRow extends StatelessWidget {
