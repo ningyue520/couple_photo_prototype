@@ -26,6 +26,7 @@ class MemoryInteractionStore extends ChangeNotifier {
   int _version = 0;
   int _persistedVersion = 0;
   bool _hasDiscoveredFlip = false;
+  bool _loadFailed = false;
   bool _disposed = false;
 
   bool get hasDiscoveredFlip => _hasDiscoveredFlip;
@@ -40,40 +41,76 @@ class MemoryInteractionStore extends ChangeNotifier {
     );
   }
 
-  Future<void> load() => _loadFuture ??= _read();
+  Future<void> load() => _loadFuture ??= _load();
+
+  Future<void> _load() async {
+    try {
+      await _read();
+      _loadFailed = false;
+    } catch (_) {
+      _loadFailed = true;
+      _loadFuture = null;
+      rethrow;
+    }
+  }
 
   Future<void> _read() async {
     try {
       final raw = await _channel.invokeMethod<String>('read');
-      if (raw == null || raw.isEmpty) return;
+      if (raw == null) return;
       final decoded = jsonDecode(raw);
-      if (decoded is! Map<String, dynamic>) return;
+      if (decoded is! Map<String, dynamic>) {
+        throw const FormatException('Invalid interaction state');
+      }
+      final hearts = <String, int>{};
+      final whispers = <String, List<WhisperNote>>{};
       final rawHearts = decoded['hearts'];
+      if (rawHearts != null && rawHearts is! Map<String, dynamic>) {
+        throw const FormatException('Invalid hearts');
+      }
       if (rawHearts is Map<String, dynamic>) {
         for (final entry in rawHearts.entries) {
-          if (entry.value is num) {
-            _hearts[entry.key] =
-                (entry.value as num).toInt() + extraHeartsFor(entry.key);
+          if (entry.value is! num || !(entry.value as num).isFinite) {
+            throw const FormatException('Invalid heart count');
           }
+          hearts[entry.key] = (entry.value as num).toInt();
         }
       }
       final rawWhispers = decoded['whispers'];
+      if (rawWhispers != null && rawWhispers is! Map<String, dynamic>) {
+        throw const FormatException('Invalid whispers');
+      }
       if (rawWhispers is Map<String, dynamic>) {
         for (final entry in rawWhispers.entries) {
-          if (entry.value is! List) continue;
+          if (entry.value is! List) {
+            throw const FormatException('Invalid whisper list');
+          }
           final notes = <WhisperNote>[];
           for (final item in entry.value as List) {
-            if (item is Map<String, dynamic>) {
-              try {
-                notes.add(WhisperNote.fromJson(item));
-              } on TypeError {
-                // Skip a malformed entry while preserving the remaining state.
-              }
+            if (item is! Map<String, dynamic>) {
+              throw const FormatException('Invalid whisper');
+            }
+            try {
+              notes.add(WhisperNote.fromJson(item));
+            } on TypeError {
+              throw const FormatException('Invalid whisper fields');
             }
           }
-          notes.addAll(_userWhispers[entry.key] ?? const <WhisperNote>[]);
-          _userWhispers[entry.key] = notes;
+          whispers[entry.key] = notes;
         }
+      }
+      final flip = decoded['hasDiscoveredFlip'];
+      if (flip != null && flip is! bool) {
+        throw const FormatException('Invalid flip state');
+      }
+      for (final entry in hearts.entries) {
+        _hearts[entry.key] = entry.value + extraHeartsFor(entry.key);
+      }
+      for (final entry in whispers.entries) {
+        _userWhispers[entry.key] = [
+          ...entry.value,
+          ...?_userWhispers[entry.key],
+        ];
       }
       _hasDiscoveredFlip =
           _hasDiscoveredFlip || decoded['hasDiscoveredFlip'] == true;
@@ -86,10 +123,6 @@ class MemoryInteractionStore extends ChangeNotifier {
       }
     } on MissingPluginException {
       // The store remains usable in memory without a native plugin.
-    } on PlatformException {
-      // Preserve in-memory changes if storage is unavailable.
-    } on FormatException {
-      // Ignore malformed persisted JSON.
     }
   }
 
@@ -175,7 +208,13 @@ class MemoryInteractionStore extends ChangeNotifier {
 
   Future<void> _persist({int? flushVersion}) async {
     if (_version == _persistedVersion) return;
-    await load();
+    if (_loadFailed) return;
+    try {
+      await load();
+    } catch (_) {
+      // Automatic persistence must never overwrite data after a failed read.
+      return;
+    }
     while (_persistedVersion < _version) {
       if (_debounce != null &&
           (flushVersion == null || _persistedVersion >= flushVersion)) {

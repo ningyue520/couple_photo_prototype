@@ -50,7 +50,7 @@ class _CouplePhotoAppState extends State<CouplePhotoApp> {
   late final MemoryInteractionStore _interactionStore;
   late final AlbumLibraryStore _libraryStore;
   late final bool _ownsLibraryStore;
-  late final Future<void> _initFuture;
+  late Future<void> _initFuture;
   bool _introFinished = false;
 
   @override
@@ -61,11 +61,13 @@ class _CouplePhotoAppState extends State<CouplePhotoApp> {
     _ownsLibraryStore = widget.libraryStoreOverride == null;
     _libraryStore = widget.libraryStoreOverride ?? AlbumLibraryStore();
 
-    _initFuture = Future.wait<void>(<Future<void>>[
-      _interactionStore.load(),
-      _libraryStore.load(initialSeedAlbum: widget.albumOverride),
-    ]);
+    _initFuture = _loadStores();
   }
+
+  Future<void> _loadStores() => Future.wait<void>(<Future<void>>[
+    _interactionStore.load(),
+    _libraryStore.load(initialSeedAlbum: widget.albumOverride),
+  ]);
 
   @override
   void dispose() {
@@ -107,12 +109,24 @@ class _CouplePhotoAppState extends State<CouplePhotoApp> {
               body: Center(
                 child: Padding(
                   padding: const EdgeInsets.all(24),
-                  child: Text(
-                    '影集暂时未能打开，请检查本地资源配置。',
-                    textAlign: TextAlign.center,
-                    style: AppTheme.bodyStyle.copyWith(
-                      color: AppTheme.textSecondary,
-                    ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        '暂时无法读取影集，请重试。',
+                        textAlign: TextAlign.center,
+                        style: AppTheme.bodyStyle.copyWith(
+                          color: AppTheme.textSecondary,
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      TextButton(
+                        onPressed: () => setState(() {
+                          _initFuture = _loadStores();
+                        }),
+                        child: const Text('重试'),
+                      ),
+                    ],
                   ),
                 ),
               ),

@@ -14,6 +14,7 @@ import '../services/sound_service.dart';
 import '../services/tilt_sensor_service.dart';
 import '../theme/app_theme.dart';
 import '../utils/image_providers.dart';
+import '../widgets/album_action_sheets.dart' show performAlbumDeletion;
 import '../widgets/liquid_glass.dart';
 import '../widgets/photo_zoom_route.dart';
 import '../widgets/silk_shader_canvas.dart';
@@ -727,11 +728,15 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                     onTap: () async {
                       Navigator.of(sheetContext).pop();
                       final remainingCount = _liveEntries.length - 1;
-                      await widget.libraryStore.deletePhotos(
-                        albumId: entry.album.albumId,
-                        photoIds: <String>[entry.photo.id],
+                      final removed = await performAlbumDeletion(
+                        context,
+                        widget.libraryStore,
+                        () => widget.libraryStore.deletePhotos(
+                          albumId: entry.album.albumId,
+                          photoIds: <String>[entry.photo.id],
+                        ),
                       );
-                      if (!mounted) return;
+                      if (!removed || !mounted) return;
                       if (remainingCount <= 0) {
                         Navigator.of(context).pop();
                       } else {

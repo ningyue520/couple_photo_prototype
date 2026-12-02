@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:couple_photo_prototype/main.dart';
 import 'package:couple_photo_prototype/models/album_model.dart';
 import 'package:couple_photo_prototype/pages/album_page.dart';
@@ -71,6 +73,37 @@ void main() {
       ),
     );
   }
+
+  testWidgets('读取既有相册失败时保留数据，重试成功后打开画廊', (tester) async {
+    var libraryReads = 0;
+    var writes = 0;
+    messenger.setMockMethodCallHandler(_storageChannel, (call) async {
+      if (call.method == 'write') {
+        writes++;
+        return true;
+      }
+      final args = call.arguments as Map<Object?, Object?>?;
+      if (args?['fileName'] == 'library_state.json') {
+        if (++libraryReads == 1) throw PlatformException(code: 'READ_FAILED');
+        return jsonEncode({
+          'albums': [seasideAlbum.copyWith(title: '恢复后的相册').toJson()],
+        });
+      }
+      return null;
+    });
+
+    await tester.pumpWidget(
+      buildAppWithViewport(size: const Size(390, 844), disableAnimations: true),
+    );
+    await pumpFrames(tester, 500);
+    expect(find.text('海边那天'), findsNothing);
+    expect(writes, 0);
+
+    await tester.tap(find.text('重试'));
+    await pumpFrames(tester, 200);
+    expect(libraryReads, 2);
+    expect(find.text('恢复后的相册'), findsOneWidget);
+  });
 
   testWidgets('360dp 大字体与 390dp 宽度下双态主页完整露出且零溢出', (
     tester,

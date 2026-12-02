@@ -309,9 +309,13 @@ class _AlbumPageState extends State<AlbumPage> {
           ],
         ),
       );
-      if (confirm == true) {
-        await widget.libraryStore.deleteAlbum(album.albumId);
-        if (mounted) {
+      if (confirm == true && mounted) {
+        final removed = await performAlbumDeletion(
+          context,
+          widget.libraryStore,
+          () => widget.libraryStore.deleteAlbum(album.albumId),
+        );
+        if (removed && mounted) {
           Navigator.of(context).pop();
         }
       }
@@ -372,11 +376,15 @@ class _AlbumPageState extends State<AlbumPage> {
       ),
     );
     if (ok != true || !mounted) return;
-    await widget.libraryStore.deletePhotos(
-      albumId: album.albumId,
-      photoIds: _selectedPhotoIds.toList(growable: false),
+    final removed = await performAlbumDeletion(
+      context,
+      widget.libraryStore,
+      () => widget.libraryStore.deletePhotos(
+        albumId: album.albumId,
+        photoIds: _selectedPhotoIds.toList(growable: false),
+      ),
     );
-    if (mounted) {
+    if (removed && mounted) {
       setState(() {
         _selectedPhotoIds.clear();
         _isSelecting = false;

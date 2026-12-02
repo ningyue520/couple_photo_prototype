@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../services/album_library_store.dart';
@@ -7,6 +9,34 @@ import '../utils/image_providers.dart';
 import 'create_album_sheet.dart';
 import 'liquid_glass.dart';
 import 'spring_pressable.dart';
+
+Future<bool> performAlbumDeletion(
+  BuildContext context,
+  AlbumLibraryStore store,
+  Future<void> Function() delete,
+) async {
+  try {
+    await delete();
+    return true;
+  } on AlbumDeletionException catch (error) {
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            error.committed ? '删除已保存，照片文件待清理。' : '删除尚未保存，照片文件已保留。',
+          ),
+          action: SnackBarAction(
+            label: '重试',
+            onPressed: () => unawaited(
+              performAlbumDeletion(context, store, store.retryPendingDeletion),
+            ),
+          ),
+        ),
+      );
+    }
+    return error.committed;
+  }
+}
 
 /// 弹出「导入照片」选项：从系统相册多选或系统相机直拍。
 Future<List<ImportedPhotoRecord>> showImportPhotosSheet(

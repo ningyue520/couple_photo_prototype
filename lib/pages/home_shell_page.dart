@@ -510,8 +510,12 @@ class _HomeShellPageState extends State<HomeShellPage> {
           ],
         ),
       );
-      if (confirm == true) {
-        await widget.libraryStore.deleteAlbum(album.albumId);
+      if (confirm == true && mounted) {
+        await performAlbumDeletion(
+          context,
+          widget.libraryStore,
+          () => widget.libraryStore.deleteAlbum(album.albumId),
+        );
       }
     }
   }
@@ -662,10 +666,16 @@ class _HomeShellPageState extends State<HomeShellPage> {
       }
     }
     for (final kv in groupedByFrom.entries) {
-      await widget.libraryStore.deletePhotos(
-        albumId: kv.key,
-        photoIds: kv.value,
+      if (!mounted) return;
+      final removed = await performAlbumDeletion(
+        context,
+        widget.libraryStore,
+        () => widget.libraryStore.deletePhotos(
+          albumId: kv.key,
+          photoIds: kv.value,
+        ),
       );
+      if (!removed) return;
     }
     if (mounted) {
       setState(() {

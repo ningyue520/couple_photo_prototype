@@ -11,18 +11,33 @@ import 'photo_palette_extractor.dart';
 
 /// 全库照片时间流条目，附带所属相册引用以便看图页与操作面板复用。
 class LibraryPhotoEntry {
-  const LibraryPhotoEntry({
-    required this.album,
-    required this.photo,
-  });
+  const LibraryPhotoEntry({required this.album, required this.photo});
 
   final AlbumModel album;
   final PhotoItem photo;
 }
 
 /// 多相册、自定义分类、导入照片元数据及应用设置的本地离线仓库。
+class AlbumDeletionException implements Exception {
+  const AlbumDeletionException({required this.committed, required this.cause});
+
+  final bool committed;
+  final Object cause;
+
+  @override
+  String toString() =>
+      'AlbumDeletionException(committed: $committed, cause: $cause)';
+}
+
 class AlbumLibraryStore extends ChangeNotifier {
-  AlbumLibraryStore();
+  AlbumLibraryStore({
+    Future<ExtractedPhotoPalette> Function(String)? extractPalette,
+  }) : _extractPalette =
+           extractPalette ?? PhotoPaletteExtractor.extractFromPath;
+
+  final Future<ExtractedPhotoPalette> Function(String) _extractPalette;
+  final Map<String, int> _pendingFileDeletions = <String, int>{};
+  Future<void>? _cleanupFuture;
 
   static const MethodChannel _channel = MethodChannel(
     'couple_photo_prototype/storage',
@@ -44,6 +59,7 @@ class AlbumLibraryStore extends ChangeNotifier {
   String _coupleLabel = '小满 & 阿泽';
   bool _hasSeenIntro = false;
   bool _loaded = false;
+  bool _loadFailed = false;
   bool _disposed = false;
 
   Future<void>? _loadFuture;
@@ -78,57 +94,75 @@ class AlbumLibraryStore extends ChangeNotifier {
     _recentlyAddedAlbumId = null;
   }
 
-  Future<void> load({AlbumModel? initialSeedAlbum}) =>
-      _loadFuture ??= _read(initialSeedAlbum);
+  Future<void> load({AlbumModel? initialSeedAlbum}) {
+    final existing = _loadFuture;
+    if (existing != null) return existing;
+    final future = _read(initialSeedAlbum);
+    _loadFuture = future;
+    return future.then<void>(
+      (_) {},
+      onError: (Object error, StackTrace stack) {
+        if (identical(_loadFuture, future)) _loadFuture = null;
+        _loadFailed = true;
+        Error.throwWithStackTrace(error, stack);
+      },
+    );
+  }
 
   Future<void> _read(AlbumModel? initialSeedAlbum) async {
-    bool decodedFromDisk = false;
+    String? raw;
     try {
-      final raw = await _channel.invokeMethod<String>(
-        'read',
-        <String, dynamic>{'fileName': _storageFileName},
-      );
-      if (raw != null && raw.isNotEmpty) {
-        final decoded = jsonDecode(raw);
-        if (decoded is Map<String, dynamic>) {
-          final rawCats = decoded['categories'];
-          if (rawCats is List<dynamic> && rawCats.isNotEmpty) {
-            _categories
-              ..clear()
-              ..addAll(
-                rawCats
-                    .whereType<String>()
-                    .map((s) => s.trim())
-                    .where((s) => s.isNotEmpty),
-              );
-          }
-          final rawAlbums = decoded['albums'];
-          if (rawAlbums is List<dynamic>) {
-            _albums
-              ..clear()
-              ..addAll(
-                rawAlbums.whereType<Map<String, dynamic>>().map(
-                  AlbumModel.fromJson,
-                ),
-              );
-            decodedFromDisk = true;
-          }
-          final savedCouple = decoded['coupleLabel'];
-          if (savedCouple is String && savedCouple.trim().isNotEmpty) {
-            _coupleLabel = savedCouple.trim();
-          }
-          _hasSeenIntro = _hasSeenIntro || decoded['hasSeenIntro'] == true;
-        }
-      }
+      raw = await _channel.invokeMethod<String>('read', <String, dynamic>{
+        'fileName': _storageFileName,
+      });
     } on MissingPluginException {
-      // 桌面测试环境回退种子数据
-    } on PlatformException {
-      // 忽略读写异常
-    } on FormatException {
-      // 忽略损坏 JSON
+      // Preserve the demo fallback when the platform channel is unavailable.
     }
 
-    if (!decodedFromDisk && _albums.isEmpty) {
+    if (raw != null) {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map<String, dynamic>) {
+        throw const FormatException('Invalid library state');
+      }
+      final rawAlbums = decoded['albums'];
+      final rawCats = decoded['categories'];
+      if (rawAlbums is! List ||
+          (rawCats != null &&
+              (rawCats is! List || rawCats.any((value) => value is! String))) ||
+          (decoded['coupleLabel'] != null &&
+              decoded['coupleLabel'] is! String) ||
+          (decoded['hasSeenIntro'] != null &&
+              decoded['hasSeenIntro'] is! bool)) {
+        throw const FormatException('Invalid library fields');
+      }
+      final parsedAlbums = rawAlbums.map((value) {
+        if (value is! Map<String, dynamic>) {
+          throw const FormatException('Invalid album');
+        }
+        return AlbumModel.fromJson(value);
+      }).toList();
+      final parsedCategories = rawCats == null || rawCats.isEmpty
+          ? List<String>.from(defaultCategories)
+          : (rawCats as List)
+                .cast<String>()
+                .map((s) => s.trim())
+                .where((s) => s.isNotEmpty)
+                .toList();
+      if (parsedCategories.isEmpty) {
+        throw const FormatException('Invalid categories');
+      }
+      final savedCouple = decoded['coupleLabel'] as String?;
+      _categories
+        ..clear()
+        ..addAll(parsedCategories);
+      _albums
+        ..clear()
+        ..addAll(parsedAlbums);
+      if (savedCouple != null && savedCouple.trim().isNotEmpty) {
+        _coupleLabel = savedCouple.trim();
+      }
+      _hasSeenIntro = _hasSeenIntro || decoded['hasSeenIntro'] == true;
+    } else if (_albums.isEmpty) {
       final seed =
           initialSeedAlbum ?? await const AlbumRepository().loadSeasideAlbum();
       _coupleLabel = seed.coupleLabel.trim().isNotEmpty
@@ -142,8 +176,8 @@ class AlbumLibraryStore extends ChangeNotifier {
         ),
       );
     }
-
     _loaded = true;
+    _loadFailed = false;
     if (!_disposed) {
       notifyListeners();
       unawaited(_hydratePalettes());
@@ -151,36 +185,40 @@ class AlbumLibraryStore extends ChangeNotifier {
   }
 
   Future<void> _hydratePalettes() async {
+    final targets = <({String albumId, PhotoItem photo})>[
+      for (final album in _albums)
+        for (final photo in album.photos)
+          (albumId: album.albumId, photo: photo),
+    ];
     var changed = false;
-    for (var ai = 0; ai < _albums.length; ai++) {
-      final album = _albums[ai];
-      final updatedPhotos = List<PhotoItem>.from(album.photos);
-      var albumChanged = false;
-      for (var pi = 0; pi < updatedPhotos.length; pi++) {
-        final photo = updatedPhotos[pi];
-        if (photo.isLightTone != null &&
-            PhotoPaletteExtractor.cachedFor(photo.assetPath) != null) {
-          continue;
-        }
-        final extracted = await PhotoPaletteExtractor.extractFromPath(
-          photo.assetPath,
-        );
-        if (_disposed) return;
-        if (photo.isLightTone != extracted.isLight ||
-            photo.primaryAuraHex != extracted.primaryHex ||
-            photo.secondaryAuraHex != extracted.secondaryHex ||
-            photo.highlightAuraHex != extracted.highlightHex) {
-          updatedPhotos[pi] = photo.copyWith(
-            primaryAuraHex: extracted.primaryHex,
-            secondaryAuraHex: extracted.secondaryHex,
-            highlightAuraHex: extracted.highlightHex,
-            isLightTone: extracted.isLight,
-          );
-          albumChanged = true;
-        }
+    for (final target in targets) {
+      final photo = target.photo;
+      if (photo.isLightTone != null &&
+          PhotoPaletteExtractor.cachedFor(photo.assetPath) != null) {
+        continue;
       }
-      if (albumChanged) {
-        _albums[ai] = album.copyWith(photos: updatedPhotos);
+      final extracted = await _extractPalette(photo.assetPath);
+      if (_disposed) return;
+      final ai = _albums.indexWhere((album) => album.albumId == target.albumId);
+      if (ai < 0) continue;
+      final album = _albums[ai];
+      final pi = album.photos.indexWhere(
+        (item) => item.id == photo.id && item.assetPath == photo.assetPath,
+      );
+      if (pi < 0) continue;
+      final current = album.photos[pi];
+      if (current.isLightTone != extracted.isLight ||
+          current.primaryAuraHex != extracted.primaryHex ||
+          current.secondaryAuraHex != extracted.secondaryHex ||
+          current.highlightAuraHex != extracted.highlightHex) {
+        final photos = List<PhotoItem>.from(album.photos);
+        photos[pi] = current.copyWith(
+          primaryAuraHex: extracted.primaryHex,
+          secondaryAuraHex: extracted.secondaryHex,
+          highlightAuraHex: extracted.highlightHex,
+          isLightTone: extracted.isLight,
+        );
+        _albums[ai] = album.copyWith(photos: photos);
         changed = true;
       }
     }
@@ -385,10 +423,11 @@ class AlbumLibraryStore extends ChangeNotifier {
     if (deleteLocalFiles) {
       for (final photo in removed.photos) {
         if (photo.isLocalFile) {
-          unawaited(MediaImportService.instance.deleteLocalFile(photo.pathIfLocal));
+          _pendingFileDeletions[photo.pathIfLocal] = _version;
         }
       }
     }
+    await _finishDeletion();
   }
 
   Future<List<PhotoItem>> addPhotosToAlbum(
@@ -442,10 +481,7 @@ class AlbumLibraryStore extends ChangeNotifier {
     unawaited(_hydratePalettes());
   }
 
-  void setAlbumCover({
-    required String albumId,
-    required String photoId,
-  }) {
+  void setAlbumCover({required String albumId, required String photoId}) {
     final idx = _albums.indexWhere((a) => a.albumId == albumId);
     if (idx < 0) return;
     if (!_albums[idx].photos.any((p) => p.id == photoId)) return;
@@ -560,9 +596,57 @@ class AlbumLibraryStore extends ChangeNotifier {
 
     if (deleteLocalFiles) {
       for (final p in removed) {
-        if (p.isLocalFile) {
-          unawaited(MediaImportService.instance.deleteLocalFile(p.pathIfLocal));
-        }
+        if (p.isLocalFile) _pendingFileDeletions[p.pathIfLocal] = _version;
+      }
+    }
+    await _finishDeletion();
+  }
+
+  /// Retries an optimistic removal and any deferred file cleanup.
+  Future<void> retryPendingDeletion() => _finishDeletion();
+
+  Future<void> _finishDeletion() async {
+    final deletionVersion = _version;
+    try {
+      await flush();
+    } catch (error) {
+      throw AlbumDeletionException(
+        committed: _persistedVersion >= deletionVersion,
+        cause: error,
+      );
+    }
+  }
+
+  Future<void> _cleanupFiles() async {
+    final existing = _cleanupFuture;
+    if (existing != null) {
+      await existing;
+      return _cleanupFiles();
+    }
+    final future = _runCleanup();
+    _cleanupFuture = future;
+    try {
+      await future;
+    } finally {
+      if (identical(_cleanupFuture, future)) _cleanupFuture = null;
+    }
+  }
+
+  Future<void> _runCleanup() async {
+    for (final entry in Map<String, int>.from(_pendingFileDeletions).entries) {
+      if (entry.value > _persistedVersion) continue;
+      final referenced = _albums.any(
+        (album) => album.photos.any((photo) => photo.assetPath == entry.key),
+      );
+      if (referenced) {
+        _pendingFileDeletions.remove(entry.key);
+        continue;
+      }
+      if (!await MediaImportService.instance.deleteLocalFile(entry.key)) {
+        throw StateError('Unable to delete local photo');
+      }
+      if (_pendingFileDeletions[entry.key] == entry.value) {
+        _pendingFileDeletions.remove(entry.key);
       }
     }
   }
@@ -579,18 +663,20 @@ class AlbumLibraryStore extends ChangeNotifier {
     _debounce?.cancel();
     _debounce = Timer(const Duration(milliseconds: 350), () {
       _debounce = null;
-      unawaited(_persist());
+      unawaited(_persist().catchError((Object _) {}));
     });
   }
 
-  Future<void> flush() {
+  Future<void> flush() async {
     _debounce?.cancel();
     _debounce = null;
-    return _persist(flushVersion: _version);
+    await _persist(flushVersion: _version);
+    await _cleanupFiles();
   }
 
   Future<void> _persist({int? flushVersion}) async {
     if (_version == _persistedVersion) return;
+    if (_loadFailed) throw StateError('Library must be loaded before saving');
     await load();
     while (_persistedVersion < _version) {
       if (_debounce != null &&
@@ -600,7 +686,7 @@ class AlbumLibraryStore extends ChangeNotifier {
       final current = _writeFuture ??= _writeSnapshot();
       final succeeded = await current;
       if (identical(_writeFuture, current)) _writeFuture = null;
-      if (!succeeded) return;
+      if (!succeeded) throw StateError('Unable to persist library');
     }
   }
 
@@ -633,7 +719,7 @@ class AlbumLibraryStore extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
-    unawaited(flush());
+    unawaited(flush().catchError((Object _) {}));
     super.dispose();
   }
 }

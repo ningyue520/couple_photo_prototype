@@ -182,12 +182,14 @@ class MainActivity : FlutterActivity() {
             when (call.method) {
                 "read" -> storageExecutor.execute {
                     val file = File(filesDir, fileName)
-                    val value = try {
-                        if (file.exists()) file.readText(Charsets.UTF_8) else null
+                    try {
+                        val value = if (file.exists()) file.readText(Charsets.UTF_8) else null
+                        runOnUiThread { result.success(value) }
                     } catch (_: IOException) {
-                        null
+                        runOnUiThread {
+                            result.error("READ_FAILED", "Could not read the saved state.", null)
+                        }
                     }
-                    runOnUiThread { result.success(value) }
                 }
                 "write" -> {
                     val content = call.argument<String>("content")
@@ -318,7 +320,7 @@ class MainActivity : FlutterActivity() {
         return try {
             val baseDir = userPhotosDir().canonicalFile
             val target = File(path).canonicalFile
-            target.isFile && target.parentFile == baseDir && target.delete()
+            target.parentFile == baseDir && (!target.exists() || (target.isFile && target.delete()))
         } catch (_: Exception) {
             false
         }
