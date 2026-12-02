@@ -1,4 +1,6 @@
-import 'package:flutter/services.dart';
+import 'dart:async';
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
@@ -7,19 +9,15 @@ import '../services/sound_service.dart';
 import '../services/tilt_sensor_service.dart';
 import '../theme/app_theme.dart';
 import '../utils/image_providers.dart';
-import '../widgets/ambient_aura_background.dart';
 import '../widgets/liquid_glass.dart';
+import '../widgets/silk_shader_canvas.dart';
 import '../widgets/spring_pressable.dart';
 import 'memory_player_page.dart';
 import 'photo_viewer_page.dart';
 
-enum AlbumLayoutMode { magazine, grid }
+enum AlbumLayoutMode { editorial, grid }
 
-/// 页面一：影集页（AC 结合体 · 光影胶片馆 × 液态玻璃旗舰版）。
-/// - 3D 陀螺仪景深封面画报 + 流动玫瑰金反光
-/// - 随滚动实时流转的昼夜环境光
-/// - 液态玻璃悬浮行动岛（「播放回忆」流光按钮 +「杂志流 / 网格」流体切换）
-/// - 四幕情绪章节错落杂志故事流 + 精致网格视图
+/// 页面一：影集页（V3 流光丝绸高定画册 × 无框巨幅海报 × 错落浮空画册流）。
 class AlbumPage extends StatefulWidget {
   const AlbumPage({
     super.key,
@@ -37,10 +35,14 @@ class AlbumPage extends StatefulWidget {
 class _AlbumPageState extends State<AlbumPage> {
   final ScrollController _scrollController = ScrollController();
   final GlobalKey _coverKey = GlobalKey();
-  final Map<String, GlobalKey> _gridKeys = <String, GlobalKey>{};
+  final GlobalKey _playButtonKey = GlobalKey();
+  final Map<String, GlobalKey> _itemKeys = <String, GlobalKey>{};
 
-  AlbumLayoutMode _layoutMode = AlbumLayoutMode.magazine;
+  AlbumLayoutMode _layoutMode = AlbumLayoutMode.editorial;
   double _scrollRatio = 0.0;
+  bool _isScrolling = false;
+  Timer? _scrollIdleTimer;
+  Animation<double>? _viewerRouteAnimation;
 
   @override
   void initState() {
@@ -48,12 +50,13 @@ class _AlbumPageState extends State<AlbumPage> {
     TiltSensorService.instance.attach();
     _scrollController.addListener(_onScroll);
     for (final photo in widget.album.photos) {
-      _gridKeys[photo.id] = GlobalKey();
+      _itemKeys[photo.id] = GlobalKey();
     }
   }
 
   @override
   void dispose() {
+    _scrollIdleTimer?.cancel();
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
     TiltSensorService.instance.detach();
@@ -65,46 +68,41 @@ class _AlbumPageState extends State<AlbumPage> {
       return;
     }
     final maxExtent = _scrollController.position.maxScrollExtent;
-    final nextRatio =
-        maxExtent <= 0 ? 0.0 : (_scrollController.offset / maxExtent).clamp(0.0, 1.0);
-    if ((nextRatio - _scrollRatio).abs() > 0.03) {
+    final nextRatio = maxExtent <= 0
+        ? 0.0
+        : (_scrollController.offset / maxExtent).clamp(0.0, 1.0);
+    if ((nextRatio - _scrollRatio).abs() > 0.015) {
       setState(() {
         _scrollRatio = nextRatio;
       });
     }
   }
 
-  Color _currentAmbientColor() {
-    final photos = widget.album.photos;
-    if (photos.isEmpty) {
-      return AppTheme.pageBg;
+  bool _handleScrollNotification(ScrollNotification notification) {
+    if (notification is ScrollStartNotification ||
+        notification is ScrollUpdateNotification) {
+      _scrollIdleTimer?.cancel();
+      if (!_isScrolling) {
+        setState(() => _isScrolling = true);
+      }
+      _scrollIdleTimer = Timer(const Duration(milliseconds: 260), () {
+        if (mounted && _isScrolling) {
+          setState(() => _isScrolling = false);
+        }
+      });
+    } else if (notification is ScrollEndNotification) {
+      _scrollIdleTimer?.cancel();
+      _scrollIdleTimer = Timer(const Duration(milliseconds: 260), () {
+        if (mounted && _isScrolling) {
+          setState(() => _isScrolling = false);
+        }
+      });
     }
-    final scaled = _scrollRatio * (photos.length - 1);
-    final idx = scaled.floor().clamp(0, photos.length - 1);
-    final nextIdx = (idx + 1).clamp(0, photos.length - 1);
-    final t = scaled - idx;
-    return Color.lerp(
-          photos[idx].ambientColor,
-          photos[nextIdx].ambientColor,
-          t,
-        ) ??
-        photos[idx].ambientColor;
+    return false;
   }
 
-  Color _secondaryAmbientColor() {
-    final photos = widget.album.photos;
-    if (photos.length < 2) {
-      return AppTheme.accentRoseSoft;
-    }
-    final shifted = ((_scrollRatio + 0.35).clamp(0.0, 1.0) * (photos.length - 1))
-        .round()
-        .clamp(0, photos.length - 1);
-    return photos[shifted].ambientColor;
-  }
-
-  /// 判断指定图片或封面在影集页当前滚动位置下是否处于屏幕安全视口内。
   bool _isTargetVisible(String photoId, {bool isCover = false}) {
-    final targetKey = isCover ? _coverKey : _gridKeys[photoId];
+    final targetKey = isCover ? _coverKey : _itemKeys[photoId];
     final targetContext = targetKey?.currentContext;
     if (targetContext == null || !targetContext.mounted) {
       return false;
@@ -134,7 +132,7 @@ class _AlbumPageState extends State<AlbumPage> {
 
     final visibleArea = intersection.width * intersection.height;
     final totalArea = rect.width * rect.height;
-    return totalArea > 0 && (visibleArea / totalArea) >= 0.45;
+    return totalArea > 0 && (visibleArea / totalArea) >= 0.42;
   }
 
   Future<void> _openViewer({
@@ -143,41 +141,65 @@ class _AlbumPageState extends State<AlbumPage> {
     required Map<String, ImageProvider> thumbProviders,
   }) async {
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
-    await Navigator.of(context).push<void>(
-      PageRouteBuilder<void>(
-        opaque: false,
-        barrierColor: Colors.transparent,
-        transitionDuration: Duration(milliseconds: reduceMotion ? 180 : 320),
-        reverseTransitionDuration: Duration(
-          milliseconds: reduceMotion ? 180 : 260,
-        ),
-        pageBuilder: (context, animation, secondaryAnimation) {
-          return FadeTransition(
-            opacity: CurvedAnimation(
-              parent: animation,
-              curve: Curves.easeOutCubic,
-            ),
-            child: PhotoViewerPage(
-              album: widget.album,
-              store: widget.store,
-              initialIndex: initialIndex,
-              openedFromCover: openedFromCover,
-              thumbnailProviders: thumbProviders,
-              isTargetVisible: _isTargetVisible,
-            ),
-          );
-        },
+    final route = PageRouteBuilder<void>(
+      opaque: false,
+      barrierColor: Colors.transparent,
+      transitionDuration: Duration(milliseconds: reduceMotion ? 180 : 360),
+      reverseTransitionDuration: Duration(
+        milliseconds: reduceMotion ? 180 : 320,
       ),
+      pageBuilder: (context, animation, secondaryAnimation) {
+        return FadeTransition(
+          opacity: CurvedAnimation(
+            parent: animation,
+            curve: Curves.easeOutCubic,
+          ),
+          child: PhotoViewerPage(
+            album: widget.album,
+            store: widget.store,
+            initialIndex: initialIndex,
+            openedFromCover: openedFromCover,
+            thumbnailProviders: thumbProviders,
+            isTargetVisible: _isTargetVisible,
+          ),
+        );
+      },
     );
+
+    final future = Navigator.of(context).push<void>(route);
+    if (mounted) {
+      setState(() {
+        _viewerRouteAnimation = route.animation;
+      });
+    }
+    try {
+      await future;
+    } finally {
+      if (mounted) {
+        setState(() {
+          if (_viewerRouteAnimation == route.animation) {
+            _viewerRouteAnimation = null;
+          }
+        });
+      }
+    }
   }
 
   Future<void> _openMemoryPlayer() async {
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
+    Offset? originOffset;
+    final playBox =
+        _playButtonKey.currentContext?.findRenderObject() as RenderBox?;
+    if (playBox != null && playBox.hasSize && playBox.attached) {
+      originOffset = playBox.localToGlobal(playBox.size.center(Offset.zero));
+    }
+
     await Navigator.of(context).push<void>(
       PageRouteBuilder<void>(
-        transitionDuration: Duration(milliseconds: reduceMotion ? 180 : 360),
+        opaque: false,
+        transitionDuration: Duration(milliseconds: reduceMotion ? 180 : 420),
         reverseTransitionDuration: Duration(
-          milliseconds: reduceMotion ? 180 : 280,
+          milliseconds: reduceMotion ? 180 : 300,
         ),
         pageBuilder: (context, animation, secondaryAnimation) {
           return FadeTransition(
@@ -188,6 +210,7 @@ class _AlbumPageState extends State<AlbumPage> {
             child: MemoryPlayerPage(
               album: widget.album,
               store: widget.store,
+              originOffset: originOffset,
             ),
           );
         },
@@ -199,7 +222,7 @@ class _AlbumPageState extends State<AlbumPage> {
     if (_layoutMode == mode) {
       return;
     }
-    HapticFeedback.selectionClick();
+    V3HapticsBridge.trigger('glass_switch');
     SoundService.instance.playSfx(AppSoundEffect.glassTap);
     setState(() {
       _layoutMode = mode;
@@ -209,34 +232,31 @@ class _AlbumPageState extends State<AlbumPage> {
   @override
   Widget build(BuildContext context) {
     final media = MediaQuery.of(context);
+    final screenWidth = media.size.width;
     final screenHeight = media.size.height;
-    final safeVertical = media.padding.top + media.padding.bottom;
-    final availableHeight = (screenHeight - safeVertical).clamp(480.0, 1200.0);
     final dpr = media.devicePixelRatio;
-    final contentWidth = (media.size.width.clamp(320.0, 480.0)) -
-        AppTheme.pageHorizontalPadding * 2;
     final textScale = media.textScaler.scale(1.0);
+    final reduceMotion = media.disableAnimations;
 
-    // 首屏硬约束：封面保持 16:10 宽高比且最大高度不超过屏高 32%，
-    // 保证 360dp 大字体与 390dp 宽度下首屏完整露出封面、悬浮液态玻璃岛与首行内容
-    final double ratioHeight = contentWidth * 10.0 / 16.0;
-    final double maxCoverByScreen = screenHeight * 0.32;
-    final double adaptiveCap =
-        textScale > 1.15 ? availableHeight * 0.25 : maxCoverByScreen;
-    final double coverImageHeight = ratioHeight.clamp(120.0, adaptiveCap);
-    final double coverImageWidth = coverImageHeight * 16.0 / 10.0;
+    final double contentWidth =
+        screenWidth.clamp(320.0, 520.0) - AppTheme.pageHorizontalPadding * 2;
+    final bool compactLargeText = textScale > 1.15 && screenHeight < 720;
+    final double heroHeight = compactLargeText
+        ? (screenHeight * 0.54).clamp(310.0, 460.0)
+        : (screenHeight * 0.60).clamp(340.0, 520.0);
 
-    final int coverCacheWidth = (coverImageWidth * dpr).round();
+    final int coverCacheWidth = (screenWidth * dpr).round().clamp(720, 1800);
     final double tileLogicalWidth =
         (contentWidth - AppTheme.gridSpacing * 2) / 3.0;
-    final int thumbCacheWidth = (tileLogicalWidth * dpr).round();
-    final int storyCardCacheWidth = (contentWidth * dpr).round();
+    final int thumbCacheWidth = (tileLogicalWidth * dpr).round().clamp(260, 900);
+    final int storyCardCacheWidth =
+        (contentWidth * dpr).round().clamp(520, 1400);
 
     final Map<String, ImageProvider> thumbProviders = <String, ImageProvider>{
       for (final photo in widget.album.photos)
         photo.id: PhotoImageProviders.thumbnail(
           photo.assetPath,
-          cacheWidth: _layoutMode == AlbumLayoutMode.magazine
+          cacheWidth: _layoutMode == AlbumLayoutMode.editorial
               ? storyCardCacheWidth
               : thumbCacheWidth,
         ),
@@ -247,110 +267,97 @@ class _AlbumPageState extends State<AlbumPage> {
       cacheWidth: coverCacheWidth,
     );
 
-    final bool compactSpacing = availableHeight < 680 || textScale > 1.15;
+    final currentPalette = VelvetSilkPalette.forProgress(
+      widget.album,
+      _scrollRatio,
+    );
 
-    return ValueListenableBuilder<Offset>(
-      valueListenable: TiltSensorService.instance.tilt,
-      builder: (context, tilt, _) {
-        return ListenableBuilder(
-          listenable: widget.store,
-          builder: (context, _) {
-            final totalHearts = widget.store.totalHearts(widget.album);
-            return Scaffold(
-              backgroundColor: AppTheme.pageBg,
-              body: AmbientAuraBackground(
-                activeColor: _currentAmbientColor(),
-                secondaryColor: _secondaryAmbientColor(),
-                tilt: tilt,
-                child: SafeArea(
-                  child: Center(
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 480),
+    return Scaffold(
+      backgroundColor: AppTheme.obsidianDeep,
+      body: ValueListenableBuilder<Offset>(
+        valueListenable: TiltSensorService.instance.tilt,
+        builder: (context, tilt, _) {
+          return SilkShaderCanvas(
+            palette: currentPalette,
+            tilt: tilt,
+            tyndallIntensity: 0.72,
+            child: AnimatedBuilder(
+              animation: _viewerRouteAnimation ?? kAlwaysDismissedAnimation,
+              builder: (context, child) {
+                final rawT = _viewerRouteAnimation?.value ?? 0.0;
+                final depthT = reduceMotion
+                    ? 0.0
+                    : Curves.easeOutCubic.transform(rawT.clamp(0.0, 1.0));
+                final scale = 1.0 - 0.07 * depthT;
+                return Stack(
+                  fit: StackFit.expand,
+                  children: <Widget>[
+                    Transform.scale(
+                      scale: scale,
+                      alignment: Alignment.center,
+                      child: child,
+                    ),
+                    if (depthT > 0.005)
+                      Positioned.fill(
+                        child: IgnorePointer(
+                          child: ColoredBox(
+                            color: Colors.black.withValues(alpha: 0.36 * depthT),
+                          ),
+                        ),
+                      ),
+                  ],
+                );
+              },
+              child: Stack(
+                fit: StackFit.expand,
+                children: <Widget>[
+                  NotificationListener<ScrollNotification>(
+                    onNotification: _handleScrollNotification,
+                    child: MediaQuery.removePadding(
+                      context: context,
+                      removeTop: true,
                       child: CustomScrollView(
                         controller: _scrollController,
                         physics: const BouncingScrollPhysics(
                           parent: AlwaysScrollableScrollPhysics(),
                         ),
                         slivers: <Widget>[
-                          SliverPadding(
-                            padding: EdgeInsets.fromLTRB(
-                              AppTheme.pageHorizontalPadding,
-                              compactSpacing ? 8 : 12,
-                              AppTheme.pageHorizontalPadding,
-                              compactSpacing ? 8 : 12,
-                            ),
-                            sliver: SliverToBoxAdapter(
-                              child: _GlassTopBar(
-                                coupleLabel: widget.album.coupleLabel,
-                                totalHearts: totalHearts,
-                                tilt: tilt,
+                          SliverToBoxAdapter(
+                            child: _HeroPosterHeader(
+                              album: widget.album,
+                              store: widget.store,
+                              coverPhoto: coverPhoto,
+                              coverProvider: coverProvider,
+                              coverKey: _coverKey,
+                              playButtonKey: _playButtonKey,
+                              scrollController: _scrollController,
+                              heroHeight: heroHeight,
+                              topPadding: media.padding.top,
+                              tilt: tilt,
+                              reduceMotion: reduceMotion,
+                              onTapCover: () => _openViewer(
+                                initialIndex: widget.album.coverIndex,
+                                openedFromCover: true,
+                                thumbProviders: thumbProviders,
                               ),
+                              onTapPlay: _openMemoryPlayer,
                             ),
                           ),
-                          SliverPadding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: AppTheme.pageHorizontalPadding,
-                            ),
-                            sliver: SliverToBoxAdapter(
-                              child: _ParallaxCoverCard(
-                                album: widget.album,
-                                coverPhoto: coverPhoto,
-                                coverKey: _coverKey,
-                                coverProvider: coverProvider,
-                                coverHeight: coverImageHeight,
-                                compact: compactSpacing,
-                                tilt: tilt,
-                                onTap: () => _openViewer(
-                                  initialIndex: widget.album.coverIndex,
-                                  openedFromCover: true,
-                                  thumbProviders: <String, ImageProvider>{
-                                    ...thumbProviders,
-                                    coverPhoto.id: coverProvider,
-                                  },
-                                ),
-                              ),
-                            ),
-                          ),
-                          SliverPadding(
-                            padding: EdgeInsets.fromLTRB(
-                              AppTheme.pageHorizontalPadding,
-                              compactSpacing ? 10 : 14,
-                              AppTheme.pageHorizontalPadding,
-                              compactSpacing ? 10 : 16,
-                            ),
-                            sliver: SliverToBoxAdapter(
-                              child: _LiquidActionIsland(
-                                layoutMode: _layoutMode,
-                                tilt: tilt,
-                                onPlayTap: _openMemoryPlayer,
-                                onModeChanged: _switchLayout,
-                              ),
-                            ),
-                          ),
-                          if (_layoutMode == AlbumLayoutMode.magazine)
+                          if (_layoutMode == AlbumLayoutMode.editorial)
                             SliverPadding(
                               padding: const EdgeInsets.fromLTRB(
                                 AppTheme.pageHorizontalPadding,
-                                0,
+                                8,
                                 AppTheme.pageHorizontalPadding,
-                                36,
+                                0,
                               ),
-                              sliver: SliverToBoxAdapter(
-                                child: AnimatedSwitcher(
-                                  duration: const Duration(milliseconds: 340),
-                                  switchInCurve: Curves.easeOutCubic,
-                                  child: _MagazineStoryFeed(
-                                    key: const ValueKey<String>('magazine_feed'),
-                                    album: widget.album,
-                                    store: widget.store,
-                                    tileKeys: _gridKeys,
+                              sliver: SliverList(
+                                delegate: SliverChildListDelegate(
+                                  _buildEditorialBody(
+                                    context: context,
+                                    coverPhotoId: coverPhoto.id,
                                     thumbProviders: thumbProviders,
-                                    tilt: tilt,
-                                    onPhotoTap: (index) => _openViewer(
-                                      initialIndex: index,
-                                      openedFromCover: false,
-                                      thumbProviders: thumbProviders,
-                                    ),
+                                    reduceMotion: reduceMotion,
                                   ),
                                 ),
                               ),
@@ -359,9 +366,9 @@ class _AlbumPageState extends State<AlbumPage> {
                             SliverPadding(
                               padding: const EdgeInsets.fromLTRB(
                                 AppTheme.pageHorizontalPadding,
-                                0,
+                                18,
                                 AppTheme.pageHorizontalPadding,
-                                32,
+                                0,
                               ),
                               sliver: SliverGrid(
                                 gridDelegate:
@@ -369,539 +376,240 @@ class _AlbumPageState extends State<AlbumPage> {
                                   crossAxisCount: 3,
                                   crossAxisSpacing: AppTheme.gridSpacing,
                                   mainAxisSpacing: AppTheme.gridSpacing,
-                                  childAspectRatio: 1.0,
+                                  childAspectRatio: 0.76,
                                 ),
                                 delegate: SliverChildBuilderDelegate(
                                   (context, index) {
                                     final photo = widget.album.photos[index];
-                                    return _GridPhotoTile(
-                                      key: _gridKeys[photo.id],
+                                    return _buildGridTile(
                                       photo: photo,
                                       index: index,
-                                      total: widget.album.photos.length,
-                                      hearts: widget.store.heartCountFor(photo),
-                                      imageProvider: thumbProviders[photo.id]!,
-                                      onTap: () => _openViewer(
-                                        initialIndex: index,
-                                        openedFromCover: false,
-                                        thumbProviders: thumbProviders,
-                                      ),
+                                      provider: thumbProviders[photo.id]!,
                                     );
                                   },
                                   childCount: widget.album.photos.length,
                                 ),
                               ),
                             ),
+                          SliverToBoxAdapter(
+                            child: _buildAlbumColophon(media.padding.bottom),
+                          ),
                         ],
                       ),
                     ),
                   ),
-                ),
-              ),
-            );
-          },
-        );
-      },
-    );
-  }
-}
-
-class _GlassTopBar extends StatelessWidget {
-  const _GlassTopBar({
-    required this.coupleLabel,
-    required this.totalHearts,
-    required this.tilt,
-  });
-
-  final String coupleLabel;
-  final int totalHearts;
-  final Offset tilt;
-
-  @override
-  Widget build(BuildContext context) {
-    final initials = _extractInitials(coupleLabel);
-    return Row(
-      children: <Widget>[
-        const Expanded(
-          child: Text(
-            '与你同框',
-            style: TextStyle(
-              fontFamily: 'serif',
-              fontFamilyFallback: AppTheme.serifFallback,
-              fontSize: 18,
-              fontWeight: FontWeight.w500,
-              letterSpacing: 1.4,
-              color: AppTheme.textPrimary,
-            ),
-          ),
-        ),
-        LiquidGlassContainer(
-          borderRadius: 999,
-          blurSigma: 12,
-          tilt: tilt,
-          padding: const EdgeInsets.fromLTRB(8, 5, 10, 5),
-          child: Semantics(
-            label: '双人印记：$coupleLabel，已点亮 $totalHearts 次心动微光',
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                SizedBox(
-                  width: 34,
-                  height: 22,
-                  child: Stack(
-                    clipBehavior: Clip.none,
-                    children: <Widget>[
-                      Positioned(
-                        left: 0,
-                        top: 0,
-                        child: _CoupleAvatarBadge(
-                          initial: initials.$1,
-                          backgroundColor: AppTheme.accentRoseSoft,
-                          textColor: AppTheme.accentRose,
-                        ),
-                      ),
-                      Positioned(
-                        left: 13,
-                        top: 0,
-                        child: _CoupleAvatarBadge(
-                          initial: initials.$2,
-                          backgroundColor: AppTheme.accentRose,
-                          textColor: AppTheme.onAccent,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Text(
-                  coupleLabel,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: AppTheme.secondaryMetaStyle.copyWith(
-                    fontSize: 12.5,
-                    color: AppTheme.textPrimary,
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Icon(
-                  Icons.auto_awesome,
-                  size: 12,
-                  color: AppTheme.accentRose.withValues(alpha: 0.9),
-                ),
-                const SizedBox(width: 2),
-                Text(
-                  '$totalHearts',
-                  style: const TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w600,
-                    color: AppTheme.accentRose,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-
-  (String, String) _extractInitials(String label) {
-    final parts = label.split('&').map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
-    if (parts.length >= 2) {
-      return (parts[0].characters.last, parts[1].characters.last);
-    }
-    return ('满', '泽');
-  }
-}
-
-class _CoupleAvatarBadge extends StatelessWidget {
-  const _CoupleAvatarBadge({
-    required this.initial,
-    required this.backgroundColor,
-    required this.textColor,
-  });
-
-  final String initial;
-  final Color backgroundColor;
-  final Color textColor;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      width: 21,
-      height: 21,
-      decoration: BoxDecoration(
-        color: backgroundColor,
-        shape: BoxShape.circle,
-        border: Border.all(
-          color: AppTheme.cardSurface,
-          width: 1.4,
-        ),
-      ),
-      alignment: Alignment.center,
-      child: Text(
-        initial,
-        textScaler: TextScaler.noScaling,
-        style: TextStyle(
-          fontSize: 10,
-          fontWeight: FontWeight.w600,
-          height: 1.0,
-          color: textColor,
-        ),
-      ),
-    );
-  }
-}
-
-/// 3D 陀螺仪空间景深封面画报卡片。
-class _ParallaxCoverCard extends StatelessWidget {
-  const _ParallaxCoverCard({
-    required this.album,
-    required this.coverPhoto,
-    required this.coverKey,
-    required this.coverProvider,
-    required this.coverHeight,
-    required this.compact,
-    required this.tilt,
-    required this.onTap,
-  });
-
-  final AlbumModel album;
-  final PhotoItem coverPhoto;
-  final GlobalKey coverKey;
-  final ImageProvider coverProvider;
-  final double coverHeight;
-  final bool compact;
-  final Offset tilt;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final reduceMotion = MediaQuery.disableAnimationsOf(context);
-    final effectiveTilt = reduceMotion ? Offset.zero : tilt;
-
-    // 限制在 ±4° 内保证高级空间感且不眩晕
-    final matrix = Matrix4.identity()
-      ..setEntry(3, 2, 0.0012)
-      ..rotateY(-effectiveTilt.dx * 0.065)
-      ..rotateX(effectiveTilt.dy * 0.055);
-
-    return Semantics(
-      button: true,
-      label: '打开封面影集《${album.title}》，${album.date}，共 ${album.photos.length} 张照片',
-      child: Transform(
-        transform: matrix,
-        alignment: Alignment.center,
-        child: SpringPressable(
-          onTap: onTap,
-          borderRadius: AppTheme.coverCardRadius,
-          playGlassSound: true,
-          child: LiquidGlassContainer(
-            borderRadius: AppTheme.coverCardRadius,
-            blurSigma: 14,
-            tilt: effectiveTilt,
-            fillColor: AppTheme.cardSurface.withValues(alpha: 0.90),
-            padding: EdgeInsets.fromLTRB(
-              10,
-              10,
-              10,
-              compact ? 11 : 15,
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Center(
-                  child: SizedBox(
-                    key: coverKey,
-                    height: coverHeight,
-                    width: double.infinity,
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    bottom: media.padding.bottom + 18,
                     child: Center(
-                      child: AspectRatio(
-                        aspectRatio: 16 / 10,
-                        child: Hero(
-                          tag: 'cover_${coverPhoto.id}',
-                          child: ClipRRect(
-                            borderRadius: BorderRadius.circular(16),
-                            child: Stack(
-                              fit: StackFit.expand,
-                              children: <Widget>[
-                                // 底层照片反向微位移形成空间视差
-                                Transform.translate(
-                                  offset: Offset(
-                                    effectiveTilt.dx * 7,
-                                    effectiveTilt.dy * 5,
-                                  ),
-                                  child: Transform.scale(
-                                    scale: 1.06,
-                                    child: Image(
-                                      image: coverProvider,
-                                      fit: BoxFit.cover,
-                                      gaplessPlayback: true,
-                                      semanticLabel: coverPhoto.caption,
-                                    ),
-                                  ),
-                                ),
-                                // 随倾角流动的斜向玫瑰金反光层
-                                IgnorePointer(
-                                  child: DecoratedBox(
-                                    decoration: BoxDecoration(
-                                      gradient: LinearGradient(
-                                        begin: Alignment(
-                                          -0.8 + effectiveTilt.dx * 0.6,
-                                          -1.0,
-                                        ),
-                                        end: Alignment(
-                                          0.9 + effectiveTilt.dx * 0.6,
-                                          1.0,
-                                        ),
-                                        colors: <Color>[
-                                          Colors.white.withValues(alpha: 0.14),
-                                          Colors.transparent,
-                                          AppTheme.accentGold.withValues(alpha: 0.08),
-                                          Colors.transparent,
-                                        ],
-                                        stops: const <double>[0.0, 0.35, 0.65, 1.0],
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                                // 角落微胶片时间标签
-                                Positioned(
-                                  left: 10,
-                                  bottom: 10,
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 9,
-                                      vertical: 4,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: AppTheme.viewerBg.withValues(alpha: 0.45),
-                                      borderRadius: BorderRadius.circular(999),
-                                      border: Border.all(
-                                        color: Colors.white.withValues(alpha: 0.25),
-                                        width: 0.8,
-                                      ),
-                                    ),
-                                    child: Text(
-                                      'FILM · ${coverPhoto.location}',
-                                      style: const TextStyle(
-                                        fontSize: 10.5,
-                                        letterSpacing: 0.8,
-                                        color: AppTheme.viewerFg,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
+                      child: AnimatedOpacity(
+                        opacity: _isScrolling ? 0.50 : 1.0,
+                        duration: Duration(milliseconds: reduceMotion ? 60 : 220),
+                        child: AnimatedScale(
+                          scale: (_isScrolling && !reduceMotion) ? 0.93 : 1.0,
+                          duration:
+                              Duration(milliseconds: reduceMotion ? 60 : 220),
+                          curve: Curves.easeOutCubic,
+                          child: _FloatingModePill(
+                            layoutMode: _layoutMode,
+                            tilt: tilt,
+                            onSelect: _switchLayout,
                           ),
                         ),
                       ),
                     ),
-                  ),
-                ),
-                SizedBox(height: compact ? 8 : 12),
-                // 前景文字轻微正向视差，拉开与照片的景深层次
-                Transform.translate(
-                  offset: Offset(
-                    -effectiveTilt.dx * 2.5,
-                    -effectiveTilt.dy * 1.8,
-                  ),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 6),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: <Widget>[
-                        SizedBox(
-                          width: double.infinity,
-                          child: Wrap(
-                            spacing: 8,
-                            runSpacing: 2,
-                            crossAxisAlignment: WrapCrossAlignment.center,
-                            alignment: WrapAlignment.spaceBetween,
-                            children: <Widget>[
-                              Text(
-                                album.title,
-                                style: AppTheme.albumTitleStyle.copyWith(
-                                  fontSize: compact ? 22 : 25,
-                                ),
-                              ),
-                              Text(
-                                '${album.date} · ${album.photos.length} 帧胶片',
-                                style: AppTheme.albumDateStyle,
-                              ),
-                            ],
-                          ),
-                        ),
-                        SizedBox(height: compact ? 3 : 5),
-                        Text(
-                          album.subtitle,
-                          style: AppTheme.bodyStyle.copyWith(
-                            color: AppTheme.textSecondary,
-                            fontSize: compact ? 13.5 : 14.5,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// 液态玻璃悬浮行动岛：左侧流光「播放回忆」主按钮 + 右侧「杂志流 / 网格」流体切换胶囊。
-class _LiquidActionIsland extends StatelessWidget {
-  const _LiquidActionIsland({
-    required this.layoutMode,
-    required this.tilt,
-    required this.onPlayTap,
-    required this.onModeChanged,
-  });
-
-  final AlbumLayoutMode layoutMode;
-  final Offset tilt;
-  final VoidCallback onPlayTap;
-  final ValueChanged<AlbumLayoutMode> onModeChanged;
-
-  @override
-  Widget build(BuildContext context) {
-    return LiquidGlassContainer(
-      borderRadius: 999,
-      blurSigma: 16,
-      tilt: tilt,
-      padding: const EdgeInsets.all(5),
-      child: Row(
-        children: <Widget>[
-          Expanded(
-            child: Semantics(
-              button: true,
-              label: '播放回忆，进入电影级多风格回忆短片',
-              child: SpringPressable(
-                onTap: onPlayTap,
-                borderRadius: 999,
-                rippleColor: Colors.white,
-                child: ShimmerSweep(
-                  borderRadius: 999,
-                  child: Container(
-                    height: AppTheme.minTapTarget,
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(999),
-                      gradient: const LinearGradient(
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                        colors: <Color>[
-                          Color(0xFFB55672),
-                          AppTheme.accentRose,
-                        ],
-                      ),
-                      boxShadow: <BoxShadow>[
-                        BoxShadow(
-                          color: AppTheme.accentRose.withValues(alpha: 0.28),
-                          blurRadius: 12,
-                          offset: const Offset(0, 4),
-                        ),
-                      ],
-                    ),
-                    child: const Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: <Widget>[
-                        Icon(
-                          Icons.play_arrow_rounded,
-                          size: 20,
-                          color: AppTheme.onAccent,
-                        ),
-                        SizedBox(width: 6),
-                        Text(
-                          '播放回忆',
-                          style: TextStyle(
-                            fontSize: 15,
-                            fontWeight: FontWeight.w500,
-                            letterSpacing: 1.0,
-                            color: AppTheme.onAccent,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(width: 6),
-          _LiquidModeSwitch(
-            layoutMode: layoutMode,
-            onModeChanged: onModeChanged,
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _LiquidModeSwitch extends StatelessWidget {
-  const _LiquidModeSwitch({
-    required this.layoutMode,
-    required this.onModeChanged,
-  });
-
-  final AlbumLayoutMode layoutMode;
-  final ValueChanged<AlbumLayoutMode> onModeChanged;
-
-  @override
-  Widget build(BuildContext context) {
-    final isMagazine = layoutMode == AlbumLayoutMode.magazine;
-
-    return Container(
-      height: AppTheme.minTapTarget,
-      padding: const EdgeInsets.all(3),
-      decoration: BoxDecoration(
-        color: AppTheme.cardBorder.withValues(alpha: 0.55),
-        borderRadius: BorderRadius.circular(999),
-      ),
-      child: Stack(
-        children: <Widget>[
-          AnimatedAlign(
-            duration: const Duration(milliseconds: 280),
-            curve: Curves.easeOutBack,
-            alignment:
-                isMagazine ? Alignment.centerLeft : Alignment.centerRight,
-            child: Container(
-              width: 58,
-              height: AppTheme.minTapTarget - 6,
-              decoration: BoxDecoration(
-                color: AppTheme.cardSurface,
-                borderRadius: BorderRadius.circular(999),
-                boxShadow: <BoxShadow>[
-                  BoxShadow(
-                    color: AppTheme.textPrimary.withValues(alpha: 0.08),
-                    blurRadius: 6,
-                    offset: const Offset(0, 2),
                   ),
                 ],
               ),
             ),
+          );
+        },
+      ),
+    );
+  }
+
+  List<Widget> _buildEditorialBody({
+    required BuildContext context,
+    required String coverPhotoId,
+    required Map<String, ImageProvider> thumbProviders,
+    required bool reduceMotion,
+  }) {
+    final List<Widget> widgets = <Widget>[];
+    int lastChapter = -1;
+    int portraitOrder = 0;
+
+    for (int i = 0; i < widget.album.photos.length; i++) {
+      final photo = widget.album.photos[i];
+      if (photo.id == coverPhotoId) {
+        continue;
+      }
+      final displayIndex = i + 1;
+      final numberLabel = displayIndex.toString().padLeft(2, '0');
+
+      if (photo.chapterIndex != lastChapter) {
+        lastChapter = photo.chapterIndex;
+        widgets.add(
+          _ChapterDivider(
+            tag: photo.chapterTag,
+            note: photo.chapterNote,
+            isFirst: widgets.isEmpty,
           ),
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              _SwitchOption(
-                label: '故事',
-                selected: isMagazine,
-                semanticsLabel: '切换为四幕杂志故事流排版',
-                onTap: () => onModeChanged(AlbumLayoutMode.magazine),
-              ),
-              _SwitchOption(
-                label: '网格',
-                selected: !isMagazine,
-                semanticsLabel: '切换为三列照片网格排版',
-                onTap: () => onModeChanged(AlbumLayoutMode.grid),
+        );
+      }
+
+      if (photo.isLandscape) {
+        widgets.add(
+          _EditorialLandscapeSpread(
+            itemKey: _itemKeys[photo.id]!,
+            photo: photo,
+            displayIndex: displayIndex,
+            numberLabel: numberLabel,
+            provider: thumbProviders[photo.id]!,
+            scrollController: _scrollController,
+            reduceMotion: reduceMotion,
+            onTap: () => _openViewer(
+              initialIndex: i,
+              openedFromCover: false,
+              thumbProviders: thumbProviders,
+            ),
+          ),
+        );
+      } else {
+        final bool textOnLeft = portraitOrder.isEven;
+        portraitOrder += 1;
+        widgets.add(
+          _EditorialPortraitSpread(
+            itemKey: _itemKeys[photo.id]!,
+            photo: photo,
+            displayIndex: displayIndex,
+            numberLabel: numberLabel,
+            textOnLeft: textOnLeft,
+            provider: thumbProviders[photo.id]!,
+            scrollController: _scrollController,
+            reduceMotion: reduceMotion,
+            onTap: () => _openViewer(
+              initialIndex: i,
+              openedFromCover: false,
+              thumbProviders: thumbProviders,
+            ),
+          ),
+        );
+      }
+    }
+
+    return widgets;
+  }
+
+  Widget _buildGridTile({
+    required PhotoItem photo,
+    required int index,
+    required ImageProvider provider,
+  }) {
+    final numberLabel = (index + 1).toString().padLeft(2, '0');
+    return Semantics(
+      button: true,
+      label: '第 ${index + 1} 张照片：${photo.caption}',
+      child: SpringPressable(
+        onTap: () => _openViewer(
+          initialIndex: index,
+          openedFromCover: false,
+          thumbProviders: <String, ImageProvider>{photo.id: provider},
+        ),
+        borderRadius: AppTheme.gridTileRadius,
+        rippleColor: AppTheme.accentGold,
+        child: Container(
+          key: _itemKeys[photo.id],
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(AppTheme.gridTileRadius),
+            boxShadow: <BoxShadow>[
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.34),
+                blurRadius: 14,
+                offset: const Offset(0, 6),
               ),
             ],
+          ),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(AppTheme.gridTileRadius),
+            child: Stack(
+              fit: StackFit.expand,
+              children: <Widget>[
+                Hero(
+                  tag: 'grid_${photo.id}',
+                  child: Image(
+                    image: provider,
+                    fit: BoxFit.cover,
+                    gaplessPlayback: true,
+                  ),
+                ),
+                Positioned.fill(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: <Color>[
+                          Colors.transparent,
+                          Colors.black.withValues(alpha: 0.48),
+                        ],
+                        stops: const <double>[0.58, 1.0],
+                      ),
+                    ),
+                  ),
+                ),
+                Positioned(
+                  left: 8,
+                  bottom: 6,
+                  child: Text(
+                    numberLabel,
+                    style: AppTheme.eyebrowStyle.copyWith(
+                      fontSize: 10.5,
+                      letterSpacing: 1.4,
+                      color: AppTheme.textPrimary.withValues(alpha: 0.88),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildAlbumColophon(double bottomInset) {
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+        AppTheme.pageHorizontalPadding,
+        36,
+        AppTheme.pageHorizontalPadding,
+        bottomInset + 96,
+      ),
+      child: Column(
+        children: <Widget>[
+          Container(
+            width: 36,
+            height: 1,
+            color: AppTheme.accentGold.withValues(alpha: 0.35),
+          ),
+          const SizedBox(height: 14),
+          Text(
+            widget.album.closingLine,
+            textAlign: TextAlign.center,
+            style: AppTheme.chapterQuoteStyle.copyWith(
+              fontSize: 13.5,
+              color: AppTheme.textSecondary,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            'WITH YOU · 35MM FILM ARCHIVE',
+            textAlign: TextAlign.center,
+            style: AppTheme.eyebrowStyle.copyWith(
+              fontSize: 10,
+              color: AppTheme.accentGold.withValues(alpha: 0.65),
+            ),
           ),
         ],
       ),
@@ -909,203 +617,325 @@ class _LiquidModeSwitch extends StatelessWidget {
   }
 }
 
-class _SwitchOption extends StatelessWidget {
-  const _SwitchOption({
-    required this.label,
-    required this.selected,
-    required this.semanticsLabel,
-    required this.onTap,
-  });
-
-  final String label;
-  final bool selected;
-  final String semanticsLabel;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return Semantics(
-      button: true,
-      selected: selected,
-      label: semanticsLabel,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: onTap,
-        child: SizedBox(
-          width: 58,
-          height: AppTheme.minTapTarget - 6,
-          child: Center(
-            child: AnimatedDefaultTextStyle(
-              duration: const Duration(milliseconds: 200),
-              style: TextStyle(
-                fontSize: 13,
-                fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-                color: selected ? AppTheme.accentRose : AppTheme.textSecondary,
-              ),
-              child: Text(label),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// 视图一：四幕情绪章节错落杂志故事流（方案 C 排版灵魂 × 方案 A 液态玻璃卡片）。
-class _MagazineStoryFeed extends StatelessWidget {
-  const _MagazineStoryFeed({
-    super.key,
+class _HeroPosterHeader extends StatelessWidget {
+  const _HeroPosterHeader({
     required this.album,
     required this.store,
-    required this.tileKeys,
-    required this.thumbProviders,
+    required this.coverPhoto,
+    required this.coverProvider,
+    required this.coverKey,
+    required this.playButtonKey,
+    required this.scrollController,
+    required this.heroHeight,
+    required this.topPadding,
     required this.tilt,
-    required this.onPhotoTap,
+    required this.reduceMotion,
+    required this.onTapCover,
+    required this.onTapPlay,
   });
 
   final AlbumModel album;
   final MemoryInteractionStore store;
-  final Map<String, GlobalKey> tileKeys;
-  final Map<String, ImageProvider> thumbProviders;
+  final PhotoItem coverPhoto;
+  final ImageProvider coverProvider;
+  final GlobalKey coverKey;
+  final GlobalKey playButtonKey;
+  final ScrollController scrollController;
+  final double heroHeight;
+  final double topPadding;
   final Offset tilt;
-  final ValueChanged<int> onPhotoTap;
+  final bool reduceMotion;
+  final VoidCallback onTapCover;
+  final VoidCallback onTapPlay;
 
   @override
   Widget build(BuildContext context) {
-    final photos = album.photos;
-    final List<Widget> blocks = <Widget>[];
-
-    int? lastChapter;
-    int i = 0;
-    while (i < photos.length) {
-      final photo = photos[i];
-      if (lastChapter != photo.chapterIndex) {
-        lastChapter = photo.chapterIndex;
-        if (blocks.isNotEmpty) {
-          blocks.add(const SizedBox(height: 18));
-        }
-        blocks.add(
-          _ChapterHeader(
-            tag: photo.chapterTag,
-            quote: photo.chapterNote,
+    return SizedBox(
+      height: heroHeight,
+      width: double.infinity,
+      child: Stack(
+        fit: StackFit.expand,
+        children: <Widget>[
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: onTapCover,
+            child: ClipRect(
+              child: AnimatedBuilder(
+                animation: scrollController,
+                builder: (context, child) {
+                  final offset = scrollController.hasClients
+                      ? scrollController.offset
+                      : 0.0;
+                  double dy = 0.0;
+                  double scale = 1.0;
+                  if (!reduceMotion) {
+                    if (offset >= 0) {
+                      dy = (offset * 0.45).clamp(0.0, heroHeight * 0.48);
+                      scale = 1.0 + (offset / 900.0).clamp(0.0, 0.14);
+                    } else {
+                      final pull = -offset;
+                      scale = 1.0 + (pull / 420.0).clamp(0.0, 0.24);
+                      dy = -pull * 0.12;
+                    }
+                  }
+                  return Transform.translate(
+                    offset: Offset(tilt.dx * -5.0, dy),
+                    child: Transform.scale(
+                      scale: scale,
+                      alignment: Alignment.center,
+                      child: child,
+                    ),
+                  );
+                },
+                child: Container(
+                  key: coverKey,
+                  child: Hero(
+                    tag: 'cover_${coverPhoto.id}',
+                    child: Image(
+                      image: coverProvider,
+                      fit: BoxFit.cover,
+                      gaplessPlayback: true,
+                    ),
+                  ),
+                ),
+              ),
+            ),
           ),
-        );
-        blocks.add(const SizedBox(height: 12));
-      }
 
-      // 横图以全宽电影大画幅卡片展示；相邻两张同章节竖图组成错落双栏
-      final bool canPairPortrait = !photo.isLandscape &&
-          i + 1 < photos.length &&
-          !photos[i + 1].isLandscape &&
-          photos[i + 1].chapterIndex == photo.chapterIndex;
+          // 顶部状态栏暗柔遮罩，保障透明状态下文字与信号栏清晰
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            height: topPadding + 78,
+            child: IgnorePointer(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: <Color>[
+                      Colors.black.withValues(alpha: 0.56),
+                      Colors.black.withValues(alpha: 0.18),
+                      Colors.transparent,
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
 
-      if (canPairPortrait) {
-        final firstIdx = i;
-        final secondIdx = i + 1;
-        blocks.add(
-          Padding(
-            padding: const EdgeInsets.only(bottom: 12),
+          // 左上暖金丁达尔光束柔光
+          Positioned.fill(
+            child: IgnorePointer(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: const Alignment(-0.85, -1.0),
+                    end: const Alignment(0.45, 0.55),
+                    colors: <Color>[
+                      AppTheme.accentGold.withValues(alpha: 0.14),
+                      Colors.transparent,
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+
+          // 底部长行程多段渐变：让巨幅海报丝滑溶入下方流光丝绸画布
+          Positioned.fill(
+            child: IgnorePointer(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: <Color>[
+                      Colors.transparent,
+                      AppTheme.pageBg.withValues(alpha: 0.12),
+                      AppTheme.pageBg.withValues(alpha: 0.62),
+                      AppTheme.pageBg.withValues(alpha: 0.94),
+                    ],
+                    stops: const <double>[0.36, 0.58, 0.82, 1.0],
+                  ),
+                ),
+              ),
+            ),
+          ),
+
+          // 顶部浮动品牌标与情侣心动微胶囊
+          Positioned(
+            top: topPadding + 10,
+            left: AppTheme.pageHorizontalPadding,
+            right: AppTheme.pageHorizontalPadding,
             child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: <Widget>[
-                Expanded(
-                  child: _MagazinePhotoCard(
-                    key: tileKeys[photos[firstIdx].id],
-                    photo: photos[firstIdx],
-                    index: firstIdx,
-                    total: photos.length,
-                    hearts: store.heartCountFor(photos[firstIdx]),
-                    whisperCount: store.whispersFor(photos[firstIdx]).length,
-                    imageProvider: thumbProviders[photos[firstIdx].id]!,
-                    aspectRatio: 0.78,
-                    tilt: tilt,
-                    onTap: () => onPhotoTap(firstIdx),
+                Flexible(
+                  child: Text(
+                    '与你同框',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: AppTheme.albumTitleStyle.copyWith(
+                      fontSize: 18,
+                      letterSpacing: 2.4,
+                      shadows: <Shadow>[
+                        Shadow(
+                          color: Colors.black.withValues(alpha: 0.45),
+                          blurRadius: 10,
+                        ),
+                      ],
+                    ),
                   ),
                 ),
                 const SizedBox(width: 10),
-                Expanded(
-                  child: Padding(
-                    padding: const EdgeInsets.only(top: 18),
-                    child: _MagazinePhotoCard(
-                      key: tileKeys[photos[secondIdx].id],
-                      photo: photos[secondIdx],
-                      index: secondIdx,
-                      total: photos.length,
-                      hearts: store.heartCountFor(photos[secondIdx]),
-                      whisperCount: store.whispersFor(photos[secondIdx]).length,
-                      imageProvider: thumbProviders[photos[secondIdx].id]!,
-                      aspectRatio: 0.78,
+                ListenableBuilder(
+                  listenable: store,
+                  builder: (context, _) {
+                    final total = store.totalHearts(album);
+                    return LiquidGlassContainer(
+                      borderRadius: 999,
+                      blurSigma: 16,
+                      isDark: true,
                       tilt: tilt,
-                      onTap: () => onPhotoTap(secondIdx),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 6,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Text(
+                            album.coupleLabel,
+                            style: AppTheme.secondaryMetaStyle.copyWith(
+                              fontSize: 11.5,
+                              color: AppTheme.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Text(
+                            '✦$total',
+                            style: AppTheme.eyebrowStyle.copyWith(
+                              fontSize: 11,
+                              letterSpacing: 0.8,
+                              color: AppTheme.accentGold,
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+              ],
+            ),
+          ),
+
+          // 底部杂志刊头排印 + 56dp 珠宝圆形播放按钮
+          Positioned(
+            left: AppTheme.pageHorizontalPadding,
+            right: AppTheme.pageHorizontalPadding,
+            bottom: 18,
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: <Widget>[
+                Expanded(
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: onTapCover,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Text(
+                          '${album.date} · WITH YOU · ${album.photos.length.toString().padLeft(2, '0')} FRAMES',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: AppTheme.eyebrowStyle,
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          album.title,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: AppTheme.albumTitleStyle,
+                        ),
+                        const SizedBox(height: 5),
+                        Text(
+                          album.subtitle,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: AppTheme.secondaryMetaStyle,
+                        ),
+                      ],
                     ),
+                  ),
+                ),
+                const SizedBox(width: 14),
+                Container(
+                  key: playButtonKey,
+                  child: JewelPlayButton(
+                    onPressed: onTapPlay,
+                    tilt: tilt,
+                    size: 56,
+                    semanticLabel: '播放回忆',
                   ),
                 ),
               ],
             ),
           ),
-        );
-        i += 2;
-      } else {
-        final currentIdx = i;
-        blocks.add(
-          Padding(
-            padding: const EdgeInsets.only(bottom: 12),
-            child: _MagazinePhotoCard(
-              key: tileKeys[photo.id],
-              photo: photo,
-              index: currentIdx,
-              total: photos.length,
-              hearts: store.heartCountFor(photo),
-              whisperCount: store.whispersFor(photo).length,
-              imageProvider: thumbProviders[photo.id]!,
-              aspectRatio: photo.isLandscape ? 1.56 : 0.86,
-              tilt: tilt,
-              onTap: () => onPhotoTap(currentIdx),
-            ),
-          ),
-        );
-        i += 1;
-      }
-    }
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: blocks,
+        ],
+      ),
     );
   }
 }
 
-class _ChapterHeader extends StatelessWidget {
-  const _ChapterHeader({
+class _ChapterDivider extends StatelessWidget {
+  const _ChapterDivider({
     required this.tag,
-    required this.quote,
+    required this.note,
+    required this.isFirst,
   });
 
   final String tag;
-  final String quote;
+  final String note;
+  final bool isFirst;
 
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 4),
+      padding: EdgeInsets.only(top: isFirst ? 8 : 34, bottom: 18),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
           Row(
             children: <Widget>[
               Text(tag, style: AppTheme.chapterTagStyle),
-              const SizedBox(width: 10),
+              const SizedBox(width: 12),
               Expanded(
                 child: Container(
-                  height: 0.8,
-                  color: AppTheme.accentRose.withValues(alpha: 0.24),
+                  height: 0.75,
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      colors: <Color>[
+                        AppTheme.accentGold.withValues(alpha: 0.42),
+                        Colors.transparent,
+                      ],
+                    ),
+                  ),
                 ),
               ),
             ],
           ),
-          if (quote.isNotEmpty) ...<Widget>[
-            const SizedBox(height: 4),
-            Text(quote, style: AppTheme.chapterQuoteStyle),
+          if (note.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 6),
+            Text(
+              note,
+              style: AppTheme.secondaryMetaStyle.copyWith(
+                fontSize: 12.5,
+                color: AppTheme.textSecondary.withValues(alpha: 0.88),
+              ),
+            ),
           ],
         ],
       ),
@@ -1113,257 +943,382 @@ class _ChapterHeader extends StatelessWidget {
   }
 }
 
-class _MagazinePhotoCard extends StatelessWidget {
-  const _MagazinePhotoCard({
-    super.key,
+class _EditorialPortraitSpread extends StatelessWidget {
+  const _EditorialPortraitSpread({
+    required this.itemKey,
     required this.photo,
-    required this.index,
-    required this.total,
-    required this.hearts,
-    required this.whisperCount,
-    required this.imageProvider,
-    required this.aspectRatio,
-    required this.tilt,
+    required this.displayIndex,
+    required this.numberLabel,
+    required this.textOnLeft,
+    required this.provider,
+    required this.scrollController,
+    required this.reduceMotion,
     required this.onTap,
   });
 
+  final GlobalKey itemKey;
   final PhotoItem photo;
-  final int index;
-  final int total;
-  final int hearts;
-  final int whisperCount;
-  final ImageProvider imageProvider;
-  final double aspectRatio;
-  final Offset tilt;
+  final int displayIndex;
+  final String numberLabel;
+  final bool textOnLeft;
+  final ImageProvider provider;
+  final ScrollController scrollController;
+  final bool reduceMotion;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
-    return Semantics(
-      button: true,
-      label: '第 ${index + 1} 张照片（共 $total 张），${photo.timeLabel}，${photo.caption}',
-      child: SpringPressable(
-        onTap: onTap,
-        borderRadius: 18,
-        playGlassSound: true,
-        child: LiquidGlassContainer(
-          borderRadius: 18,
-          blurSigma: 10,
-          enableBlur: false,
-          tilt: tilt,
-          fillColor: AppTheme.cardSurface.withValues(alpha: 0.92),
-          padding: const EdgeInsets.fromLTRB(7, 7, 7, 10),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              AspectRatio(
-                aspectRatio: aspectRatio,
-                child: Hero(
-                  tag: 'grid_${photo.id}',
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(13),
-                    child: Stack(
-                      fit: StackFit.expand,
-                      children: <Widget>[
-                        Image(
-                          image: imageProvider,
-                          fit: BoxFit.cover,
-                          gaplessPlayback: true,
-                          excludeFromSemantics: true,
-                        ),
-                        Positioned(
-                          left: 8,
-                          top: 8,
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 7,
-                              vertical: 3,
-                            ),
-                            decoration: BoxDecoration(
-                              color: AppTheme.viewerBg.withValues(alpha: 0.48),
-                              borderRadius: BorderRadius.circular(999),
-                            ),
-                            child: Text(
-                              photo.timeLabel,
-                              style: const TextStyle(
-                                fontSize: 10.5,
-                                color: AppTheme.viewerFg,
-                                letterSpacing: 0.5,
-                              ),
-                            ),
-                          ),
-                        ),
-                        Positioned(
-                          right: 8,
-                          bottom: 8,
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 7,
-                              vertical: 3,
-                            ),
-                            decoration: BoxDecoration(
-                              color: AppTheme.viewerBg.withValues(alpha: 0.48),
-                              borderRadius: BorderRadius.circular(999),
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: <Widget>[
-                                const Icon(
-                                  Icons.auto_awesome,
-                                  size: 11,
-                                  color: AppTheme.accentGold,
-                                ),
-                                const SizedBox(width: 3),
-                                Text(
-                                  '$hearts',
-                                  style: const TextStyle(
-                                    fontSize: 10.5,
-                                    fontWeight: FontWeight.w500,
-                                    color: AppTheme.viewerFg,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 8),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 4),
-                child: Text(
-                  photo.caption,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 13.5,
-                    height: 1.35,
-                    color: AppTheme.textPrimary,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 3),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 4),
-                child: Text(
-                  whisperCount > 0 ? '${photo.location} · $whisperCount 条悄悄话' : photo.location,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: AppTheme.secondaryMetaStyle.copyWith(
-                    fontSize: 11.5,
-                  ),
-                ),
-              ),
-            ],
-          ),
+    final textColumn = Expanded(
+      flex: 36,
+      child: Padding(
+        padding: EdgeInsets.only(
+          left: textOnLeft ? 0 : 14,
+          right: textOnLeft ? 14 : 0,
+          top: 6,
+          bottom: 6,
         ),
+        child: Column(
+          crossAxisAlignment:
+              textOnLeft ? CrossAxisAlignment.start : CrossAxisAlignment.end,
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: <Widget>[
+            Column(
+              crossAxisAlignment:
+                  textOnLeft ? CrossAxisAlignment.start : CrossAxisAlignment.end,
+              children: <Widget>[
+                Text(numberLabel, style: AppTheme.editorialNumeralStyle),
+                const SizedBox(height: 10),
+                Text(
+                  photo.timeLabel,
+                  style: AppTheme.eyebrowStyle.copyWith(
+                    letterSpacing: 1.8,
+                    color: AppTheme.accentGold,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  photo.location,
+                  textAlign: textOnLeft ? TextAlign.left : TextAlign.right,
+                  style: AppTheme.secondaryMetaStyle.copyWith(fontSize: 11.5),
+                ),
+              ],
+            ),
+            const SizedBox(height: 22),
+            Text(
+              photo.caption,
+              textAlign: textOnLeft ? TextAlign.left : TextAlign.right,
+              style: AppTheme.chapterQuoteStyle.copyWith(fontSize: 14.5),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    final imageBlock = Expanded(
+      flex: 64,
+      child: _ParallaxEditorialPhoto(
+        itemKey: itemKey,
+        photo: photo,
+        displayIndex: displayIndex,
+        aspectRatio: 0.76,
+        provider: provider,
+        scrollController: scrollController,
+        reduceMotion: reduceMotion,
+        onTap: onTap,
+      ),
+    );
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 28),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: textOnLeft
+            ? <Widget>[textColumn, imageBlock]
+            : <Widget>[imageBlock, textColumn],
       ),
     );
   }
 }
 
-/// 视图二：三列圆角精致网格缩略图。
-class _GridPhotoTile extends StatelessWidget {
-  const _GridPhotoTile({
-    super.key,
+class _EditorialLandscapeSpread extends StatelessWidget {
+  const _EditorialLandscapeSpread({
+    required this.itemKey,
     required this.photo,
-    required this.index,
-    required this.total,
-    required this.hearts,
-    required this.imageProvider,
+    required this.displayIndex,
+    required this.numberLabel,
+    required this.provider,
+    required this.scrollController,
+    required this.reduceMotion,
     required this.onTap,
   });
 
+  final GlobalKey itemKey;
   final PhotoItem photo;
-  final int index;
-  final int total;
-  final int hearts;
-  final ImageProvider imageProvider;
+  final int displayIndex;
+  final String numberLabel;
+  final ImageProvider provider;
+  final ScrollController scrollController;
+  final bool reduceMotion;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 30),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          _ParallaxEditorialPhoto(
+            itemKey: itemKey,
+            photo: photo,
+            displayIndex: displayIndex,
+            aspectRatio: 16 / 10,
+            provider: provider,
+            scrollController: scrollController,
+            reduceMotion: reduceMotion,
+            onTap: onTap,
+          ),
+          const SizedBox(height: 12),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.baseline,
+            textBaseline: TextBaseline.alphabetic,
+            children: <Widget>[
+              Text(
+                numberLabel,
+                style: AppTheme.editorialNumeralStyle.copyWith(fontSize: 36),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      photo.caption,
+                      style: AppTheme.chapterQuoteStyle,
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      '${photo.timeLabel} · ${photo.location} · ${FilmExifHelper.tagFor(photo)}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: AppTheme.secondaryMetaStyle.copyWith(
+                        fontSize: 11.5,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 24% 窗口反向视差 + 8° 底部进场重阻尼透视回正组件。
+class _ParallaxEditorialPhoto extends StatefulWidget {
+  const _ParallaxEditorialPhoto({
+    required this.itemKey,
+    required this.photo,
+    required this.displayIndex,
+    required this.aspectRatio,
+    required this.provider,
+    required this.scrollController,
+    required this.reduceMotion,
+    required this.onTap,
+  });
+
+  final GlobalKey itemKey;
+  final PhotoItem photo;
+  final int displayIndex;
+  final double aspectRatio;
+  final ImageProvider provider;
+  final ScrollController scrollController;
+  final bool reduceMotion;
+  final VoidCallback onTap;
+
+  @override
+  State<_ParallaxEditorialPhoto> createState() =>
+      _ParallaxEditorialPhotoState();
+}
+
+class _ParallaxEditorialPhotoState extends State<_ParallaxEditorialPhoto> {
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      button: true,
+      label: '第 ${widget.displayIndex} 张照片：${widget.photo.caption}',
+      child: AnimatedBuilder(
+        animation: widget.scrollController,
+        builder: (context, child) {
+          double tiltX = 0.0;
+          double cardScale = 1.0;
+          double imageParallaxDy = 0.0;
+
+          if (!widget.reduceMotion && context.mounted) {
+            final renderObject = context.findRenderObject();
+            if (renderObject is RenderBox &&
+                renderObject.hasSize &&
+                renderObject.attached) {
+              final screenH = MediaQuery.sizeOf(context).height;
+              if (screenH > 0) {
+                final topLeft = renderObject.localToGlobal(Offset.zero);
+                final centerY = topLeft.dy + renderObject.size.height * 0.5;
+                final normalized =
+                    ((centerY / screenH) - 0.5) * 2.0; // -1(顶) .. 1(底)
+                final maxShift = renderObject.size.height * 0.12;
+                imageParallaxDy =
+                    (-normalized.clamp(-1.0, 1.0) * maxShift).clamp(
+                  -maxShift,
+                  maxShift,
+                );
+
+                // 刚进入底部 22% 视口的卡片施加最高 8° 仰角与 0.94x -> 1.0x 回正
+                final bottomRatio = topLeft.dy / screenH;
+                if (bottomRatio > 0.78) {
+                  final enterT =
+                      ((1.0 - bottomRatio) / 0.22).clamp(0.0, 1.0);
+                  final ease = Curves.easeOutCubic.transform(enterT);
+                  tiltX = (1.0 - ease) * (8.0 * math.pi / 180.0);
+                  cardScale = 0.94 + 0.06 * ease;
+                }
+              }
+            }
+          }
+
+          return Transform(
+            alignment: Alignment.center,
+            transform: Matrix4.identity()
+              ..setEntry(3, 2, 0.001)
+              ..rotateX(tiltX)
+              ..scaleByDouble(cardScale, cardScale, 1.0, 1.0),
+            child: SpringPressable(
+              onTap: widget.onTap,
+              borderRadius: 8,
+              rippleColor: AppTheme.accentGold,
+              child: Container(
+                key: widget.itemKey,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(8),
+                  boxShadow: <BoxShadow>[
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.42),
+                      blurRadius: 24,
+                      offset: const Offset(0, 12),
+                    ),
+                  ],
+                ),
+                child: AspectRatio(
+                  aspectRatio: widget.aspectRatio,
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(8),
+                    child: Hero(
+                      tag: 'grid_${widget.photo.id}',
+                      child: Transform.translate(
+                        offset: Offset(0, imageParallaxDy),
+                        child: Transform.scale(
+                          scale: widget.reduceMotion ? 1.0 : 1.24,
+                          child: Image(
+                            image: widget.provider,
+                            fit: BoxFit.cover,
+                            gaplessPlayback: true,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _FloatingModePill extends StatelessWidget {
+  const _FloatingModePill({
+    required this.layoutMode,
+    required this.tilt,
+    required this.onSelect,
+  });
+
+  final AlbumLayoutMode layoutMode;
+  final Offset tilt;
+  final ValueChanged<AlbumLayoutMode> onSelect;
+
+  @override
+  Widget build(BuildContext context) {
+    return LiquidGlassContainer(
+      borderRadius: 999,
+      blurSigma: 20,
+      isDark: true,
+      tilt: tilt,
+      padding: const EdgeInsets.all(4),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          _PillSegment(
+            label: '画册',
+            selected: layoutMode == AlbumLayoutMode.editorial,
+            onTap: () => onSelect(AlbumLayoutMode.editorial),
+          ),
+          const SizedBox(width: 4),
+          _PillSegment(
+            label: '网格',
+            selected: layoutMode == AlbumLayoutMode.grid,
+            onTap: () => onSelect(AlbumLayoutMode.grid),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _PillSegment extends StatelessWidget {
+  const _PillSegment({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     return Semantics(
       button: true,
-      label: '第 ${index + 1} 张照片（共 $total 张），${photo.timeLabel}，${photo.caption}',
-      child: SpringPressable(
+      selected: selected,
+      label: label,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
         onTap: onTap,
-        borderRadius: AppTheme.gridTileRadius,
-        playGlassSound: true,
-        child: Container(
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 7),
           decoration: BoxDecoration(
-            color: AppTheme.cardBorder,
-            borderRadius: BorderRadius.circular(AppTheme.gridTileRadius),
+            borderRadius: BorderRadius.circular(999),
+            gradient: selected
+                ? LinearGradient(
+                    colors: <Color>[
+                      AppTheme.accentRose.withValues(alpha: 0.72),
+                      AppTheme.accentGold.withValues(alpha: 0.36),
+                    ],
+                  )
+                : null,
           ),
-          clipBehavior: Clip.antiAlias,
-          child: Hero(
-            tag: 'grid_${photo.id}',
-            child: Stack(
-              fit: StackFit.expand,
-              children: <Widget>[
-                Image(
-                  image: imageProvider,
-                  fit: BoxFit.cover,
-                  gaplessPlayback: true,
-                  excludeFromSemantics: true,
-                ),
-                Positioned(
-                  left: 6,
-                  bottom: 6,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 6,
-                      vertical: 2,
-                    ),
-                    decoration: BoxDecoration(
-                      color: AppTheme.viewerBg.withValues(alpha: 0.50),
-                      borderRadius: BorderRadius.circular(999),
-                    ),
-                    child: Text(
-                      photo.timeLabel,
-                      style: const TextStyle(
-                        fontSize: 10,
-                        color: AppTheme.viewerFg,
-                      ),
-                    ),
-                  ),
-                ),
-                Positioned(
-                  right: 6,
-                  bottom: 6,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 5,
-                      vertical: 2,
-                    ),
-                    decoration: BoxDecoration(
-                      color: AppTheme.viewerBg.withValues(alpha: 0.50),
-                      borderRadius: BorderRadius.circular(999),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: <Widget>[
-                        const Icon(
-                          Icons.auto_awesome,
-                          size: 9.5,
-                          color: AppTheme.accentGold,
-                        ),
-                        const SizedBox(width: 2),
-                        Text(
-                          '$hearts',
-                          style: const TextStyle(
-                            fontSize: 10,
-                            color: AppTheme.viewerFg,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ],
+          child: Text(
+            label,
+            style: AppTheme.bodyStyle.copyWith(
+              fontSize: 13,
+              fontWeight: selected ? FontWeight.w500 : FontWeight.w400,
+              color: selected ? AppTheme.textPrimary : AppTheme.textSecondary,
+              letterSpacing: 1.0,
             ),
           ),
         ),
