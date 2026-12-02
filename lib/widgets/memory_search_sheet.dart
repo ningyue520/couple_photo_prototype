@@ -108,10 +108,11 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
   Widget build(BuildContext context) {
     final theme = widget.theme;
     final media = MediaQuery.of(context);
-    final maxH = (media.size.height - media.padding.top - 24).clamp(
-      360.0,
-      media.size.height * 0.90,
-    );
+    final double availableH =
+        media.size.height - media.padding.top - media.viewInsets.bottom - 24;
+    final double ceilingH =
+        (media.size.height * 0.88) > 220.0 ? (media.size.height * 0.88) : 220.0;
+    final maxH = availableH.clamp(220.0, ceilingH);
     final dpr = media.devicePixelRatio;
     final quickTags = _buildQuickTags();
     final trimmed = _query.trim();
@@ -135,7 +136,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
           theme: theme,
           fillColor: theme.glassFillElevated,
           borderRadius: 28,
-          blurSigma: 26,
+          blurSigma: 12,
           padding: const EdgeInsets.fromLTRB(18, 14, 18, 14),
           child: Column(
             mainAxisSize: MainAxisSize.min,

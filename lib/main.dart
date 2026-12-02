@@ -92,6 +92,12 @@ class _CouplePhotoAppState extends State<CouplePhotoApp> {
     return MaterialApp(
       title: '与你同框',
       debugShowCheckedModeBanner: false,
+      locale: const Locale('zh', 'CN'),
+      supportedLocales: const <Locale>[
+        Locale('zh', 'CN'),
+        Locale('en', 'US'),
+      ],
+      localizationsDelegates: GlobalMaterialLocalizations.delegates,
       theme: AppTheme.buildTheme(),
       home: FutureBuilder<void>(
         future: _initFuture,

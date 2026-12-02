@@ -265,10 +265,22 @@ void main() {
     await pumpFrames(tester, 1950);
     expect(find.text('画廊氛围 · 深色暗房'), findsNothing);
 
-    // 6. 打开双人档案与纪念日弹窗并保存签名
+    // 6. 打开双人档案与纪念日弹窗，验证中文日期选择器并保存签名
     await tester.tap(find.textContaining('小满 & 阿泽'));
     await pumpFrames(tester, 350);
     expect(find.text('双人档案与纪念日'), findsOneWidget);
+
+    await tester.tap(find.text('点此选择纪念日'));
+    await pumpFrames(tester, 350);
+    expect(find.text('选择相爱纪念日'), findsOneWidget);
+    expect(find.text('取消'), findsWidgets);
+    expect(find.text('确定'), findsOneWidget);
+    expect(find.text('Select date'), findsNothing);
+    expect(find.text('Cancel'), findsNothing);
+    expect(find.text('OK'), findsNothing);
+    await tester.tap(find.text('取消').last);
+    await pumpFrames(tester, 300);
+
     await tester.enterText(find.byType(TextField).last, '每一帧都是偏爱');
     await pumpFrames(tester, 150);
     await tester.tap(find.text('保存'));
@@ -283,6 +295,25 @@ void main() {
     expect(find.textContaining('匹配的影集'), findsOneWidget);
     await tester.tap(find.text('取消'));
     await pumpFrames(tester, 300);
+
+    // 8. 切换到空分类「纪念日」上拉回弹不悬停，且从「照片」切回仍保持在「纪念日」
+    await tester.tap(find.text('纪念日'));
+    await pumpFrames(tester, 500);
+    final annivPage = find.byKey(const PageStorageKey<String>('cat_scroll_纪念日'));
+    expect(annivPage, findsOneWidget);
+    await tester.fling(annivPage, const Offset(0, -240), 900);
+    await pumpFrames(tester, 700);
+    final annivScrollState = tester.state<ScrollableState>(
+      find.descendant(of: annivPage, matching: find.byType(Scrollable)),
+    );
+    expect(annivScrollState.position.pixels, closeTo(0.0, 1.0));
+    expect(find.text('「纪念日」里还没有相册'), findsOneWidget);
+
+    await tester.tap(find.text('照片'));
+    await pumpFrames(tester, 350);
+    await tester.tap(find.text('相册'));
+    await pumpFrames(tester, 400);
+    expect(tester.getTopLeft(annivPage).dx.abs(), lessThan(5.0));
     expect(tester.takeException(), isNull);
   });
 
@@ -389,7 +420,7 @@ void main() {
 
     // 1. 轻点上方空白区域直接关闭返回 AlbumPage
     await tester.tapAt(const Offset(195, 110));
-    await pumpFrames(tester, 450);
+    await pumpFrames(tester, 750);
     expect(find.byType(PhotoViewerPage), findsNothing);
     expect(find.byType(AlbumPage), findsOneWidget);
 
@@ -402,10 +433,25 @@ void main() {
     await pumpFrames(tester, 450);
     expect(find.byType(PhotoViewerPage), findsNothing);
 
-    // 3. 再次点开照片，上滑 3D 翻面写悄悄话并打开双版式明信片导出面板
+    // 3. 再次点开照片，验证正面双击点赞（不放大、不误关闭）、上滑 3D 翻面写悄悄话、导出预览及从上往下拉翻回正面
     await tester.tap(find.byType(Image).at(1));
     await pumpFrames(tester, 500);
     expect(find.byType(PhotoViewerPage), findsOneWidget);
+
+    final initialHearts = seasideAlbum.photos.first.initialHearts;
+    expect(
+      find.bySemanticsLabel('点亮心动微光，当前 $initialHearts 次'),
+      findsOneWidget,
+    );
+    await tester.tapAt(const Offset(195, 422));
+    await tester.pump(const Duration(milliseconds: 60));
+    await tester.tapAt(const Offset(195, 422));
+    await pumpFrames(tester, 500);
+    expect(find.byType(PhotoViewerPage), findsOneWidget);
+    expect(
+      find.bySemanticsLabel('点亮心动微光，当前 ${initialHearts + 1} 次'),
+      findsOneWidget,
+    );
 
     await tester.fling(
       find.byType(PhotoViewerPage),
@@ -413,7 +459,8 @@ void main() {
       800,
     );
     await pumpFrames(tester, 500);
-    expect(find.text('翻回正面'), findsOneWidget);
+    expect(find.text('下拉翻回正面'), findsOneWidget);
+    expect(find.text('翻回正面'), findsNothing);
 
     await tester.enterText(find.byType(TextField), '今天的海风特别温柔');
     await pumpFrames(tester, 150);
@@ -432,6 +479,18 @@ void main() {
 
     await tester.tap(find.text('杂志胶片卡'));
     await pumpFrames(tester, 350);
+
+    // 关闭明信片导出面板并从上往下拉 3D 翻回正面
+    Navigator.of(tester.element(find.text('制作回忆明信片'))).pop();
+    await pumpFrames(tester, 400);
+    await tester.fling(
+      find.byType(PhotoViewerPage),
+      const Offset(0, 260),
+      900,
+    );
+    await pumpFrames(tester, 500);
+    expect(find.text('下拉翻回正面'), findsNothing);
+    expect(find.textContaining('上滑翻面'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 

@@ -100,8 +100,16 @@ class _GlassToastOverlayItemState extends State<_GlassToastOverlayItem>
   @override
   Widget build(BuildContext context) {
     final media = MediaQuery.of(context);
-    final double topOffset = media.padding.top + 12.0;
+    final double topOffset = media.padding.top + 8.0;
     final double maxWidth = mathMaxWidth(media.size.width);
+    final bool isLight = widget.theme.isLight;
+    final Color pillBg =
+        isLight ? const Color(0xFF1F1B24) : const Color(0xFFFAF7F3);
+    final Color pillFg =
+        isLight ? const Color(0xFFFAF7F3) : const Color(0xFF1A171C);
+    final Color pillIcon = isLight
+        ? Color.lerp(widget.theme.accent, Colors.white, 0.32)!
+        : widget.theme.accent;
 
     return Positioned(
       top: topOffset,
@@ -127,38 +135,40 @@ class _GlassToastOverlayItemState extends State<_GlassToastOverlayItem>
                 child: LiquidGlassContainer(
                   theme: widget.theme,
                   borderRadius: 999,
-                  blurSigma: 12,
-                  fillColor: widget.theme.glassFillElevated,
+                  blurSigma: 0,
+                  enableBlur: false,
+                  isDark: isLight,
+                  fillColor: pillBg,
                   padding: const EdgeInsets.symmetric(
                     horizontal: 16,
                     vertical: 10,
                   ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    if (widget.icon != null) ...<Widget>[
-                      Icon(
-                        widget.icon,
-                        size: 15,
-                        color: widget.theme.accent,
-                      ),
-                      const SizedBox(width: 7),
-                    ],
-                    Flexible(
-                      child: Text(
-                        widget.message,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: AppTheme.secondaryMetaStyle.copyWith(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w500,
-                          color: widget.theme.textPrimary,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      if (widget.icon != null) ...<Widget>[
+                        Icon(
+                          widget.icon,
+                          size: 15,
+                          color: pillIcon,
+                        ),
+                        const SizedBox(width: 7),
+                      ],
+                      Flexible(
+                        child: Text(
+                          widget.message,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: AppTheme.secondaryMetaStyle.copyWith(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w500,
+                            color: pillFg,
+                          ),
                         ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
-              ),
               ),
             ),
           ),

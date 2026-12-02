@@ -212,7 +212,12 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
     final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
     final cats = widget.libraryStore.categories;
     final isEdit = widget.existingAlbum != null;
-    final maxSheetHeight = (screenHeight - bottomInset - 36).clamp(320.0, screenHeight * 0.84);
+    final double ceilingHeight =
+        (screenHeight * 0.84) > 220.0 ? (screenHeight * 0.84) : 220.0;
+    final maxSheetHeight = (screenHeight - bottomInset - 36).clamp(
+      220.0,
+      ceilingHeight,
+    );
 
     return Padding(
       padding: EdgeInsets.fromLTRB(12, 0, 12, bottomInset + 12),
@@ -225,7 +230,7 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
             theme: _liveTheme,
             fillColor: _liveTheme.glassFillElevated,
             borderRadius: 28,
-            blurSigma: 24,
+            blurSigma: 12,
             padding: const EdgeInsets.fromLTRB(22, 16, 22, 18),
             child: Column(
               mainAxisSize: MainAxisSize.min,

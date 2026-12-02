@@ -1383,12 +1383,12 @@ class _HomeShellPageState extends State<HomeShellPage> {
           parent: AlwaysScrollableScrollPhysics(),
         ),
         slivers: <Widget>[
-          const SliverToBoxAdapter(child: SizedBox(height: 6)),
           if (filteredAlbums.isEmpty)
             SliverFillRemaining(
               hasScrollBody: false,
+              fillOverscroll: false,
               child: Padding(
-                padding: EdgeInsets.fromLTRB(28, 28, 28, safeBottom + 100),
+                padding: EdgeInsets.fromLTRB(28, 0, 28, safeBottom + 76),
                 child: Column(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: <Widget>[
@@ -1443,6 +1443,7 @@ class _HomeShellPageState extends State<HomeShellPage> {
               ),
             )
           else ...<Widget>[
+            const SliverToBoxAdapter(child: SizedBox(height: 6)),
             // 置顶/最新全宽大画报卡
             if (featured != null)
               SliverToBoxAdapter(
@@ -1555,8 +1556,8 @@ class _HomeShellPageState extends State<HomeShellPage> {
                   ),
                 ),
               ),
+            SliverToBoxAdapter(child: SizedBox(height: safeBottom + 104)),
           ],
-          SliverToBoxAdapter(child: SizedBox(height: safeBottom + 104)),
         ],
       ),
     );
@@ -2054,8 +2055,9 @@ class _HomeShellPageState extends State<HomeShellPage> {
         if (groups.isEmpty)
           SliverFillRemaining(
             hasScrollBody: false,
+            fillOverscroll: false,
             child: Padding(
-              padding: EdgeInsets.fromLTRB(32, 32, 32, safeBottom + 100),
+              padding: EdgeInsets.fromLTRB(32, 0, 32, safeBottom + 76),
               child: Column(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: <Widget>[
@@ -2110,7 +2112,7 @@ class _HomeShellPageState extends State<HomeShellPage> {
               ),
             ),
           )
-        else
+        else ...<Widget>[
           for (final group in groups) ...<Widget>[
             SliverToBoxAdapter(
               child: Padding(
@@ -2243,8 +2245,8 @@ class _HomeShellPageState extends State<HomeShellPage> {
               ),
             ),
           ],
-
-        SliverToBoxAdapter(child: SizedBox(height: safeBottom + 104)),
+          SliverToBoxAdapter(child: SizedBox(height: safeBottom + 104)),
+        ],
       ],
     );
   }
@@ -2341,6 +2343,18 @@ class _HomeShellPageState extends State<HomeShellPage> {
               _selectedCompositeKeys.clear();
             }
           });
+          if (tab == _HomeTab.albums) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted) return;
+              final tabs = _categoryTabs(widget.libraryStore);
+              final idx =
+                  tabs.indexOf(_selectedCategory).clamp(0, tabs.length - 1);
+              if (_categoryPageCtrl.hasClients) {
+                _categoryPageCtrl.jumpToPage(idx);
+              }
+              _categoryPageValue.value = idx.toDouble();
+            });
+          }
         }
       },
       borderRadius: 999,

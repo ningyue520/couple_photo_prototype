@@ -64,17 +64,16 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       <int, GlobalKey<ExtendedImageGestureState>>{};
   final Map<String, double> _resolvedAspects = <String, double>{};
 
-  late final AnimationController _doubleTapAnimationController;
   late final AnimationController _flipController;
   late final AnimationController _peekController;
   late final AnimationController _pullResetController;
+  final ScrollController _whisperScrollController = ScrollController();
   final SparkleBurstController _sparkleController = SparkleBurstController();
   final GlobalKey _heartButtonKey = GlobalKey();
   final TextEditingController _whisperController = TextEditingController();
 
-  Animation<double>? _doubleTapAnimation;
-  VoidCallback? _doubleTapListener;
   Timer? _flipPeekTimer;
+  Offset? _doubleTapGlobalPos;
 
   late int _currentIndex;
   bool _showOverlay = true;
@@ -82,7 +81,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   bool _isFlipped = false;
   late String _activeAuthor;
 
-  // 单指向下跟手拉回 / 向上 3D 掀卡翻面指针状态
+  // 单指向下跟手拉回 / 向上 3D 掀卡翻面 / 背面下拉翻回指针状态
   int _activePointers = 0;
   int? _trackingPointer;
   Offset? _pointerStartPos;
@@ -90,6 +89,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   int _lastPointerTimeMs = 0;
   double _pointerVelocityY = 0.0;
   bool _isDraggingFlipUp = false;
+  bool _isDraggingFlipDown = false;
   bool _isPullingDown = false;
   bool _magneticSnapFired = false;
   Offset _pullOffset = Offset.zero;
@@ -102,8 +102,6 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   // 仙女棒星轨节流记数状态
   Offset? _lastWandHeartPos;
   int _lastWandHeartMs = 0;
-
-  final List<double> _doubleTapScales = <double>[1.0, 2.2];
 
   List<LibraryPhotoEntry> get _liveEntries {
     // 跟随仓库同步最新元数据与删除变化
@@ -131,10 +129,6 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     _pageController = ExtendedPageController(initialPage: _currentIndex);
     _activeAuthor = _extractFirstAuthor(widget.libraryStore.coupleLabel);
 
-    _doubleTapAnimationController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 220),
-    );
     _flipController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 460),
@@ -163,11 +157,10 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     _flipPeekTimer?.cancel();
     TiltSensorService.instance.detach();
     _restoreSystemUi();
-    _clearDoubleTapListener();
-    _doubleTapAnimationController.dispose();
     _flipController.dispose();
     _peekController.dispose();
     _pullResetController.dispose();
+    _whisperScrollController.dispose();
     _sparkleController.dispose();
     _whisperController.dispose();
     _pageController.dispose();
@@ -202,6 +195,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
           _isFlipped ||
           _isPopping ||
           _isDraggingFlipUp ||
+          _isDraggingFlipDown ||
           _isPullingDown ||
           widget.interactionStore.hasDiscoveredFlip) {
         return;
@@ -230,13 +224,6 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     } catch (_) {
       // 忽略异常
-    }
-  }
-
-  void _clearDoubleTapListener() {
-    if (_doubleTapListener != null) {
-      _doubleTapAnimation?.removeListener(_doubleTapListener!);
-      _doubleTapListener = null;
     }
   }
 
@@ -322,39 +309,19 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     );
   }
 
-  void _handleDoubleTap(ExtendedImageGestureState state) {
-    if (_isFlipped) return;
-    final Offset? pointerDownPosition = state.pointerDownPosition;
-    final double begin = state.gestureDetails?.totalScale ?? 1.0;
-    final double end = (begin - _doubleTapScales[0]).abs() < 0.05
-        ? _doubleTapScales[1]
-        : _doubleTapScales[0];
-
-    _clearDoubleTapListener();
-    _doubleTapAnimationController.stop();
-    _doubleTapAnimationController.reset();
-
-    if (MediaQuery.disableAnimationsOf(context)) {
-      state.handleDoubleTap(
-        scale: end,
-        doubleTapPosition: pointerDownPosition,
-      );
-      return;
-    }
-
-    _doubleTapAnimation = _doubleTapAnimationController.drive(
-      Tween<double>(begin: begin, end: end).chain(
-        CurveTween(curve: Curves.easeOutCubic),
-      ),
+  void _handleDoubleTapHeartAt(Offset origin, PhotoItem photo) {
+    if (_isFlipped || _isPopping) return;
+    V3HapticsBridge.trigger('magnetic_snap');
+    SoundService.instance.playSfx(AppSoundEffect.sparkle);
+    widget.interactionStore.addHearts(photo.id);
+    final theme = AdaptivePhotoTheme.fromPhoto(
+      photo,
+      atmosphere: widget.libraryStore.themeAtmosphere,
     );
-    _doubleTapListener = () {
-      state.handleDoubleTap(
-        scale: _doubleTapAnimation!.value,
-        doubleTapPosition: pointerDownPosition,
-      );
-    };
-    _doubleTapAnimation!.addListener(_doubleTapListener!);
-    _doubleTapAnimationController.forward();
+    _sparkleController.burstHeartAt(
+      origin,
+      heartColor: theme.accent,
+    );
   }
 
   void _snapFlipTo(bool flipToBack) {
@@ -366,6 +333,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     FocusManager.instance.primaryFocus?.unfocus();
     setState(() {
       _isFlipped = flipToBack;
+      _isDraggingFlipDown = false;
       if (_isFlipped) {
         _showOverlay = true;
       }
@@ -397,24 +365,78 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       _lastPointerTimeMs = event.timeStamp.inMilliseconds;
       _pointerVelocityY = 0.0;
       _isDraggingFlipUp = false;
+      _isDraggingFlipDown = false;
       _isPullingDown = false;
       _magneticSnapFired = false;
       _pinchStartedUnzoomed = false;
       _pinchMinScaleReached = 1.0;
+    } else if (_activePointers == 1 && _isFlipped && !_isPopping) {
+      _trackingPointer = event.pointer;
+      _pointerStartPos = event.position;
+      _lastPointerPos = event.position;
+      _lastPointerTimeMs = event.timeStamp.inMilliseconds;
+      _pointerVelocityY = 0.0;
+      _isDraggingFlipUp = false;
+      _isDraggingFlipDown = false;
+      _isPullingDown = false;
+      _magneticSnapFired = false;
     } else if (_activePointers == 2 && !_isFlipped && !_isPopping) {
       _trackingPointer = null;
       _isDraggingFlipUp = false;
+      _isDraggingFlipDown = false;
       _isPullingDown = false;
       _pinchStartedUnzoomed = _currentImageScale() <= 1.04;
       _pinchMinScaleReached = _currentImageScale();
     } else {
       _trackingPointer = null;
       _isDraggingFlipUp = false;
+      _isDraggingFlipDown = false;
     }
   }
 
   void _onPointerMove(PointerMoveEvent event) {
-    if (_activePointers >= 2 && _pinchStartedUnzoomed && !_isFlipped && !_isPopping) {
+    if (_isFlipped) {
+      if (_activePointers != 1 ||
+          event.pointer != _trackingPointer ||
+          _pointerStartPos == null ||
+          _isPopping) {
+        return;
+      }
+      final nowMs = event.timeStamp.inMilliseconds;
+      if (_lastPointerPos != null) {
+        final dtMs = (nowMs - _lastPointerTimeMs).clamp(1, 200);
+        _pointerVelocityY =
+            ((event.position.dy - _lastPointerPos!.dy) / dtMs) * 1000.0;
+      }
+      _lastPointerPos = event.position;
+      _lastPointerTimeMs = nowMs;
+
+      final totalDelta = event.position - _pointerStartPos!;
+      if (!_isDraggingFlipDown) {
+        final bool listAtTop = !_whisperScrollController.hasClients ||
+            _whisperScrollController.offset <= 2.0;
+        if (totalDelta.dy > 12.0 &&
+            totalDelta.dy.abs() > totalDelta.dx.abs() * 1.15 &&
+            listAtTop) {
+          FocusManager.instance.primaryFocus?.unfocus();
+          setState(() => _isDraggingFlipDown = true);
+        } else {
+          return;
+        }
+      }
+
+      final screenH = MediaQuery.sizeOf(context).height.clamp(420.0, 1400.0);
+      final pullProgress =
+          ((totalDelta.dy - 12.0) / (screenH * 0.38)).clamp(0.0, 1.0);
+      _flipController.value = (1.0 - pullProgress).clamp(0.0, 1.0);
+      if (!_magneticSnapFired && _flipController.value <= 0.58) {
+        _magneticSnapFired = true;
+        V3HapticsBridge.trigger('magnetic_snap');
+      }
+      return;
+    }
+
+    if (_activePointers >= 2 && _pinchStartedUnzoomed && !_isPopping) {
       final scaleNow = _currentImageScale();
       if (scaleNow < _pinchMinScaleReached) {
         _pinchMinScaleReached = scaleNow;
@@ -425,7 +447,6 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     if (_activePointers != 1 ||
         event.pointer != _trackingPointer ||
         _pointerStartPos == null ||
-        _isFlipped ||
         _isPopping ||
         _sparkleController.isWandActive ||
         _currentImageScale() > 1.04) {
@@ -506,6 +527,14 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     }
     _trackingPointer = null;
 
+    if (_isDraggingFlipDown) {
+      final bool shouldFlipToFront =
+          _flipController.value <= 0.58 || _pointerVelocityY > 400.0;
+      setState(() => _isDraggingFlipDown = false);
+      _snapFlipTo(!shouldFlipToFront);
+      return;
+    }
+
     if (_isPullingDown) {
       final bool shouldDismiss =
           _pullOffset.dy > 58.0 || _pointerVelocityY > 360.0;
@@ -555,7 +584,11 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   }
 
   void _handleSurfaceTapUp(TapUpDetails details, PhotoItem currentPhoto) {
-    if (_isFlipped || _isPullingDown || _isDraggingFlipUp || _isPopping) {
+    if (_isFlipped ||
+        _isPullingDown ||
+        _isDraggingFlipUp ||
+        _isDraggingFlipDown ||
+        _isPopping) {
       return;
     }
     if (_currentImageScale() > 1.04) {
@@ -808,8 +841,12 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
           final currentPhoto = currentEntry.photo;
           final whispers = widget.interactionStore.whispersFor(currentPhoto);
           final bool overlayVisible =
-              (_showOverlay && !_isPullingDown && !_isPopping && !_isDraggingFlipUp) ||
-              _isFlipped;
+              (_showOverlay &&
+                  !_isPullingDown &&
+                  !_isPopping &&
+                  !_isDraggingFlipUp &&
+                  !_isDraggingFlipDown) ||
+              (_isFlipped && !_isDraggingFlipDown);
           final String indexText =
               '${(safeIdx + 1).toString().padLeft(2, '0')} / ${entries.length.toString().padLeft(2, '0')}';
 
@@ -949,6 +986,10 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                                                         tilt: tilt,
                                                         textController:
                                                             _whisperController,
+                                                        scrollController:
+                                                            _whisperScrollController,
+                                                        disableListScroll:
+                                                            _isDraggingFlipDown,
                                                         onAuthorChanged: (
                                                           author,
                                                         ) {
@@ -1311,6 +1352,11 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
       onTapUp: (details) => _handleSurfaceTapUp(details, currentPhoto),
+      onDoubleTapDown: (details) => _doubleTapGlobalPos = details.globalPosition,
+      onDoubleTap: () => _handleDoubleTapHeartAt(
+        _doubleTapGlobalPos ?? MediaQuery.sizeOf(context).center(Offset.zero),
+        currentPhoto,
+      ),
       onLongPressStart: _handleWandStart,
       onLongPressMoveUpdate: _handleWandMove,
       onLongPressEnd: (_) => _handleWandEnd(),
@@ -1360,7 +1406,6 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                 initialAlignment: InitialAlignment.center,
               );
             },
-            onDoubleTap: _handleDoubleTap,
             loadStateChanged: (state) {
               switch (state.extendedImageLoadState) {
                 case LoadState.loading:
@@ -1471,7 +1516,7 @@ class _SheetActionTile extends StatelessWidget {
   }
 }
 
-class _BreathingSparkleBadge extends StatelessWidget {
+class _BreathingSparkleBadge extends StatefulWidget {
   const _BreathingSparkleBadge({
     super.key,
     required this.hearts,
@@ -1484,37 +1529,89 @@ class _BreathingSparkleBadge extends StatelessWidget {
   final VoidCallback onTap;
 
   @override
+  State<_BreathingSparkleBadge> createState() => _BreathingSparkleBadgeState();
+}
+
+class _BreathingSparkleBadgeState extends State<_BreathingSparkleBadge>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _popCtrl;
+  late final Animation<double> _popScale;
+
+  @override
+  void initState() {
+    super.initState();
+    _popCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 280),
+    );
+    _popScale = TweenSequence<double>(<TweenSequenceItem<double>>[
+      TweenSequenceItem<double>(
+        tween: Tween<double>(
+          begin: 1.0,
+          end: 1.22,
+        ).chain(CurveTween(curve: Curves.easeOutCubic)),
+        weight: 45,
+      ),
+      TweenSequenceItem<double>(
+        tween: Tween<double>(
+          begin: 1.22,
+          end: 1.0,
+        ).chain(CurveTween(curve: Curves.easeOutBack)),
+        weight: 55,
+      ),
+    ]).animate(_popCtrl);
+  }
+
+  @override
+  void didUpdateWidget(covariant _BreathingSparkleBadge oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.hearts > oldWidget.hearts &&
+        !MediaQuery.disableAnimationsOf(context)) {
+      _popCtrl.forward(from: 0.0);
+    }
+  }
+
+  @override
+  void dispose() {
+    _popCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     return Semantics(
       button: true,
       excludeSemantics: true,
-      label: '点亮心动微光，当前 $hearts 次',
-      child: SpringPressable(
-        onTap: onTap,
-        borderRadius: 999,
-        rippleColor: theme.accent,
-        hapticCue: 'light_tap',
-        child: LiquidGlassContainer(
+      label: '点亮心动微光，当前 ${widget.hearts} 次',
+      child: ScaleTransition(
+        scale: _popScale,
+        child: SpringPressable(
+          onTap: widget.onTap,
           borderRadius: 999,
-          blurSigma: 0,
-          enableBlur: false,
-          fillColor: theme.glassFillElevated,
-          theme: theme,
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              Icon(Icons.auto_awesome, size: 16, color: theme.accent),
-              const SizedBox(width: 5),
-              Text(
-                '$hearts',
-                style: AppTheme.eyebrowStyle.copyWith(
-                  fontSize: 12,
-                  letterSpacing: 0.6,
-                  color: theme.textPrimary,
+          rippleColor: widget.theme.accent,
+          hapticCue: 'light_tap',
+          child: LiquidGlassContainer(
+            borderRadius: 999,
+            blurSigma: 0,
+            enableBlur: false,
+            fillColor: widget.theme.glassFillElevated,
+            theme: widget.theme,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Icon(Icons.auto_awesome, size: 16, color: widget.theme.accent),
+                const SizedBox(width: 5),
+                Text(
+                  '${widget.hearts}',
+                  style: AppTheme.eyebrowStyle.copyWith(
+                    fontSize: 12,
+                    letterSpacing: 0.6,
+                    color: widget.theme.textPrimary,
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -1522,7 +1619,7 @@ class _BreathingSparkleBadge extends StatelessWidget {
   }
 }
 
-/// 背面「悬浮磨砂水晶明信片」：自适应明暗 + 杂志引文体悄悄话 + 细下划线输入栏。
+/// 背面「悬浮磨砂水晶明信片」：自适应明暗 + 顶部下拉翻回引导 + 杂志引文体悄悄话 + 细下划线输入栏。
 class _FloatingCrystalPostcard extends StatelessWidget {
   const _FloatingCrystalPostcard({
     required this.photo,
@@ -1532,6 +1629,8 @@ class _FloatingCrystalPostcard extends StatelessWidget {
     required this.theme,
     required this.tilt,
     required this.textController,
+    required this.scrollController,
+    this.disableListScroll = false,
     required this.onAuthorChanged,
     required this.onSubmit,
     required this.onFlipBack,
@@ -1545,6 +1644,8 @@ class _FloatingCrystalPostcard extends StatelessWidget {
   final AdaptivePhotoTheme theme;
   final Offset tilt;
   final TextEditingController textController;
+  final ScrollController scrollController;
+  final bool disableListScroll;
   final ValueChanged<String> onAuthorChanged;
   final VoidCallback onSubmit;
   final VoidCallback onFlipBack;
@@ -1574,10 +1675,48 @@ class _FloatingCrystalPostcard extends StatelessWidget {
             theme: theme,
             tilt: tilt,
             fillColor: theme.glassFillElevated,
-            padding: const EdgeInsets.fromLTRB(22, 22, 22, 18),
+            padding: const EdgeInsets.fromLTRB(22, 12, 22, 18),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
+                Center(
+                  child: Semantics(
+                    button: true,
+                    excludeSemantics: true,
+                    label: '下拉翻回正面',
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: onFlipBack,
+                      child: Padding(
+                        padding: const EdgeInsets.only(bottom: 10),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            Container(
+                              width: 34,
+                              height: 3,
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(99),
+                                color: theme.accent.withValues(alpha: 0.45),
+                              ),
+                            ),
+                            const SizedBox(height: 5),
+                            Text(
+                              '下拉翻回正面',
+                              style: AppTheme.secondaryMetaStyle.copyWith(
+                                fontSize: 10.5,
+                                letterSpacing: 1.0,
+                                color: theme.textSecondary.withValues(
+                                  alpha: 0.72,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
@@ -1624,8 +1763,8 @@ class _FloatingCrystalPostcard extends StatelessWidget {
                         rippleColor: theme.accent,
                         child: Container(
                           padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 7,
+                            horizontal: 11,
+                            vertical: 8,
                           ),
                           decoration: BoxDecoration(
                             borderRadius: BorderRadius.circular(999),
@@ -1634,39 +1773,8 @@ class _FloatingCrystalPostcard extends StatelessWidget {
                           ),
                           child: Icon(
                             Icons.auto_awesome_mosaic_outlined,
-                            size: 14,
+                            size: 16,
                             color: theme.textPrimary,
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    Semantics(
-                      button: true,
-                      label: '翻回正面',
-                      child: SpringPressable(
-                        onTap: onFlipBack,
-                        borderRadius: 999,
-                        rippleColor: theme.accent,
-                        hapticCue: 'glass_switch',
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 7,
-                          ),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(999),
-                            border: Border.all(
-                              color: theme.accent.withValues(alpha: 0.45),
-                            ),
-                          ),
-                          child: Text(
-                            '翻回正面',
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: theme.textPrimary,
-                              letterSpacing: 0.8,
-                            ),
                           ),
                         ),
                       ),
@@ -1688,6 +1796,10 @@ class _FloatingCrystalPostcard extends StatelessWidget {
                           ),
                         )
                       : ListView.separated(
+                          controller: scrollController,
+                          physics: disableListScroll
+                              ? const NeverScrollableScrollPhysics()
+                              : const BouncingScrollPhysics(),
                           padding: const EdgeInsets.symmetric(vertical: 4),
                           itemCount: whispers.length,
                           separatorBuilder: (_, _) =>

@@ -510,25 +510,40 @@ class _AlbumPageState extends State<AlbumPage> {
                     if (album.photos.isEmpty)
                       SliverFillRemaining(
                         hasScrollBody: false,
+                        fillOverscroll: false,
                         child: _buildEmptyAlbumState(album, theme),
                       )
-                    else if (_layoutMode == AlbumLayoutMode.editorial)
-                      ..._buildEditorialSlivers(album, theme)
-                    else
-                      _buildGridSliver(album, theme),
-
-                    // 4. 浪漫章末收束与播放回忆邀请
-                    if (album.photos.isNotEmpty)
+                    else ...<Widget>[
+                      if (_layoutMode == AlbumLayoutMode.editorial)
+                        ..._buildEditorialSlivers(album, theme)
+                      else
+                        _buildGridSliver(album, theme),
+                      // 4. 浪漫章末收束与播放回忆邀请
                       SliverToBoxAdapter(
                         child: _buildClosingFooter(album, theme, tilt),
                       ),
-
-                    SliverToBoxAdapter(
-                      child: SizedBox(
-                        height: safeBottom + (_isSelecting ? 104 : 44),
+                      SliverToBoxAdapter(
+                        child: SizedBox(
+                          height: safeBottom + (_isSelecting ? 104 : 44),
+                        ),
                       ),
-                    ),
+                    ],
                   ],
+                ),
+
+                // 固定于安全区上方的悬浮导航栏（吸顶栏接管时淡出，防止滚入状态栏遮挡系统时间）
+                Positioned(
+                  top: MediaQuery.paddingOf(context).top + 8,
+                  left: 16,
+                  right: 16,
+                  child: IgnorePointer(
+                    ignoring: _isHeaderPinned,
+                    child: AnimatedOpacity(
+                      opacity: _isHeaderPinned ? 0.0 : 1.0,
+                      duration: const Duration(milliseconds: 180),
+                      child: _buildTopFloatingNavBar(context, album, theme),
+                    ),
+                  ),
                 ),
 
                 // 多选批量操作底栏
@@ -557,7 +572,6 @@ class _AlbumPageState extends State<AlbumPage> {
     final screenWidth = MediaQuery.sizeOf(context).width;
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final cover = album.coverPhotoOrNull;
-    final topPad = MediaQuery.paddingOf(context).top;
 
     return SizedBox(
       height: height,
@@ -605,7 +619,7 @@ class _AlbumPageState extends State<AlbumPage> {
             top: 0,
             left: 0,
             right: 0,
-            height: topPad + 68,
+            height: MediaQuery.paddingOf(context).top + 68,
             child: DecoratedBox(
               decoration: BoxDecoration(
                 gradient: LinearGradient(
@@ -645,93 +659,6 @@ class _AlbumPageState extends State<AlbumPage> {
                   stops: const <double>[0.0, 0.55, 1.0],
                 ),
               ),
-            ),
-          ),
-
-          // 顶部导航栏
-          Positioned(
-            top: topPad + 8,
-            left: 16,
-            right: 16,
-            child: Row(
-              children: <Widget>[
-                _buildHeroCircleAction(
-                  icon: Icons.arrow_back_ios_new_rounded,
-                  theme: theme,
-                  onTap: () => Navigator.of(context).pop(),
-                ),
-                const Spacer(),
-                SpringPressable(
-                  onTap: () => _addPhotosToThisAlbum(album, theme),
-                  borderRadius: 999,
-                  rippleColor: theme.accent,
-                  child: LiquidGlassContainer(
-                    theme: theme,
-                    borderRadius: 999,
-                    blurSigma: 0,
-                    enableBlur: false,
-                    fillColor: theme.glassFillElevated,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 7,
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: <Widget>[
-                        Icon(Icons.add_photo_alternate_outlined,
-                            size: 15, color: theme.accent),
-                        const SizedBox(width: 4),
-                        Text(
-                          '加图',
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            color: theme.textPrimary,
-                            fontWeight: FontWeight.w500,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                SpringPressable(
-                  onTap: () {
-                    V3HapticsBridge.trigger('light_tap');
-                    setState(() {
-                      _isSelecting = !_isSelecting;
-                      if (!_isSelecting) _selectedPhotoIds.clear();
-                    });
-                  },
-                  borderRadius: 999,
-                  rippleColor: theme.accent,
-                  child: LiquidGlassContainer(
-                    theme: theme,
-                    borderRadius: 999,
-                    blurSigma: 0,
-                    enableBlur: false,
-                    fillColor: _isSelecting
-                        ? theme.accent.withValues(alpha: 0.25)
-                        : theme.glassFillElevated,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 11,
-                      vertical: 7,
-                    ),
-                    child: Text(
-                      _isSelecting ? '完成' : '管理',
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        color: _isSelecting ? theme.accent : theme.textPrimary,
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                _buildHeroCircleAction(
-                  icon: Icons.more_horiz_rounded,
-                  theme: theme,
-                  onTap: () => _showAlbumMoreMenu(album, theme),
-                ),
-              ],
             ),
           ),
 
@@ -833,6 +760,96 @@ class _AlbumPageState extends State<AlbumPage> {
           ),
         ],
       ),
+    );
+  }
+
+  Widget _buildTopFloatingNavBar(
+    BuildContext context,
+    AlbumModel album,
+    AdaptivePhotoTheme theme,
+  ) {
+    return Row(
+      children: <Widget>[
+        _buildHeroCircleAction(
+          icon: Icons.arrow_back_ios_new_rounded,
+          theme: theme,
+          onTap: () => Navigator.of(context).pop(),
+        ),
+        const Spacer(),
+        SpringPressable(
+          onTap: () => _addPhotosToThisAlbum(album, theme),
+          borderRadius: 999,
+          rippleColor: theme.accent,
+          child: LiquidGlassContainer(
+            theme: theme,
+            borderRadius: 999,
+            blurSigma: 0,
+            enableBlur: false,
+            fillColor: theme.glassFillElevated,
+            padding: const EdgeInsets.symmetric(
+              horizontal: 12,
+              vertical: 7,
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Icon(
+                  Icons.add_photo_alternate_outlined,
+                  size: 15,
+                  color: theme.accent,
+                ),
+                const SizedBox(width: 4),
+                Text(
+                  '加图',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: theme.textPrimary,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
+        SpringPressable(
+          onTap: () {
+            V3HapticsBridge.trigger('light_tap');
+            setState(() {
+              _isSelecting = !_isSelecting;
+              if (!_isSelecting) _selectedPhotoIds.clear();
+            });
+          },
+          borderRadius: 999,
+          rippleColor: theme.accent,
+          child: LiquidGlassContainer(
+            theme: theme,
+            borderRadius: 999,
+            blurSigma: 0,
+            enableBlur: false,
+            fillColor: _isSelecting
+                ? theme.accent.withValues(alpha: 0.25)
+                : theme.glassFillElevated,
+            padding: const EdgeInsets.symmetric(
+              horizontal: 11,
+              vertical: 7,
+            ),
+            child: Text(
+              _isSelecting ? '完成' : '管理',
+              style: TextStyle(
+                fontSize: 12.5,
+                color: _isSelecting ? theme.accent : theme.textPrimary,
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
+        _buildHeroCircleAction(
+          icon: Icons.more_horiz_rounded,
+          theme: theme,
+          onTap: () => _showAlbumMoreMenu(album, theme),
+        ),
+      ],
     );
   }
 
