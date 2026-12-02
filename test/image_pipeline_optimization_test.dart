@@ -2,10 +2,11 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter/widgets.dart';
-import 'package:couple_photo_prototype/services/album_repository.dart';
 import 'package:couple_photo_prototype/services/photo_warmup_service.dart';
 import 'package:couple_photo_prototype/utils/image_providers.dart';
 import 'package:couple_photo_prototype/services/photo_palette_extractor.dart';
+
+import 'helpers/test_fixtures.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -24,7 +25,8 @@ void main() {
     final path = '${directory.path}/photo.jpg';
     await PhotoPaletteExtractor.extractFromPath(path);
     expect(PhotoPaletteExtractor.cachedFor(path), isNull);
-    await File('assets/photos/01_window.jpg').copy(path);
+    await writeTempTestPhoto(directory, fileName: 'photo.png');
+    await File('${directory.path}/photo.png').copy(path);
     final palette = await PhotoPaletteExtractor.extractFromPath(path);
     expect(PhotoPaletteExtractor.cachedFor(path), same(palette));
   });
@@ -44,8 +46,12 @@ void main() {
         ),
       ),
     );
+    final tempDir = (await tester.runAsync(
+      () => Directory.systemTemp.createTemp('theater_warmup_'),
+    ))!;
+    addTearDown(() => tempDir.delete(recursive: true));
     final album = (await tester.runAsync(
-      const AlbumRepository().loadSeasideAlbum,
+      () => createTempSeasideAlbum(tempDir),
     ))!;
     final cache = PaintingBinding.instance.imageCache;
     final config = createLocalImageConfiguration(context);

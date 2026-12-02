@@ -752,7 +752,7 @@ class _CoupleProfileDialogState extends State<_CoupleProfileDialog> {
                   labelText: '情侣署名',
                   labelStyle:
                       TextStyle(color: theme.textSecondary, fontSize: 12.5),
-                  hintText: '小满 & 阿泽',
+                  hintText: '我 & 你',
                   hintStyle: TextStyle(color: theme.textSecondary),
                   enabledBorder: UnderlineInputBorder(
                     borderSide: BorderSide(color: theme.dividerColor),

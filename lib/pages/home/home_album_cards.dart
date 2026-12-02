@@ -36,7 +36,7 @@ class HomeEmptyCategoryState extends StatelessWidget {
           ),
           const SizedBox(height: 12),
           Text(
-            '「$category」里还没有相册',
+            category == '全部' ? '私人画廊还是空的' : '「$category」里还没有相册',
             style: AppTheme.chapterQuoteStyle.copyWith(
               color: theme.textPrimary,
               fontSize: 16.5,
@@ -44,7 +44,9 @@ class HomeEmptyCategoryState extends StatelessWidget {
           ),
           const SizedBox(height: 6),
           Text(
-            '新建一本专属影集，把合照与风景按主题收进画廊',
+            category == '全部'
+                ? '新建第一本专属影集，把合照与日常收进画廊'
+                : '新建一本专属影集，把合照与风景按主题收进画廊',
             textAlign: TextAlign.center,
             style: AppTheme.secondaryMetaStyle.copyWith(
               color: theme.textSecondary,
@@ -66,7 +68,7 @@ class HomeEmptyCategoryState extends StatelessWidget {
                 color: theme.controlActiveBg,
               ),
               child: Text(
-                '创建「$category」相册',
+                category == '全部' ? '创建第一本相册' : '创建「$category」相册',
                 style: TextStyle(
                   color: theme.controlActiveFg,
                   fontSize: 13.5,

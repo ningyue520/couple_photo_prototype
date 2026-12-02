@@ -1,16 +1,19 @@
+import 'dart:io';
+
 import 'package:couple_photo_prototype/main.dart';
 import 'package:couple_photo_prototype/models/album_model.dart';
 import 'package:couple_photo_prototype/pages/album_page.dart';
 import 'package:couple_photo_prototype/pages/memory_player_page.dart';
 import 'package:couple_photo_prototype/pages/photo_viewer_page.dart';
 import 'package:couple_photo_prototype/services/album_library_store.dart';
-import 'package:couple_photo_prototype/services/album_repository.dart';
 import 'package:couple_photo_prototype/theme/app_theme.dart';
 import 'package:couple_photo_prototype/widgets/card_swap_stack.dart';
 import 'package:couple_photo_prototype/widgets/glass_toast.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+
+import 'helpers/test_fixtures.dart';
 
 const _storageChannel = MethodChannel('couple_photo_prototype/storage');
 
@@ -28,10 +31,18 @@ void main() {
   final messenger = binding.defaultBinaryMessenger;
 
   late AlbumModel seasideAlbum;
+  late Directory testPhotoDir;
   late Map<String, String> memoryFiles;
 
   setUpAll(() async {
-    seasideAlbum = await const AlbumRepository().loadSeasideAlbum();
+    testPhotoDir = await Directory.systemTemp.createTemp('widget_test_photos_');
+    seasideAlbum = await createTempSeasideAlbum(testPhotoDir);
+  });
+
+  tearDownAll(() async {
+    if (await testPhotoDir.exists()) {
+      await testPhotoDir.delete(recursive: true);
+    }
   });
 
   setUp(() {

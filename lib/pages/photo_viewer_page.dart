@@ -178,7 +178,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     if (parts.length >= 2) {
       return <String>[parts[0], parts[1]];
     }
-    return const <String>['小满', '阿泽'];
+    return const <String>['我', '你'];
   }
 
   String _extractFirstAuthor(String coupleLabel) {

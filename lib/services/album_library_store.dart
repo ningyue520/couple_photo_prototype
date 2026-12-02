@@ -6,7 +6,6 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
 import '../theme/app_theme.dart';
-import 'album_repository.dart';
 import 'media_import_service.dart';
 import 'photo_palette_extractor.dart';
 
@@ -68,7 +67,7 @@ class AlbumLibraryStore extends ChangeNotifier {
     _categoryAlbumsCache.clear();
   }
 
-  String _coupleLabel = '小满 & 阿泽';
+  String _coupleLabel = '我 & 你';
   String _anniversaryDate = '';
   String _coupleSignature = '把并肩看过的光影，都收进私人画册';
   ThemeAtmosphere _themeAtmosphere = ThemeAtmosphere.adaptive;
@@ -200,6 +199,7 @@ class AlbumLibraryStore extends ChangeNotifier {
       // Preserve the demo fallback when the platform channel is unavailable.
     }
 
+    var cleanedLegacyDemo = false;
     if (raw != null) {
       final decoded = jsonDecode(raw);
       if (decoded is! Map<String, dynamic>) {
@@ -226,6 +226,35 @@ class AlbumLibraryStore extends ChangeNotifier {
         }
         return AlbumModel.fromJson(value);
       }).toList();
+      final cleanedAlbums = <AlbumModel>[];
+      for (final album in parsedAlbums) {
+        final keptPhotos = album.photos
+            .where((photo) => !photo.assetPath.startsWith('assets/photos/'))
+            .toList(growable: false);
+        final removedDemo = keptPhotos.length != album.photos.length;
+        if (removedDemo) {
+          cleanedLegacyDemo = true;
+        }
+        if (album.albumId == 'seaside_20260919' && keptPhotos.isEmpty) {
+          cleanedLegacyDemo = true;
+          continue;
+        }
+        if (removedDemo) {
+          final hasCover = keptPhotos.any(
+            (photo) => photo.id == album.coverPhotoId,
+          );
+          cleanedAlbums.add(
+            album.copyWith(
+              photos: keptPhotos,
+              coverPhotoId: hasCover
+                  ? album.coverPhotoId
+                  : (keptPhotos.isNotEmpty ? keptPhotos.first.id : ''),
+            ),
+          );
+        } else {
+          cleanedAlbums.add(album);
+        }
+      }
       final parsedCategories = rawCats == null || rawCats.isEmpty
           ? List<String>.from(defaultCategories)
           : (rawCats as List)
@@ -242,14 +271,21 @@ class AlbumLibraryStore extends ChangeNotifier {
         ..addAll(parsedCategories);
       _albums
         ..clear()
-        ..addAll(parsedAlbums);
+        ..addAll(cleanedAlbums);
       if (pending is List) {
         for (final path in pending.cast<String>()) {
           _pendingFileDeletions[path] = 0;
         }
       }
       if (savedCouple != null && savedCouple.trim().isNotEmpty) {
-        _coupleLabel = savedCouple.trim();
+        final trimmed = savedCouple.trim();
+        if (cleanedLegacyDemo &&
+            _albums.isEmpty &&
+            trimmed == '小满 & 阿泽') {
+          _coupleLabel = '我 & 你';
+        } else {
+          _coupleLabel = trimmed;
+        }
       }
       final savedAnniversary = decoded['anniversaryDate'];
       if (savedAnniversary is String) {
@@ -264,23 +300,26 @@ class AlbumLibraryStore extends ChangeNotifier {
         _themeAtmosphere = ThemeAtmosphere.fromStorage(savedAtmosphere);
       }
       _hasSeenIntro = _hasSeenIntro || decoded['hasSeenIntro'] == true;
-    } else if (_albums.isEmpty) {
-      final seed =
-          initialSeedAlbum ?? await const AlbumRepository().loadSeasideAlbum();
-      _coupleLabel = seed.coupleLabel.trim().isNotEmpty
-          ? seed.coupleLabel
+    } else if (_albums.isEmpty && initialSeedAlbum != null) {
+      _coupleLabel = initialSeedAlbum.coupleLabel.trim().isNotEmpty
+          ? initialSeedAlbum.coupleLabel
           : _coupleLabel;
       _albums.add(
-        seed.copyWith(
+        initialSeedAlbum.copyWith(
           category: '旅行',
           isPinned: true,
-          createdAtMs: seed.createdAtMs > 0 ? seed.createdAtMs : 1790000000000,
+          createdAtMs: initialSeedAlbum.createdAtMs > 0
+              ? initialSeedAlbum.createdAtMs
+              : 1790000000000,
         ),
       );
     }
     _invalidateQueryCaches();
     _loaded = true;
     _loadFailed = false;
+    if (cleanedLegacyDemo) {
+      _scheduleWrite();
+    }
     if (!_disposed) {
       notifyListeners();
       unawaited(_hydratePalettes());

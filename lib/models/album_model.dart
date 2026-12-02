@@ -65,7 +65,7 @@ class WhisperNote {
 
   factory WhisperNote.fromJson(Map<String, dynamic> json) {
     return WhisperNote(
-      author: (json['author'] as String?) ?? '小满',
+      author: (json['author'] as String?) ?? '我',
       text: (json['text'] as String?) ?? '',
       timeLabel: (json['timeLabel'] as String?) ?? '',
       isUserCreated: (json['isUserCreated'] as bool?) ?? false,
@@ -391,7 +391,7 @@ class AlbumModel {
       title: (json['title'] as String?) ?? '未命名相册',
       date: date,
       subtitle: (json['subtitle'] as String?) ?? '',
-      coupleLabel: (json['coupleLabel'] as String?) ?? '小满 & 阿泽',
+      coupleLabel: (json['coupleLabel'] as String?) ?? '我 & 你',
       coverPhotoId: (json['coverPhotoId'] as String?) ?? '',
       closingLine: (json['closingLine'] as String?) ?? '下一次一起去哪里呢',
       category: (json['category'] as String?) ?? '旅行',

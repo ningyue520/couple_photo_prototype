@@ -1,10 +1,11 @@
 import 'dart:convert';
 
 import 'package:couple_photo_prototype/services/album_library_store.dart';
-import 'package:couple_photo_prototype/services/album_repository.dart';
 import 'package:couple_photo_prototype/services/memory_interaction_store.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+import 'helpers/test_fixtures.dart';
 
 const storage = MethodChannel('couple_photo_prototype/storage');
 const media = MethodChannel('couple_photo_prototype/media');
@@ -20,7 +21,7 @@ void main() {
   test(
     'V4 snapshot preserves photos without inventing an anniversary',
     () async {
-      final seed = await const AlbumRepository().loadSeasideAlbum();
+      final seed = buildTestSeasideAlbum();
       final snapshot = jsonEncode({
         'albums': [seed.toJson()],
       });
@@ -59,7 +60,7 @@ void main() {
   test(
     'batch deletion snapshots every album and recovers cleanup on restart',
     () async {
-      final seed = await const AlbumRepository().loadSeasideAlbum();
+      final seed = buildTestSeasideAlbum();
       final first = seed.photos.first.copyWith(
         id: 'first',
         assetPath: '/private/user_photos/first.jpg',
@@ -159,7 +160,7 @@ void main() {
   });
 
   test('failed batch snapshot leaves files and durable data intact', () async {
-    final seed = await const AlbumRepository().loadSeasideAlbum();
+    final seed = buildTestSeasideAlbum();
     final photo = seed.photos.first.copyWith(
       id: 'p',
       assetPath: '/private/user_photos/p.jpg',
@@ -203,7 +204,7 @@ void main() {
   });
 
   test('batch validates all albums and protects shared files', () async {
-    final seed = await const AlbumRepository().loadSeasideAlbum();
+    final seed = buildTestSeasideAlbum();
     final photo = seed.photos.first.copyWith(
       id: 'p',
       assetPath: '/private/user_photos/shared.jpg',

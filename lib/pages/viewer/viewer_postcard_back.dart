@@ -47,7 +47,7 @@ class FloatingCrystalPostcard extends StatelessWidget {
         ? (activeAuthor == authorOptions[0]
               ? authorOptions[1]
               : authorOptions[0])
-        : (activeAuthor == '小满' ? '阿泽' : '小满');
+        : (activeAuthor == '我' ? '你' : '我');
 
     return SafeArea(
       child: Center(

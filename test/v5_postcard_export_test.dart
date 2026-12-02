@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:couple_photo_prototype/models/album_model.dart';
 import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/memory_interaction_store.dart';
@@ -6,6 +8,8 @@ import 'package:couple_photo_prototype/widgets/postcard_export_sheet.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+
+import 'helpers/test_fixtures.dart';
 
 const media = MethodChannel('couple_photo_prototype/media');
 const photo = PhotoItem(
@@ -123,8 +127,15 @@ void main() {
     final interactions = MemoryInteractionStore();
     addTearDown(library.dispose);
     addTearDown(interactions.dispose);
+    final tempDir = (await tester.runAsync(
+      () => Directory.systemTemp.createTemp('postcard_export_'),
+    ))!;
+    addTearDown(() => tempDir.delete(recursive: true));
+    final samplePath = (await tester.runAsync(
+      () => writeTempTestPhoto(tempDir),
+    ))!;
     final loadedPhoto = photo.copyWith(
-      assetPath: 'assets/photos/01_window.jpg',
+      assetPath: samplePath,
     );
     await tester.pumpWidget(
       MaterialApp(

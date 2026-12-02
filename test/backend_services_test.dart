@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:couple_photo_prototype/models/album_model.dart';
 import 'package:couple_photo_prototype/services/album_library_store.dart';
@@ -15,6 +16,8 @@ import 'package:couple_photo_prototype/utils/image_providers.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+
+import 'helpers/test_fixtures.dart';
 
 const _storage = MethodChannel('couple_photo_prototype/storage');
 const _sound = MethodChannel('couple_photo_prototype/sound');
@@ -40,7 +43,9 @@ void main() {
   test(
     'loads nine photos with safe silk colors and interpolates adjacent pages',
     () async {
-      final album = await const AlbumRepository().loadSeasideAlbum();
+      final album = await const AlbumRepository().loadSeasideAlbum(
+        TestSeasideAssetBundle(),
+      );
       expect(album.photos.map((photo) => photo.id), [
         'photo_01',
         'photo_02',
@@ -91,6 +96,16 @@ void main() {
   test(
     'shares in-flight manifest loads and reloads after clearing the cache',
     () async {
+      final bundle = TestSeasideAssetBundle();
+      messenger.setMockMessageHandler('flutter/assets', (message) async {
+        final key = utf8.decode(
+          message!.buffer.asUint8List(message.offsetInBytes, message.lengthInBytes),
+        );
+        return bundle.load(key);
+      });
+      addTearDown(() => messenger.setMockMessageHandler('flutter/assets', null));
+      rootBundle.evict('assets/data/album_seaside.json');
+
       const repository = AlbumRepository();
       AlbumRepository.clearCache();
       final results = await Future.wait([
@@ -381,12 +396,16 @@ void main() {
       ),
     );
 
-    final album = await tester.runAsync(
-      const AlbumRepository().loadSeasideAlbum,
-    );
+    final tempDir = (await tester.runAsync(
+      () => Directory.systemTemp.createTemp('warmup_test_'),
+    ))!;
+    addTearDown(() => tempDir.delete(recursive: true));
+    final album = (await tester.runAsync(
+      () => createTempSeasideAlbum(tempDir),
+    ))!;
     final cache = PaintingBinding.instance.imageCache;
     final configuration = createLocalImageConfiguration(pageContext);
-    final providers = album!.photos
+    final providers = album.photos
         .take(2)
         .map(
           (photo) => PhotoImageProviders.forTier(
@@ -537,7 +556,7 @@ void main() {
         return null;
       });
 
-      final seed = await const AlbumRepository().loadSeasideAlbum();
+      final seed = buildTestSeasideAlbum();
       final store1 = AlbumLibraryStore();
       addTearDown(store1.dispose);
       await store1.load(initialSeedAlbum: seed);
@@ -693,7 +712,7 @@ void main() {
         return null;
       });
 
-      final seed = await const AlbumRepository().loadSeasideAlbum();
+      final seed = buildTestSeasideAlbum();
       final store1 = AlbumLibraryStore();
       addTearDown(store1.dispose);
       await store1.load(initialSeedAlbum: seed);

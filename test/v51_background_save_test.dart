@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:couple_photo_prototype/main.dart';
 import 'package:couple_photo_prototype/models/album_model.dart';
@@ -6,6 +7,8 @@ import 'package:couple_photo_prototype/pages/home_shell_page.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+
+import 'helpers/test_fixtures.dart';
 
 const _storage = MethodChannel('couple_photo_prototype/storage');
 
@@ -30,15 +33,22 @@ void main() {
       binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
       binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     });
-    const photo = PhotoItem(
+    final tempDir = (await tester.runAsync(
+      () => Directory.systemTemp.createTemp('v51_bg_test_'),
+    ))!;
+    addTearDown(() => tempDir.delete(recursive: true));
+    final samplePath = (await tester.runAsync(
+      () => writeTempTestPhoto(tempDir),
+    ))!;
+    final photo = PhotoItem(
       id: 'sample',
-      assetPath: 'assets/photos/01_window.jpg',
+      assetPath: samplePath,
       timeLabel: '12:00',
       caption: 'Sample',
       aspectHint: 'landscape',
       isLightTone: true,
     );
-    const album = AlbumModel(
+    final album = AlbumModel(
       albumId: 'sample',
       title: 'Sample',
       date: '',
@@ -49,7 +59,7 @@ void main() {
       photos: [photo],
     );
     await tester.pumpWidget(
-      const CouplePhotoApp(skipIntro: true, albumOverride: album),
+      CouplePhotoApp(skipIntro: true, albumOverride: album),
     );
     await tester.pump();
     final home = tester.widget<HomeShellPage>(find.byType(HomeShellPage));
