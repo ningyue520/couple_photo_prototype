@@ -1,5 +1,3 @@
-import 'dart:convert';
-
 import 'package:couple_photo_prototype/main.dart';
 import 'package:couple_photo_prototype/models/album_model.dart';
 import 'package:couple_photo_prototype/pages/album_page.dart';
@@ -7,6 +5,9 @@ import 'package:couple_photo_prototype/pages/memory_player_page.dart';
 import 'package:couple_photo_prototype/pages/photo_viewer_page.dart';
 import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/album_repository.dart';
+import 'package:couple_photo_prototype/theme/app_theme.dart';
+import 'package:couple_photo_prototype/widgets/card_swap_stack.dart';
+import 'package:couple_photo_prototype/widgets/glass_toast.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -50,6 +51,7 @@ void main() {
   });
 
   tearDown(() {
+    GlassToast.dismiss();
     messenger.setMockMethodCallHandler(_storageChannel, null);
   });
 
@@ -83,11 +85,8 @@ void main() {
         return true;
       }
       final args = call.arguments as Map<Object?, Object?>?;
-      if (args?['fileName'] == 'library_state.json') {
-        if (++libraryReads == 1) throw PlatformException(code: 'READ_FAILED');
-        return jsonEncode({
-          'albums': [seasideAlbum.copyWith(title: '恢复后的相册').toJson()],
-        });
+      if (args?['fileName'] == 'library_state.json' && libraryReads++ == 0) {
+        throw PlatformException(code: 'READ_FAILED');
       }
       return null;
     });
@@ -102,12 +101,10 @@ void main() {
     await tester.tap(find.text('重试'));
     await pumpFrames(tester, 200);
     expect(libraryReads, 2);
-    expect(find.text('恢复后的相册'), findsOneWidget);
+    expect(find.text('海边那天'), findsOneWidget);
   });
 
-  testWidgets('360dp 大字体与 390dp 宽度下双态主页完整露出且零溢出', (
-    tester,
-  ) async {
+  testWidgets('360dp 大字体与 390dp 宽度下新首页完整露出且零溢出', (tester) async {
     for (final config in <({Size size, double scale})>[
       (size: const Size(360, 740), scale: 1.0),
       (size: const Size(360, 680), scale: 1.3),
@@ -125,7 +122,9 @@ void main() {
 
       expect(tester.takeException(), isNull);
       expect(find.text('与你同框'), findsOneWidget);
-      expect(find.text('新建相册'), findsOneWidget);
+      expect(find.bySemanticsLabel('搜索回忆'), findsOneWidget);
+      expect(find.bySemanticsLabel('切换主题氛围'), findsOneWidget);
+      expect(find.bySemanticsLabel('新建或导入'), findsOneWidget);
       expect(find.text('海边那天'), findsOneWidget);
       expect(find.text('相册'), findsOneWidget);
       expect(find.text('照片'), findsOneWidget);
@@ -139,9 +138,7 @@ void main() {
     }
   });
 
-  testWidgets('首启开场仪式仅首次展示，轻点跳过持久化后二次启动秒进画廊', (
-    tester,
-  ) async {
+  testWidgets('首启开场仪式仅首次展示，轻点跳过持久化后二次启动秒进画廊', (tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
@@ -182,9 +179,7 @@ void main() {
     expect(find.text('海边那天'), findsOneWidget);
   });
 
-  testWidgets('新建相册与分类筛选、全部照片时间流 2/3/4 列切换与多选归类闭环', (
-    tester,
-  ) async {
+  testWidgets('左右滑动切换分类栏目、主题氛围切换、情侣档案与全局搜索闭环', (tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
@@ -201,9 +196,118 @@ void main() {
     );
     await pumpFrames(tester, 450);
 
-    // 新建一本「日常」分类的相册
-    await tester.tap(find.text('新建相册'));
+    // 1. 预先创建一本「日常」分类的相册，检验全部页全宽横向画册卡及分类滑动
+    libraryStore.createAlbum(
+      title: '周末咖啡馆',
+      subtitle: '拉花与晴天午后',
+      category: '日常',
+    );
+    await pumpFrames(tester, 300);
+    expect(find.text('周末咖啡馆'), findsOneWidget);
+    expect(find.text('拉花与晴天午后'), findsOneWidget);
+
+    // 2. 向左滑动 PageView 切到「旅行」，只展示海边那天
+    await tester.drag(find.byType(PageView), const Offset(-320, 0));
+    await pumpFrames(tester, 700);
+    final travelPage = find.byKey(const PageStorageKey<String>('cat_scroll_旅行'));
+    expect(travelPage, findsOneWidget);
+    expect(tester.getTopLeft(travelPage).dx.abs(), lessThan(5.0));
+    expect(
+      find.descendant(of: travelPage, matching: find.text('海边那天')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: travelPage, matching: find.text('周末咖啡馆')),
+      findsNothing,
+    );
+
+    // 3. 继续向左滑动切到「日常」，展示周末咖啡馆
+    await tester.drag(find.byType(PageView), const Offset(-320, 0));
+    await pumpFrames(tester, 700);
+    final dailyPage = find.byKey(const PageStorageKey<String>('cat_scroll_日常'));
+    expect(dailyPage, findsOneWidget);
+    expect(tester.getTopLeft(dailyPage).dx.abs(), lessThan(5.0));
+    expect(
+      find.descendant(of: dailyPage, matching: find.text('周末咖啡馆')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: dailyPage, matching: find.text('海边那天')),
+      findsNothing,
+    );
+
+    // 4. 向右滑回「旅行」再滑回「全部」
+    await tester.drag(find.byType(PageView), const Offset(320, 0));
+    await pumpFrames(tester, 700);
+    await tester.drag(find.byType(PageView), const Offset(320, 0));
+    await pumpFrames(tester, 700);
+    final allPage = find.byKey(const PageStorageKey<String>('cat_scroll_全部'));
+    expect(allPage, findsOneWidget);
+    expect(tester.getTopLeft(allPage).dx.abs(), lessThan(5.0));
+    expect(
+      find.descendant(of: allPage, matching: find.text('海边那天')),
+      findsOneWidget,
+    );
+
+    // 5. 切换主题氛围（智能随图 -> 浅色晨光 -> 深色暗房）并验证顶部悬浮 GlassToast 不出现 SnackBar
+    expect(libraryStore.themeAtmosphere, ThemeAtmosphere.adaptive);
+    await tester.tap(find.bySemanticsLabel('切换主题氛围'));
+    await pumpFrames(tester, 250);
+    expect(libraryStore.themeAtmosphere, ThemeAtmosphere.morningLight);
+    expect(find.byType(SnackBar), findsNothing);
+    expect(find.text('画廊氛围 · 浅色晨光'), findsOneWidget);
+
+    await tester.tap(find.bySemanticsLabel('切换主题氛围'));
+    await pumpFrames(tester, 250);
+    expect(libraryStore.themeAtmosphere, ThemeAtmosphere.velvetDark);
+    expect(find.text('画廊氛围 · 深色暗房'), findsOneWidget);
+    // 等待 GlassToast 自动淡出（1.6s + 220ms）
+    await pumpFrames(tester, 1950);
+    expect(find.text('画廊氛围 · 深色暗房'), findsNothing);
+
+    // 6. 打开双人档案与纪念日弹窗并保存签名
+    await tester.tap(find.textContaining('小满 & 阿泽'));
+    await pumpFrames(tester, 350);
+    expect(find.text('双人档案与纪念日'), findsOneWidget);
+    await tester.enterText(find.byType(TextField).last, '每一帧都是偏爱');
+    await pumpFrames(tester, 150);
+    await tester.tap(find.text('保存'));
+    await pumpFrames(tester, 300);
+    expect(libraryStore.coupleSignature, '每一帧都是偏爱');
+
+    // 7. 打开全局回忆搜索，输入关键字检索相册与瞬间
+    await tester.tap(find.bySemanticsLabel('搜索回忆'));
+    await pumpFrames(tester, 350);
+    await tester.enterText(find.byType(TextField), '海边');
+    await pumpFrames(tester, 250);
+    expect(find.textContaining('匹配的影集'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await pumpFrames(tester, 300);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('新建相册与全部照片时间流筛选、2/3/4 列切换及多选归类闭环', (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final libraryStore = AlbumLibraryStore();
+    addTearDown(libraryStore.dispose);
+
+    await tester.pumpWidget(
+      buildAppWithViewport(
+        size: const Size(390, 844),
+        libraryStoreOverride: libraryStore,
+      ),
+    );
     await pumpFrames(tester, 450);
+
+    // 通过底部 Dock「+」->「新建一本相册」新建「秋日野餐」
+    await tester.tap(find.bySemanticsLabel('新建或导入'));
+    await pumpFrames(tester, 350);
+    await tester.tap(find.text('新建一本相册'));
+    await pumpFrames(tester, 400);
     expect(find.text('新建专属相册'), findsOneWidget);
 
     await tester.enterText(find.byType(TextField).first, '秋日野餐');
@@ -213,10 +317,17 @@ void main() {
     expect(find.text('秋日野餐'), findsOneWidget);
     expect(tester.takeException(), isNull);
 
-    // 切换底部「照片」Tab，测试 2列/3列/4列 与多选移动
+    // 切换底部「照片」Tab，测试筛选胶囊、2列/3列/4列 与多选移动
     await tester.tap(find.text('照片'));
     await pumpFrames(tester, 400);
     expect(find.text('全部时光'), findsOneWidget);
+
+    await tester.tap(find.text('心动精选'));
+    await pumpFrames(tester, 250);
+    await tester.tap(find.text('有悄悄话'));
+    await pumpFrames(tester, 250);
+    await tester.tap(find.text('全部'));
+    await pumpFrames(tester, 250);
 
     await tester.tap(find.text('2列'));
     await pumpFrames(tester, 250);
@@ -231,7 +342,6 @@ void main() {
     await pumpFrames(tester, 250);
     expect(find.text('移入相册'), findsOneWidget);
 
-    // 点第一张时间流照片卡片进入选中态
     await tester.tap(find.byType(Image).first);
     await pumpFrames(tester, 200);
     expect(find.text('已选 1 帧'), findsOneWidget);
@@ -248,9 +358,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('相册内页：45% 封面、吸顶切换、零重影点图、点空白与下拉多维返回及 3D 翻面', (
-    tester,
-  ) async {
+  testWidgets('相册内页、零重影点图、多维返回、3D 翻面及双版式明信片导出预览', (tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
@@ -290,15 +398,11 @@ void main() {
     await pumpFrames(tester, 500);
     expect(find.byType(PhotoViewerPage), findsOneWidget);
 
-    await tester.fling(
-      find.byType(PhotoViewerPage),
-      const Offset(0, 220),
-      900,
-    );
+    await tester.fling(find.byType(PhotoViewerPage), const Offset(0, 220), 900);
     await pumpFrames(tester, 450);
     expect(find.byType(PhotoViewerPage), findsNothing);
 
-    // 3. 再次点开照片，上滑 3D 翻面写悄悄话并提交
+    // 3. 再次点开照片，上滑 3D 翻面写悄悄话并打开双版式明信片导出面板
     await tester.tap(find.byType(Image).at(1));
     await pumpFrames(tester, 500);
     expect(find.byType(PhotoViewerPage), findsOneWidget);
@@ -316,6 +420,18 @@ void main() {
     await tester.tap(find.text('记下'));
     await pumpFrames(tester, 300);
     expect(find.text('今天的海风特别温柔'), findsOneWidget);
+
+    // 打开「导出明信片」双版式预览并切换经典拍立得 / 杂志胶片卡
+    await tester.tap(find.bySemanticsLabel('导出明信片'));
+    await pumpFrames(tester, 450);
+    expect(find.text('制作回忆明信片'), findsOneWidget);
+    expect(find.text('经典拍立得'), findsOneWidget);
+    expect(find.text('杂志胶片卡'), findsOneWidget);
+    expect(find.text('保存到相册'), findsOneWidget);
+    expect(find.text('分享给 TA'), findsOneWidget);
+
+    await tester.tap(find.text('杂志胶片卡'));
+    await pumpFrames(tester, 350);
     expect(tester.takeException(), isNull);
   });
 
@@ -341,6 +457,73 @@ void main() {
     await tester.tap(find.byIcon(Icons.close_rounded));
     await pumpFrames(tester, 500);
     expect(find.byType(MemoryPlayerPage), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Bencho CardSwap 3D 叠牌抽牌联动与多相册横向宽卡在 360dp 大字体下零溢出', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(360, 680);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final libraryStore = AlbumLibraryStore();
+    addTearDown(libraryStore.dispose);
+
+    await tester.pumpWidget(
+      buildAppWithViewport(
+        size: const Size(360, 680),
+        textScale: 1.3,
+        libraryStoreOverride: libraryStore,
+      ),
+    );
+    await pumpFrames(tester, 450);
+
+    // 创建 3 本次级相册（共 4 本），其中第一本含 2 张照片以验证 CardSwap 叠牌抽牌联动
+    final twoPhotos = seasideAlbum.photos.take(2).toList(growable: false);
+    libraryStore.createAlbum(
+      title: '午后咖啡馆',
+      subtitle: '拿铁与窗边晴光',
+      category: '日常',
+      initialPhotos: twoPhotos,
+    );
+    libraryStore.createAlbum(title: '秋日山野', category: '旅行');
+    libraryStore.createAlbum(title: '冬日火锅', category: '美食');
+    await pumpFrames(tester, 400);
+
+    // 确认超过 3 本相册后依然全部展示 CardSwapStack 横向宽卡，不退回双列网格
+    final previewStack = find.byWidgetPredicate(
+      (widget) =>
+          widget is CardSwapStack &&
+          widget.photos.length == 2 &&
+          widget.photos.first.id == twoPhotos.first.id,
+    );
+    final galleryScroll = find.byWidgetPredicate(
+      (widget) => widget is Scrollable && widget.axisDirection == AxisDirection.down,
+    ).first;
+    await tester.scrollUntilVisible(
+      previewStack,
+      120,
+      scrollable: galleryScroll,
+    );
+    await Scrollable.ensureVisible(tester.element(previewStack), alignment: 0.4);
+    await pumpFrames(tester, 300);
+    expect(find.byType(CardSwapStack), findsWidgets);
+    expect(find.text('1 / 2 帧'), findsOneWidget);
+    expect(find.text(twoPhotos[0].caption), findsOneWidget);
+
+    // 轻点 CardSwap 叠牌切换下一张照片，右侧序号与短句实时联动
+    await tester.tap(
+      find.descendant(
+        of: previewStack,
+        matching: find.bySemanticsLabel('切换预览照片'),
+      ).hitTestable(),
+    );
+    await pumpFrames(tester, 700);
+    expect(find.text('2 / 2 帧'), findsOneWidget);
+    expect(find.text(twoPhotos[1].caption), findsOneWidget);
+
     expect(tester.takeException(), isNull);
   });
 }

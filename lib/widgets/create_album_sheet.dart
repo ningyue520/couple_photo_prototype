@@ -140,7 +140,10 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
       _pendingMedia.addAll(records);
       _pickedPhotos.addAll(newItems);
       if (_pickedPhotos.isNotEmpty) {
-        _liveTheme = AdaptivePhotoTheme.fromPhoto(_pickedPhotos.first);
+        _liveTheme = AdaptivePhotoTheme.fromPhoto(
+          _pickedPhotos.first,
+          atmosphere: widget.libraryStore.themeAtmosphere,
+        );
       }
     });
     V3HapticsBridge.trigger('glass_switch');
@@ -379,15 +382,20 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
                           decoration: BoxDecoration(
                             borderRadius: BorderRadius.circular(999),
                             color: _selectedCategory == cat
-                                ? _liveTheme.accent
-                                : _liveTheme.accentSoft,
+                                ? _liveTheme.controlActiveBg
+                                : _liveTheme.cardSurfaceBg,
+                            border: Border.all(
+                              color: _selectedCategory == cat
+                                  ? _liveTheme.controlActiveBg
+                                  : _liveTheme.cardBorderColor,
+                            ),
                           ),
                           child: Text(
                             cat,
                             style: TextStyle(
                               fontSize: 12.5,
                               color: _selectedCategory == cat
-                                  ? _liveTheme.onAccent
+                                  ? _liveTheme.controlActiveFg
                                   : _liveTheme.textPrimary,
                               fontWeight: _selectedCategory == cat
                                   ? FontWeight.w500
@@ -507,12 +515,12 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
                     height: 48,
                     decoration: BoxDecoration(
                       borderRadius: BorderRadius.circular(999),
-                      color: _liveTheme.accent,
+                      color: _liveTheme.controlActiveBg,
                       boxShadow: <BoxShadow>[
                         BoxShadow(
-                          color: _liveTheme.accent.withValues(alpha: 0.34),
-                          blurRadius: 18,
-                          offset: const Offset(0, 8),
+                          color: _liveTheme.subtleShadowColor,
+                          blurRadius: 16,
+                          offset: const Offset(0, 6),
                         ),
                       ],
                     ),
@@ -523,7 +531,7 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
                         fontSize: 15,
                         fontWeight: FontWeight.w500,
                         letterSpacing: 1.5,
-                        color: _liveTheme.onAccent,
+                        color: _liveTheme.controlActiveFg,
                       ),
                     ),
                   ),

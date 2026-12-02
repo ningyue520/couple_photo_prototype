@@ -123,15 +123,16 @@ class _GlassToastOverlayItemState extends State<_GlassToastOverlayItem>
                   ),
                 );
               },
-              child: LiquidGlassContainer(
-                theme: widget.theme,
-                borderRadius: 999,
-                blurSigma: 20,
-                fillColor: widget.theme.glassFillElevated,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 10,
-                ),
+              child: RepaintBoundary(
+                child: LiquidGlassContainer(
+                  theme: widget.theme,
+                  borderRadius: 999,
+                  blurSigma: 12,
+                  fillColor: widget.theme.glassFillElevated,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 10,
+                  ),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: <Widget>[
@@ -157,6 +158,7 @@ class _GlassToastOverlayItemState extends State<_GlassToastOverlayItem>
                     ),
                   ],
                 ),
+              ),
               ),
             ),
           ),

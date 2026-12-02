@@ -9,12 +9,12 @@ import '../models/album_model.dart';
 import '../services/album_library_store.dart';
 import '../services/memory_interaction_store.dart';
 import '../services/photo_warmup_service.dart';
-import '../services/tilt_sensor_service.dart';
 import '../theme/app_theme.dart';
 import '../utils/image_providers.dart';
 import '../widgets/album_action_sheets.dart';
 import '../widgets/create_album_sheet.dart';
 import '../widgets/gallery_photo_card.dart';
+import '../widgets/glass_toast.dart';
 import '../widgets/liquid_glass.dart';
 import '../widgets/photo_zoom_route.dart';
 import '../widgets/silk_shader_canvas.dart';
@@ -51,7 +51,7 @@ class _AlbumPageState extends State<AlbumPage> {
   final Map<String, GlobalKey> _itemKeys = <String, GlobalKey>{};
 
   AlbumLayoutMode _layoutMode = AlbumLayoutMode.editorial;
-  double _scrollRatio = 0.0;
+  final ValueNotifier<double> _scrollRatio = ValueNotifier<double>(0.0);
   double _lastHeroHeight = 320.0;
   bool _isHeaderPinned = false;
   bool _isSelecting = false;
@@ -60,7 +60,6 @@ class _AlbumPageState extends State<AlbumPage> {
   @override
   void initState() {
     super.initState();
-    TiltSensorService.instance.attach();
     _scrollController.addListener(_onScroll);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
@@ -73,10 +72,10 @@ class _AlbumPageState extends State<AlbumPage> {
 
   @override
   void dispose() {
-    TiltSensorService.instance.detach();
     _scrollController
       ..removeListener(_onScroll)
       ..dispose();
+    _scrollRatio.dispose();
     _hiddenSourcePhotoId.dispose();
     super.dispose();
   }
@@ -87,10 +86,11 @@ class _AlbumPageState extends State<AlbumPage> {
     final maxScroll = math.max(1.0, pos.maxScrollExtent);
     final ratio = (pos.pixels / maxScroll).clamp(0.0, 1.0);
     final pinned = pos.pixels >= (_lastHeroHeight - 12.0);
-    if (((ratio - _scrollRatio).abs() > 0.015 || pinned != _isHeaderPinned) &&
-        mounted) {
+    if ((ratio - _scrollRatio.value).abs() > 0.015) {
+      _scrollRatio.value = ratio;
+    }
+    if (pinned != _isHeaderPinned && mounted) {
       setState(() {
-        _scrollRatio = ratio;
         _isHeaderPinned = pinned;
       });
     }
@@ -174,14 +174,20 @@ class _AlbumPageState extends State<AlbumPage> {
                 ctx,
                 libraryStore: widget.libraryStore,
                 entry: entry,
-                theme: AdaptivePhotoTheme.fromPhoto(entry.photo),
+                theme: AdaptivePhotoTheme.fromPhoto(
+                  entry.photo,
+                  atmosphere: widget.libraryStore.themeAtmosphere,
+                ),
               );
             },
             onRequestMovePhoto: (ctx, entry) async {
               final targetId = await showMovePhotosSheet(
                 ctx,
                 libraryStore: widget.libraryStore,
-                theme: AdaptivePhotoTheme.fromPhoto(entry.photo),
+                theme: AdaptivePhotoTheme.fromPhoto(
+                  entry.photo,
+                  atmosphere: widget.libraryStore.themeAtmosphere,
+                ),
                 excludeAlbumId: entry.album.albumId,
               );
               if (targetId != null) {
@@ -200,8 +206,14 @@ class _AlbumPageState extends State<AlbumPage> {
 
   Future<void> _playMemory(AlbumModel album) async {
     if (album.photos.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('请先往这本相册里添加照片哦')),
+      GlassToast.show(
+        context,
+        '请先往这本相册里添加照片哦',
+        theme: AdaptivePhotoTheme.fromAlbum(
+          album,
+          atmosphere: widget.libraryStore.themeAtmosphere,
+        ),
+        icon: Icons.photo_library_outlined,
       );
       return;
     }
@@ -232,6 +244,7 @@ class _AlbumPageState extends State<AlbumPage> {
               theme: theme,
               fillColor: theme.glassFillElevated,
               borderRadius: 24,
+              blurSigma: 12,
               padding: const EdgeInsets.symmetric(vertical: 8),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -398,10 +411,7 @@ class _AlbumPageState extends State<AlbumPage> {
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
-      animation: Listenable.merge(<Listenable>[
-        widget.libraryStore,
-        TiltSensorService.instance.tilt,
-      ]),
+      animation: widget.libraryStore,
       builder: (context, _) {
         final album = widget.libraryStore.albumById(widget.albumId);
         if (album == null) {
@@ -416,8 +426,11 @@ class _AlbumPageState extends State<AlbumPage> {
           );
         }
 
-        final theme = AdaptivePhotoTheme.forAlbumProgress(album, _scrollRatio);
-        final tilt = TiltSensorService.instance.tilt.value;
+        final theme = AdaptivePhotoTheme.fromAlbum(
+          album,
+          atmosphere: widget.libraryStore.themeAtmosphere,
+        );
+        const tilt = Offset.zero;
         final safeBottom = MediaQuery.paddingOf(context).bottom;
         final screenSize = MediaQuery.sizeOf(context);
         final heroHeight = (screenSize.height * 0.45).clamp(245.0, 385.0);
@@ -433,13 +446,29 @@ class _AlbumPageState extends State<AlbumPage> {
             systemNavigationBarIconBrightness: theme.statusBarIconBrightness,
           ),
           child: Scaffold(
-          backgroundColor: theme.surfacePrimary,
-          body: SilkShaderCanvas(
-            theme: theme,
-            tilt: tilt,
-            tyndallIntensity: 0.72,
-            child: Stack(
+            backgroundColor: theme.surfacePrimary,
+            body: Stack(
+              fit: StackFit.expand,
               children: <Widget>[
+                Positioned.fill(
+                  child: RepaintBoundary(
+                    child: ValueListenableBuilder<double>(
+                      valueListenable: _scrollRatio,
+                      builder: (context, ratio, _) {
+                        final bgTheme = AdaptivePhotoTheme.forAlbumProgress(
+                          album,
+                          ratio,
+                          atmosphere: widget.libraryStore.themeAtmosphere,
+                        );
+                        return SilkShaderCanvas(
+                          theme: bgTheme,
+                          animate: false,
+                          tyndallIntensity: 0.72,
+                        );
+                      },
+                    ),
+                  ),
+                ),
                 CustomScrollView(
                   controller: _scrollController,
                   physics: const BouncingScrollPhysics(
@@ -513,7 +542,6 @@ class _AlbumPageState extends State<AlbumPage> {
               ],
             ),
           ),
-        ),
         );
       },
     );
@@ -640,7 +668,9 @@ class _AlbumPageState extends State<AlbumPage> {
                   child: LiquidGlassContainer(
                     theme: theme,
                     borderRadius: 999,
-                    blurSigma: 14,
+                    blurSigma: 0,
+                    enableBlur: false,
+                    fillColor: theme.glassFillElevated,
                     padding: const EdgeInsets.symmetric(
                       horizontal: 12,
                       vertical: 7,
@@ -677,10 +707,11 @@ class _AlbumPageState extends State<AlbumPage> {
                   child: LiquidGlassContainer(
                     theme: theme,
                     borderRadius: 999,
-                    blurSigma: 14,
+                    blurSigma: 0,
+                    enableBlur: false,
                     fillColor: _isSelecting
                         ? theme.accent.withValues(alpha: 0.25)
-                        : null,
+                        : theme.glassFillElevated,
                     padding: const EdgeInsets.symmetric(
                       horizontal: 11,
                       vertical: 7,
@@ -817,7 +848,9 @@ class _AlbumPageState extends State<AlbumPage> {
       child: LiquidGlassContainer(
         theme: theme,
         borderRadius: 999,
-        blurSigma: 14,
+        blurSigma: 0,
+        enableBlur: false,
+        fillColor: theme.glassFillElevated,
         padding: const EdgeInsets.all(8),
         child: Icon(icon, size: 18, color: theme.textPrimary),
       ),
@@ -1088,6 +1121,7 @@ class _AlbumPageState extends State<AlbumPage> {
               photo: photo,
               provider: provider,
               theme: theme,
+              lightweight: true,
               sourceKey: _keyForPhoto(photo.id),
               hiddenPhotoIdListenable: _hiddenSourcePhotoId,
               borderRadius: 11,
@@ -1164,12 +1198,12 @@ class _AlbumPageState extends State<AlbumPage> {
               padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 11),
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(999),
-                color: theme.accent,
+                color: theme.controlActiveBg,
               ),
               child: Text(
                 '立刻添置照片',
                 style: TextStyle(
-                  color: theme.onAccent,
+                  color: theme.controlActiveFg,
                   fontSize: 13.5,
                   fontWeight: FontWeight.w500,
                 ),
@@ -1192,7 +1226,7 @@ class _AlbumPageState extends State<AlbumPage> {
         theme: theme,
         tilt: tilt,
         borderRadius: 22,
-        blurSigma: 16,
+        blurSigma: 12,
         padding: const EdgeInsets.fromLTRB(20, 20, 20, 20),
         child: Column(
           children: <Widget>[
@@ -1218,20 +1252,20 @@ class _AlbumPageState extends State<AlbumPage> {
                 ),
                 decoration: BoxDecoration(
                   borderRadius: BorderRadius.circular(999),
-                  color: theme.accent,
+                  color: theme.controlActiveBg,
                 ),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: <Widget>[
                     Icon(Icons.play_arrow_rounded,
-                        size: 18, color: theme.onAccent),
+                        size: 18, color: theme.controlActiveFg),
                     const SizedBox(width: 4),
                     Text(
                       '开启双模式回忆剧场',
                       style: TextStyle(
                         fontSize: 13,
                         fontWeight: FontWeight.w600,
-                        color: theme.onAccent,
+                        color: theme.controlActiveFg,
                       ),
                     ),
                   ],
@@ -1252,7 +1286,7 @@ class _AlbumPageState extends State<AlbumPage> {
     return LiquidGlassContainer(
       theme: theme,
       borderRadius: 999,
-      blurSigma: 22,
+      blurSigma: 12,
       fillColor: theme.glassFillElevated,
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
       child: Row(
@@ -1307,15 +1341,15 @@ class _AlbumPageState extends State<AlbumPage> {
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(999),
                 color: count == 0
-                    ? theme.accent.withValues(alpha: 0.35)
-                    : theme.accent,
+                    ? theme.controlActiveBg.withValues(alpha: 0.35)
+                    : theme.controlActiveBg,
               ),
               child: Text(
                 '移动',
                 style: TextStyle(
                   fontSize: 12.5,
                   fontWeight: FontWeight.w600,
-                  color: theme.onAccent,
+                  color: theme.controlActiveFg,
                 ),
               ),
             ),
@@ -1418,7 +1452,9 @@ class _AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
           LiquidGlassContainer(
             theme: theme,
             borderRadius: 999,
-            blurSigma: 12,
+            blurSigma: 0,
+            enableBlur: false,
+            fillColor: theme.glassFillElevated,
             padding: const EdgeInsets.all(3),
             child: Row(
               mainAxisSize: MainAxisSize.min,
@@ -1448,7 +1484,7 @@ class _AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
     if (!pinned) return bar;
     return ClipRect(
       child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+        filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
         child: bar,
       ),
     );
@@ -1464,14 +1500,14 @@ class _AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
         padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 5),
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(999),
-          color: active ? theme.accent : Colors.transparent,
+          color: active ? theme.controlActiveBg : Colors.transparent,
         ),
         child: Text(
           label,
           style: TextStyle(
             fontSize: 12.5,
             fontWeight: active ? FontWeight.w600 : FontWeight.w400,
-            color: active ? theme.onAccent : theme.textSecondary,
+            color: active ? theme.controlActiveFg : theme.textSecondary,
           ),
         ),
       ),

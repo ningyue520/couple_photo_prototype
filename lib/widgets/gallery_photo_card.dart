@@ -27,6 +27,7 @@ class GalleryPhotoCard extends StatelessWidget {
     this.badgeText,
     this.overlayBottomLeft,
     this.rippleColor,
+    this.lightweight = false,
   });
 
   final PhotoItem photo;
@@ -43,18 +44,24 @@ class GalleryPhotoCard extends StatelessWidget {
   final String? badgeText;
   final Widget? overlayBottomLeft;
   final Color? rippleColor;
+  final bool lightweight;
 
   @override
   Widget build(BuildContext context) {
-    final photoTheme = AdaptivePhotoTheme.fromPhoto(photo);
+    final AdaptivePhotoTheme? photoTheme =
+        lightweight ? null : AdaptivePhotoTheme.fromPhoto(photo);
     final effectiveAccent = rippleColor ?? theme.accent;
+    final placeholderSurface =
+        photoTheme?.surfaceSecondary ?? theme.surfaceSecondary;
+    final innerHighlight =
+        photoTheme?.innerHighlightColor ?? theme.innerHighlightColor;
 
     Widget imageCore = Image(
       image: provider,
       fit: BoxFit.cover,
       gaplessPlayback: true,
       errorBuilder: (context, _, _) => ColoredBox(
-        color: photoTheme.surfaceSecondary,
+        color: placeholderSurface,
         child: Icon(
           Icons.broken_image_outlined,
           color: theme.textSecondary,
@@ -74,19 +81,31 @@ class GalleryPhotoCard extends StatelessWidget {
       key: sourceKey,
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(borderRadius),
-        boxShadow: <BoxShadow>[
-          BoxShadow(
-            color: photoTheme.photoAmbientGlowColor,
-            blurRadius: 24,
-            spreadRadius: -4,
-            offset: const Offset(0, 12),
-          ),
-          BoxShadow(
-            color: Colors.black.withValues(alpha: theme.isLight ? 0.10 : 0.30),
-            blurRadius: 10,
-            offset: const Offset(0, 4),
-          ),
-        ],
+        boxShadow: lightweight
+            ? <BoxShadow>[
+                BoxShadow(
+                  color: Colors.black.withValues(
+                    alpha: theme.isLight ? 0.08 : 0.22,
+                  ),
+                  blurRadius: 6,
+                  offset: const Offset(0, 2),
+                ),
+              ]
+            : <BoxShadow>[
+                BoxShadow(
+                  color: photoTheme!.photoAmbientGlowColor,
+                  blurRadius: 24,
+                  spreadRadius: -4,
+                  offset: const Offset(0, 12),
+                ),
+                BoxShadow(
+                  color: Colors.black.withValues(
+                    alpha: theme.isLight ? 0.10 : 0.30,
+                  ),
+                  blurRadius: 10,
+                  offset: const Offset(0, 4),
+                ),
+              ],
       ),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(borderRadius),
@@ -148,9 +167,7 @@ class GalleryPhotoCard extends StatelessWidget {
                   decoration: BoxDecoration(
                     borderRadius: BorderRadius.circular(borderRadius),
                     border: Border.all(
-                      color: isSelected
-                          ? effectiveAccent
-                          : photoTheme.innerHighlightColor,
+                      color: isSelected ? effectiveAccent : innerHighlight,
                       width: isSelected ? 2.2 : 0.6,
                     ),
                   ),
@@ -209,17 +226,19 @@ class GalleryPhotoCard extends StatelessWidget {
       );
     }
 
-    return AnimatedScale(
-      scale: selectionMode && isSelected ? 0.94 : 1.0,
-      duration: const Duration(milliseconds: 220),
-      curve: Curves.easeOutCubic,
-      child: GestureDetector(
-        onLongPress: onLongPress,
-        child: SpringPressable(
-          onTap: onTap,
-          borderRadius: borderRadius,
-          rippleColor: effectiveAccent,
-          child: cardBody,
+    return RepaintBoundary(
+      child: AnimatedScale(
+        scale: selectionMode && isSelected ? 0.94 : 1.0,
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeOutCubic,
+        child: GestureDetector(
+          onLongPress: onLongPress,
+          child: SpringPressable(
+            onTap: onTap,
+            borderRadius: borderRadius,
+            rippleColor: effectiveAccent,
+            child: cardBody,
+          ),
         ),
       ),
     );

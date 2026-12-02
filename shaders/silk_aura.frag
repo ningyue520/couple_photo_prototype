@@ -11,13 +11,6 @@ uniform float uLightMode;
 
 out vec4 fragColor;
 
-// 轻量伪随机银盐颗粒
-float hash21(vec2 p) {
-  p = fract(p * vec2(123.34, 456.21));
-  p += dot(p, p + 45.32);
-  return fract(p.x * p.y);
-}
-
 void main() {
   vec2 fragCoord = FlutterFragCoord().xy;
   vec2 uv = fragCoord / max(uSize, vec2(1.0));
@@ -42,10 +35,10 @@ void main() {
   float waveB = 0.5 + 0.5 * cos(shifted.y * 2.1 - r.y * 1.25 - t * 0.5);
   float silkMix = smoothstep(0.15, 0.88, waveA * 0.62 + waveB * 0.38);
 
-  // 自适应明暗双重流光丝绸基底（暗态浓郁深邃 / 亮态通透浅雾光感）
+  // 自适应明暗双重流光丝绸基底（暗态浓郁深邃丝绒 / 亮态纯净高定暖雾白 + 轻盈光晕）
   vec3 silk = mix(uColorA, uColorB, silkMix);
-  vec3 darkBase = mix(vec3(0.075, 0.065, 0.085), silk, 0.88);
-  vec3 lightBase = mix(vec3(0.955, 0.945, 0.935), silk, 0.86);
+  vec3 darkBase = mix(vec3(0.068, 0.058, 0.080), silk, 0.56);
+  vec3 lightBase = mix(vec3(0.980, 0.969, 0.955), silk, 0.42);
   vec3 col = mix(darkBase, lightBase, clamp(uLightMode, 0.0, 1.0));
 
   // 柔和微光丝绸脊线
@@ -64,12 +57,10 @@ void main() {
     col += rayColor * rays;
   }
 
-  // 轻微暗角/雾边凝聚 + 细腻 35mm 胶片银盐颗粒
+  // 轻微暗角/雾边凝聚
   float vignette = smoothstep(1.22, 0.24, length(p));
   float vigWeight = mix(0.20, 0.04, uLightMode);
   col *= (1.0 - vigWeight + vigWeight * vignette);
-  float grain = (hash21(fragCoord + fract(uTime) * 37.0) - 0.5) * 0.014;
-  col += grain;
 
   // 平滑范围约束，保留清透亮雾与浓郁暗房色彩张力
   col = clamp(col, vec3(0.04, 0.035, 0.045), vec3(0.975, 0.97, 0.965));

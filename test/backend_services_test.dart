@@ -608,4 +608,145 @@ void main() {
       );
     },
   );
+
+  test(
+    '防脏取色规避暗泥黄与无彩灰，且 ThemeAtmosphere 强制明暗与高定控件反色严格生效',
+    () {
+      // 1. 构造偏土黄/暖黄像素块 (RGB 210, 185, 95 -> hue ~47deg)
+      final yellowRgba = Uint8List(8 * 8 * 4);
+      for (var i = 0; i < 8 * 8; i++) {
+        yellowRgba[i * 4] = 210;
+        yellowRgba[i * 4 + 1] = 185;
+        yellowRgba[i * 4 + 2] = 95;
+        yellowRgba[i * 4 + 3] = 255;
+      }
+      final yellowExtracted = PhotoPaletteExtractor.extractFromRgba(
+        yellowRgba,
+        width: 8,
+        height: 8,
+      );
+      final yellowAccent = Color(
+        int.parse('FF${yellowExtracted.highlightHex.substring(1)}', radix: 16),
+      );
+      final yellowHue = HSLColor.fromColor(yellowAccent).hue;
+      expect(yellowHue < 34.0 || yellowHue >= 72.0, isTrue);
+
+      // 2. 构造无彩中灰像素块 -> 回退品牌干枯玫瑰色
+      final grayRgba = Uint8List(8 * 8 * 4);
+      for (var i = 0; i < 8 * 8; i++) {
+        grayRgba[i * 4] = 180;
+        grayRgba[i * 4 + 1] = 180;
+        grayRgba[i * 4 + 2] = 180;
+        grayRgba[i * 4 + 3] = 255;
+      }
+      final grayExtracted = PhotoPaletteExtractor.extractFromRgba(
+        grayRgba,
+        width: 8,
+        height: 8,
+      );
+      expect(grayExtracted.highlightHex, '#B55870');
+
+      // 3. 强制浅色晨光 / 深色暗房模式
+      const samplePhoto = PhotoItem(
+        id: 'p_atm',
+        assetPath: 'assets/photos/01_window.jpg',
+        timeLabel: '12:00',
+        caption: '测试',
+        aspectHint: 'portrait',
+        primaryAuraHex: '#203040',
+        secondaryAuraHex: '#402030',
+        highlightAuraHex: '#D8B450',
+        isLightTone: false,
+      );
+      final forcedLight = AdaptivePhotoTheme.fromPhoto(
+        samplePhoto,
+        atmosphere: ThemeAtmosphere.morningLight,
+      );
+      expect(forcedLight.isLight, isTrue);
+      expect(forcedLight.statusBarIconBrightness, Brightness.dark);
+      expect(forcedLight.controlActiveBg.computeLuminance(), lessThan(0.1));
+
+      final forcedDark = AdaptivePhotoTheme.fromPhoto(
+        samplePhoto,
+        atmosphere: ThemeAtmosphere.velvetDark,
+      );
+      expect(forcedDark.isLight, isFalse);
+      expect(forcedDark.statusBarIconBrightness, Brightness.light);
+      expect(forcedDark.controlActiveBg.computeLuminance(), greaterThan(0.8));
+    },
+  );
+
+  test(
+    'AlbumLibraryStore 支持纪念日天数、签名、氛围模式持久化以及相册/悄悄话全局搜索',
+    () async {
+      final files = <String, String>{};
+      messenger.setMockMethodCallHandler(_storage, (call) async {
+        final args = call.arguments as Map<dynamic, dynamic>?;
+        final fileName = (args?['fileName'] as String?) ?? 'default';
+        if (call.method == 'read') {
+          return files[fileName];
+        }
+        if (call.method == 'write') {
+          files[fileName] = args!['content'] as String;
+          return true;
+        }
+        return null;
+      });
+
+      final seed = await const AlbumRepository().loadSeasideAlbum();
+      final store1 = AlbumLibraryStore();
+      addTearDown(store1.dispose);
+      await store1.load(initialSeedAlbum: seed);
+
+      expect(store1.themeAtmosphere, ThemeAtmosphere.adaptive);
+      expect(store1.cycleThemeAtmosphere(), ThemeAtmosphere.morningLight);
+      expect(store1.cycleThemeAtmosphere(), ThemeAtmosphere.velvetDark);
+
+      final now = DateTime.now();
+      final tenDaysAgo = now.subtract(const Duration(days: 9));
+      final formatted =
+          '${tenDaysAgo.year.toString().padLeft(4, '0')}.'
+          '${tenDaysAgo.month.toString().padLeft(2, '0')}.'
+          '${tenDaysAgo.day.toString().padLeft(2, '0')}';
+
+      store1.updateCoupleProfile(
+        coupleLabel: '阿白 & 晚晴',
+        anniversaryDate: formatted,
+        signature: '一起去看下一场日落',
+      );
+      expect(store1.togetherDays, 10);
+      expect(store1.nextMilestoneSummary, isNotNull);
+
+      final albumHits = store1.searchAlbums('海边');
+      expect(albumHits, isNotEmpty);
+
+      final firstPhotoId = seed.photos.first.id;
+      final whisperHits = store1.searchPhotos(
+        '草莓冰淇淋',
+        userWhispersByPhotoId: <String, List<WhisperNote>>{
+          firstPhotoId: const <WhisperNote>[
+            WhisperNote(
+              author: '晚晴',
+              text: '下次还要一起吃草莓冰淇淋',
+              timeLabel: '18:30',
+              isUserCreated: true,
+            ),
+          ],
+        },
+      );
+      expect(whisperHits, hasLength(1));
+      expect(whisperHits.first.matchHint, contains('悄悄话'));
+
+      await store1.flush();
+
+      final store2 = AlbumLibraryStore();
+      addTearDown(store2.dispose);
+      await store2.load();
+      expect(store2.themeAtmosphere, ThemeAtmosphere.velvetDark);
+      expect(store2.coupleLabel, '阿白 & 晚晴');
+      expect(store2.anniversaryDate, formatted);
+      expect(store2.coupleSignature, '一起去看下一场日落');
+      expect(store2.togetherDays, 10);
+    },
+  );
 }

@@ -172,117 +172,154 @@ Future<void> showEditPhotoMetaDialog(
   required AlbumLibraryStore libraryStore,
   required LibraryPhotoEntry entry,
   required AdaptivePhotoTheme theme,
-}) async {
-  final captionCtrl = TextEditingController(text: entry.photo.caption);
-  final locationCtrl = TextEditingController(text: entry.photo.location);
-
-  await showDialog<void>(
+}) {
+  return showDialog<void>(
     context: context,
-    builder: (dialogCtx) {
-      return Dialog(
-        backgroundColor: Colors.transparent,
-        insetPadding: const EdgeInsets.symmetric(horizontal: 22),
-        child: LiquidGlassContainer(
-          theme: theme,
-          fillColor: theme.glassFillElevated,
-          borderRadius: 24,
-          padding: const EdgeInsets.fromLTRB(22, 22, 22, 18),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              Text(
-                '编辑照片故事',
-                style: AppTheme.chapterQuoteStyle.copyWith(
-                  fontSize: 17,
-                  color: theme.textPrimary,
-                ),
-              ),
-              const SizedBox(height: 14),
-              TextField(
-                controller: captionCtrl,
-                style: AppTheme.bodyStyle.copyWith(color: theme.textPrimary),
-                cursorColor: theme.accent,
-                decoration: InputDecoration(
-                  labelText: '心情短句',
-                  labelStyle: TextStyle(color: theme.textSecondary, fontSize: 13),
-                  enabledBorder: UnderlineInputBorder(
-                    borderSide: BorderSide(color: theme.dividerColor),
-                  ),
-                  focusedBorder: UnderlineInputBorder(
-                    borderSide: BorderSide(color: theme.accent),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: locationCtrl,
-                style: AppTheme.bodyStyle.copyWith(color: theme.textPrimary),
-                cursorColor: theme.accent,
-                decoration: InputDecoration(
-                  labelText: '地点名称',
-                  labelStyle: TextStyle(color: theme.textSecondary, fontSize: 13),
-                  enabledBorder: UnderlineInputBorder(
-                    borderSide: BorderSide(color: theme.dividerColor),
-                  ),
-                  focusedBorder: UnderlineInputBorder(
-                    borderSide: BorderSide(color: theme.accent),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 20),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.end,
-                children: <Widget>[
-                  TextButton(
-                    onPressed: () => Navigator.of(dialogCtx).pop(),
-                    child: Text(
-                      '取消',
-                      style: TextStyle(color: theme.textSecondary),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  SpringPressable(
-                    onTap: () {
-                      libraryStore.updatePhotoMeta(
-                        albumId: entry.album.albumId,
-                        photoId: entry.photo.id,
-                        caption: captionCtrl.text,
-                        location: locationCtrl.text,
-                      );
-                      Navigator.of(dialogCtx).pop();
-                    },
-                    borderRadius: 999,
-                    rippleColor: theme.accent,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 18,
-                        vertical: 9,
-                      ),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(999),
-                        color: theme.accent,
-                      ),
-                      child: Text(
-                        '保存',
-                        style: TextStyle(
-                          color: theme.onAccent,
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
-      );
-    },
+    builder: (dialogCtx) => _EditPhotoMetaDialog(
+      libraryStore: libraryStore,
+      entry: entry,
+      theme: theme,
+    ),
   );
-  captionCtrl.dispose();
-  locationCtrl.dispose();
+}
+
+class _EditPhotoMetaDialog extends StatefulWidget {
+  const _EditPhotoMetaDialog({
+    required this.libraryStore,
+    required this.entry,
+    required this.theme,
+  });
+
+  final AlbumLibraryStore libraryStore;
+  final LibraryPhotoEntry entry;
+  final AdaptivePhotoTheme theme;
+
+  @override
+  State<_EditPhotoMetaDialog> createState() => _EditPhotoMetaDialogState();
+}
+
+class _EditPhotoMetaDialogState extends State<_EditPhotoMetaDialog> {
+  late final TextEditingController _captionCtrl;
+  late final TextEditingController _locationCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _captionCtrl = TextEditingController(text: widget.entry.photo.caption);
+    _locationCtrl = TextEditingController(text: widget.entry.photo.location);
+  }
+
+  @override
+  void dispose() {
+    _captionCtrl.dispose();
+    _locationCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = widget.theme;
+    return Dialog(
+      backgroundColor: Colors.transparent,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 22),
+      child: LiquidGlassContainer(
+        theme: theme,
+        fillColor: theme.glassFillElevated,
+        borderRadius: 24,
+        padding: const EdgeInsets.fromLTRB(22, 22, 22, 18),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Text(
+              '编辑照片故事',
+              style: AppTheme.chapterQuoteStyle.copyWith(
+                fontSize: 17,
+                color: theme.textPrimary,
+              ),
+            ),
+            const SizedBox(height: 14),
+            TextField(
+              controller: _captionCtrl,
+              style: AppTheme.bodyStyle.copyWith(color: theme.textPrimary),
+              cursorColor: theme.accent,
+              decoration: InputDecoration(
+                labelText: '心情短句',
+                labelStyle: TextStyle(color: theme.textSecondary, fontSize: 13),
+                enabledBorder: UnderlineInputBorder(
+                  borderSide: BorderSide(color: theme.dividerColor),
+                ),
+                focusedBorder: UnderlineInputBorder(
+                  borderSide: BorderSide(color: theme.accent),
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _locationCtrl,
+              style: AppTheme.bodyStyle.copyWith(color: theme.textPrimary),
+              cursorColor: theme.accent,
+              decoration: InputDecoration(
+                labelText: '地点名称',
+                labelStyle: TextStyle(color: theme.textSecondary, fontSize: 13),
+                enabledBorder: UnderlineInputBorder(
+                  borderSide: BorderSide(color: theme.dividerColor),
+                ),
+                focusedBorder: UnderlineInputBorder(
+                  borderSide: BorderSide(color: theme.accent),
+                ),
+              ),
+            ),
+            const SizedBox(height: 20),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: <Widget>[
+                TextButton(
+                  onPressed: () => Navigator.of(context).pop(),
+                  child: Text(
+                    '取消',
+                    style: TextStyle(color: theme.textSecondary),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                SpringPressable(
+                  onTap: () {
+                    widget.libraryStore.updatePhotoMeta(
+                      albumId: widget.entry.album.albumId,
+                      photoId: widget.entry.photo.id,
+                      caption: _captionCtrl.text,
+                      location: _locationCtrl.text,
+                    );
+                    Navigator.of(context).pop();
+                  },
+                  borderRadius: 999,
+                  rippleColor: theme.accent,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 18,
+                      vertical: 9,
+                    ),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(999),
+                      color: theme.controlActiveBg,
+                    ),
+                    child: Text(
+                      '保存',
+                      style: TextStyle(
+                        color: theme.controlActiveFg,
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 /// 选择目标相册以移动选中的照片（支持原地新建相册并直接移入）。
@@ -449,90 +486,131 @@ Future<String?> showCategoryNameDialog(
   String title = '新建相册分类',
   String initialValue = '',
 }) async {
-  final ctrl = TextEditingController(text: initialValue);
   final result = await showDialog<String>(
     context: context,
-    builder: (dialogCtx) {
-      return Dialog(
-        backgroundColor: Colors.transparent,
-        insetPadding: const EdgeInsets.symmetric(horizontal: 26),
-        child: LiquidGlassContainer(
-          theme: theme,
-          fillColor: theme.glassFillElevated,
-          borderRadius: 24,
-          padding: const EdgeInsets.fromLTRB(22, 20, 22, 16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              Text(
-                title,
-                style: AppTheme.chapterQuoteStyle.copyWith(
-                  fontSize: 16.5,
-                  color: theme.textPrimary,
-                ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: ctrl,
-                autofocus: true,
-                style: AppTheme.bodyStyle.copyWith(color: theme.textPrimary),
-                cursorColor: theme.accent,
-                decoration: InputDecoration(
-                  hintText: '如：胶片、演唱会、居家日常…',
-                  hintStyle: TextStyle(
-                    color: theme.textSecondary.withValues(alpha: 0.65),
-                    fontSize: 13.5,
-                  ),
-                  enabledBorder: UnderlineInputBorder(
-                    borderSide: BorderSide(color: theme.dividerColor),
-                  ),
-                  focusedBorder: UnderlineInputBorder(
-                    borderSide: BorderSide(color: theme.accent),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 18),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.end,
-                children: <Widget>[
-                  TextButton(
-                    onPressed: () => Navigator.of(dialogCtx).pop(),
-                    child: Text('取消', style: TextStyle(color: theme.textSecondary)),
-                  ),
-                  const SizedBox(width: 8),
-                  SpringPressable(
-                    onTap: () => Navigator.of(dialogCtx).pop(ctrl.text.trim()),
-                    borderRadius: 999,
-                    rippleColor: theme.accent,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 18,
-                        vertical: 8,
-                      ),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(999),
-                        color: theme.accent,
-                      ),
-                      child: Text(
-                        '确定',
-                        style: TextStyle(color: theme.onAccent, fontSize: 13.5),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
-      );
-    },
+    builder: (dialogCtx) => _CategoryNameDialog(
+      theme: theme,
+      title: title,
+      initialValue: initialValue,
+    ),
   );
-  ctrl.dispose();
   return (result != null && result.isNotEmpty) ? result : null;
 }
 
-/// 修改双人署名昵称弹窗。
+class _CategoryNameDialog extends StatefulWidget {
+  const _CategoryNameDialog({
+    required this.theme,
+    required this.title,
+    required this.initialValue,
+  });
+
+  final AdaptivePhotoTheme theme;
+  final String title;
+  final String initialValue;
+
+  @override
+  State<_CategoryNameDialog> createState() => _CategoryNameDialogState();
+}
+
+class _CategoryNameDialogState extends State<_CategoryNameDialog> {
+  late final TextEditingController _ctrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = TextEditingController(text: widget.initialValue);
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = widget.theme;
+    return Dialog(
+      backgroundColor: Colors.transparent,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 26),
+      child: LiquidGlassContainer(
+        theme: theme,
+        fillColor: theme.glassFillElevated,
+        borderRadius: 24,
+        padding: const EdgeInsets.fromLTRB(22, 20, 22, 16),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Text(
+              widget.title,
+              style: AppTheme.chapterQuoteStyle.copyWith(
+                fontSize: 16.5,
+                color: theme.textPrimary,
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _ctrl,
+              autofocus: true,
+              style: AppTheme.bodyStyle.copyWith(color: theme.textPrimary),
+              cursorColor: theme.accent,
+              decoration: InputDecoration(
+                hintText: '如：胶片、演唱会、居家日常…',
+                hintStyle: TextStyle(
+                  color: theme.textSecondary.withValues(alpha: 0.65),
+                  fontSize: 13.5,
+                ),
+                enabledBorder: UnderlineInputBorder(
+                  borderSide: BorderSide(color: theme.dividerColor),
+                ),
+                focusedBorder: UnderlineInputBorder(
+                  borderSide: BorderSide(color: theme.accent),
+                ),
+              ),
+            ),
+            const SizedBox(height: 18),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: <Widget>[
+                TextButton(
+                  onPressed: () => Navigator.of(context).pop(),
+                  child: Text('取消', style: TextStyle(color: theme.textSecondary)),
+                ),
+                const SizedBox(width: 8),
+                SpringPressable(
+                  onTap: () => Navigator.of(context).pop(_ctrl.text.trim()),
+                  borderRadius: 999,
+                  rippleColor: theme.accent,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 18,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(999),
+                      color: theme.controlActiveBg,
+                    ),
+                    child: Text(
+                      '确定',
+                      style: TextStyle(
+                        color: theme.controlActiveFg,
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 修改双人署名、在一起纪念日与专属画册签名弹窗。
 Future<void> showCoupleLabelDialog(
   BuildContext context, {
   required AlbumLibraryStore libraryStore,

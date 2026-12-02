@@ -47,12 +47,23 @@ class _SpringPressableState extends State<SpringPressable>
     _opticalController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 560),
-    );
+    )..addStatusListener(_onOpticalStatus);
+  }
+
+  void _onOpticalStatus(AnimationStatus status) {
+    if ((status == AnimationStatus.completed ||
+            status == AnimationStatus.dismissed) &&
+        mounted &&
+        !_isPressed) {
+      setState(() {});
+    }
   }
 
   @override
   void dispose() {
-    _opticalController.dispose();
+    _opticalController
+      ..removeStatusListener(_onOpticalStatus)
+      ..dispose();
     super.dispose();
   }
 
@@ -101,6 +112,8 @@ class _SpringPressableState extends State<SpringPressable>
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
     final double scale =
         (_isPressed && !reduceMotion) ? widget.pressedScale : 1.0;
+    final bool showOpticalLayer =
+        !reduceMotion && (_isPressed || _opticalController.isAnimating);
 
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
@@ -112,27 +125,28 @@ class _SpringPressableState extends State<SpringPressable>
         scale: scale,
         duration: Duration(milliseconds: _isPressed ? 95 : 300),
         curve: _isPressed ? Curves.easeOut : Curves.easeOutBack,
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(widget.borderRadius),
-          child: Stack(
-            fit: StackFit.passthrough,
-            children: <Widget>[
-              widget.child,
-              if (!reduceMotion)
-                Positioned.fill(
-                  child: IgnorePointer(
-                    child: CustomPaint(
-                      painter: _OpticalRingAndSparksPainter(
-                        animation: _opticalController,
-                        origin: _tapPosition,
-                        color: widget.rippleColor ?? AppTheme.accentGold,
+        child: showOpticalLayer
+            ? ClipRRect(
+                borderRadius: BorderRadius.circular(widget.borderRadius),
+                child: Stack(
+                  fit: StackFit.passthrough,
+                  children: <Widget>[
+                    widget.child,
+                    Positioned.fill(
+                      child: IgnorePointer(
+                        child: CustomPaint(
+                          painter: _OpticalRingAndSparksPainter(
+                            animation: _opticalController,
+                            origin: _tapPosition,
+                            color: widget.rippleColor ?? AppTheme.accentGold,
+                          ),
+                        ),
                       ),
                     ),
-                  ),
+                  ],
                 ),
-            ],
-          ),
-        ),
+              )
+            : widget.child,
       ),
     );
   }

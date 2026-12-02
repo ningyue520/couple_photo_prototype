@@ -278,8 +278,8 @@ class MainActivity : FlutterActivity() {
                 val first = lastTime == 0L
                 x = if (first) rawX else x * 0.84 + rawX * 0.16
                 y = if (first) rawY else y * 0.84 + rawY * 0.16
-                if (first || (now - lastTime >= 16 &&
-                        (abs(x - lastX) > 0.004 || abs(y - lastY) > 0.004))
+                if (first || (now - lastTime >= 33 &&
+                        (abs(x - lastX) > 0.018 || abs(y - lastY) > 0.018))
                 ) {
                     lastX = x
                     lastY = y
@@ -289,7 +289,7 @@ class MainActivity : FlutterActivity() {
             }
             override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
         }
-        if (manager.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_GAME)) tiltListener = listener
+        if (manager.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_UI)) tiltListener = listener
     }
 
     private fun unregisterTilt() {

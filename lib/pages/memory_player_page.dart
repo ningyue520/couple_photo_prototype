@@ -451,7 +451,8 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                     // 1. V4 随图自适应 GPU 流光丝绸底布
                     SilkShaderCanvas(
                       theme: theme,
-                      tilt: tilt,
+                      animate: true,
+                      tiltListenable: TiltSensorService.instance.tilt,
                       tyndallIntensity:
                           _stylePreset == MemoryStylePreset.warmFilm
                               ? 0.72

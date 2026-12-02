@@ -15,6 +15,7 @@ import '../services/tilt_sensor_service.dart';
 import '../theme/app_theme.dart';
 import '../utils/image_providers.dart';
 import '../widgets/album_action_sheets.dart' show performAlbumDeletion;
+import '../widgets/glass_toast.dart';
 import '../widgets/liquid_glass.dart';
 import '../widgets/photo_zoom_route.dart';
 import '../widgets/postcard_export_sheet.dart';
@@ -683,6 +684,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
               theme: theme,
               fillColor: theme.glassFillElevated,
               borderRadius: 24,
+              blurSigma: 12,
               padding: const EdgeInsets.symmetric(vertical: 10),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -724,6 +726,12 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                         photoId: entry.photo.id,
                       );
                       V3HapticsBridge.trigger('glass_switch');
+                      GlassToast.show(
+                        context,
+                        '已设为「${entry.album.title}」封面',
+                        theme: theme,
+                        icon: Icons.check_circle_outline_rounded,
+                      );
                     },
                   ),
                   if (widget.onRequestMovePhoto != null)
@@ -812,39 +820,55 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                 )
               : 1.0;
 
-          return AnimatedBuilder(
-            animation: _pageController,
-            builder: (context, _) {
-              final double livePage = (_pageController.hasClients &&
-                      _pageController.position.haveDimensions)
-                  ? (_pageController.page ?? safeIdx.toDouble())
-                  : safeIdx.toDouble();
-              final int firstIdx = livePage.floor().clamp(0, entries.length - 1);
-              final int nextIdx = livePage.ceil().clamp(0, entries.length - 1);
-              final double frac = (livePage - firstIdx).clamp(0.0, 1.0);
-              final AdaptivePhotoTheme theme = AdaptivePhotoTheme.lerp(
-                AdaptivePhotoTheme.fromPhoto(entries[firstIdx].photo),
-                AdaptivePhotoTheme.fromPhoto(entries[nextIdx].photo),
-                frac,
-              );
+          final AdaptivePhotoTheme theme = AdaptivePhotoTheme.fromPhoto(
+            currentPhoto,
+            atmosphere: widget.libraryStore.themeAtmosphere,
+          );
 
-              return Stack(
-                fit: StackFit.expand,
-                children: <Widget>[
-                  // 自适应流光背景（下滑拉回时淡出透出下方原页面）
-                  ValueListenableBuilder<Offset>(
-                    valueListenable: TiltSensorService.instance.tilt,
-                    builder: (context, tilt, _) {
-                      return Opacity(
-                        opacity: pullFade,
-                        child: SilkShaderCanvas(
-                          theme: theme,
-                          tilt: tilt,
-                          tyndallIntensity: _isFlipped ? 0.56 : 0.42,
-                        ),
+          return Stack(
+            fit: StackFit.expand,
+            children: <Widget>[
+              // 自适应流光背景（独立底层隔离 + 随滑图实时插值，零前景整页重建）
+              Positioned.fill(
+                child: RepaintBoundary(
+                  child: AnimatedBuilder(
+                    animation: _pageController,
+                    builder: (context, _) {
+                      final double livePage = (_pageController.hasClients &&
+                              _pageController.position.haveDimensions)
+                          ? (_pageController.page ?? safeIdx.toDouble())
+                          : safeIdx.toDouble();
+                      final int firstIdx =
+                          livePage.floor().clamp(0, entries.length - 1);
+                      final int nextIdx =
+                          livePage.ceil().clamp(0, entries.length - 1);
+                      final double frac = (livePage - firstIdx).clamp(0.0, 1.0);
+                      final AdaptivePhotoTheme liveBgTheme =
+                          AdaptivePhotoTheme.lerp(
+                            AdaptivePhotoTheme.fromPhoto(
+                              entries[firstIdx].photo,
+                              atmosphere: widget.libraryStore.themeAtmosphere,
+                            ),
+                            AdaptivePhotoTheme.fromPhoto(
+                              entries[nextIdx].photo,
+                              atmosphere: widget.libraryStore.themeAtmosphere,
+                            ),
+                            frac,
+                          );
+                      final canvas = SilkShaderCanvas(
+                        theme: liveBgTheme,
+                        animate: false,
+                        tiltListenable: TiltSensorService.instance.tilt,
+                        tyndallIntensity: _isFlipped ? 0.56 : 0.42,
                       );
+                      if (!_isPullingDown) {
+                        return canvas;
+                      }
+                      return Opacity(opacity: pullFade, child: canvas);
                     },
                   ),
+                ),
+              ),
 
                   Listener(
                     onPointerDown: _onPointerDown,
@@ -1272,8 +1296,6 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                   ),
                 ],
               );
-            },
-          );
         },
       ),
     );
@@ -1474,7 +1496,9 @@ class _BreathingSparkleBadge extends StatelessWidget {
         hapticCue: 'light_tap',
         child: LiquidGlassContainer(
           borderRadius: 999,
-          blurSigma: 14,
+          blurSigma: 0,
+          enableBlur: false,
+          fillColor: theme.glassFillElevated,
           theme: theme,
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
           child: Row(
@@ -1546,7 +1570,7 @@ class _FloatingCrystalPostcard extends StatelessWidget {
           ),
           child: LiquidGlassContainer(
             borderRadius: 24,
-            blurSigma: 24,
+            blurSigma: 12,
             theme: theme,
             tilt: tilt,
             fillColor: theme.glassFillElevated,

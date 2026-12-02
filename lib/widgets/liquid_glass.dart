@@ -45,53 +45,56 @@ class LiquidGlassContainer extends StatelessWidget {
             ? theme!.glassFill
             : (effectiveDark ? AppTheme.glassDarkFill : AppTheme.glassLightFill));
 
-    Widget content = Container(
+    Widget body = Container(
       padding: padding,
+      color: baseFill,
+      child: Material(
+        type: MaterialType.transparency,
+        child: child,
+      ),
+    );
+
+    if (enableBlur && blurSigma > 0) {
+      final double sigma = blurSigma.clamp(0.0, 14.0);
+      body = BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
+        child: body,
+      );
+    }
+
+    return DecoratedBox(
       decoration: BoxDecoration(
-        color: baseFill,
         borderRadius: radius,
         boxShadow: <BoxShadow>[
           BoxShadow(
             color: effectiveDark
-                ? Colors.black.withValues(alpha: 0.28)
-                : effectiveAccent.withValues(alpha: 0.14),
-            blurRadius: 22,
-            offset: const Offset(0, 10),
+                ? Colors.black.withValues(alpha: 0.26)
+                : Colors.black.withValues(alpha: 0.06),
+            blurRadius: effectiveDark ? 16 : 12,
+            offset: Offset(0, effectiveDark ? 6 : 4),
           ),
         ],
       ),
-      child: child,
-    );
-
-    if (enableBlur && blurSigma > 0) {
-      content = ClipRRect(
+      child: ClipRRect(
         borderRadius: radius,
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: blurSigma, sigmaY: blurSigma),
-          child: content,
-        ),
-      );
-    }
-
-    return ClipRRect(
-      borderRadius: radius,
-      child: Stack(
-        fit: StackFit.passthrough,
-        children: <Widget>[
-          content,
-          Positioned.fill(
-            child: IgnorePointer(
-              child: CustomPaint(
-                painter: _PrismaticRimPainter(
-                  borderRadius: borderRadius,
-                  tilt: tilt,
-                  isDark: effectiveDark,
-                  accent: effectiveAccent,
+        child: Stack(
+          fit: StackFit.passthrough,
+          children: <Widget>[
+            body,
+            Positioned.fill(
+              child: IgnorePointer(
+                child: CustomPaint(
+                  painter: _PrismaticRimPainter(
+                    borderRadius: borderRadius,
+                    tilt: tilt,
+                    isDark: effectiveDark,
+                    accent: effectiveAccent,
+                  ),
                 ),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -135,10 +138,10 @@ class _PrismaticRimPainter extends CustomPainter {
                 accent.withValues(alpha: 0.34),
               ]
             : <Color>[
-                Colors.white.withValues(alpha: 0.92),
-                accent.withValues(alpha: 0.32),
-                Colors.white.withValues(alpha: 0.35),
-                accent.withValues(alpha: 0.26),
+                Colors.white.withValues(alpha: 0.96),
+                accent.withValues(alpha: 0.18),
+                Colors.white.withValues(alpha: 0.55),
+                accent.withValues(alpha: 0.14),
               ],
         stops: const <double>[0.0, 0.34, 0.68, 1.0],
       ).createShader(rect);
@@ -180,9 +183,9 @@ class JewelPlayButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final Color accent =
         accentColor ?? theme?.accent ?? AppTheme.accentRose;
-    final Color fill = accent.withValues(alpha: 0.78);
-    final Color iconColor =
-        accent.computeLuminance() > 0.46 ? AppTheme.textInkDark : Colors.white;
+    // 通透深烟熏光学玻璃底 + 提纯强调色微光描边 + 纯白播放三角，在亮暗封面上皆高定通透
+    const Color fill = Color(0xBD16131A);
+    const Color iconColor = Colors.white;
 
     return Semantics(
       button: true,
@@ -198,13 +201,15 @@ class JewelPlayButton extends StatelessWidget {
           height: size,
           child: LiquidGlassContainer(
             borderRadius: size / 2,
-            blurSigma: 20,
-            theme: theme,
+            blurSigma: 0,
+            enableBlur: false,
+            isDark: true,
             accentOverride: accent,
             tilt: tilt,
             fillColor: fill,
             child: ShimmerSweep(
               borderRadius: size / 2,
+              enabled: false,
               tintColor: accent,
               child: Center(
                 child: Icon(

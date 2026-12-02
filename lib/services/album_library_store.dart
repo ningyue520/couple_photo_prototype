@@ -56,8 +56,17 @@ class AlbumLibraryStore extends ChangeNotifier {
   final List<String> _categories = List<String>.from(defaultCategories);
   final List<AlbumModel> _albums = <AlbumModel>[];
   List<LibraryPhotoEntry>? _orderedPhotoEntries;
+  List<AlbumModel>? _sortedAlbumsCache;
+  final Map<String, List<AlbumModel>> _categoryAlbumsCache =
+      <String, List<AlbumModel>>{};
   final Set<String> _recentlyAddedPhotoIds = <String>{};
   String? _recentlyAddedAlbumId;
+
+  void _invalidateQueryCaches() {
+    _orderedPhotoEntries = null;
+    _sortedAlbumsCache = null;
+    _categoryAlbumsCache.clear();
+  }
 
   String _coupleLabel = '小满 & 阿泽';
   String _anniversaryDate = '';
@@ -146,6 +155,8 @@ class AlbumLibraryStore extends ChangeNotifier {
   List<String> get categories => List<String>.unmodifiable(_categories);
 
   List<AlbumModel> get albums {
+    final cached = _sortedAlbumsCache;
+    if (cached != null) return cached;
     final sorted = List<AlbumModel>.from(_albums);
     sorted.sort((a, b) {
       if (a.isPinned != b.isPinned) {
@@ -153,7 +164,7 @@ class AlbumLibraryStore extends ChangeNotifier {
       }
       return b.createdAtMs.compareTo(a.createdAtMs);
     });
-    return List<AlbumModel>.unmodifiable(sorted);
+    return _sortedAlbumsCache = List<AlbumModel>.unmodifiable(sorted);
   }
 
   bool isRecentlyAddedPhoto(String photoId) =>
@@ -267,6 +278,7 @@ class AlbumLibraryStore extends ChangeNotifier {
         ),
       );
     }
+    _invalidateQueryCaches();
     _loaded = true;
     _loadFailed = false;
     if (!_disposed) {
@@ -340,11 +352,15 @@ class AlbumLibraryStore extends ChangeNotifier {
           !_deletedLocalPhotoPaths.contains(photo.assetPath));
 
   List<AlbumModel> albumsForCategory(String? category) {
-    final all = albums;
     if (category == null || category == '全部') {
-      return all;
+      return albums;
     }
-    return all.where((a) => a.category == category).toList(growable: false);
+    return _categoryAlbumsCache.putIfAbsent(
+      category,
+      () => List<AlbumModel>.unmodifiable(
+        albums.where((a) => a.category == category),
+      ),
+    );
   }
 
   List<LibraryPhotoEntry> allPhotoEntries() =>
@@ -990,7 +1006,7 @@ class AlbumLibraryStore extends ChangeNotifier {
 
   @override
   void notifyListeners() {
-    _orderedPhotoEntries = null;
+    _invalidateQueryCaches();
     super.notifyListeners();
   }
 

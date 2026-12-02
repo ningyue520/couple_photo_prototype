@@ -172,8 +172,9 @@ enum ThemeAtmosphere {
   }
 }
 
-/// V4 真·随图自适应明暗动态主题：
-/// 根据照片或相册封面的真实像素主色与平均亮度，实时派生清透浅雾或浓郁深邃两套高对比度配色。
+/// V4/V5 真·随图自适应明暗动态主题：
+/// 根据照片或相册封面的真实像素主色与平均亮度，实时派生清透浅雾或浓郁深邃两套高对比度配色，
+/// 并提供高定克制画廊墨黑/暖白控件令牌。
 class AdaptivePhotoTheme {
   const AdaptivePhotoTheme({
     required this.surfacePrimary,
@@ -188,6 +189,12 @@ class AdaptivePhotoTheme {
   final Color accent;
   final bool isLight;
   final double lightFactor;
+
+  Color get canvasBase => Color.lerp(
+    const Color(0xFF110E14),
+    const Color(0xFFFAF7F3),
+    lightFactor,
+  )!;
 
   Color get controlActiveBg => Color.lerp(
     const Color(0xFFFAF6F2),
@@ -213,43 +220,49 @@ class AdaptivePhotoTheme {
     lightFactor,
   )!;
 
+  Color get subtleShadowColor => Color.lerp(
+    const Color(0x52000000),
+    const Color(0x141A171C),
+    lightFactor,
+  )!;
+
   Color get textPrimary =>
       Color.lerp(AppTheme.textPrimary, AppTheme.textInkDark, lightFactor)!;
 
   Color get textSecondary =>
       Color.lerp(AppTheme.textSecondary, AppTheme.textInkMuted, lightFactor)!;
 
-  Color get accentSoft => accent.withValues(alpha: isLight ? 0.16 : 0.24);
+  Color get accentSoft => accent.withValues(alpha: isLight ? 0.14 : 0.22);
 
   Color get onAccent =>
       accent.computeLuminance() > 0.45 ? AppTheme.textInkDark : Colors.white;
 
   Color get glassFill => Color.lerp(
-    const Color(0x781B161E),
-    const Color(0x9EF9F6F2),
+    const Color(0x881B1620),
+    const Color(0xB8FFFFFF),
     lightFactor,
   )!;
 
   Color get glassFillElevated => Color.lerp(
-    const Color(0xCC221C26),
-    const Color(0xE6FCF9F6),
+    const Color(0xDE221C28),
+    const Color(0xECFFFDFB),
     lightFactor,
   )!;
 
   Color get dividerColor => isLight
-      ? AppTheme.textInkDark.withValues(alpha: 0.10)
+      ? AppTheme.textInkDark.withValues(alpha: 0.09)
       : Colors.white.withValues(alpha: 0.12);
 
   Color get photoShadowColor => isLight
-      ? surfacePrimary.withValues(alpha: 0.36)
+      ? const Color(0x1E1A171C)
       : Colors.black.withValues(alpha: 0.48);
 
   Color get photoAmbientGlowColor => surfacePrimary.withValues(
-    alpha: isLight ? 0.28 : 0.34,
+    alpha: isLight ? 0.20 : 0.34,
   );
 
   Color get innerHighlightColor =>
-      Colors.white.withValues(alpha: isLight ? 0.65 : 0.24);
+      Colors.white.withValues(alpha: isLight ? 0.72 : 0.24);
 
   Brightness get statusBarIconBrightness =>
       isLight ? Brightness.dark : Brightness.light;
@@ -261,64 +274,111 @@ class AdaptivePhotoTheme {
   );
 
   static const AdaptivePhotoTheme fallbackDark = AdaptivePhotoTheme(
-    surfacePrimary: Color(0xFF33262E),
-    surfaceSecondary: Color(0xFF1D2E3B),
-    accent: Color(0xFFE2B887),
+    surfacePrimary: Color(0xFF281F26),
+    surfaceSecondary: Color(0xFF1A2632),
+    accent: Color(0xFFDF8FA3),
     isLight: false,
     lightFactor: 0.0,
   );
 
-  factory AdaptivePhotoTheme.fromPhoto(PhotoItem photo) {
+  static const AdaptivePhotoTheme fallbackLight = AdaptivePhotoTheme(
+    surfacePrimary: Color(0xFFF6F1EC),
+    surfaceSecondary: Color(0xFFEBE4DE),
+    accent: Color(0xFFB55870),
+    isLight: true,
+    lightFactor: 1.0,
+  );
+
+  factory AdaptivePhotoTheme.fromPhoto(
+    PhotoItem photo, {
+    ThemeAtmosphere atmosphere = ThemeAtmosphere.adaptive,
+  }) {
     final cached = PhotoPaletteExtractor.cachedFor(photo.assetPath);
-    if (cached != null) {
+    final Color rawPrimary = cached != null
+        ? _parseHex(cached.primaryHex, photo.primaryAuraColor)
+        : photo.primaryAuraColor;
+    final Color rawSecondary = cached != null
+        ? _parseHex(cached.secondaryHex, photo.secondaryAuraColor)
+        : photo.secondaryAuraColor;
+    final Color rawAccent = cached != null
+        ? _parseHex(cached.highlightHex, photo.highlightAuraColor)
+        : photo.highlightAuraColor;
+    final bool photoIsLight =
+        cached?.isLight ?? photo.isLightTone ?? _defaultIsLight(photo);
+
+    final bool targetLight = switch (atmosphere) {
+      ThemeAtmosphere.adaptive => photoIsLight,
+      ThemeAtmosphere.morningLight => true,
+      ThemeAtmosphere.velvetDark => false,
+    };
+
+    if (cached != null && targetLight == cached.isLight) {
       return _buildFromColors(
-        primary: _parseHex(cached.primaryHex, photo.primaryAuraColor),
-        secondary: _parseHex(cached.secondaryHex, photo.secondaryAuraColor),
-        accent: _parseHex(cached.highlightHex, photo.highlightAuraColor),
-        isLight: cached.isLight,
+        primary: _adjustSurface(rawPrimary, isLight: targetLight),
+        secondary: _adjustSurface(rawSecondary, isLight: targetLight),
+        accent: _adjustAccent(rawAccent, isLight: targetLight),
+        isLight: targetLight,
       );
     }
 
-    final rawP = photo.primaryAuraColor;
-    final rawS = photo.secondaryAuraColor;
-    final rawH = photo.highlightAuraColor;
-    final bool inferLight = photo.isLightTone ?? _defaultIsLight(photo);
-
     return _buildFromColors(
-      primary: _adjustSurface(rawP, isLight: inferLight),
-      secondary: _adjustSurface(rawS, isLight: inferLight),
-      accent: _adjustAccent(rawH, isLight: inferLight),
-      isLight: inferLight,
+      primary: _adjustSurface(rawPrimary, isLight: targetLight),
+      secondary: _adjustSurface(rawSecondary, isLight: targetLight),
+      accent: _adjustAccent(rawAccent, isLight: targetLight),
+      isLight: targetLight,
     );
   }
 
-  factory AdaptivePhotoTheme.fromAlbum(AlbumModel album) {
+  factory AdaptivePhotoTheme.fromAlbum(
+    AlbumModel album, {
+    ThemeAtmosphere atmosphere = ThemeAtmosphere.adaptive,
+  }) {
     final cover = album.coverPhotoOrNull;
-    if (cover == null) return fallbackDark;
-    return AdaptivePhotoTheme.fromPhoto(cover);
+    if (cover == null) {
+      return atmosphere == ThemeAtmosphere.morningLight
+          ? fallbackLight
+          : fallbackDark;
+    }
+    return AdaptivePhotoTheme.fromPhoto(cover, atmosphere: atmosphere);
   }
 
   static AdaptivePhotoTheme forAlbumProgress(
     AlbumModel album,
-    double progress,
-  ) {
-    if (album.photos.isEmpty) return fallbackDark;
+    double progress, {
+    ThemeAtmosphere atmosphere = ThemeAtmosphere.adaptive,
+  }) {
+    if (album.photos.isEmpty) {
+      return atmosphere == ThemeAtmosphere.morningLight
+          ? fallbackLight
+          : fallbackDark;
+    }
     final scaled =
         (progress.isNaN ? 0.0 : progress.clamp(0.0, 1.0)) *
         (album.photos.length - 1);
-    return forAlbumPage(album, scaled);
+    return forAlbumPage(album, scaled, atmosphere: atmosphere);
   }
 
-  static AdaptivePhotoTheme forAlbumPage(AlbumModel album, double page) {
-    if (album.photos.isEmpty) return fallbackDark;
+  static AdaptivePhotoTheme forAlbumPage(
+    AlbumModel album,
+    double page, {
+    ThemeAtmosphere atmosphere = ThemeAtmosphere.adaptive,
+  }) {
+    if (album.photos.isEmpty) {
+      return atmosphere == ThemeAtmosphere.morningLight
+          ? fallbackLight
+          : fallbackDark;
+    }
     final clamped =
         (page.isNaN ? 0.0 : page).clamp(0.0, (album.photos.length - 1).toDouble());
     final idx = clamped.floor();
     final nextIdx = (idx + 1).clamp(0, album.photos.length - 1);
     final t = clamped - idx;
     return lerp(
-      AdaptivePhotoTheme.fromPhoto(album.photos[idx]),
-      AdaptivePhotoTheme.fromPhoto(album.photos[nextIdx]),
+      AdaptivePhotoTheme.fromPhoto(album.photos[idx], atmosphere: atmosphere),
+      AdaptivePhotoTheme.fromPhoto(
+        album.photos[nextIdx],
+        atmosphere: atmosphere,
+      ),
       t,
     );
   }
@@ -365,31 +425,11 @@ class AdaptivePhotoTheme {
   }
 
   static Color _adjustSurface(Color color, {required bool isLight}) {
-    final hsl = HSLColor.fromColor(color);
-    if (isLight) {
-      return hsl
-          .withSaturation(hsl.saturation.clamp(0.20, 0.48))
-          .withLightness(hsl.lightness.clamp(0.81, 0.92))
-          .toColor();
-    }
-    return hsl
-        .withSaturation(hsl.saturation.clamp(0.26, 0.64))
-        .withLightness(hsl.lightness.clamp(0.20, 0.38))
-        .toColor();
+    return PhotoPaletteExtractor.tuneSurfaceColor(color, isLight: isLight);
   }
 
   static Color _adjustAccent(Color color, {required bool isLight}) {
-    final hsl = HSLColor.fromColor(color);
-    if (isLight) {
-      return hsl
-          .withSaturation(hsl.saturation.clamp(0.45, 0.80))
-          .withLightness(hsl.lightness.clamp(0.32, 0.46))
-          .toColor();
-    }
-    return hsl
-        .withSaturation(hsl.saturation.clamp(0.40, 0.85))
-        .withLightness(hsl.lightness.clamp(0.60, 0.76))
-        .toColor();
+    return PhotoPaletteExtractor.tuneAccentColor(color, isLight: isLight);
   }
 
   static Color _parseHex(String hex, Color fallback) {
