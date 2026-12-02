@@ -72,16 +72,20 @@ class PhotoWarmupService {
         );
       }
 
-      // Priority.idle is starved whenever a Ticker (e.g. SilkShaderCanvas) is active
-      // and spins Timer.run in Flutter's scheduler; yield to endOfFrame instead.
-      if (scheduler.transientCallbackCount == 0) {
-        await scheduler.scheduleTask(cacheOne, Priority.idle);
-      } else {
+      // Yield without an idle-priority task, which can starve during animation.
+      await Future<void>.delayed(Duration.zero);
+      if (!context.mounted || !(isCurrent?.call() ?? true)) return;
+      if (scheduler.transientCallbackCount != 0 ||
+          scheduler.schedulerPhase != SchedulerPhase.idle) {
         await scheduler.endOfFrame;
-        await cacheOne();
+        if (!context.mounted || !(isCurrent?.call() ?? true)) return;
       }
-      if (!context.mounted) return;
-      if (index + 1 < end) await scheduler.endOfFrame;
+      await cacheOne();
+      if (!context.mounted || !(isCurrent?.call() ?? true)) return;
+      if (index + 1 < end) {
+        await scheduler.endOfFrame;
+        if (!context.mounted || !(isCurrent?.call() ?? true)) return;
+      }
     }
   }
 }

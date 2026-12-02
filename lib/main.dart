@@ -50,6 +50,7 @@ class _CouplePhotoAppState extends State<CouplePhotoApp> {
   late final MemoryInteractionStore _interactionStore;
   late final AlbumLibraryStore _libraryStore;
   late final bool _ownsLibraryStore;
+  late final AppLifecycleListener _lifecycleListener;
   late Future<void> _initFuture;
   bool _introFinished = false;
 
@@ -62,6 +63,7 @@ class _CouplePhotoAppState extends State<CouplePhotoApp> {
     _libraryStore = widget.libraryStoreOverride ?? AlbumLibraryStore();
 
     _initFuture = _loadStores();
+    _lifecycleListener = AppLifecycleListener(onHide: _savePendingState);
   }
 
   Future<void> _loadStores() => Future.wait<void>(<Future<void>>[
@@ -69,8 +71,15 @@ class _CouplePhotoAppState extends State<CouplePhotoApp> {
     _libraryStore.load(initialSeedAlbum: widget.albumOverride),
   ]);
 
+  void _savePendingState() {
+    // A failed snapshot stays dirty so a later save can retry it.
+    unawaited(_libraryStore.flushChanges().catchError((Object _) {}));
+    unawaited(_interactionStore.flush());
+  }
+
   @override
   void dispose() {
+    _lifecycleListener.dispose();
     _interactionStore.dispose();
     if (_ownsLibraryStore) {
       _libraryStore.dispose();

@@ -327,6 +327,7 @@ class AlbumLibraryStore extends ChangeNotifier {
         isLightTone: extracted.isLight,
       );
       _albums[ai] = album.copyWith(photos: photos);
+      _invalidateQueryCaches();
       changed = true;
     }
     if (changed && !_disposed) {

@@ -30,7 +30,12 @@ class PhotoImageProviders {
       _cache[key] = existing;
       return existing;
     }
-    final provider = ResizeImage(resolveBase(assetPath), width: width);
+    final provider = ResizeImage(
+      resolveBase(assetPath),
+      width: width,
+      height: width * 2,
+      policy: ResizeImagePolicy.fit,
+    );
     if (_cache.length >= _maximumProviders) _cache.remove(_cache.keys.first);
     _cache[key] = provider;
     return provider;
