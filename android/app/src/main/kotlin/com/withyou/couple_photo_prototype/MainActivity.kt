@@ -346,7 +346,7 @@ class MainActivity : FlutterActivity() {
 
     private fun playHaptic(cue: String?) {
         if (cue !in setOf("light_tap", "glass_switch", "magnetic_snap", "sparkle_charge", "polaroid_drop")) return
-        if (Settings.System.getInt(contentResolver, Settings.System.HAPTIC_FEEDBACK_ENABLED, 0) == 0) return
+        if (Settings.System.getInt(contentResolver, Settings.System.HAPTIC_FEEDBACK_ENABLED, 1) == 0) return
         val vibrator = getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && vibrator?.hasVibrator() == true && checkSelfPermission(Manifest.permission.VIBRATE) == PackageManager.PERMISSION_GRANTED) {
             try {

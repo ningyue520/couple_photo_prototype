@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
 import '../services/memory_interaction_store.dart';
+import '../services/photo_warmup_service.dart';
 import '../services/sound_service.dart';
 import '../services/tilt_sensor_service.dart';
 import '../services/wakelock_service.dart';
@@ -101,6 +102,7 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
       if (widget.album.photos.length > 1) {
         _precachePhotoAt(1);
       }
+      unawaited(PhotoWarmupService.warmupPolaroidTheater(context, widget.album));
     });
   }
 
@@ -591,8 +593,8 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                                                 ),
                                                 padding:
                                                     const EdgeInsets.symmetric(
-                                                  horizontal: 11,
-                                                  vertical: 6,
+                                                  horizontal: 9,
+                                                  vertical: 5,
                                                 ),
                                                 decoration: BoxDecoration(
                                                   borderRadius:
@@ -617,7 +619,7 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                                                 child: Text(
                                                   preset.label,
                                                   style: TextStyle(
-                                                    fontSize: 12,
+                                                    fontSize: 11.5,
                                                     color: selected
                                                         ? AppTheme.textPrimary
                                                         : AppTheme.textSecondary,
@@ -630,7 +632,7 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                                       ),
                                     ),
                                   ),
-                                  const SizedBox(width: 8),
+                                  const SizedBox(width: 6),
                                   ValueListenableBuilder<bool>(
                                     valueListenable:
                                         SoundService.instance.isMuted,
@@ -647,7 +649,8 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                                       );
                                     },
                                   ),
-                                  if (_stage == _PlaybackStage.playing)
+                                  const SizedBox(width: 4),
+                                  if (_stage == _PlaybackStage.playing) ...<Widget>[
                                     _HudIconButton(
                                       tooltip: _userPaused ? '继续' : '暂停',
                                       icon: _userPaused
@@ -655,6 +658,8 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                                           : Icons.pause_rounded,
                                       onPressed: _toggleUserPause,
                                     ),
+                                    const SizedBox(width: 4),
+                                  ],
                                   _HudIconButton(
                                     tooltip: '关闭回忆放映',
                                     icon: Icons.close_rounded,
@@ -850,11 +855,14 @@ class _HudIconButton extends StatelessWidget {
       tooltip: tooltip,
       onPressed: onPressed,
       style: IconButton.styleFrom(
-        minimumSize: const Size(42, 42),
+        minimumSize: const Size(36, 36),
+        fixedSize: const Size(36, 36),
+        padding: EdgeInsets.zero,
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         backgroundColor: Colors.black.withValues(alpha: 0.34),
         foregroundColor: AppTheme.viewerFg,
       ),
-      icon: Icon(icon, size: 20),
+      icon: Icon(icon, size: 18),
     );
   }
 }
@@ -964,10 +972,12 @@ class _SpeedRampCinemaLayerState extends State<_SpeedRampCinemaLayer>
           }
         }
 
-        Widget frame = Image(
-          image: provider,
-          fit: widget.photo.isLandscape ? BoxFit.cover : BoxFit.contain,
-          gaplessPlayback: true,
+        Widget frame = SizedBox.expand(
+          child: Image(
+            image: provider,
+            fit: widget.photo.isLandscape ? BoxFit.cover : BoxFit.contain,
+            gaplessPlayback: true,
+          ),
         );
 
         if (blurSigma > 0.12) {
@@ -980,7 +990,7 @@ class _SpeedRampCinemaLayerState extends State<_SpeedRampCinemaLayer>
         return Stack(
           fit: StackFit.expand,
           children: <Widget>[
-            Center(
+            Positioned.fill(
               child: Transform.translate(
                 offset: Offset(driftX, driftY),
                 child: Transform.scale(
@@ -1233,9 +1243,10 @@ class _PolaroidTheaterStage extends StatelessWidget {
                         child: _PolaroidPaperCard(
                           photo: photo,
                           compact: isEnding,
-                          provider: PhotoImageProviders.fullScreen(
+                          provider: PhotoImageProviders.forTier(
                             photo.assetPath,
-                            logicalScreenWidth: logicalWidth * 0.7,
+                            tier: PhotoDecodeTier.polaroidStage,
+                            logicalScreenWidth: logicalWidth,
                             devicePixelRatio: devicePixelRatio,
                           ),
                         ),

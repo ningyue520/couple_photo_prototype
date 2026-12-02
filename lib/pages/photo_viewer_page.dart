@@ -43,8 +43,6 @@ class PhotoViewerPage extends StatefulWidget {
 
 class _PhotoViewerPageState extends State<PhotoViewerPage>
     with TickerProviderStateMixin {
-  static bool _hasShownFlipPeek = false;
-
   late final ExtendedPageController _pageController;
   final GlobalKey<ExtendedImageSlidePageState> _slidePageKey =
       GlobalKey<ExtendedImageSlidePageState>();
@@ -134,14 +132,18 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   }
 
   void _scheduleFlipPeekIfNeeded() {
-    if (_hasShownFlipPeek || MediaQuery.disableAnimationsOf(context)) {
+    if (widget.store.hasDiscoveredFlip ||
+        MediaQuery.disableAnimationsOf(context)) {
       return;
     }
     _flipPeekTimer = Timer(const Duration(milliseconds: 900), () async {
-      if (!mounted || _isFlipped || _isPopping || _isDraggingFlipUp) {
+      if (!mounted ||
+          _isFlipped ||
+          _isPopping ||
+          _isDraggingFlipUp ||
+          widget.store.hasDiscoveredFlip) {
         return;
       }
-      _hasShownFlipPeek = true;
       try {
         await _peekController.forward();
         if (mounted) {
@@ -259,7 +261,9 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   }
 
   void _snapFlipTo(bool flipToBack) {
-    _hasShownFlipPeek = true;
+    if (flipToBack) {
+      widget.store.markFlipDiscovered();
+    }
     V3HapticsBridge.trigger(flipToBack ? 'magnetic_snap' : 'glass_switch');
     SoundService.instance.playSfx(AppSoundEffect.shutter);
     FocusManager.instance.primaryFocus?.unfocus();
@@ -363,7 +367,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     final currentPhoto = widget.album.photos[_currentIndex];
     V3HapticsBridge.trigger('light_tap');
     SoundService.instance.playSfx(AppSoundEffect.sparkle);
-    widget.store.addHeart(currentPhoto.id);
+    widget.store.addHearts(currentPhoto.id);
 
     Offset burstPoint = origin ?? MediaQuery.sizeOf(context).center(Offset.zero);
     if (origin == null) {
@@ -386,7 +390,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     _sparkleController.startWandAt(details.globalPosition);
     V3HapticsBridge.trigger('sparkle_charge');
     SoundService.instance.playSfx(AppSoundEffect.sparkle);
-    widget.store.addHeart(currentPhoto.id);
+    widget.store.addHearts(currentPhoto.id);
   }
 
   void _handleWandMove(LongPressMoveUpdateDetails details) {
@@ -402,7 +406,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       _lastWandHeartPos = details.globalPosition;
       _lastWandHeartMs = nowMs;
       V3HapticsBridge.trigger('sparkle_charge');
-      widget.store.addHeart(widget.album.photos[_currentIndex].id);
+      widget.store.addHearts(widget.album.photos[_currentIndex].id);
     }
   }
 
@@ -584,7 +588,6 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                 body: ListenableBuilder(
                   listenable: widget.store,
                   builder: (context, _) {
-                    final hearts = widget.store.heartCountFor(currentPhoto);
                     final whispers = widget.store.whispersFor(currentPhoto);
 
                     return Stack(
@@ -821,11 +824,21 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                                                 ),
                                               ),
                                               const SizedBox(width: 12),
-                                              _BreathingSparkleBadge(
-                                                key: _heartButtonKey,
-                                                hearts: hearts,
-                                                onTap: () =>
-                                                    _triggerHeartSparkle(),
+                                              ValueListenableBuilder<int>(
+                                                valueListenable: widget.store
+                                                    .extraHeartListenableFor(
+                                                  currentPhoto.id,
+                                                ),
+                                                builder: (context, extra, _) {
+                                                  return _BreathingSparkleBadge(
+                                                    key: _heartButtonKey,
+                                                    hearts: currentPhoto
+                                                            .initialHearts +
+                                                        extra,
+                                                    onTap: () =>
+                                                        _triggerHeartSparkle(),
+                                                  );
+                                                },
                                               ),
                                             ],
                                           ),
@@ -1032,29 +1045,31 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
             return imageWidget;
           }
 
-          // 0.6x 视差窗帘切页：左离场页以 0.6x 速度滞后退出，叠加轻微景深退让
-          return AnimatedBuilder(
-            animation: _pageController,
-            builder: (context, child) {
-              final double page = (_pageController.hasClients &&
-                      _pageController.position.haveDimensions)
-                  ? (_pageController.page ?? _currentIndex.toDouble())
-                  : _currentIndex.toDouble();
-              final double delta = index - page;
-              if (delta >= 0 || delta <= -1.2) {
-                return child!;
-              }
-              final double lagDx = -delta * media.size.width * 0.40;
-              final double scale = (1.0 + delta * 0.06).clamp(0.92, 1.0);
-              return Transform.translate(
-                offset: Offset(lagDx, 0),
-                child: Transform.scale(
-                  scale: scale,
-                  child: child,
-                ),
-              );
-            },
-            child: imageWidget,
+          // 0.6x 视差窗帘切页：左离场页以 0.6x 速度滞后退出，叠加轻微景深退让并裁剪视口防越界
+          return ClipRect(
+            child: AnimatedBuilder(
+              animation: _pageController,
+              builder: (context, child) {
+                final double page = (_pageController.hasClients &&
+                        _pageController.position.haveDimensions)
+                    ? (_pageController.page ?? _currentIndex.toDouble())
+                    : _currentIndex.toDouble();
+                final double delta = index - page;
+                if (delta >= 0.0 || delta <= -1.0) {
+                  return child!;
+                }
+                final double lagDx = -delta * media.size.width * 0.40;
+                final double scale = (1.0 + delta * 0.06).clamp(0.92, 1.0);
+                return Transform.translate(
+                  offset: Offset(lagDx, 0),
+                  child: Transform.scale(
+                    scale: scale,
+                    child: child,
+                  ),
+                );
+              },
+              child: imageWidget,
+            ),
           );
         },
       ),

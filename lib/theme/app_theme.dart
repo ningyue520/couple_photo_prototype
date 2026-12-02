@@ -1,7 +1,7 @@
-import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
+import '../services/haptics_service.dart';
 
 /// 《与你同框》V3 流光丝绸高定画册设计令牌（Apple Music 动态丝绸 × 杂志策展排印）。
 class AppTheme {
@@ -168,14 +168,11 @@ class VelvetSilkPalette {
   final Color highlight;
 
   factory VelvetSilkPalette.fromPhoto(PhotoItem photo) {
-    final preset = _photoPresets[photo.id];
-    if (preset != null) {
-      return preset;
-    }
-    return VelvetSilkPalette.clampVelvet(
-      primary: photo.ambientColor,
-      secondary: Color.lerp(photo.ambientColor, const Color(0xFF243B4A), 0.55)!,
-      highlight: AppTheme.accentGold,
+    final aura = photo.velvetAura;
+    return VelvetSilkPalette(
+      primary: aura.primary,
+      secondary: aura.secondary,
+      highlight: aura.highlight,
     );
   }
 
@@ -185,18 +182,15 @@ class VelvetSilkPalette {
     required Color secondary,
     required Color highlight,
   }) {
-    Color safeDark(Color c) {
-      final hsl = HSLColor.fromColor(c);
-      return hsl
-          .withLightness(hsl.lightness.clamp(0.16, 0.28))
-          .withSaturation(hsl.saturation.clamp(0.18, 0.52))
-          .toColor();
-    }
-
-    return VelvetSilkPalette(
-      primary: safeDark(primary),
-      secondary: safeDark(secondary),
+    final safe = AuraPalette.velvetSafe(
+      primary: primary,
+      secondary: secondary,
       highlight: highlight,
+    );
+    return VelvetSilkPalette(
+      primary: safe.primary,
+      secondary: safe.secondary,
+      highlight: safe.highlight,
     );
   }
 
@@ -214,142 +208,43 @@ class VelvetSilkPalette {
   }
 
   static VelvetSilkPalette forProgress(AlbumModel album, double progress) {
-    if (album.photos.isEmpty) {
-      return const VelvetSilkPalette(
-        primary: Color(0xFF4A332D),
-        secondary: Color(0xFF243B4A),
-        highlight: AppTheme.accentGold,
-      );
-    }
-    final scaled = progress.clamp(0.0, 1.0) * (album.photos.length - 1);
-    return forPage(album, scaled);
-  }
-
-  static VelvetSilkPalette forPage(AlbumModel album, double page) {
-    if (album.photos.isEmpty) {
-      return const VelvetSilkPalette(
-        primary: Color(0xFF4A332D),
-        secondary: Color(0xFF243B4A),
-        highlight: AppTheme.accentGold,
-      );
-    }
-    final clamped = page.clamp(0.0, (album.photos.length - 1).toDouble());
-    final idx = clamped.floor();
-    final nextIdx = (idx + 1).clamp(0, album.photos.length - 1);
-    final t = clamped - idx;
-    return lerp(
-      VelvetSilkPalette.fromPhoto(album.photos[idx]),
-      VelvetSilkPalette.fromPhoto(album.photos[nextIdx]),
-      t,
+    final aura = album.auraAtProgress(progress);
+    return VelvetSilkPalette(
+      primary: aura.primary,
+      secondary: aura.secondary,
+      highlight: aura.highlight,
     );
   }
 
-  static const Map<String, VelvetSilkPalette> _photoPresets =
-      <String, VelvetSilkPalette>{
-    'photo_01': VelvetSilkPalette(
-      primary: Color(0xFF4A332D),
-      secondary: Color(0xFF243B4A),
-      highlight: Color(0xFFE0B488),
-    ),
-    'photo_02': VelvetSilkPalette(
-      primary: Color(0xFF523526),
-      secondary: Color(0xFF2F424D),
-      highlight: Color(0xFFF0B982),
-    ),
-    'photo_03': VelvetSilkPalette(
-      primary: Color(0xFF1F3947),
-      secondary: Color(0xFF3A4652),
-      highlight: Color(0xFF9EC6D8),
-    ),
-    'photo_04': VelvetSilkPalette(
-      primary: Color(0xFF243D48),
-      secondary: Color(0xFF473A42),
-      highlight: Color(0xFFB8D0D8),
-    ),
-    'photo_05': VelvetSilkPalette(
-      primary: Color(0xFF2D3D47),
-      secondary: Color(0xFF4D393A),
-      highlight: Color(0xFFD7C4B8),
-    ),
-    'photo_06': VelvetSilkPalette(
-      primary: Color(0xFF4E2F38),
-      secondary: Color(0xFF3B2E3E),
-      highlight: Color(0xFFE49EB0),
-    ),
-    'photo_07': VelvetSilkPalette(
-      primary: Color(0xFF533228),
-      secondary: Color(0xFF3B2834),
-      highlight: Color(0xFFF2B488),
-    ),
-    'photo_08': VelvetSilkPalette(
-      primary: Color(0xFF4A2B36),
-      secondary: Color(0xFF272B45),
-      highlight: Color(0xFFE9A0A8),
-    ),
-    'photo_09': VelvetSilkPalette(
-      primary: Color(0xFF1B243B),
-      secondary: Color(0xFF3A2B3B),
-      highlight: Color(0xFFE6B87A),
-    ),
-  };
+  static VelvetSilkPalette forPage(AlbumModel album, double page) {
+    final aura = album.auraAtPage(page);
+    return VelvetSilkPalette(
+      primary: aura.primary,
+      secondary: aura.secondary,
+      highlight: aura.highlight,
+    );
+  }
 }
 
-/// 胶片型号映射辅助（前端只读展示，不依赖后端是否已加字段）。
+/// 胶片型号读取辅助（直接复用后端 PhotoItem.exifTag）。
 class FilmExifHelper {
   FilmExifHelper._();
 
-  static const Map<String, String> _exifMap = <String, String>{
-    'photo_01': '35mm · Portra 400 · f/4',
-    'photo_02': '35mm · Gold 200 · 1/500s',
-    'photo_03': '35mm · Ektar 100 · f/8',
-    'photo_04': '35mm · Portra 400 · f/2.8',
-    'photo_05': '35mm · Portra 400 · f/2',
-    'photo_06': '35mm · Portra 800 · f/2',
-    'photo_07': '35mm · Gold 200 · 1/250s',
-    'photo_08': '35mm · Cinestill 800T · f/2.8',
-    'photo_09': '35mm · Cinestill 800T · f/1.4',
-  };
-
-  static String tagFor(PhotoItem photo) {
-    return _exifMap[photo.id] ?? '35mm · Film';
-  }
+  static String tagFor(PhotoItem photo) => photo.exifTag;
 }
 
-/// 前端精密震动安全桥接：若后端原生 haptics 通道已注册则触发定制波形，否则静默回退系统震动。
+/// 前端精密震动安全桥接：统一转发至后端 HapticsService。
 class V3HapticsBridge {
   V3HapticsBridge._();
 
-  static const MethodChannel _channel = MethodChannel(
-    'couple_photo_prototype/haptics',
-  );
-  static int _lastSparkleMs = 0;
-
-  static Future<void> trigger(String cue) async {
-    if (cue == 'sparkle_charge') {
-      final now = DateTime.now().millisecondsSinceEpoch;
-      if (now - _lastSparkleMs < 85) {
-        return;
-      }
-      _lastSparkleMs = now;
-    }
-    try {
-      await _channel.invokeMethod<void>('play', <String, dynamic>{'cue': cue});
-    } on MissingPluginException {
-      _fallback(cue);
-    } on PlatformException {
-      _fallback(cue);
-    }
-  }
-
-  static void _fallback(String cue) {
-    switch (cue) {
-      case 'magnetic_snap':
-      case 'polaroid_drop':
-        HapticFeedback.mediumImpact();
-      case 'glass_switch':
-        HapticFeedback.selectionClick();
-      default:
-        HapticFeedback.lightImpact();
-    }
+  static Future<void> trigger(String cue) {
+    final mapped = switch (cue) {
+      'glass_switch' => HapticCue.glassSwitch,
+      'magnetic_snap' => HapticCue.magneticSnap,
+      'sparkle_charge' => HapticCue.sparkleCharge,
+      'polaroid_drop' => HapticCue.polaroidDrop,
+      _ => HapticCue.lightTap,
+    };
+    return HapticsService.instance.trigger(mapped);
   }
 }

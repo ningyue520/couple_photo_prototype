@@ -44,6 +44,7 @@ class PhotoWarmupService {
     final media = MediaQuery.maybeOf(context);
     final width = media?.size.width ?? 0;
     final ratio = media?.devicePixelRatio ?? 1;
+    final scheduler = SchedulerBinding.instance;
     for (var index = 0; index < count; index++) {
       if (!context.mounted) return;
       final provider = PhotoImageProviders.forTier(
@@ -52,16 +53,25 @@ class PhotoWarmupService {
         logicalScreenWidth: width,
         devicePixelRatio: ratio,
       );
-      await SchedulerBinding.instance.scheduleTask(() async {
+      Future<void> cacheOne() async {
         if (!context.mounted) return;
         await precacheImage(
           provider,
           context,
           onError: (exception, stackTrace) {},
         );
-      }, Priority.idle);
+      }
+
+      // Priority.idle is starved whenever a Ticker (e.g. SilkShaderCanvas) is active
+      // and spins Timer.run in Flutter's scheduler; yield to endOfFrame instead.
+      if (scheduler.transientCallbackCount == 0) {
+        await scheduler.scheduleTask(cacheOne, Priority.idle);
+      } else {
+        await scheduler.endOfFrame;
+        await cacheOne();
+      }
       if (!context.mounted) return;
-      if (index + 1 < count) await SchedulerBinding.instance.endOfFrame;
+      if (index + 1 < count) await scheduler.endOfFrame;
     }
   }
 }

@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
 import '../services/memory_interaction_store.dart';
+import '../services/photo_warmup_service.dart';
 import '../services/sound_service.dart';
 import '../services/tilt_sensor_service.dart';
 import '../theme/app_theme.dart';
@@ -52,6 +53,11 @@ class _AlbumPageState extends State<AlbumPage> {
     for (final photo in widget.album.photos) {
       _itemKeys[photo.id] = GlobalKey();
     }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        unawaited(PhotoWarmupService.warmupEditorialBatch(context, widget.album));
+      }
+    });
   }
 
   @override
@@ -238,33 +244,30 @@ class _AlbumPageState extends State<AlbumPage> {
     final textScale = media.textScaler.scale(1.0);
     final reduceMotion = media.disableAnimations;
 
-    final double contentWidth =
-        screenWidth.clamp(320.0, 520.0) - AppTheme.pageHorizontalPadding * 2;
     final bool compactLargeText = textScale > 1.15 && screenHeight < 720;
     final double heroHeight = compactLargeText
         ? (screenHeight * 0.54).clamp(310.0, 460.0)
         : (screenHeight * 0.60).clamp(340.0, 520.0);
 
-    final int coverCacheWidth = (screenWidth * dpr).round().clamp(720, 1800);
-    final double tileLogicalWidth =
-        (contentWidth - AppTheme.gridSpacing * 2) / 3.0;
-    final int thumbCacheWidth = (tileLogicalWidth * dpr).round().clamp(260, 900);
-    final int storyCardCacheWidth =
-        (contentWidth * dpr).round().clamp(520, 1400);
+    final PhotoDecodeTier bodyTier = _layoutMode == AlbumLayoutMode.editorial
+        ? PhotoDecodeTier.editorialCard
+        : PhotoDecodeTier.microGrid;
 
     final Map<String, ImageProvider> thumbProviders = <String, ImageProvider>{
       for (final photo in widget.album.photos)
-        photo.id: PhotoImageProviders.thumbnail(
+        photo.id: PhotoImageProviders.forTier(
           photo.assetPath,
-          cacheWidth: _layoutMode == AlbumLayoutMode.editorial
-              ? storyCardCacheWidth
-              : thumbCacheWidth,
+          tier: bodyTier,
+          logicalScreenWidth: screenWidth,
+          devicePixelRatio: dpr,
         ),
     };
     final coverPhoto = widget.album.coverPhoto;
-    final coverProvider = PhotoImageProviders.cover(
+    final coverProvider = PhotoImageProviders.forTier(
       coverPhoto.assetPath,
-      cacheWidth: coverCacheWidth,
+      tier: PhotoDecodeTier.fullHero,
+      logicalScreenWidth: screenWidth,
+      devicePixelRatio: dpr,
     );
 
     final currentPalette = VelvetSilkPalette.forProgress(
@@ -659,8 +662,20 @@ class _HeroPosterHeader extends StatelessWidget {
           GestureDetector(
             behavior: HitTestBehavior.opaque,
             onTap: onTapCover,
-            child: ClipRect(
-              child: AnimatedBuilder(
+            child: ShaderMask(
+              blendMode: BlendMode.dstIn,
+              shaderCallback: (rect) => const LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: <Color>[
+                  Colors.white,
+                  Colors.white,
+                  Colors.transparent,
+                ],
+                stops: <double>[0.0, 0.72, 1.0],
+              ).createShader(rect),
+              child: ClipRect(
+                child: AnimatedBuilder(
                 animation: scrollController,
                 builder: (context, child) {
                   final offset = scrollController.hasClients
@@ -700,6 +715,7 @@ class _HeroPosterHeader extends StatelessWidget {
                 ),
               ),
             ),
+          ),
           ),
 
           // 顶部状态栏暗柔遮罩，保障透明状态下文字与信号栏清晰
@@ -743,7 +759,7 @@ class _HeroPosterHeader extends StatelessWidget {
             ),
           ),
 
-          // 底部长行程多段渐变：让巨幅海报丝滑溶入下方流光丝绸画布
+          // 底部长行程局部压暗衬托刊头文字，边缘收归透明彻底消除接缝线
           Positioned.fill(
             child: IgnorePointer(
               child: DecoratedBox(
@@ -753,11 +769,11 @@ class _HeroPosterHeader extends StatelessWidget {
                     end: Alignment.bottomCenter,
                     colors: <Color>[
                       Colors.transparent,
-                      AppTheme.pageBg.withValues(alpha: 0.12),
-                      AppTheme.pageBg.withValues(alpha: 0.62),
-                      AppTheme.pageBg.withValues(alpha: 0.94),
+                      AppTheme.obsidianDeep.withValues(alpha: 0.24),
+                      AppTheme.obsidianDeep.withValues(alpha: 0.54),
+                      Colors.transparent,
                     ],
-                    stops: const <double>[0.36, 0.58, 0.82, 1.0],
+                    stops: const <double>[0.42, 0.64, 0.86, 1.0],
                   ),
                 ),
               ),
@@ -790,9 +806,9 @@ class _HeroPosterHeader extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(width: 10),
-                ListenableBuilder(
-                  listenable: store,
-                  builder: (context, _) {
+                ValueListenableBuilder<int>(
+                  valueListenable: store.totalExtraHeartsNotifier,
+                  builder: (context, _, _) {
                     final total = store.totalHearts(album);
                     return LiquidGlassContainer(
                       borderRadius: 999,

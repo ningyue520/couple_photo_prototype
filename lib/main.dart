@@ -5,11 +5,13 @@ import 'models/album_model.dart';
 import 'pages/album_page.dart';
 import 'services/album_repository.dart';
 import 'services/memory_interaction_store.dart';
+import 'services/photo_warmup_service.dart';
 import 'theme/app_theme.dart';
 import 'widgets/intro_ritual_overlay.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  PhotoWarmupService.configureImageCache();
   await SystemChrome.setPreferredOrientations(<DeviceOrientation>[
     DeviceOrientation.portraitUp,
   ]);
