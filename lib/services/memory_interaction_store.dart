@@ -142,6 +142,10 @@ class MemoryInteractionStore extends ChangeNotifier {
     ...(_userWhispers[photo.id] ?? const <WhisperNote>[]),
   ];
 
+  Iterable<WhisperNote> userWhispersFor(String photoId) sync* {
+    yield* _userWhispers[photoId] ?? const <WhisperNote>[];
+  }
+
   void addHeart(String photoId) {
     addHearts(photoId);
     notifyListeners();

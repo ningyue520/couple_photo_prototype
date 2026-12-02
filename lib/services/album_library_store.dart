@@ -55,6 +55,7 @@ class AlbumLibraryStore extends ChangeNotifier {
 
   final List<String> _categories = List<String>.from(defaultCategories);
   final List<AlbumModel> _albums = <AlbumModel>[];
+  List<LibraryPhotoEntry>? _orderedPhotoEntries;
   final Set<String> _recentlyAddedPhotoIds = <String>{};
   String? _recentlyAddedAlbumId;
 
@@ -346,7 +347,13 @@ class AlbumLibraryStore extends ChangeNotifier {
     return all.where((a) => a.category == category).toList(growable: false);
   }
 
-  List<LibraryPhotoEntry> allPhotoEntries() {
+  List<LibraryPhotoEntry> allPhotoEntries() =>
+      List<LibraryPhotoEntry>.of(orderedPhotoEntries);
+
+  List<LibraryPhotoEntry> get orderedPhotoEntries =>
+      _orderedPhotoEntries ??= _buildOrderedPhotoEntries();
+
+  List<LibraryPhotoEntry> _buildOrderedPhotoEntries() {
     final list = <LibraryPhotoEntry>[];
     for (final album in albums) {
       for (final photo in album.photos) {
@@ -360,7 +367,7 @@ class AlbumLibraryStore extends ChangeNotifier {
       if (tsCmp != 0) return tsCmp;
       return b.photo.timeLabel.compareTo(a.photo.timeLabel);
     });
-    return list;
+    return List<LibraryPhotoEntry>.unmodifiable(list);
   }
 
   List<({String dateLabel, List<LibraryPhotoEntry> entries})>
@@ -443,6 +450,70 @@ class AlbumLibraryStore extends ChangeNotifier {
     if (!changed) return;
     notifyListeners();
     _scheduleWrite();
+  }
+
+  /// 全局搜索匹配的影集。
+  List<AlbumModel> searchAlbums(String query) {
+    final q = query.trim().toLowerCase();
+    if (q.isEmpty) return const <AlbumModel>[];
+    return albums
+        .where((album) {
+          return album.title.toLowerCase().contains(q) ||
+              album.subtitle.toLowerCase().contains(q) ||
+              album.category.toLowerCase().contains(q) ||
+              album.date.toLowerCase().contains(q);
+        })
+        .toList(growable: false);
+  }
+
+  /// 全局搜索匹配的照片瞬间与悄悄话，返回照片条目及命中原因摘要。
+  List<({LibraryPhotoEntry entry, String matchHint})> searchPhotos(
+    String query, {
+    Map<String, List<WhisperNote>>? userWhispersByPhotoId,
+    Iterable<WhisperNote> Function(PhotoItem photo)? userWhispersFor,
+  }) {
+    final q = query.trim().toLowerCase();
+    if (q.isEmpty) {
+      return const <({LibraryPhotoEntry entry, String matchHint})>[];
+    }
+    final results = <({LibraryPhotoEntry entry, String matchHint})>[];
+    for (final entry in orderedPhotoEntries) {
+      final p = entry.photo;
+      String? hint;
+      if (p.caption.toLowerCase().contains(q)) {
+        hint = p.caption;
+      } else if (p.location.toLowerCase().contains(q)) {
+        hint = '地点 · ${p.location}';
+      } else if (p.dateLabel.toLowerCase().contains(q)) {
+        hint = '日期 · ${p.dateLabel}';
+      } else if (p.weatherTag.toLowerCase().contains(q)) {
+        hint = '天气 · ${p.weatherTag}';
+      } else {
+        final allWhispers = _searchableWhispers(
+          p.presetWhispers,
+          userWhispersFor?.call(p) ?? userWhispersByPhotoId?[p.id],
+        );
+        for (final w in allWhispers) {
+          if (w.text.toLowerCase().contains(q) ||
+              w.author.toLowerCase().contains(q)) {
+            hint = '悄悄话 · ${w.author}：${w.text}';
+            break;
+          }
+        }
+      }
+      if (hint != null) {
+        results.add((entry: entry, matchHint: hint));
+      }
+    }
+    return results;
+  }
+
+  Iterable<WhisperNote> _searchableWhispers(
+    List<WhisperNote> preset,
+    Iterable<WhisperNote>? custom,
+  ) sync* {
+    yield* preset;
+    if (custom != null) yield* custom;
   }
 
   bool addCategory(String name) {
@@ -915,6 +986,12 @@ class AlbumLibraryStore extends ChangeNotifier {
     } on PlatformException {
       return false;
     }
+  }
+
+  @override
+  void notifyListeners() {
+    _orderedPhotoEntries = null;
+    super.notifyListeners();
   }
 
   @override

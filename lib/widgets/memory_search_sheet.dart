@@ -1,0 +1,544 @@
+import 'dart:async';
+
+import 'package:material_ui/material_ui.dart';
+
+import '../models/album_model.dart';
+import '../services/album_library_store.dart';
+import '../services/memory_interaction_store.dart';
+import '../theme/app_theme.dart';
+import '../utils/image_providers.dart';
+import 'liquid_glass.dart';
+import 'spring_pressable.dart';
+
+/// 全局回忆搜索面板：
+/// 支持搜索相册名称/分类/副标题、照片短句/地点/日期/天气以及双人悄悄话，
+/// 并支持一键点击快捷地点或分类标签快速检索。
+Future<void> showMemorySearchSheet(
+  BuildContext context, {
+  required AlbumLibraryStore libraryStore,
+  required MemoryInteractionStore interactionStore,
+  required AdaptivePhotoTheme theme,
+  required ValueChanged<AlbumModel> onOpenAlbum,
+  required void Function(List<LibraryPhotoEntry> entries, int index)
+  onOpenPhoto,
+}) {
+  V3HapticsBridge.trigger('light_tap');
+  return showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    backgroundColor: Colors.transparent,
+    builder: (sheetCtx) {
+      return _MemorySearchSheetBody(
+        libraryStore: libraryStore,
+        interactionStore: interactionStore,
+        theme: theme,
+        onOpenAlbum: onOpenAlbum,
+        onOpenPhoto: onOpenPhoto,
+      );
+    },
+  );
+}
+
+class _MemorySearchSheetBody extends StatefulWidget {
+  const _MemorySearchSheetBody({
+    required this.libraryStore,
+    required this.interactionStore,
+    required this.theme,
+    required this.onOpenAlbum,
+    required this.onOpenPhoto,
+  });
+
+  final AlbumLibraryStore libraryStore;
+  final MemoryInteractionStore interactionStore;
+  final AdaptivePhotoTheme theme;
+  final ValueChanged<AlbumModel> onOpenAlbum;
+  final void Function(List<LibraryPhotoEntry> entries, int index) onOpenPhoto;
+
+  @override
+  State<_MemorySearchSheetBody> createState() => _MemorySearchSheetBodyState();
+}
+
+class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
+  final TextEditingController _queryCtrl = TextEditingController();
+  Timer? _queryDebounce;
+  String _query = '';
+
+  @override
+  void dispose() {
+    _queryDebounce?.cancel();
+    _queryCtrl.dispose();
+    super.dispose();
+  }
+
+  List<String> _buildQuickTags() {
+    final tags = <String>{};
+    for (final entry in widget.libraryStore.orderedPhotoEntries) {
+      final loc = entry.photo.location.trim();
+      if (loc.isNotEmpty) {
+        tags.add(loc);
+        if (tags.length >= 4) break;
+      }
+    }
+    for (final cat in widget.libraryStore.categories) {
+      tags.add(cat);
+      if (tags.length >= 8) break;
+    }
+    return tags.toList(growable: false);
+  }
+
+  void _changeQuery(String value, {bool immediately = false}) {
+    _queryDebounce?.cancel();
+    if (immediately || value.trim().isEmpty) {
+      setState(() => _query = value);
+      return;
+    }
+    _queryDebounce = Timer(const Duration(milliseconds: 150), () {
+      setState(() => _query = value);
+    });
+  }
+
+  void _applyTag(String tag) {
+    V3HapticsBridge.trigger('light_tap');
+    _queryCtrl.text = tag;
+    _queryCtrl.selection = TextSelection.collapsed(offset: tag.length);
+    _changeQuery(tag, immediately: true);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = widget.theme;
+    final media = MediaQuery.of(context);
+    final maxH = (media.size.height - media.padding.top - 24).clamp(
+      360.0,
+      media.size.height * 0.90,
+    );
+    final dpr = media.devicePixelRatio;
+    final quickTags = _buildQuickTags();
+    final trimmed = _query.trim();
+
+    final matchedAlbums = trimmed.isEmpty
+        ? const <AlbumModel>[]
+        : widget.libraryStore.searchAlbums(trimmed);
+    final matchedPhotos = trimmed.isEmpty
+        ? const <({LibraryPhotoEntry entry, String matchHint})>[]
+        : widget.libraryStore.searchPhotos(
+            trimmed,
+            userWhispersFor: (photo) =>
+                widget.interactionStore.userWhispersFor(photo.id),
+          );
+
+    return Padding(
+      padding: EdgeInsets.fromLTRB(10, 0, 10, media.viewInsets.bottom + 10),
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: maxH),
+        child: LiquidGlassContainer(
+          theme: theme,
+          fillColor: theme.glassFillElevated,
+          borderRadius: 28,
+          blurSigma: 26,
+          padding: const EdgeInsets.fromLTRB(18, 14, 18, 14),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Center(
+                child: Container(
+                  width: 36,
+                  height: 3.5,
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(99),
+                    color: theme.textSecondary.withValues(alpha: 0.32),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: <Widget>[
+                  Expanded(
+                    child: Container(
+                      height: 44,
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(999),
+                        color: theme.cardSurfaceBg,
+                        border: Border.all(color: theme.cardBorderColor),
+                      ),
+                      child: Row(
+                        children: <Widget>[
+                          Icon(
+                            Icons.search_rounded,
+                            size: 19,
+                            color: theme.textSecondary,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: TextField(
+                              controller: _queryCtrl,
+                              autofocus: true,
+                              onChanged: _changeQuery,
+                              onSubmitted: (value) =>
+                                  _changeQuery(value, immediately: true),
+                              style: AppTheme.bodyStyle.copyWith(
+                                fontSize: 14.5,
+                                color: theme.textPrimary,
+                              ),
+                              cursorColor: theme.accent,
+                              decoration: InputDecoration(
+                                isDense: true,
+                                border: InputBorder.none,
+                                hintText: '搜索相册、地点、短句或悄悄话…',
+                                hintStyle: TextStyle(
+                                  fontSize: 13.5,
+                                  color: theme.textSecondary.withValues(
+                                    alpha: 0.72,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                          if (trimmed.isNotEmpty)
+                            GestureDetector(
+                              onTap: () {
+                                _queryCtrl.clear();
+                                setState(() => _query = '');
+                              },
+                              child: Icon(
+                                Icons.cancel_rounded,
+                                size: 17,
+                                color: theme.textSecondary,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  TextButton(
+                    onPressed: () => Navigator.of(context).pop(),
+                    child: Text(
+                      '取消',
+                      style: TextStyle(
+                        color: theme.textSecondary,
+                        fontSize: 14,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              Flexible(
+                child: trimmed.isEmpty
+                    ? SingleChildScrollView(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            Text(
+                              '常去的地方与主题',
+                              style: AppTheme.secondaryMetaStyle.copyWith(
+                                fontSize: 12,
+                                color: theme.textSecondary,
+                              ),
+                            ),
+                            const SizedBox(height: 10),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 8,
+                              children: quickTags
+                                  .map((tag) {
+                                    return SpringPressable(
+                                      onTap: () => _applyTag(tag),
+                                      borderRadius: 999,
+                                      rippleColor: theme.accent,
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 13,
+                                          vertical: 7,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          borderRadius: BorderRadius.circular(
+                                            999,
+                                          ),
+                                          color: theme.cardSurfaceBg,
+                                          border: Border.all(
+                                            color: theme.cardBorderColor,
+                                          ),
+                                        ),
+                                        child: Text(
+                                          tag,
+                                          style: TextStyle(
+                                            fontSize: 12.5,
+                                            color: theme.textPrimary,
+                                          ),
+                                        ),
+                                      ),
+                                    );
+                                  })
+                                  .toList(growable: false),
+                            ),
+                          ],
+                        ),
+                      )
+                    : (matchedAlbums.isEmpty && matchedPhotos.isEmpty)
+                    ? Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 42),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            Icon(
+                              Icons.search_off_rounded,
+                              size: 38,
+                              color: theme.textSecondary.withValues(
+                                alpha: 0.55,
+                              ),
+                            ),
+                            const SizedBox(height: 10),
+                            Text(
+                              '没有找到与「$trimmed」相关的记忆',
+                              style: AppTheme.chapterQuoteStyle.copyWith(
+                                fontSize: 14.5,
+                                color: theme.textPrimary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      )
+                    : _buildResults(matchedAlbums, matchedPhotos, theme, dpr),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildResults(
+    List<AlbumModel> albums,
+    List<({LibraryPhotoEntry entry, String matchHint})> photos,
+    AdaptivePhotoTheme theme,
+    double dpr,
+  ) {
+    final albumRows = albums.isEmpty ? 0 : albums.length + 2;
+    Widget heading(String label) => Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Text(
+        label,
+        style: AppTheme.secondaryMetaStyle.copyWith(
+          fontSize: 12,
+          color: theme.textSecondary,
+        ),
+      ),
+    );
+
+    return ListView.builder(
+      shrinkWrap: true,
+      itemCount: albumRows + (photos.isEmpty ? 0 : photos.length + 1),
+      itemBuilder: (context, index) {
+        if (index < albumRows) {
+          if (index == 0) return heading('匹配的影集（${albums.length}）');
+          if (index == albumRows - 1) return const SizedBox(height: 12);
+          final album = albums[index - 1];
+          return _SearchAlbumRow(
+            album: album,
+            theme: theme,
+            dpr: dpr,
+            onTap: () {
+              Navigator.of(context).pop();
+              widget.onOpenAlbum(album);
+            },
+          );
+        }
+        if (index == albumRows) {
+          return heading('匹配的瞬间与悄悄话（${photos.length}）');
+        }
+        final photoIndex = index - albumRows - 1;
+        return _SearchPhotoRow(
+          item: photos[photoIndex],
+          theme: theme,
+          dpr: dpr,
+          onTap: () {
+            final entries = photos
+                .map((photo) => photo.entry)
+                .toList(growable: false);
+            Navigator.of(context).pop();
+            widget.onOpenPhoto(entries, photoIndex);
+          },
+        );
+      },
+    );
+  }
+}
+
+class _SearchAlbumRow extends StatelessWidget {
+  const _SearchAlbumRow({
+    required this.album,
+    required this.theme,
+    required this.dpr,
+    required this.onTap,
+  });
+
+  final AlbumModel album;
+  final AdaptivePhotoTheme theme;
+  final double dpr;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final cover = album.coverPhotoOrNull;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: SpringPressable(
+        onTap: onTap,
+        borderRadius: 16,
+        rippleColor: theme.accent,
+        child: Container(
+          padding: const EdgeInsets.all(10),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(16),
+            color: theme.cardSurfaceBg,
+            border: Border.all(color: theme.cardBorderColor),
+          ),
+          child: Row(
+            children: <Widget>[
+              ClipRRect(
+                borderRadius: BorderRadius.circular(10),
+                child: SizedBox(
+                  width: 48,
+                  height: 48,
+                  child: cover != null
+                      ? Image(
+                          image: PhotoImageProviders.forTier(
+                            cover.assetPath,
+                            tier: PhotoDecodeTier.microGrid,
+                            logicalScreenWidth: 360,
+                            devicePixelRatio: dpr,
+                          ),
+                          fit: BoxFit.cover,
+                        )
+                      : ColoredBox(
+                          color: theme.accentSoft,
+                          child: Icon(
+                            Icons.photo_album_outlined,
+                            size: 20,
+                            color: theme.accent,
+                          ),
+                        ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      album.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: AppTheme.chapterQuoteStyle.copyWith(
+                        fontSize: 15,
+                        color: theme.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '${album.category} · ${album.date} · ${album.photos.length} 帧',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: AppTheme.secondaryMetaStyle.copyWith(
+                        fontSize: 11.5,
+                        color: theme.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Icon(Icons.chevron_right_rounded, color: theme.textSecondary),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SearchPhotoRow extends StatelessWidget {
+  const _SearchPhotoRow({
+    required this.item,
+    required this.theme,
+    required this.dpr,
+    required this.onTap,
+  });
+
+  final ({LibraryPhotoEntry entry, String matchHint}) item;
+  final AdaptivePhotoTheme theme;
+  final double dpr;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final photo = item.entry.photo;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: SpringPressable(
+        onTap: onTap,
+        borderRadius: 16,
+        rippleColor: theme.accent,
+        child: Container(
+          padding: const EdgeInsets.all(10),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(16),
+            color: theme.cardSurfaceBg,
+            border: Border.all(color: theme.cardBorderColor),
+          ),
+          child: Row(
+            children: <Widget>[
+              ClipRRect(
+                borderRadius: BorderRadius.circular(10),
+                child: SizedBox(
+                  width: 48,
+                  height: 48,
+                  child: Image(
+                    image: PhotoImageProviders.forTier(
+                      photo.assetPath,
+                      tier: PhotoDecodeTier.microGrid,
+                      logicalScreenWidth: 360,
+                      devicePixelRatio: dpr,
+                    ),
+                    fit: BoxFit.cover,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      item.matchHint,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: AppTheme.bodyStyle.copyWith(
+                        fontSize: 14,
+                        color: theme.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '${item.entry.album.title} · ${photo.dateLabel} ${photo.timeLabel}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: AppTheme.secondaryMetaStyle.copyWith(
+                        fontSize: 11.5,
+                        color: theme.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Icon(Icons.chevron_right_rounded, color: theme.textSecondary),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
