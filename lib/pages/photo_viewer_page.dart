@@ -17,6 +17,7 @@ import '../utils/image_providers.dart';
 import '../widgets/album_action_sheets.dart' show performAlbumDeletion;
 import '../widgets/liquid_glass.dart';
 import '../widgets/photo_zoom_route.dart';
+import '../widgets/postcard_export_sheet.dart';
 import '../widgets/silk_shader_canvas.dart';
 import '../widgets/sparkle_burst_overlay.dart';
 import '../widgets/spring_pressable.dart';
@@ -687,6 +688,21 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                 mainAxisSize: MainAxisSize.min,
                 children: <Widget>[
                   _SheetActionTile(
+                    icon: Icons.auto_awesome_mosaic_outlined,
+                    label: '生成明信片分享',
+                    theme: theme,
+                    onTap: () {
+                      Navigator.of(sheetContext).pop();
+                      showPostcardExportSheet(
+                        context,
+                        entry: entry,
+                        libraryStore: widget.libraryStore,
+                        interactionStore: widget.interactionStore,
+                        theme: theme,
+                      );
+                    },
+                  ),
+                  _SheetActionTile(
                     icon: Icons.edit_note_rounded,
                     label: '编辑心情短句与地点',
                     theme: theme,
@@ -927,6 +943,18 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                                                             ),
                                                         onFlipBack: () =>
                                                             _snapFlipTo(false),
+                                                        onExportPostcard: () =>
+                                                            showPostcardExportSheet(
+                                                              context,
+                                                              entry:
+                                                                  currentEntry,
+                                                              libraryStore: widget
+                                                                  .libraryStore,
+                                                              interactionStore:
+                                                                  widget
+                                                                      .interactionStore,
+                                                              theme: theme,
+                                                            ),
                                                       );
                                                     },
                                                   ),
@@ -1483,6 +1511,7 @@ class _FloatingCrystalPostcard extends StatelessWidget {
     required this.onAuthorChanged,
     required this.onSubmit,
     required this.onFlipBack,
+    required this.onExportPostcard,
   });
 
   final PhotoItem photo;
@@ -1495,6 +1524,7 @@ class _FloatingCrystalPostcard extends StatelessWidget {
   final ValueChanged<String> onAuthorChanged;
   final VoidCallback onSubmit;
   final VoidCallback onFlipBack;
+  final VoidCallback onExportPostcard;
 
   @override
   Widget build(BuildContext context) {
@@ -1561,6 +1591,32 @@ class _FloatingCrystalPostcard extends StatelessWidget {
                       ),
                     ),
                     const SizedBox(width: 8),
+                    Semantics(
+                      button: true,
+                      label: '导出明信片',
+                      child: SpringPressable(
+                        onTap: onExportPostcard,
+                        borderRadius: 999,
+                        rippleColor: theme.accent,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 7,
+                          ),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
+                            color: theme.cardSurfaceBg,
+                            border: Border.all(color: theme.cardBorderColor),
+                          ),
+                          child: Icon(
+                            Icons.auto_awesome_mosaic_outlined,
+                            size: 14,
+                            color: theme.textPrimary,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
                     Semantics(
                       button: true,
                       label: '翻回正面',

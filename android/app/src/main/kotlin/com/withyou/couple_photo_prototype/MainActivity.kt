@@ -42,6 +42,7 @@ class MainActivity : FlutterActivity() {
     }
 
     private val mediaImport by lazy { MediaImportController(this) }
+    private val postcardExport by lazy { PostcardExportController(this) }
 
     private var tiltEvents: EventChannel.EventSink? = null
     private var tiltListener: SensorEventListener? = null
@@ -215,6 +216,13 @@ class MainActivity : FlutterActivity() {
                 "listPendingImports" -> mediaImport.pending(result)
                 "acknowledgeImport" -> mediaImport.acknowledge(call.argument<String>("operationId"), result)
                 "deletePhotoFile" -> mediaImport.delete(call.argument<String>("path"), result)
+                "saveImageToGallery" -> postcardExport.save(
+                    call.argument<ByteArray>("bytes"), call.argument<String>("fileName"), result
+                )
+                "shareImage" -> postcardExport.share(
+                    call.argument<ByteArray>("bytes"), call.argument<String>("fileName"),
+                    call.argument<String>("text"), result
+                )
                 else -> result.notImplemented()
             }
         }
@@ -231,6 +239,13 @@ class MainActivity : FlutterActivity() {
             return "memories_state.json"
         }
         return if (Regex("^[A-Za-z0-9_.-]+$").matches(safe)) safe else "memories_state.json"
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int, permissions: Array<out String>, grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        postcardExport.onRequestPermissionsResult(requestCode, grantResults)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -411,6 +426,7 @@ class MainActivity : FlutterActivity() {
         super.onPause()
     }
     override fun onDestroy() {
+        postcardExport.dispose()
         tiltEvents = null
         unregisterTilt()
         releasePlayer()

@@ -245,4 +245,53 @@ class MediaImportService {
       return false;
     }
   }
+
+  /// 将生成的明信片 PNG 写入系统相册（Pictures/WithYou），返回保存位置描述，失败返回 null。
+  Future<String?> savePostcardToGallery(
+    Uint8List pngBytes, {
+    required String fileName,
+  }) async {
+    if (pngBytes.isEmpty) return null;
+    try {
+      final res = await _channel.invokeMethod<Map<Object?, Object?>>(
+        'saveImageToGallery',
+        <String, dynamic>{
+          'bytes': pngBytes,
+          'fileName': fileName,
+        },
+      );
+      if (res != null && res['ok'] == true) {
+        return (res['label'] as String?) ?? '系统相册 Pictures/WithYou';
+      }
+      return null;
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  /// 调起系统原生分享面板分享生成的明信片 PNG。
+  Future<bool> sharePostcard(
+    Uint8List pngBytes, {
+    required String fileName,
+    String? text,
+  }) async {
+    if (pngBytes.isEmpty) return false;
+    try {
+      final shared = await _channel.invokeMethod<bool>(
+        'shareImage',
+        <String, dynamic>{
+          'bytes': pngBytes,
+          'fileName': fileName,
+          if (text != null && text.isNotEmpty) 'text': text,
+        },
+      );
+      return shared ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
 }

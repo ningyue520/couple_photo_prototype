@@ -1,0 +1,839 @@
+import 'dart:async';
+import 'dart:typed_data';
+import 'dart:ui' as ui;
+
+import 'package:flutter/rendering.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../models/album_model.dart';
+import '../services/album_library_store.dart';
+import '../services/media_import_service.dart';
+import '../services/memory_interaction_store.dart';
+import '../theme/app_theme.dart';
+import '../utils/image_providers.dart';
+import 'glass_toast.dart';
+import 'liquid_glass.dart';
+import 'spring_pressable.dart';
+
+/// 胶片明信片导出双版式：经典拍立得留白 / 杂志胶片长卡。
+enum PostcardStyle {
+  polaroid('经典拍立得'),
+  editorialFilm('杂志胶片卡');
+
+  const PostcardStyle(this.label);
+  final String label;
+}
+
+/// 弹出「制作回忆明信片」双版式预览与保存/分享面板。
+Future<void> showPostcardExportSheet(
+  BuildContext context, {
+  required LibraryPhotoEntry entry,
+  required AlbumLibraryStore libraryStore,
+  required MemoryInteractionStore interactionStore,
+  required AdaptivePhotoTheme theme,
+}) {
+  V3HapticsBridge.trigger('light_tap');
+  return showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    backgroundColor: Colors.transparent,
+    builder: (sheetCtx) {
+      return _PostcardExportSheetBody(
+        entry: entry,
+        libraryStore: libraryStore,
+        interactionStore: interactionStore,
+        theme: theme,
+      );
+    },
+  );
+}
+
+class _PostcardExportSheetBody extends StatefulWidget {
+  const _PostcardExportSheetBody({
+    required this.entry,
+    required this.libraryStore,
+    required this.interactionStore,
+    required this.theme,
+  });
+
+  final LibraryPhotoEntry entry;
+  final AlbumLibraryStore libraryStore;
+  final MemoryInteractionStore interactionStore;
+  final AdaptivePhotoTheme theme;
+
+  @override
+  State<_PostcardExportSheetBody> createState() =>
+      _PostcardExportSheetBodyState();
+}
+
+class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
+  final GlobalKey _boundaryKey = GlobalKey();
+  PostcardStyle _style = PostcardStyle.polaroid;
+  bool _includeWhispers = false;
+  bool _exporting = false;
+  bool _imageFailed = false;
+
+  Future<Uint8List?> _renderPngBytes() async {
+    final media = MediaQuery.of(context);
+    final provider = PhotoImageProviders.forTier(
+      widget.entry.photo.assetPath,
+      tier: PhotoDecodeTier.fullHero,
+      logicalScreenWidth: media.size.width,
+      devicePixelRatio: media.devicePixelRatio,
+    );
+    _imageFailed = false;
+    await precacheImage(
+      provider,
+      context,
+      onError: (_, _) => _imageFailed = true,
+    );
+    if (!mounted) return null;
+    if (_imageFailed) {
+      GlassToast.show(
+        context,
+        '照片无法加载，请检查原照片后重试',
+        theme: widget.theme,
+        icon: Icons.error_outline_rounded,
+      );
+      return null;
+    }
+    // The controls are locked during export, so the selected transition can settle.
+    await Future<void>.delayed(const Duration(milliseconds: 240));
+    if (!mounted) return null;
+    await WidgetsBinding.instance.endOfFrame;
+    final boundary =
+        _boundaryKey.currentContext?.findRenderObject()
+            as RenderRepaintBoundary?;
+    if (boundary == null) return null;
+    final ui.Image image = await boundary.toImage(pixelRatio: 3.0);
+    try {
+      final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
+      return byteData?.buffer.asUint8List();
+    } finally {
+      image.dispose();
+    }
+  }
+
+  Future<void> _handleSaveToGallery() async {
+    if (_exporting) return;
+    setState(() => _exporting = true);
+    try {
+      final bytes = await _renderPngBytes();
+      if (bytes == null || bytes.isEmpty) {
+        if (mounted && !_imageFailed) {
+          GlassToast.show(
+            context,
+            '明信片渲染失败，请稍后重试',
+            theme: widget.theme,
+            icon: Icons.error_outline_rounded,
+          );
+        }
+        return;
+      }
+      final ts = DateTime.now().millisecondsSinceEpoch;
+      final saved = await MediaImportService.instance.savePostcardToGallery(
+        bytes,
+        fileName: 'withyou_postcard_$ts.png',
+      );
+      if (!mounted) return;
+      if (saved != null) {
+        V3HapticsBridge.trigger('polaroid_drop');
+        GlassToast.show(
+          context,
+          '已保存明信片到 $saved',
+          theme: widget.theme,
+          icon: Icons.check_circle_outline_rounded,
+        );
+      } else {
+        GlassToast.show(
+          context,
+          '未能保存到系统相册，请检查存储空间',
+          theme: widget.theme,
+          icon: Icons.error_outline_rounded,
+        );
+      }
+    } catch (_) {
+      if (mounted) {
+        GlassToast.show(
+          context,
+          '保存明信片时发生异常',
+          theme: widget.theme,
+          icon: Icons.error_outline_rounded,
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _exporting = false);
+    }
+  }
+
+  Future<void> _handleShare() async {
+    if (_exporting) return;
+    setState(() => _exporting = true);
+    try {
+      final bytes = await _renderPngBytes();
+      if (bytes == null || bytes.isEmpty) {
+        if (mounted && !_imageFailed) {
+          GlassToast.show(
+            context,
+            '明信片渲染失败，请稍后重试',
+            theme: widget.theme,
+            icon: Icons.error_outline_rounded,
+          );
+        }
+        return;
+      }
+      final ts = DateTime.now().millisecondsSinceEpoch;
+      final ok = await MediaImportService.instance.sharePostcard(
+        bytes,
+        fileName: 'withyou_share_$ts.png',
+        text:
+            '${widget.libraryStore.coupleLabel} · ${widget.entry.photo.caption}',
+      );
+      if (!mounted) return;
+      if (!ok) {
+        GlassToast.show(
+          context,
+          '当前环境暂无可用的分享目标',
+          theme: widget.theme,
+          icon: Icons.info_outline_rounded,
+        );
+      }
+    } catch (_) {
+      if (mounted) {
+        GlassToast.show(
+          context,
+          '发起分享时发生异常',
+          theme: widget.theme,
+          icon: Icons.error_outline_rounded,
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _exporting = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = widget.theme;
+    final media = MediaQuery.of(context);
+    final maxH = (media.size.height - media.padding.top - 24).clamp(
+      380.0,
+      media.size.height * 0.90,
+    );
+    final whispers = widget.interactionStore.whispersFor(widget.entry.photo);
+
+    return Padding(
+      padding: EdgeInsets.fromLTRB(10, 0, 10, media.padding.bottom + 10),
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: maxH),
+        child: LiquidGlassContainer(
+          theme: theme,
+          fillColor: theme.glassFillElevated,
+          borderRadius: 28,
+          blurSigma: 24,
+          padding: const EdgeInsets.fromLTRB(18, 14, 18, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Center(
+                child: Container(
+                  width: 36,
+                  height: 3.5,
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(99),
+                    color: theme.textSecondary.withValues(alpha: 0.32),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: <Widget>[
+                  Expanded(
+                    child: Text(
+                      '制作回忆明信片',
+                      style: AppTheme.albumTitleStyle.copyWith(
+                        fontSize: 20,
+                        color: theme.textPrimary,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    onPressed: () => Navigator.of(context).pop(),
+                    icon: Icon(Icons.close_rounded, color: theme.textSecondary),
+                  ),
+                ],
+              ),
+              // 版式分段切换 + 悄悄话开关
+              Row(
+                children: <Widget>[
+                  Expanded(
+                    child: Container(
+                      padding: const EdgeInsets.all(3),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(999),
+                        color: theme.cardSurfaceBg,
+                        border: Border.all(color: theme.cardBorderColor),
+                      ),
+                      child: Row(
+                        children: PostcardStyle.values
+                            .map((style) {
+                              final active = _style == style;
+                              return Expanded(
+                                child: GestureDetector(
+                                  onTap: () {
+                                    if (!_exporting && _style != style) {
+                                      V3HapticsBridge.trigger('light_tap');
+                                      setState(() => _style = style);
+                                    }
+                                  },
+                                  child: AnimatedContainer(
+                                    duration: const Duration(milliseconds: 220),
+                                    curve: Curves.easeOutCubic,
+                                    padding: const EdgeInsets.symmetric(
+                                      vertical: 7,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      borderRadius: BorderRadius.circular(999),
+                                      color: active
+                                          ? theme.controlActiveBg
+                                          : Colors.transparent,
+                                    ),
+                                    alignment: Alignment.center,
+                                    child: Text(
+                                      style.label,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 12.5,
+                                        fontWeight: active
+                                            ? FontWeight.w600
+                                            : FontWeight.w400,
+                                        color: active
+                                            ? theme.controlActiveFg
+                                            : theme.textPrimary,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              );
+                            })
+                            .toList(growable: false),
+                      ),
+                    ),
+                  ),
+                  if (whispers.isNotEmpty) ...<Widget>[
+                    const SizedBox(width: 8),
+                    GestureDetector(
+                      onTap: () {
+                        if (_exporting) return;
+                        V3HapticsBridge.trigger('light_tap');
+                        setState(() => _includeWhispers = !_includeWhispers);
+                      },
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 11,
+                          vertical: 8,
+                        ),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(999),
+                          color: _includeWhispers
+                              ? theme.controlActiveBg
+                              : theme.cardSurfaceBg,
+                          border: Border.all(color: theme.cardBorderColor),
+                        ),
+                        child: Text(
+                          '悄悄话',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w500,
+                            color: _includeWhispers
+                                ? theme.controlActiveFg
+                                : theme.textSecondary,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+              const SizedBox(height: 14),
+              // 明信片 3:4 画布预览（RepaintBoundary 内部绝不放 BackdropFilter）
+              Flexible(
+                child: SingleChildScrollView(
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 320),
+                      child: RepaintBoundary(
+                        key: _boundaryKey,
+                        child: AspectRatio(
+                          aspectRatio: 3 / 4,
+                          child: AnimatedSwitcher(
+                            duration: const Duration(milliseconds: 240),
+                            child: _style == PostcardStyle.polaroid
+                                ? _PolaroidPostcardCanvas(
+                                    key: const ValueKey<String>(
+                                      'polaroid_card',
+                                    ),
+                                    entry: widget.entry,
+                                    whispers: _includeWhispers
+                                        ? whispers
+                                        : const <WhisperNote>[],
+                                    coupleLabel:
+                                        widget.libraryStore.coupleLabel,
+                                    togetherDays:
+                                        widget.libraryStore.togetherDays,
+                                    theme: theme,
+                                    screenWidth: media.size.width,
+                                    dpr: media.devicePixelRatio,
+                                  )
+                                : _EditorialFilmPostcardCanvas(
+                                    key: const ValueKey<String>('film_card'),
+                                    entry: widget.entry,
+                                    whispers: _includeWhispers
+                                        ? whispers
+                                        : const <WhisperNote>[],
+                                    coupleLabel:
+                                        widget.libraryStore.coupleLabel,
+                                    togetherDays:
+                                        widget.libraryStore.togetherDays,
+                                    theme: theme,
+                                    screenWidth: media.size.width,
+                                    dpr: media.devicePixelRatio,
+                                  ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+              // 底部保存与分享双按钮
+              Row(
+                children: <Widget>[
+                  Expanded(
+                    child: SpringPressable(
+                      onTap: _exporting ? null : _handleSaveToGallery,
+                      borderRadius: 999,
+                      rippleColor: theme.accent,
+                      child: Container(
+                        height: 46,
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(999),
+                          color: theme.cardSurfaceBg,
+                          border: Border.all(color: theme.cardBorderColor),
+                        ),
+                        alignment: Alignment.center,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            Icon(
+                              Icons.download_rounded,
+                              size: 18,
+                              color: theme.textPrimary,
+                            ),
+                            const SizedBox(width: 6),
+                            Text(
+                              _exporting ? '处理中…' : '保存到相册',
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w500,
+                                color: theme.textPrimary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: SpringPressable(
+                      onTap: _exporting ? null : _handleShare,
+                      borderRadius: 999,
+                      rippleColor: theme.accent,
+                      child: Container(
+                        height: 46,
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(999),
+                          color: theme.controlActiveBg,
+                        ),
+                        alignment: Alignment.center,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            Icon(
+                              Icons.ios_share_rounded,
+                              size: 17,
+                              color: theme.controlActiveFg,
+                            ),
+                            const SizedBox(width: 6),
+                            Text(
+                              _exporting ? '导出中…' : '分享给 TA',
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w600,
+                                color: theme.controlActiveFg,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _PolaroidPostcardCanvas extends StatelessWidget {
+  const _PolaroidPostcardCanvas({
+    super.key,
+    required this.entry,
+    required this.whispers,
+    required this.coupleLabel,
+    required this.togetherDays,
+    required this.theme,
+    required this.screenWidth,
+    required this.dpr,
+  });
+
+  final LibraryPhotoEntry entry;
+  final List<WhisperNote> whispers;
+  final String coupleLabel;
+  final int? togetherDays;
+  final AdaptivePhotoTheme theme;
+  final double screenWidth;
+  final double dpr;
+
+  @override
+  Widget build(BuildContext context) {
+    final photo = entry.photo;
+    final topWhispers = whispers.take(2).toList(growable: false);
+
+    return Container(
+      decoration: BoxDecoration(
+        color: const Color(0xFFFCF9F4),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: const Color(0x141A171C)),
+        boxShadow: const <BoxShadow>[
+          BoxShadow(
+            color: Color(0x261A171C),
+            blurRadius: 22,
+            offset: Offset(0, 10),
+          ),
+        ],
+      ),
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Expanded(
+            flex: 11,
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(10),
+              child: Stack(
+                fit: StackFit.expand,
+                children: <Widget>[
+                  Image(
+                    image: PhotoImageProviders.forTier(
+                      photo.assetPath,
+                      tier: PhotoDecodeTier.fullHero,
+                      logicalScreenWidth: screenWidth,
+                      devicePixelRatio: dpr,
+                    ),
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, _, _) => const SizedBox.expand(),
+                    gaplessPlayback: true,
+                  ),
+                  Positioned(
+                    right: 8,
+                    bottom: 8,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(999),
+                        color: const Color(0x991A171C),
+                      ),
+                      child: Text(
+                        '${photo.location} · ${photo.weatherTag}',
+                        style: const TextStyle(
+                          fontSize: 9.5,
+                          color: Colors.white,
+                          letterSpacing: 0.4,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Text(
+            photo.caption,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: AppTheme.chapterQuoteStyle.copyWith(
+              fontSize: 14.5,
+              height: 1.4,
+              color: const Color(0xFF1A171C),
+            ),
+          ),
+          if (topWhispers.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 6),
+            for (final w in topWhispers)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 2),
+                child: Text(
+                  '“${w.text}” — ${w.author}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 10.5,
+                    color: Color(0xFF5D5560),
+                    fontStyle: FontStyle.italic,
+                  ),
+                ),
+              ),
+          ],
+          const Spacer(),
+          Container(height: 0.6, color: const Color(0x181A171C)),
+          const SizedBox(height: 7),
+          Row(
+            children: <Widget>[
+              Icon(Icons.favorite_rounded, size: 11, color: theme.accent),
+              const SizedBox(width: 5),
+              Expanded(
+                child: Text(
+                  togetherDays != null
+                      ? '$coupleLabel · 相伴 $togetherDays 天'
+                      : '$coupleLabel · ${entry.album.title}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 10.5,
+                    color: Color(0xFF4A424D),
+                    letterSpacing: 0.4,
+                  ),
+                ),
+              ),
+              Text(
+                photo.dateLabel,
+                style: const TextStyle(fontSize: 10, color: Color(0xFF7B727D)),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _EditorialFilmPostcardCanvas extends StatelessWidget {
+  const _EditorialFilmPostcardCanvas({
+    super.key,
+    required this.entry,
+    required this.whispers,
+    required this.coupleLabel,
+    required this.togetherDays,
+    required this.theme,
+    required this.screenWidth,
+    required this.dpr,
+  });
+
+  final LibraryPhotoEntry entry;
+  final List<WhisperNote> whispers;
+  final String coupleLabel;
+  final int? togetherDays;
+  final AdaptivePhotoTheme theme;
+  final double screenWidth;
+  final double dpr;
+
+  @override
+  Widget build(BuildContext context) {
+    final photo = entry.photo;
+    final firstWhisper = whispers.isNotEmpty ? whispers.first : null;
+
+    return Container(
+      decoration: BoxDecoration(
+        color: const Color(0xFF141118),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
+        boxShadow: const <BoxShadow>[
+          BoxShadow(
+            color: Color(0x4A000000),
+            blurRadius: 24,
+            offset: Offset(0, 12),
+          ),
+        ],
+      ),
+      padding: const EdgeInsets.fromLTRB(14, 14, 14, 14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Flexible(
+                child: Text(
+                  'WITH YOU · ${photo.dateLabel}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 9.5,
+                    letterSpacing: 1.2,
+                    color: theme.accent,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Flexible(
+                child: Text(
+                  FilmExifHelper.tagFor(photo),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.right,
+                  style: const TextStyle(
+                    fontSize: 9,
+                    color: Color(0xFFA99FA6),
+                    letterSpacing: 0.4,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Expanded(
+            flex: 11,
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                _FilmSprocketColumn(),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Container(
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: theme.accent.withValues(alpha: 0.38),
+                        width: 0.8,
+                      ),
+                    ),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(9),
+                      child: Image(
+                        image: PhotoImageProviders.forTier(
+                          photo.assetPath,
+                          tier: PhotoDecodeTier.fullHero,
+                          logicalScreenWidth: screenWidth,
+                          devicePixelRatio: dpr,
+                        ),
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, _, _) => const SizedBox.expand(),
+                        gaplessPlayback: true,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                _FilmSprocketColumn(),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+          Text(
+            photo.caption,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.center,
+            style: AppTheme.captionLightStyle.copyWith(
+              fontSize: 14,
+              color: const Color(0xFFFAF5F2),
+            ),
+          ),
+          if (firstWhisper != null) ...<Widget>[
+            const SizedBox(height: 6),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(10),
+                color: Colors.white.withValues(alpha: 0.06),
+              ),
+              child: Text(
+                '${firstWhisper.author}：${firstWhisper.text}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  fontSize: 10.5,
+                  color: Color(0xFFD5CBD1),
+                ),
+              ),
+            ),
+          ],
+          const Spacer(),
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: Text(
+                  '${photo.location} · ${photo.timeLabel}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 10,
+                    color: Color(0xFFA99FA6),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Flexible(
+                child: Text(
+                  togetherDays != null
+                      ? '$coupleLabel · $togetherDays 天'
+                      : coupleLabel,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.right,
+                  style: TextStyle(fontSize: 10.5, color: theme.accent),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _FilmSprocketColumn extends StatelessWidget {
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: 6,
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+        children: List<Widget>.generate(
+          7,
+          (_) => Container(
+            width: 5,
+            height: 8,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(1.5),
+              color: Colors.white.withValues(alpha: 0.16),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

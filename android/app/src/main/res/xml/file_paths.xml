@@ -6,4 +6,7 @@
     <cache-path
         name="camera_cache"
         path="camera_cache/" />
+    <cache-path
+        name="shared_postcards"
+        path="shared_postcards/" />
 </paths>
