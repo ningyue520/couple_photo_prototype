@@ -1,5 +1,54 @@
 import 'package:material_ui/material_ui.dart';
 
+class AuraPalette {
+  const AuraPalette({
+    required this.primary,
+    required this.secondary,
+    required this.highlight,
+  });
+
+  final Color primary;
+  final Color secondary;
+  final Color highlight;
+
+  factory AuraPalette.velvetSafe({
+    required Color primary,
+    required Color secondary,
+    required Color highlight,
+  }) {
+    Color safe(Color color) {
+      final opaque = color.withValues(alpha: 1);
+      final hsl = HSLColor.fromColor(opaque);
+      if (hsl.saturation >= 0.18 &&
+          hsl.saturation <= 0.52 &&
+          hsl.lightness >= 0.16 &&
+          hsl.lightness <= 0.28) {
+        return opaque;
+      }
+      // Leave room for the 8-bit RGB rounding in HSLColor.toColor().
+      return hsl
+          .withSaturation(hsl.saturation.clamp(0.20, 0.50))
+          .withLightness(hsl.lightness.clamp(0.164, 0.276))
+          .toColor();
+    }
+
+    return AuraPalette(
+      primary: safe(primary),
+      secondary: safe(secondary),
+      highlight: highlight,
+    );
+  }
+
+  static AuraPalette lerp(AuraPalette a, AuraPalette b, double t) {
+    final value = t.isNaN ? 0.0 : t.clamp(0.0, 1.0);
+    return AuraPalette(
+      primary: Color.lerp(a.primary, b.primary, value)!,
+      secondary: Color.lerp(a.secondary, b.secondary, value)!,
+      highlight: Color.lerp(a.highlight, b.highlight, value)!,
+    );
+  }
+}
+
 /// 背面相纸上的单条双人悄悄话模型。
 class WhisperNote {
   const WhisperNote({
@@ -24,11 +73,11 @@ class WhisperNote {
   }
 
   Map<String, dynamic> toJson() => <String, dynamic>{
-        'author': author,
-        'text': text,
-        'timeLabel': timeLabel,
-        'isUserCreated': isUserCreated,
-      };
+    'author': author,
+    'text': text,
+    'timeLabel': timeLabel,
+    'isUserCreated': isUserCreated,
+  };
 }
 
 /// 单张照片条目模型（含四幕情绪章节、背面印章与昼夜氛围色）。
@@ -45,6 +94,10 @@ class PhotoItem {
     this.location = '海边',
     this.weatherTag = '微风',
     this.ambientHex = '#F5DEC8',
+    this.primaryAuraHex = '#4A332D',
+    this.secondaryAuraHex = '#243B4A',
+    this.highlightAuraHex = '#E0B488',
+    this.exifTag = '35mm · Film',
     this.initialHearts = 1,
     this.presetWhispers = const <WhisperNote>[],
   });
@@ -60,12 +113,22 @@ class PhotoItem {
   final String location;
   final String weatherTag;
   final String ambientHex;
+  final String primaryAuraHex;
+  final String secondaryAuraHex;
+  final String highlightAuraHex;
+  final String exifTag;
   final int initialHearts;
   final List<WhisperNote> presetWhispers;
 
   bool get isLandscape => aspectHint == 'landscape';
 
   Color get ambientColor => _parseHexColor(ambientHex, const Color(0xFFF5DEC8));
+
+  AuraPalette get velvetAura => AuraPalette.velvetSafe(
+    primary: _parseHexColor(primaryAuraHex, const Color(0xFF4A332D)),
+    secondary: _parseHexColor(secondaryAuraHex, const Color(0xFF243B4A)),
+    highlight: _parseHexColor(highlightAuraHex, const Color(0xFFE0B488)),
+  );
 
   factory PhotoItem.fromJson(Map<String, dynamic> json) {
     final rawWhispers = json['presetWhispers'] as List<dynamic>?;
@@ -81,12 +144,18 @@ class PhotoItem {
       location: (json['location'] as String?) ?? '海边',
       weatherTag: (json['weatherTag'] as String?) ?? '微风',
       ambientHex: (json['ambientHex'] as String?) ?? '#F5DEC8',
+      primaryAuraHex: (json['primaryAuraHex'] as String?) ?? '#4A332D',
+      secondaryAuraHex: (json['secondaryAuraHex'] as String?) ?? '#243B4A',
+      highlightAuraHex: (json['highlightAuraHex'] as String?) ?? '#E0B488',
+      exifTag: (json['exifTag'] as String?) ?? '35mm · Film',
       initialHearts: (json['initialHearts'] as num?)?.toInt() ?? 1,
       presetWhispers: rawWhispers == null
           ? const <WhisperNote>[]
           : rawWhispers
-              .map((item) => WhisperNote.fromJson(item as Map<String, dynamic>))
-              .toList(growable: false),
+                .map(
+                  (item) => WhisperNote.fromJson(item as Map<String, dynamic>),
+                )
+                .toList(growable: false),
     );
   }
 
@@ -123,6 +192,31 @@ class AlbumModel {
   final String coverPhotoId;
   final String closingLine;
   final List<PhotoItem> photos;
+
+  AuraPalette auraAtProgress(double progress) => auraAtPage(
+    (progress.isNaN ? 0.0 : progress.clamp(0.0, 1.0)) *
+        (photos.isEmpty ? 0 : photos.length - 1),
+  );
+
+  AuraPalette auraAtPage(double page) {
+    if (photos.isEmpty) {
+      return AuraPalette.velvetSafe(
+        primary: const Color(0xFF4A332D),
+        secondary: const Color(0xFF243B4A),
+        highlight: const Color(0xFFE0B488),
+      );
+    }
+    final value = page.isNaN
+        ? 0.0
+        : page.clamp(0.0, (photos.length - 1).toDouble());
+    final first = value.floor();
+    final next = (first + 1).clamp(0, photos.length - 1);
+    return AuraPalette.lerp(
+      photos[first].velvetAura,
+      photos[next].velvetAura,
+      value - first,
+    );
+  }
 
   PhotoItem get coverPhoto {
     for (final photo in photos) {

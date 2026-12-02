@@ -1,5 +1,5 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
-import 'package:material_ui/material_ui.dart';
 
 enum AppSoundEffect {
   shutter('shutter'),
@@ -10,7 +10,7 @@ enum AppSoundEffect {
   final String wireName;
 }
 
-/// 离线氛围音与细腻交互音效服务，带全局静音开关。
+/// Controls offline ambient audio, sound effects, and app-wide muting.
 class SoundService {
   SoundService._();
 
@@ -22,75 +22,38 @@ class SoundService {
 
   final ValueNotifier<bool> isMuted = ValueNotifier<bool>(false);
 
-  Future<void> toggleMute() async {
-    await setMuted(!isMuted.value);
-  }
+  Future<void> toggleMute() => setMuted(!isMuted.value);
 
   Future<void> setMuted(bool muted) async {
     isMuted.value = muted;
-    try {
-      await _channel.invokeMethod<void>('setMuted', <String, dynamic>{
-        'muted': muted,
-      });
-    } on MissingPluginException {
-      // 桌面与测试环境忽略
-    } on PlatformException {
-      // 忽略异常
-    }
+    await _invoke('setMuted', {'muted': muted});
   }
 
-  Future<void> startAmbient() async {
-    try {
-      await _channel.invokeMethod<void>('startAmbient');
-    } on MissingPluginException {
-      // 忽略
-    } on PlatformException {
-      // 忽略
-    }
-  }
+  Future<void> startAmbient({int fadeInMs = 600}) =>
+      _invoke('startAmbient', {'fadeInMs': fadeInMs});
 
-  Future<void> pauseAmbient() async {
-    try {
-      await _channel.invokeMethod<void>('pauseAmbient');
-    } on MissingPluginException {
-      // 忽略
-    } on PlatformException {
-      // 忽略
-    }
-  }
+  Future<void> pauseAmbient({int fadeOutMs = 320}) =>
+      _invoke('pauseAmbient', {'fadeOutMs': fadeOutMs});
 
-  Future<void> resumeAmbient() async {
-    try {
-      await _channel.invokeMethod<void>('resumeAmbient');
-    } on MissingPluginException {
-      // 忽略
-    } on PlatformException {
-      // 忽略
-    }
-  }
+  Future<void> resumeAmbient({int fadeInMs = 600}) =>
+      _invoke('resumeAmbient', {'fadeInMs': fadeInMs});
 
-  Future<void> stopAmbient() async {
-    try {
-      await _channel.invokeMethod<void>('stopAmbient');
-    } on MissingPluginException {
-      // 忽略
-    } on PlatformException {
-      // 忽略
-    }
-  }
+  Future<void> stopAmbient({int fadeOutMs = 320}) =>
+      _invoke('stopAmbient', {'fadeOutMs': fadeOutMs});
 
   Future<void> playSfx(AppSoundEffect effect) async {
-    if (isMuted.value) {
-      return;
+    if (!isMuted.value) {
+      await _invoke('playSfx', {'name': effect.wireName});
     }
+  }
+
+  Future<void> _invoke(String method, Map<String, Object> arguments) async {
     try {
-      await _channel.invokeMethod<void>('playSfx', <String, dynamic>{
-        'name': effect.wireName,
-      });
+      await _channel.invokeMethod<void>(method, arguments);
     } on MissingPluginException {
-      // 忽略
+      // Desktop and test hosts may not provide native audio.
     } on PlatformException {
-      // 忽略
+      // Native playback errors must not interrupt the album UI.
     }
   }
 }
