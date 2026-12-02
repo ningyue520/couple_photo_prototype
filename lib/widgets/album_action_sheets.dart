@@ -7,6 +7,7 @@ import '../services/album_library_store.dart';
 import '../services/media_import_service.dart';
 import '../theme/app_theme.dart';
 import '../utils/image_providers.dart';
+import 'anniversary_date_picker.dart';
 import 'create_album_sheet.dart';
 import 'liquid_glass.dart';
 import 'spring_pressable.dart';
@@ -226,11 +227,13 @@ class _EditPhotoMetaDialogState extends State<_EditPhotoMetaDialog> {
         theme: theme,
         fillColor: theme.glassFillElevated,
         borderRadius: 24,
+        blurSigma: 12,
         padding: const EdgeInsets.fromLTRB(22, 22, 22, 18),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
             Text(
               '编辑照片故事',
               style: AppTheme.chapterQuoteStyle.copyWith(
@@ -316,6 +319,7 @@ class _EditPhotoMetaDialogState extends State<_EditPhotoMetaDialog> {
               ],
             ),
           ],
+        ),
         ),
       ),
     );
@@ -537,11 +541,13 @@ class _CategoryNameDialogState extends State<_CategoryNameDialog> {
         theme: theme,
         fillColor: theme.glassFillElevated,
         borderRadius: 24,
+        blurSigma: 12,
         padding: const EdgeInsets.fromLTRB(22, 20, 22, 16),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
             Text(
               widget.title,
               style: AppTheme.chapterQuoteStyle.copyWith(
@@ -604,6 +610,7 @@ class _CategoryNameDialogState extends State<_CategoryNameDialog> {
               ],
             ),
           ],
+        ),
         ),
       ),
     );
@@ -770,25 +777,17 @@ class _CoupleProfileDialogState extends State<_CoupleProfileDialog> {
                     child: SpringPressable(
                       onTap: () async {
                         final now = DateTime.now();
-                        final picked = await showDatePicker(
-                          context: context,
-                          initialDate: _parseInitialDate(_dateText),
-                          firstDate: DateTime(2000, 1, 1),
-                          lastDate: DateTime(now.year + 10, 12, 31),
-                          builder: (pickerCtx, child) {
-                            final base = theme.isLight
-                                ? ThemeData.light(useMaterial3: true)
-                                : ThemeData.dark(useMaterial3: true);
-                            return Theme(
-                              data: base.copyWith(
-                                colorScheme: base.colorScheme.copyWith(
-                                  primary: theme.controlActiveBg,
-                                  onPrimary: theme.controlActiveFg,
-                                ),
-                              ),
-                              child: child!,
-                            );
-                          },
+                        final today = DateTime(now.year, now.month, now.day);
+                        final initial = _parseInitialDate(_dateText);
+                        final firstDate = DateTime(2000, 1, 1);
+                        final lastDate =
+                            initial.isAfter(today) ? initial : today;
+                        final picked = await showAnniversaryDatePickerDialog(
+                          context,
+                          initialDate: initial,
+                          firstDate: firstDate,
+                          lastDate: lastDate,
+                          theme: theme,
                         );
                         if (picked != null && mounted) {
                           final formatted =
