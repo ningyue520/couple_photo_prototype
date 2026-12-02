@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../services/album_library_store.dart';
@@ -43,6 +44,18 @@ Future<List<ImportedPhotoRecord>> showImportPhotosSheet(
   BuildContext context, {
   required AdaptivePhotoTheme theme,
 }) async {
+  final service = MediaImportService.instance;
+  MediaImportResult? recovered;
+  try {
+    final pending = await service.listPendingImports();
+    recovered = pending.where((result) => result.photos.isNotEmpty).firstOrNull;
+  } on PlatformException {
+    // A fresh import can still succeed if recovery is unavailable.
+  } on FormatException {
+    // Malformed recovery records are preserved by the native side.
+  }
+  if (!context.mounted) return const [];
+  final previousImport = recovered;
   V3HapticsBridge.trigger('light_tap');
   final choice = await showModalBottomSheet<String>(
     context: context,
@@ -74,6 +87,13 @@ Future<List<ImportedPhotoRecord>> showImportPhotosSheet(
                   ),
                 ),
                 Divider(height: 1, color: theme.dividerColor),
+                if (previousImport != null)
+                  _SheetOptionRow(
+                    icon: Icons.history_rounded,
+                    title: '继续上次导入（${previousImport.photos.length} 张）',
+                    theme: theme,
+                    onTap: () => Navigator.of(sheetCtx).pop('recover'),
+                  ),
                 _SheetOptionRow(
                   icon: Icons.photo_library_outlined,
                   title: '从手机相册选择（支持多选）',
@@ -94,14 +114,49 @@ Future<List<ImportedPhotoRecord>> showImportPhotosSheet(
     },
   );
 
-  if (choice == 'pick') {
-    return MediaImportService.instance.pickPhotos();
+  final result = switch (choice) {
+    'pick' => await service.pickPhotosDetailed(),
+    'camera' => await service.capturePhotoDetailed(),
+    'recover' => previousImport,
+    _ => null,
+  };
+  if (result == null || !context.mounted) return const [];
+  final message = switch (result.status) {
+    MediaImportStatus.failure => '照片导入失败，请重试。',
+    MediaImportStatus.partial => '已读取 ${result.photos.length} 张，${result.failureCount} 张未能导入。',
+    _ => null,
+  };
+  if (message != null) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message)),
+    );
   }
-  if (choice == 'camera') {
-    final one = await MediaImportService.instance.capturePhoto();
-    return one == null ? const <ImportedPhotoRecord>[] : <ImportedPhotoRecord>[one];
+  return result.photos;
+}
+
+Future<bool> saveImportedPhotos(
+  BuildContext context,
+  AlbumLibraryStore store,
+  List<ImportedPhotoRecord> records,
+) async {
+  try {
+    await store.flush();
+    if (!records.every((photo) => store.containsPhotoPath(photo.path))) {
+      throw StateError('Missing an imported photo reference');
+    }
+  } catch (_) {
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('照片尚未保存，可从「继续上次导入」重试。')),
+      );
+    }
+    return false;
   }
-  return const <ImportedPhotoRecord>[];
+  final operationIds = records.map((photo) => photo.operationId).nonNulls.toSet();
+  for (final id in operationIds) {
+    await MediaImportService.instance.acknowledgeImport(id);
+  }
+  return true;
 }
 
 /// 编辑单张照片的心情短句与地点。

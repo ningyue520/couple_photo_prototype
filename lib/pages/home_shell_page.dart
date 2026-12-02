@@ -206,8 +206,11 @@ class _HomeShellPageState extends State<HomeShellPage> {
       theme: theme,
     );
     if (targetAlbumId == null || !mounted) return;
-    await widget.libraryStore.addPhotosToAlbum(targetAlbumId, records);
-    V3HapticsBridge.trigger('heart_bloom');
+    final store = widget.libraryStore;
+    await store.addPhotosToAlbum(targetAlbumId, records);
+    if (mounted && await saveImportedPhotos(context, store, records)) {
+      V3HapticsBridge.trigger('heart_bloom');
+    }
   }
 
   Future<void> _handleDockPlusPressed(AdaptivePhotoTheme theme) async {
@@ -483,8 +486,10 @@ class _HomeShellPageState extends State<HomeShellPage> {
       );
     } else if (action == 'add_photos') {
       final records = await showImportPhotosSheet(context, theme: theme);
-      if (records.isNotEmpty) {
-        await widget.libraryStore.addPhotosToAlbum(album.albumId, records);
+      if (records.isNotEmpty && mounted) {
+        final store = widget.libraryStore;
+        await store.addPhotosToAlbum(album.albumId, records);
+        if (mounted) await saveImportedPhotos(context, store, records);
       }
     } else if (action == 'delete') {
       final confirm = await showDialog<bool>(

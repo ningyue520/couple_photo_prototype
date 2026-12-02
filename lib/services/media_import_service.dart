@@ -10,6 +10,8 @@ class ImportedPhotoRecord {
     required this.dateLabel,
     required this.timeLabel,
     required this.createdAtMs,
+    this.operationId,
+    this.itemIndex,
   });
 
   final String path;
@@ -19,8 +21,18 @@ class ImportedPhotoRecord {
   final String dateLabel;
   final String timeLabel;
   final int createdAtMs;
+  final String? operationId;
+  final int? itemIndex;
 
-  factory ImportedPhotoRecord.fromMap(Map<Object?, Object?> map) {
+  String? get stablePhotoId => operationId == null || itemIndex == null
+      ? null
+      : 'import:$operationId:$itemIndex';
+
+  factory ImportedPhotoRecord.fromMap(
+    Map<Object?, Object?> map, {
+    String? operationId,
+    int? itemIndex,
+  }) {
     return ImportedPhotoRecord(
       path: (map['path'] as String?) ?? '',
       width: (map['width'] as num?)?.toInt() ?? 1080,
@@ -31,8 +43,26 @@ class ImportedPhotoRecord {
       createdAtMs:
           (map['createdAtMs'] as num?)?.toInt() ??
           DateTime.now().millisecondsSinceEpoch,
+      operationId: operationId,
+      itemIndex: itemIndex,
     );
   }
+}
+
+enum MediaImportStatus { cancelled, success, partial, failure }
+
+class MediaImportResult {
+  const MediaImportResult({
+    required this.operationId,
+    required this.status,
+    required this.photos,
+    required this.failureCount,
+  });
+
+  final String? operationId;
+  final MediaImportStatus status;
+  final List<ImportedPhotoRecord> photos;
+  final int failureCount;
 }
 
 /// 媒体导入服务：通过原生通道调用系统照片选择器、系统相机并安全删除私有副本。
@@ -44,6 +74,128 @@ class MediaImportService {
   static const MethodChannel _channel = MethodChannel(
     'couple_photo_prototype/media',
   );
+
+  static const _failedResult = MediaImportResult(
+    operationId: null,
+    status: MediaImportStatus.failure,
+    photos: <ImportedPhotoRecord>[],
+    failureCount: 0,
+  );
+
+  Future<MediaImportResult> pickPhotosDetailed() =>
+      _importDetailed('pickPhotosDetailed');
+
+  Future<MediaImportResult> capturePhotoDetailed() =>
+      _importDetailed('capturePhotoDetailed');
+
+  Future<MediaImportResult> _importDetailed(String method) async {
+    try {
+      return _decodeResult(await _channel.invokeMethod<Object?>(method));
+    } on PlatformException {
+      return _failedResult;
+    } on MissingPluginException {
+      return _failedResult;
+    } on FormatException {
+      return _failedResult;
+    }
+  }
+
+  Future<List<MediaImportResult>> listPendingImports() async {
+    try {
+      final raw = await _channel.invokeMethod<Object?>('listPendingImports');
+      if (raw is! List) throw const FormatException('Invalid pending imports');
+      return List<MediaImportResult>.unmodifiable(raw.map(_decodeResult));
+    } on PlatformException {
+      throw PlatformException(code: 'media_import_unavailable');
+    } on MissingPluginException {
+      throw PlatformException(code: 'media_import_unavailable');
+    }
+  }
+
+  Future<bool> acknowledgeImport(String operationId) async {
+    try {
+      return await _channel.invokeMethod<bool>('acknowledgeImport', {
+            'operationId': operationId,
+          }) ??
+          false;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    } on TypeError {
+      return false;
+    }
+  }
+
+  static MediaImportResult _decodeResult(Object? raw) {
+    if (raw is! Map) throw const FormatException('Invalid import result');
+    final id = raw['operationId'];
+    final statusValue = raw['status'];
+    final items = raw['items'];
+    if ((id != null && (id is! String || id.isEmpty)) ||
+        statusValue is! String ||
+        items is! List) {
+      throw const FormatException('Invalid import result');
+    }
+    final statuses = MediaImportStatus.values.where(
+      (s) => s.name == statusValue,
+    );
+    if (statuses.isEmpty) throw const FormatException('Invalid import status');
+    final status = statuses.single;
+    final photos = <ImportedPhotoRecord>[];
+    final indices = <int>{};
+    var failures = 0;
+    for (final item in items) {
+      if (item is! Map || item['index'] is! int) {
+        throw const FormatException('Invalid import item');
+      }
+      final index = item['index'] as int;
+      if (index < 0 || !indices.add(index)) {
+        throw const FormatException('Invalid import item');
+      }
+      final record = item['record'];
+      final error = item['errorCode'];
+      if (record is Map && error == null) {
+        if (record['path'] is! String ||
+            (record['path'] as String).isEmpty ||
+            record['width'] is! int ||
+            (record['width'] as int) <= 0 ||
+            record['height'] is! int ||
+            (record['height'] as int) <= 0) {
+          throw const FormatException('Invalid imported photo');
+        }
+        try {
+          photos.add(
+            ImportedPhotoRecord.fromMap(
+              record,
+              operationId: id as String?,
+              itemIndex: index,
+            ),
+          );
+        } on TypeError {
+          throw const FormatException('Invalid imported photo');
+        }
+      } else if (record == null && error is String && error.isNotEmpty) {
+        failures++;
+      } else {
+        throw const FormatException('Invalid import item');
+      }
+    }
+    if ((status == MediaImportStatus.cancelled && items.isNotEmpty) ||
+        (status == MediaImportStatus.success &&
+            (photos.isEmpty || failures != 0)) ||
+        (status == MediaImportStatus.partial &&
+            (photos.isEmpty || failures == 0)) ||
+        (status == MediaImportStatus.failure && photos.isNotEmpty)) {
+      throw const FormatException('Inconsistent import result');
+    }
+    return MediaImportResult(
+      operationId: id as String?,
+      status: status,
+      photos: List<ImportedPhotoRecord>.unmodifiable(photos),
+      failureCount: failures,
+    );
+  }
 
   /// 调起系统相册多选，返回拷贝后的私有目录照片列表。
   Future<List<ImportedPhotoRecord>> pickPhotos() async {

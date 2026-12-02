@@ -58,7 +58,12 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
 
   late String _selectedCategory;
   final List<PhotoItem> _pickedPhotos = <PhotoItem>[];
+  final List<ImportedPhotoRecord> _pendingMedia = [];
+  final Set<String> _draftPaths = {};
   late AdaptivePhotoTheme _liveTheme;
+  String? _createdAlbumId;
+  bool _importing = false;
+  bool _submitting = false;
 
   @override
   void initState() {
@@ -87,16 +92,32 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
   }
 
   Future<void> _pickInitialPhotos() async {
-    final records = await MediaImportService.instance.pickPhotos();
-    if (!mounted || records.isEmpty) return;
+    if (_importing || _submitting) return;
+    _importing = true;
+    try {
+      final records = await showImportPhotosSheet(context, theme: _liveTheme);
+      if (!mounted || records.isEmpty) return;
+      await _prepareDraftPhotos(records);
+    } finally {
+      _importing = false;
+    }
+  }
+
+  Future<void> _prepareDraftPhotos(List<ImportedPhotoRecord> records) async {
     final baseTs = DateTime.now().millisecondsSinceEpoch;
     final List<PhotoItem> newItems = <PhotoItem>[];
     for (int i = 0; i < records.length; i++) {
       final r = records[i];
+      if (!_draftPaths.add(r.path) ||
+          (r.operationId != null &&
+              widget.libraryStore.containsPhotoPath(r.path))) {
+        continue;
+      }
       final palette = await PhotoPaletteExtractor.extractFromPath(r.path);
+      if (!mounted) return;
       newItems.add(
         PhotoItem(
-          id: 'u_${baseTs}_$i',
+          id: r.stablePhotoId ?? 'u_${baseTs}_$i',
           assetPath: r.path,
           timeLabel: r.timeLabel,
           dateLabel: r.dateLabel,
@@ -116,8 +137,11 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
     }
     if (!mounted) return;
     setState(() {
+      _pendingMedia.addAll(records);
       _pickedPhotos.addAll(newItems);
-      _liveTheme = AdaptivePhotoTheme.fromPhoto(_pickedPhotos.first);
+      if (_pickedPhotos.isNotEmpty) {
+        _liveTheme = AdaptivePhotoTheme.fromPhoto(_pickedPhotos.first);
+      }
     });
     V3HapticsBridge.trigger('glass_switch');
   }
@@ -135,38 +159,48 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
     });
   }
 
-  void _submit() {
-    final title = _titleCtrl.text.trim();
-    if (widget.existingAlbum != null) {
-      widget.libraryStore.updateAlbum(
-        albumId: widget.existingAlbum!.albumId,
-        title: title.isEmpty ? widget.existingAlbum!.title : title,
-        subtitle: _subtitleCtrl.text.trim(),
-        date: _dateCtrl.text.trim(),
-        category: _selectedCategory,
-      );
-      if (_pickedPhotos.isNotEmpty) {
-        widget.libraryStore.addPhotoItemsToAlbum(
-          widget.existingAlbum!.albumId,
-          _pickedPhotos,
+  Future<void> _submit() async {
+    if (_submitting || _importing) return;
+    _submitting = true;
+    try {
+      final store = widget.libraryStore;
+      final title = _titleCtrl.text.trim();
+      final existingId = widget.existingAlbum?.albumId ?? _createdAlbumId;
+      final newPhotos = _pickedPhotos
+          .where((photo) => !store.containsPhotoPath(photo.assetPath))
+          .toList(growable: false);
+      final String albumId;
+      if (existingId != null) {
+        albumId = existingId;
+        store.updateAlbum(
+          albumId: albumId,
+          title: title.isEmpty ? null : title,
+          subtitle: _subtitleCtrl.text.trim(),
+          date: _dateCtrl.text.trim(),
+          category: _selectedCategory,
         );
+        store.addPhotoItemsToAlbum(albumId, newPhotos);
+      } else {
+        final created = store.createAlbum(
+          title: title.isEmpty ? '新的时光相册' : title,
+          subtitle: _subtitleCtrl.text.trim(),
+          date: _dateCtrl.text.trim(),
+          category: _selectedCategory,
+          initialPhotos: newPhotos,
+        );
+        albumId = created.albumId;
+        _createdAlbumId = albumId;
       }
+      if (_pendingMedia.isNotEmpty &&
+          !await saveImportedPhotos(context, store, _pendingMedia)) {
+        return;
+      }
+      if (!mounted) return;
       V3HapticsBridge.trigger('glass_switch');
-      Navigator.of(context).pop(
-        widget.libraryStore.albumById(widget.existingAlbum!.albumId),
-      );
-      return;
+      Navigator.of(context).pop(store.albumById(albumId));
+    } finally {
+      _submitting = false;
     }
-
-    final created = widget.libraryStore.createAlbum(
-      title: title.isEmpty ? '新的时光相册' : title,
-      subtitle: _subtitleCtrl.text.trim(),
-      date: _dateCtrl.text.trim(),
-      category: _selectedCategory,
-      initialPhotos: _pickedPhotos,
-    );
-    V3HapticsBridge.trigger('glass_switch');
-    Navigator.of(context).pop(created);
   }
 
   @override

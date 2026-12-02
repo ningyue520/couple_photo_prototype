@@ -116,8 +116,11 @@ class _AlbumPageState extends State<AlbumPage> {
   ) async {
     final records = await showImportPhotosSheet(context, theme: theme);
     if (records.isEmpty || !mounted) return;
-    await widget.libraryStore.addPhotosToAlbum(album.albumId, records);
-    V3HapticsBridge.trigger('heart_bloom');
+    final store = widget.libraryStore;
+    await store.addPhotosToAlbum(album.albumId, records);
+    if (mounted && await saveImportedPhotos(context, store, records)) {
+      V3HapticsBridge.trigger('heart_bloom');
+    }
   }
 
   Future<void> _openViewer(AlbumModel album, int index) async {

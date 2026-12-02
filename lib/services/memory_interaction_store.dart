@@ -241,7 +241,7 @@ class MemoryInteractionStore extends ChangeNotifier {
         'write',
         <String, dynamic>{'content': jsonEncode(payload)},
       );
-      if (result == false) return false;
+      if (result != true) return false;
       _persistedVersion = version;
       return true;
     } on MissingPluginException {

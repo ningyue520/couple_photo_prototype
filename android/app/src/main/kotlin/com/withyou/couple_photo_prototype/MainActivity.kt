@@ -4,33 +4,27 @@ import android.Manifest
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
-import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.BitmapFactory
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.media.AudioAttributes
 import android.media.AudioManager
-import android.media.ExifInterface
 import android.media.MediaPlayer
 import android.media.SoundPool
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
-import android.provider.MediaStore
 import android.provider.Settings
 import android.system.Os
 import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.WindowManager
-import androidx.core.content.FileProvider
 import io.flutter.FlutterInjector
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -38,9 +32,6 @@ import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.IOException
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.abs
 
@@ -48,12 +39,9 @@ class MainActivity : FlutterActivity() {
     companion object {
         // A recreated Activity can overlap writes from the previous instance.
         private val storageExecutor = Executors.newSingleThreadExecutor()
-        private const val REQ_PICK_PHOTOS = 4101
-        private const val REQ_CAPTURE_PHOTO = 4102
     }
 
-    private var pendingMediaResult: MethodChannel.Result? = null
-    private var pendingCaptureFile: File? = null
+    private val mediaImport by lazy { MediaImportController(this) }
 
     private var tiltEvents: EventChannel.EventSink? = null
     private var tiltListener: SensorEventListener? = null
@@ -89,6 +77,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        mediaImport.restore(savedInstanceState)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
             window.decorView.setRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_HIGH)
         }
@@ -219,19 +208,13 @@ class MainActivity : FlutterActivity() {
         }
         MethodChannel(messenger, "couple_photo_prototype/media").setMethodCallHandler { call, result ->
             when (call.method) {
-                "pickPhotos" -> launchPhotoPicker(result)
-                "capturePhoto" -> launchCameraCapture(result)
-                "deletePhotoFile" -> {
-                    val path = call.argument<String>("path")
-                    if (path.isNullOrBlank()) {
-                        result.success(false)
-                        return@setMethodCallHandler
-                    }
-                    storageExecutor.execute {
-                        val deleted = deleteUserPhotoFile(path)
-                        runOnUiThread { result.success(deleted) }
-                    }
-                }
+                "pickPhotos" -> mediaImport.pick(result, false)
+                "capturePhoto" -> mediaImport.capture(result, false)
+                "pickPhotosDetailed" -> mediaImport.pick(result, true)
+                "capturePhotoDetailed" -> mediaImport.capture(result, true)
+                "listPendingImports" -> mediaImport.pending(result)
+                "acknowledgeImport" -> mediaImport.acknowledge(call.argument<String>("operationId"), result)
+                "deletePhotoFile" -> mediaImport.delete(call.argument<String>("path"), result)
                 else -> result.notImplemented()
             }
         }
@@ -250,190 +233,15 @@ class MainActivity : FlutterActivity() {
         return if (Regex("^[A-Za-z0-9_.-]+$").matches(safe)) safe else "memories_state.json"
     }
 
-    private fun userPhotosDir(): File {
-        val dir = File(filesDir, "user_photos")
-        if (!dir.exists()) dir.mkdirs()
-        return dir
-    }
-
-    private fun launchPhotoPicker(result: MethodChannel.Result) {
-        if (pendingMediaResult != null) {
-            result.error("busy", "A media operation is already in progress.", null)
-            return
-        }
-        pendingMediaResult = result
-        try {
-            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                Intent(MediaStore.ACTION_PICK_IMAGES).apply {
-                    putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, 30)
-                }
-            } else {
-                Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE)
-                    type = "image/*"
-                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-                }
-            }
-            @Suppress("DEPRECATION")
-            startActivityForResult(intent, REQ_PICK_PHOTOS)
-        } catch (_: Exception) {
-            try {
-                val fallback = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE)
-                    type = "image/*"
-                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-                }
-                @Suppress("DEPRECATION")
-                startActivityForResult(fallback, REQ_PICK_PHOTOS)
-            } catch (e: Exception) {
-                pendingMediaResult = null
-                result.error("picker_unavailable", e.message, null)
-            }
-        }
-    }
-
-    private fun launchCameraCapture(result: MethodChannel.Result) {
-        if (pendingMediaResult != null) {
-            result.error("busy", "A media operation is already in progress.", null)
-            return
-        }
-        try {
-            val file = File(userPhotosDir(), "cam_${System.currentTimeMillis()}.jpg")
-            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
-            val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
-                putExtra(MediaStore.EXTRA_OUTPUT, uri)
-                addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            pendingMediaResult = result
-            pendingCaptureFile = file
-            @Suppress("DEPRECATION")
-            startActivityForResult(intent, REQ_CAPTURE_PHOTO)
-        } catch (e: Exception) {
-            pendingCaptureFile?.delete()
-            pendingCaptureFile = null
-            pendingMediaResult = null
-            result.error("camera_unavailable", e.message, null)
-        }
-    }
-
-    private fun deleteUserPhotoFile(path: String): Boolean {
-        return try {
-            val baseDir = userPhotosDir().canonicalFile
-            val target = File(path).canonicalFile
-            target.parentFile == baseDir && (!target.exists() || (target.isFile && target.delete()))
-        } catch (_: Exception) {
-            false
-        }
+    override fun onSaveInstanceState(outState: Bundle) {
+        mediaImport.save(outState)
+        super.onSaveInstanceState(outState)
     }
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        val callback = pendingMediaResult ?: return
-        if (requestCode == REQ_PICK_PHOTOS) {
-            pendingMediaResult = null
-            if (resultCode != Activity.RESULT_OK || data == null) {
-                callback.success(emptyList<Map<String, Any>>())
-                return
-            }
-            val uris = mutableListOf<Uri>()
-            val clip = data.clipData
-            if (clip != null) {
-                for (i in 0 until clip.itemCount) {
-                    clip.getItemAt(i).uri?.let { uris.add(it) }
-                }
-            } else {
-                data.data?.let { uris.add(it) }
-            }
-            if (uris.isEmpty()) {
-                callback.success(emptyList<Map<String, Any>>())
-                return
-            }
-            storageExecutor.execute {
-                val baseTs = System.currentTimeMillis()
-                val imported = uris.mapIndexedNotNull { idx, uri ->
-                    copyUriToUserPhoto(uri, baseTs, idx)
-                }
-                runOnUiThread { callback.success(imported) }
-            }
-        } else if (requestCode == REQ_CAPTURE_PHOTO) {
-            pendingMediaResult = null
-            val captureFile = pendingCaptureFile
-            pendingCaptureFile = null
-            if (resultCode != Activity.RESULT_OK || captureFile == null) {
-                captureFile?.delete()
-                callback.success(null)
-                return
-            }
-            storageExecutor.execute {
-                if (!captureFile.exists() || captureFile.length() <= 0L) {
-                    captureFile.delete()
-                    runOnUiThread { callback.success(null) }
-                    return@execute
-                }
-                val record = inspectLocalPhotoFile(captureFile, System.currentTimeMillis())
-                runOnUiThread { callback.success(record) }
-            }
-        }
-    }
-
-    private fun copyUriToUserPhoto(uri: Uri, baseTs: Long, index: Int): Map<String, Any>? {
-        return try {
-            val ext = when (contentResolver.getType(uri)?.lowercase(Locale.ROOT)) {
-                "image/png" -> "png"
-                "image/webp" -> "webp"
-                else -> "jpg"
-            }
-            val dest = File(userPhotosDir(), "photo_${baseTs}_$index.$ext")
-            contentResolver.openInputStream(uri)?.use { input ->
-                dest.outputStream().use { output ->
-                    input.copyTo(output)
-                }
-            } ?: return null
-            if (!dest.exists() || dest.length() <= 0L) {
-                dest.delete()
-                return null
-            }
-            inspectLocalPhotoFile(dest, baseTs + index)
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private fun inspectLocalPhotoFile(file: File, timestampMs: Long): Map<String, Any> {
-        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(file.absolutePath, opts)
-        var width = opts.outWidth.coerceAtLeast(1)
-        var height = opts.outHeight.coerceAtLeast(1)
-        try {
-            val exif = ExifInterface(file.absolutePath)
-            val orientation = exif.getAttributeInt(
-                ExifInterface.TAG_ORIENTATION,
-                ExifInterface.ORIENTATION_NORMAL
-            )
-            if (orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
-                orientation == ExifInterface.ORIENTATION_ROTATE_270 ||
-                orientation == ExifInterface.ORIENTATION_TRANSPOSE ||
-                orientation == ExifInterface.ORIENTATION_TRANSVERSE
-            ) {
-                val tmp = width
-                width = height
-                height = tmp
-            }
-        } catch (_: Exception) {}
-        val aspectHint = if (width >= height) "landscape" else "portrait"
-        val now = Date(timestampMs)
-        val dateLabel = SimpleDateFormat("yyyy.MM.dd", Locale.US).format(now)
-        val timeLabel = SimpleDateFormat("HH:mm", Locale.US).format(now)
-        return mapOf(
-            "path" to file.absolutePath,
-            "width" to width,
-            "height" to height,
-            "aspectHint" to aspectHint,
-            "dateLabel" to dateLabel,
-            "timeLabel" to timeLabel,
-            "createdAtMs" to timestampMs,
-        )
+        mediaImport.onActivityResult(requestCode, resultCode, data)
     }
 
     private fun duration(value: Number?, default: Long): Long = (value?.toLong() ?: default).coerceIn(0, 10000)

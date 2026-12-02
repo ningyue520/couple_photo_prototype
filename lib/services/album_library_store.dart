@@ -235,6 +235,9 @@ class AlbumLibraryStore extends ChangeNotifier {
     return null;
   }
 
+  bool containsPhotoPath(String path) =>
+      _albums.any((album) => album.photos.any((photo) => photo.assetPath == path));
+
   List<AlbumModel> albumsForCategory(String? category) {
     final all = albums;
     if (category == null || category == '全部') {
@@ -434,14 +437,21 @@ class AlbumLibraryStore extends ChangeNotifier {
     String albumId,
     List<ImportedPhotoRecord> records,
   ) async {
-    if (records.isEmpty) return const <PhotoItem>[];
+    if (records.isEmpty || albumById(albumId) == null) {
+      return const <PhotoItem>[];
+    }
     final items = <PhotoItem>[];
+    final batchPaths = <String>{};
     final baseTs = DateTime.now().millisecondsSinceEpoch;
     for (var i = 0; i < records.length; i++) {
       final r = records[i];
+      if (!batchPaths.add(r.path) ||
+          (r.operationId != null && containsPhotoPath(r.path))) {
+        continue;
+      }
       items.add(
         PhotoItem(
-          id: 'u_${baseTs}_$i',
+          id: r.stablePhotoId ?? 'u_${baseTs}_$i',
           assetPath: r.path,
           timeLabel: r.timeLabel,
           dateLabel: r.dateLabel,
@@ -706,7 +716,7 @@ class AlbumLibraryStore extends ChangeNotifier {
           'content': jsonEncode(payload),
         },
       );
-      if (result == false) return false;
+      if (result != true) return false;
       _persistedVersion = version;
       return true;
     } on MissingPluginException {
