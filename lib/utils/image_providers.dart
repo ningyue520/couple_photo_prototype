@@ -1,43 +1,71 @@
 import 'package:flutter/widgets.dart';
 
-/// 根据渲染场景计算合适的图片解码宽度，兼顾首帧速度与放大清晰度。
+enum PhotoDecodeTier {
+  microGrid,
+  editorialCard,
+  polaroidStage,
+  fullHero,
+  fullZoomable,
+}
+
 class PhotoImageProviders {
   PhotoImageProviders._();
 
-  static ImageProvider thumbnail(
+  static const int _maximumProviders = 256;
+  static final _cache = <(String, int), ImageProvider>{};
+
+  static ImageProvider _provider(String assetPath, int width) {
+    final key = (assetPath, width);
+    final existing = _cache.remove(key);
+    if (existing != null) {
+      _cache[key] = existing;
+      return existing;
+    }
+    final provider = ResizeImage(AssetImage(assetPath), width: width);
+    if (_cache.length >= _maximumProviders) _cache.remove(_cache.keys.first);
+    _cache[key] = provider;
+    return provider;
+  }
+
+  static void clearProviderCache() => _cache.clear();
+
+  static ImageProvider forTier(
     String assetPath, {
-    required int cacheWidth,
+    required PhotoDecodeTier tier,
+    required double logicalScreenWidth,
+    required double devicePixelRatio,
   }) {
-    final safeWidth = cacheWidth.clamp(240, 1200);
-    return ResizeImage(
-      AssetImage(assetPath),
-      width: safeWidth,
+    final width = logicalScreenWidth.isNaN || devicePixelRatio.isNaN
+        ? 0.0
+        : logicalScreenWidth * devicePixelRatio;
+    final safeWidth = width.isNaN ? 0.0 : width;
+    final (scale, minimum, maximum) = switch (tier) {
+      PhotoDecodeTier.microGrid => (1 / 3, 240.0, 480.0),
+      PhotoDecodeTier.editorialCard => (1.0, 480.0, 1080.0),
+      PhotoDecodeTier.polaroidStage => (0.5, 520.0, 960.0),
+      PhotoDecodeTier.fullHero => (1.0, 720.0, 1440.0),
+      PhotoDecodeTier.fullZoomable => (2.2, 1080.0, 2600.0),
+    };
+    return _provider(
+      assetPath,
+      (safeWidth * scale).clamp(minimum, maximum).round(),
     );
   }
 
-  static ImageProvider cover(
-    String assetPath, {
-    required int cacheWidth,
-  }) {
-    final safeWidth = cacheWidth.clamp(600, 1800);
-    return ResizeImage(
-      AssetImage(assetPath),
-      width: safeWidth,
-    );
-  }
+  static ImageProvider thumbnail(String assetPath, {required int cacheWidth}) =>
+      _provider(assetPath, cacheWidth.clamp(240, 1200));
+
+  static ImageProvider cover(String assetPath, {required int cacheWidth}) =>
+      _provider(assetPath, cacheWidth.clamp(600, 1800));
 
   static ImageProvider fullScreen(
     String assetPath, {
     required double logicalScreenWidth,
     required double devicePixelRatio,
-  }) {
-    // 预留 2.2x 双击缩放所需分辨率，同时限制上限避免低端机爆内存
-    final targetWidth = (logicalScreenWidth * devicePixelRatio * 2.2)
-        .clamp(1080.0, 2600.0)
-        .round();
-    return ResizeImage(
-      AssetImage(assetPath),
-      width: targetWidth,
-    );
-  }
+  }) => forTier(
+    assetPath,
+    tier: PhotoDecodeTier.fullZoomable,
+    logicalScreenWidth: logicalScreenWidth,
+    devicePixelRatio: devicePixelRatio,
+  );
 }

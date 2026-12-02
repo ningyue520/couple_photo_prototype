@@ -31,7 +31,11 @@
           "text": "那片云好像棉花糖，难得你没在副驾睡着",
           "timeLabel": "14:15"
         }
-      ]
+      ],
+      "primaryAuraHex": "#4A332D",
+      "secondaryAuraHex": "#243B4A",
+      "highlightAuraHex": "#E0B488",
+      "exifTag": "35mm · Portra 400 · f/4"
     },
     {
       "id": "photo_02",
@@ -52,7 +56,11 @@
           "text": "冰块咔哒咔哒响的时候突然觉得好开心",
           "timeLabel": "14:50"
         }
-      ]
+      ],
+      "primaryAuraHex": "#523526",
+      "secondaryAuraHex": "#2F424D",
+      "highlightAuraHex": "#F0B982",
+      "exifTag": "35mm · Gold 200 · 1/500s"
     },
     {
       "id": "photo_03",
@@ -78,7 +86,11 @@
           "text": "下次要带一条薄毯来海边发呆一整天",
           "timeLabel": "15:28"
         }
-      ]
+      ],
+      "primaryAuraHex": "#1F3947",
+      "secondaryAuraHex": "#3A4652",
+      "highlightAuraHex": "#9EC6D8",
+      "exifTag": "35mm · Ektar 100 · f/8"
     },
     {
       "id": "photo_04",
@@ -99,7 +111,11 @@
           "text": "这一张被我偷偷设成备用锁屏了",
           "timeLabel": "15:55"
         }
-      ]
+      ],
+      "primaryAuraHex": "#243D48",
+      "secondaryAuraHex": "#473A42",
+      "highlightAuraHex": "#B8D0D8",
+      "exifTag": "35mm · Portra 400 · f/2.8"
     },
     {
       "id": "photo_05",
@@ -120,7 +136,11 @@
           "text": "海盐冰淇淋化到手指上你帮我擦掉的那下",
           "timeLabel": "16:20"
         }
-      ]
+      ],
+      "primaryAuraHex": "#2D3D47",
+      "secondaryAuraHex": "#4D393A",
+      "highlightAuraHex": "#D7C4B8",
+      "exifTag": "35mm · Portra 400 · f/2"
     },
     {
       "id": "photo_06",
@@ -146,7 +166,11 @@
           "text": "风大到按错连拍，好在笑得很自然",
           "timeLabel": "17:01"
         }
-      ]
+      ],
+      "primaryAuraHex": "#4E2F38",
+      "secondaryAuraHex": "#3B2E3E",
+      "highlightAuraHex": "#E49EB0",
+      "exifTag": "35mm · Portra 800 · f/2"
     },
     {
       "id": "photo_07",
@@ -167,7 +191,11 @@
           "text": "两个影子挨在一起走着走着就天黑了",
           "timeLabel": "17:36"
         }
-      ]
+      ],
+      "primaryAuraHex": "#533228",
+      "secondaryAuraHex": "#3B2834",
+      "highlightAuraHex": "#F2B488",
+      "exifTag": "35mm · Gold 200 · 1/250s"
     },
     {
       "id": "photo_08",
@@ -188,7 +216,11 @@
           "text": "那五分钟什么话都没讲，却觉得特别安心",
           "timeLabel": "18:10"
         }
-      ]
+      ],
+      "primaryAuraHex": "#4A2B36",
+      "secondaryAuraHex": "#272B45",
+      "highlightAuraHex": "#E9A0A8",
+      "exifTag": "35mm · Cinestill 800T · f/2.8"
     },
     {
       "id": "photo_09",
@@ -209,7 +241,11 @@
           "text": "拉钩说好了，十月起风的时候再来看同一盏灯",
           "timeLabel": "19:22"
         }
-      ]
+      ],
+      "primaryAuraHex": "#1B243B",
+      "secondaryAuraHex": "#3A2B3B",
+      "highlightAuraHex": "#E6B87A",
+      "exifTag": "35mm · Cinestill 800T · f/1.4"
     }
   ]
 }

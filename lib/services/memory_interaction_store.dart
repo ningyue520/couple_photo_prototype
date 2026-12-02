@@ -1,12 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
-import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
 
-/// 本地持久化存储：管理每张照片的「心动微光计数」与「双人悄悄话」。
+/// Stores per-photo interactions and persists them through the native channel.
 class MemoryInteractionStore extends ChangeNotifier {
   MemoryInteractionStore();
 
@@ -17,47 +17,84 @@ class MemoryInteractionStore extends ChangeNotifier {
   final Map<String, int> _hearts = <String, int>{};
   final Map<String, List<WhisperNote>> _userWhispers =
       <String, List<WhisperNote>>{};
-  bool _loaded = false;
+  final Map<String, ValueNotifier<int>> _heartNotifiers =
+      <String, ValueNotifier<int>>{};
+  final ValueNotifier<int> totalExtraHeartsNotifier = ValueNotifier<int>(0);
+  Future<void>? _loadFuture;
+  Future<bool>? _writeFuture;
+  Timer? _debounce;
+  int _version = 0;
+  int _persistedVersion = 0;
+  bool _hasDiscoveredFlip = false;
+  bool _disposed = false;
 
-  Future<void> load() async {
-    if (_loaded) {
-      return;
-    }
-    _loaded = true;
+  bool get hasDiscoveredFlip => _hasDiscoveredFlip;
+
+  int extraHeartsFor(String photoId) => _hearts[photoId] ?? 0;
+
+  /// The listenable value is the extra count, excluding initial hearts.
+  ValueListenable<int> extraHeartListenableFor(String photoId) {
+    return _heartNotifiers.putIfAbsent(
+      photoId,
+      () => ValueNotifier<int>(extraHeartsFor(photoId)),
+    );
+  }
+
+  Future<void> load() => _loadFuture ??= _read();
+
+  Future<void> _read() async {
     try {
       final raw = await _channel.invokeMethod<String>('read');
-      if (raw == null || raw.isEmpty) {
-        return;
-      }
-      final decoded = jsonDecode(raw) as Map<String, dynamic>;
-      final rawHearts = decoded['hearts'] as Map<String, dynamic>?;
-      if (rawHearts != null) {
+      if (raw == null || raw.isEmpty) return;
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map<String, dynamic>) return;
+      final rawHearts = decoded['hearts'];
+      if (rawHearts is Map<String, dynamic>) {
         for (final entry in rawHearts.entries) {
-          _hearts[entry.key] = (entry.value as num).toInt();
+          if (entry.value is num) {
+            _hearts[entry.key] =
+                (entry.value as num).toInt() + extraHeartsFor(entry.key);
+          }
         }
       }
-      final rawWhispers = decoded['whispers'] as Map<String, dynamic>?;
-      if (rawWhispers != null) {
+      final rawWhispers = decoded['whispers'];
+      if (rawWhispers is Map<String, dynamic>) {
         for (final entry in rawWhispers.entries) {
-          final list = (entry.value as List<dynamic>)
-              .map((item) => WhisperNote.fromJson(item as Map<String, dynamic>))
-              .toList();
-          _userWhispers[entry.key] = list;
+          if (entry.value is! List) continue;
+          final notes = <WhisperNote>[];
+          for (final item in entry.value as List) {
+            if (item is Map<String, dynamic>) {
+              try {
+                notes.add(WhisperNote.fromJson(item));
+              } on TypeError {
+                // Skip a malformed entry while preserving the remaining state.
+              }
+            }
+          }
+          notes.addAll(_userWhispers[entry.key] ?? const <WhisperNote>[]);
+          _userWhispers[entry.key] = notes;
         }
       }
-      notifyListeners();
+      _hasDiscoveredFlip =
+          _hasDiscoveredFlip || decoded['hasDiscoveredFlip'] == true;
+      if (!_disposed) {
+        for (final entry in _heartNotifiers.entries) {
+          entry.value.value = extraHeartsFor(entry.key);
+        }
+        _updateTotal();
+        notifyListeners();
+      }
     } on MissingPluginException {
-      // 桌面及测试环境使用内存态即可
+      // The store remains usable in memory without a native plugin.
     } on PlatformException {
-      // 忽略读取异常
+      // Preserve in-memory changes if storage is unavailable.
     } on FormatException {
-      // 忽略损坏 JSON
+      // Ignore malformed persisted JSON.
     }
   }
 
-  int heartCountFor(PhotoItem photo) {
-    return photo.initialHearts + (_hearts[photo.id] ?? 0);
-  }
+  int heartCountFor(PhotoItem photo) =>
+      photo.initialHearts + extraHeartsFor(photo.id);
 
   int totalHearts(AlbumModel album) {
     var total = 0;
@@ -67,17 +104,29 @@ class MemoryInteractionStore extends ChangeNotifier {
     return total;
   }
 
-  List<WhisperNote> whispersFor(PhotoItem photo) {
-    return <WhisperNote>[
-      ...photo.presetWhispers,
-      ...(_userWhispers[photo.id] ?? const <WhisperNote>[]),
-    ];
-  }
+  List<WhisperNote> whispersFor(PhotoItem photo) => <WhisperNote>[
+    ...photo.presetWhispers,
+    ...(_userWhispers[photo.id] ?? const <WhisperNote>[]),
+  ];
 
   void addHeart(String photoId) {
-    _hearts[photoId] = (_hearts[photoId] ?? 0) + 1;
+    addHearts(photoId);
     notifyListeners();
-    unawaited(_persist());
+  }
+
+  void addHearts(String photoId, {int count = 1}) {
+    if (count <= 0) return;
+    _hearts[photoId] = extraHeartsFor(photoId) + count;
+    _heartNotifiers[photoId]?.value = extraHeartsFor(photoId);
+    _updateTotal();
+    _scheduleWrite();
+  }
+
+  void markFlipDiscovered() {
+    if (_hasDiscoveredFlip) return;
+    _hasDiscoveredFlip = true;
+    notifyListeners();
+    _scheduleWrite();
   }
 
   void addWhisper({
@@ -86,9 +135,7 @@ class MemoryInteractionStore extends ChangeNotifier {
     required String text,
   }) {
     final trimmed = text.trim();
-    if (trimmed.isEmpty) {
-      return;
-    }
+    if (trimmed.isEmpty) return;
     final now = DateTime.now();
     final hh = now.hour.toString().padLeft(2, '0');
     final mm = now.minute.toString().padLeft(2, '0');
@@ -98,30 +145,81 @@ class MemoryInteractionStore extends ChangeNotifier {
       timeLabel: '$hh:$mm',
       isUserCreated: true,
     );
-    final list = _userWhispers.putIfAbsent(photoId, () => <WhisperNote>[]);
-    list.add(note);
+    _userWhispers.putIfAbsent(photoId, () => <WhisperNote>[]).add(note);
     notifyListeners();
-    unawaited(_persist());
+    _scheduleWrite();
   }
 
-  Future<void> _persist() async {
-    try {
-      final payload = <String, dynamic>{
-        'hearts': _hearts,
-        'whispers': _userWhispers.map(
-          (key, value) => MapEntry(
-            key,
-            value.map((w) => w.toJson()).toList(),
-          ),
-        ),
-      };
-      await _channel.invokeMethod<bool>('write', <String, dynamic>{
-        'content': jsonEncode(payload),
-      });
-    } on MissingPluginException {
-      // 忽略
-    } on PlatformException {
-      // 忽略
+  void _updateTotal() {
+    totalExtraHeartsNotifier.value = _hearts.values.fold<int>(
+      0,
+      (total, count) => total + count,
+    );
+  }
+
+  void _scheduleWrite() {
+    _version++;
+    _debounce?.cancel();
+    _debounce = Timer(const Duration(milliseconds: 400), () {
+      _debounce = null;
+      unawaited(_persist());
+    });
+  }
+
+  /// Saves all revisions pending at the time of this call.
+  Future<void> flush() {
+    _debounce?.cancel();
+    _debounce = null;
+    return _persist(flushVersion: _version);
+  }
+
+  Future<void> _persist({int? flushVersion}) async {
+    if (_version == _persistedVersion) return;
+    await load();
+    while (_persistedVersion < _version) {
+      if (_debounce != null &&
+          (flushVersion == null || _persistedVersion >= flushVersion)) {
+        return;
+      }
+      final current = _writeFuture ??= _writeSnapshot();
+      final succeeded = await current;
+      if (identical(_writeFuture, current)) _writeFuture = null;
+      if (!succeeded) return;
     }
+  }
+
+  Future<bool> _writeSnapshot() async {
+    final version = _version;
+    final payload = <String, dynamic>{
+      'hearts': _hearts,
+      'whispers': _userWhispers.map(
+        (key, value) => MapEntry(key, value.map((w) => w.toJson()).toList()),
+      ),
+      'hasDiscoveredFlip': _hasDiscoveredFlip,
+    };
+    try {
+      final result = await _channel.invokeMethod<bool>(
+        'write',
+        <String, dynamic>{'content': jsonEncode(payload)},
+      );
+      if (result == false) return false;
+      _persistedVersion = version;
+      return true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    unawaited(flush());
+    for (final notifier in _heartNotifiers.values) {
+      notifier.dispose();
+    }
+    totalExtraHeartsNotifier.dispose();
+    super.dispose();
   }
 }

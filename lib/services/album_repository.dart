@@ -12,10 +12,32 @@ class AlbumRepository {
 
   final String manifestAssetPath;
 
-  Future<AlbumModel> loadSeasideAlbum([AssetBundle? bundle]) async {
-    final activeBundle = bundle ?? rootBundle;
-    final jsonString = await activeBundle.loadString(manifestAssetPath);
-    final decoded = jsonDecode(jsonString) as Map<String, dynamic>;
-    return AlbumModel.fromJson(decoded);
+  static final Map<String, Future<AlbumModel>> _cache = {};
+
+  static void clearCache() => _cache.clear();
+
+  Future<AlbumModel> loadSeasideAlbum([AssetBundle? bundle]) {
+    Future<AlbumModel> load(AssetBundle source) async {
+      final jsonString = await source.loadString(manifestAssetPath);
+      return AlbumModel.fromJson(
+        jsonDecode(jsonString) as Map<String, dynamic>,
+      );
+    }
+
+    if (bundle != null) return load(bundle);
+    final cached = _cache[manifestAssetPath];
+    if (cached != null) return cached;
+    late final Future<AlbumModel> future;
+    future = load(rootBundle).then(
+      (album) => album,
+      onError: (Object error, StackTrace stack) {
+        if (identical(_cache[manifestAssetPath], future)) {
+          _cache.remove(manifestAssetPath);
+        }
+        Error.throwWithStackTrace(error, stack);
+      },
+    );
+    _cache[manifestAssetPath] = future;
+    return future;
   }
 }
