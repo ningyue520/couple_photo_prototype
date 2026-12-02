@@ -1,0 +1,16 @@
+# Couple Photo Prototype
+
+- This is the Flutter and Android prototype for 与你同框. Use Flutter 3.50.1 and Dart 3.14.0 from `D:/Android/Flutter/bin`.
+- `lib/models`, `lib/services`, `lib/utils`, `assets/data`, and Android host code contain the V3 backend. Coordinate concurrent work using the ownership list in the desktop V3 backend spec.
+- Use `package:material_ui/material_ui.dart` for Material APIs. Keep existing public Dart APIs and platform channel names compatible.
+- Run `flutter analyze`, `flutter test`, and an Android build before reporting Android host changes as verified. Report hardware behavior separately when hardware is unavailable.
+
+## V3 backend acceptance
+
+The desktop `couple_photo_v3_backend_for_gpt.md` is the API contract. It is the current source for repository location and file ownership.
+
+1. Load and cache all nine manifest entries. Test the palette clamps, fallback colors, and interpolation boundaries.
+2. Preserve legacy interaction state and listener behavior. Test per-photo counts, debounced writes, explicit flush, and safe writes when requests overlap.
+3. Reuse bounded decode providers and schedule preloads at idle priority. Test cache configuration and page disposal.
+4. Keep native commands compatible. Verify Android compilation for atomic background storage, asynchronous audio, display selection, tilt lifecycle, and haptic fallback.
+5. Run the existing widget suite alongside the new backend suite. Keep frontend edits out of the backend change.

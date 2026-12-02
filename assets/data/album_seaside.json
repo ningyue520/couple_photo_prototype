@@ -1,0 +1,215 @@
+{
+  "albumId": "seaside_20260919",
+  "title": "海边那天",
+  "date": "2026.09.19",
+  "subtitle": "风很大，但橘子汽水是甜的",
+  "coupleLabel": "小满 & 阿泽",
+  "coverPhotoId": "photo_01",
+  "closingLine": "那天一共 9 张，下一次去哪呢",
+  "photos": [
+    {
+      "id": "photo_01",
+      "assetPath": "assets/photos/01_window.jpg",
+      "timeLabel": "14:12",
+      "caption": "刚上高速就闻到海风了",
+      "aspectHint": "landscape",
+      "chapterIndex": 0,
+      "chapterTag": "01 · 起 · 期待",
+      "chapterNote": "摇下车窗的那一刻，周末才真正开始",
+      "location": "滨海环岛公路",
+      "weatherTag": "晴 · 微风 24°C",
+      "ambientHex": "#F5DEC8",
+      "initialHearts": 3,
+      "presetWhispers": [
+        {
+          "author": "小满",
+          "text": "耳机里正好放到你昨天推荐的那首歌",
+          "timeLabel": "14:13"
+        },
+        {
+          "author": "阿泽",
+          "text": "那片云好像棉花糖，难得你没在副驾睡着",
+          "timeLabel": "14:15"
+        }
+      ]
+    },
+    {
+      "id": "photo_02",
+      "assetPath": "assets/photos/02_drinks.jpg",
+      "timeLabel": "14:48",
+      "caption": "橘子汽水的冰块化得好快",
+      "aspectHint": "portrait",
+      "chapterIndex": 0,
+      "chapterTag": "01 · 起 · 期待",
+      "chapterNote": "摇下车窗的那一刻，周末才真正开始",
+      "location": "礁石边木桌小店",
+      "weatherTag": "日光透明 · 26°C",
+      "ambientHex": "#F6DFC4",
+      "initialHearts": 2,
+      "presetWhispers": [
+        {
+          "author": "小满",
+          "text": "冰块咔哒咔哒响的时候突然觉得好开心",
+          "timeLabel": "14:50"
+        }
+      ]
+    },
+    {
+      "id": "photo_03",
+      "assetPath": "assets/photos/03_coastline.jpg",
+      "timeLabel": "15:25",
+      "caption": "终于看见海的那一秒",
+      "aspectHint": "landscape",
+      "chapterIndex": 1,
+      "chapterTag": "02 · 承 · 松弛",
+      "chapterNote": "把城市的待办都留在岸上，只管吹风",
+      "location": "南湾防波堤长廊",
+      "weatherTag": "海风轻拂 · 25°C",
+      "ambientHex": "#D5E7EE",
+      "initialHearts": 4,
+      "presetWhispers": [
+        {
+          "author": "阿泽",
+          "text": "你站在栏杆边不肯走，我偷偷按了好几张",
+          "timeLabel": "15:26"
+        },
+        {
+          "author": "小满",
+          "text": "下次要带一条薄毯来海边发呆一整天",
+          "timeLabel": "15:28"
+        }
+      ]
+    },
+    {
+      "id": "photo_04",
+      "assetPath": "assets/photos/04_backview.jpg",
+      "timeLabel": "15:52",
+      "caption": "你回头喊我看浪花",
+      "aspectHint": "portrait",
+      "chapterIndex": 1,
+      "chapterTag": "02 · 承 · 松弛",
+      "chapterNote": "把城市的待办都留在岸上，只管吹风",
+      "location": "白沙海滨栈道",
+      "weatherTag": "海浪阵风 · 24°C",
+      "ambientHex": "#D7E8EC",
+      "initialHearts": 3,
+      "presetWhispers": [
+        {
+          "author": "阿泽",
+          "text": "这一张被我偷偷设成备用锁屏了",
+          "timeLabel": "15:55"
+        }
+      ]
+    },
+    {
+      "id": "photo_05",
+      "assetPath": "assets/photos/05_snacks.jpg",
+      "timeLabel": "16:18",
+      "caption": "风把头发吹得乱糟糟",
+      "aspectHint": "portrait",
+      "chapterIndex": 1,
+      "chapterTag": "02 · 承 · 松弛",
+      "chapterNote": "把城市的待办都留在岸上，只管吹风",
+      "location": "海岸灯塔旁小摊",
+      "weatherTag": "海盐风 · 23°C",
+      "ambientHex": "#E6E4E1",
+      "initialHearts": 2,
+      "presetWhispers": [
+        {
+          "author": "小满",
+          "text": "海盐冰淇淋化到手指上你帮我擦掉的那下",
+          "timeLabel": "16:20"
+        }
+      ]
+    },
+    {
+      "id": "photo_06",
+      "assetPath": "assets/photos/06_selfie.jpg",
+      "timeLabel": "16:55",
+      "caption": "笑得有点糊，但很喜欢",
+      "aspectHint": "portrait",
+      "chapterIndex": 2,
+      "chapterTag": "03 · 转 · 亲密",
+      "chapterNote": "光斑和快门都慢下来，世界只剩肩并肩的温度",
+      "location": "金色沙滩西角",
+      "weatherTag": "斜阳暖照 · 22°C",
+      "ambientHex": "#F2D2C7",
+      "initialHearts": 5,
+      "presetWhispers": [
+        {
+          "author": "小满",
+          "text": "虽然没对上焦，但眼睛弯弯的特别像我们",
+          "timeLabel": "16:58"
+        },
+        {
+          "author": "阿泽",
+          "text": "风大到按错连拍，好在笑得很自然",
+          "timeLabel": "17:01"
+        }
+      ]
+    },
+    {
+      "id": "photo_07",
+      "assetPath": "assets/photos/07_shadows.jpg",
+      "timeLabel": "17:34",
+      "caption": "夕阳把我们拉得很长",
+      "aspectHint": "landscape",
+      "chapterIndex": 2,
+      "chapterTag": "03 · 转 · 亲密",
+      "chapterNote": "光斑和快门都慢下来，世界只剩肩并肩的温度",
+      "location": "退潮细沙滩",
+      "weatherTag": "落日余晖 · 21°C",
+      "ambientHex": "#F3C8B8",
+      "initialHearts": 3,
+      "presetWhispers": [
+        {
+          "author": "阿泽",
+          "text": "两个影子挨在一起走着走着就天黑了",
+          "timeLabel": "17:36"
+        }
+      ]
+    },
+    {
+      "id": "photo_08",
+      "assetPath": "assets/photos/08_sunset.jpg",
+      "timeLabel": "18:06",
+      "caption": "谁也没说话，吹了很久的风",
+      "aspectHint": "landscape",
+      "chapterIndex": 3,
+      "chapterTag": "04 · 合 · 余韵",
+      "chapterNote": "晚霞褪进夜色里，回程的路灯刚好亮起来",
+      "location": "观海木台",
+      "weatherTag": "粉橘晚霞 · 20°C",
+      "ambientHex": "#EBC4CA",
+      "initialHearts": 4,
+      "presetWhispers": [
+        {
+          "author": "小满",
+          "text": "那五分钟什么话都没讲，却觉得特别安心",
+          "timeLabel": "18:10"
+        }
+      ]
+    },
+    {
+      "id": "photo_09",
+      "assetPath": "assets/photos/09_streetlight.jpg",
+      "timeLabel": "19:20",
+      "caption": "约定好秋天再来一次",
+      "aspectHint": "portrait",
+      "chapterIndex": 3,
+      "chapterTag": "04 · 合 · 余韵",
+      "chapterNote": "晚霞褪进夜色里，回程的路灯刚好亮起来",
+      "location": "海边回程小路",
+      "weatherTag": "蓝调夜风 · 19°C",
+      "ambientHex": "#C8D0E4",
+      "initialHearts": 4,
+      "presetWhispers": [
+        {
+          "author": "阿泽",
+          "text": "拉钩说好了，十月起风的时候再来看同一盏灯",
+          "timeLabel": "19:22"
+        }
+      ]
+    }
+  ]
+}

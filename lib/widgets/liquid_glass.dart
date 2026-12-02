@@ -1,0 +1,281 @@
+import 'dart:math' as math;
+import 'dart:ui';
+
+import 'package:material_ui/material_ui.dart';
+
+import '../theme/app_theme.dart';
+import 'spring_pressable.dart';
+
+/// 液态光学玻璃容器：毛玻璃折射 + 随倾角流动的香槟玫瑰金微色散描边。
+class LiquidGlassContainer extends StatelessWidget {
+  const LiquidGlassContainer({
+    super.key,
+    required this.child,
+    this.borderRadius = 22.0,
+    this.blurSigma = 18.0,
+    this.isDark = true,
+    this.fillColor,
+    this.padding,
+    this.tilt = Offset.zero,
+    this.enableBlur = true,
+  });
+
+  final Widget child;
+  final double borderRadius;
+  final double blurSigma;
+  final bool isDark;
+  final Color? fillColor;
+  final EdgeInsetsGeometry? padding;
+  final Offset tilt;
+  final bool enableBlur;
+
+  @override
+  Widget build(BuildContext context) {
+    final radius = BorderRadius.circular(borderRadius);
+    final baseFill = fillColor ??
+        (isDark ? AppTheme.glassDarkFill : AppTheme.glassLightFill);
+
+    Widget content = Container(
+      padding: padding,
+      decoration: BoxDecoration(
+        color: baseFill,
+        borderRadius: radius,
+        boxShadow: <BoxShadow>[
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.28),
+            blurRadius: 22,
+            offset: const Offset(0, 10),
+          ),
+        ],
+      ),
+      child: child,
+    );
+
+    if (enableBlur && blurSigma > 0) {
+      content = ClipRRect(
+        borderRadius: radius,
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: blurSigma, sigmaY: blurSigma),
+          child: content,
+        ),
+      );
+    }
+
+    return ClipRRect(
+      borderRadius: radius,
+      child: Stack(
+        fit: StackFit.passthrough,
+        children: <Widget>[
+          content,
+          Positioned.fill(
+            child: IgnorePointer(
+              child: CustomPaint(
+                painter: _PrismaticRimPainter(
+                  borderRadius: borderRadius,
+                  tilt: tilt,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _PrismaticRimPainter extends CustomPainter {
+  _PrismaticRimPainter({
+    required this.borderRadius,
+    required this.tilt,
+  });
+
+  final double borderRadius;
+  final Offset tilt;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) {
+      return;
+    }
+    final rect = Offset.zero & size;
+    final rrect = RRect.fromRectAndRadius(rect, Radius.circular(borderRadius));
+    final angle = math.pi * 0.24 + tilt.dx * 0.52 + tilt.dy * 0.30;
+    final dx = math.cos(angle);
+    final dy = math.sin(angle);
+
+    final rimPaint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.25
+      ..shader = LinearGradient(
+        begin: Alignment(-dx, -dy),
+        end: Alignment(dx, dy),
+        colors: <Color>[
+          Colors.white.withValues(alpha: 0.56),
+          AppTheme.accentGold.withValues(alpha: 0.38),
+          Colors.white.withValues(alpha: 0.08),
+          AppTheme.accentRoseGlow.withValues(alpha: 0.42),
+        ],
+        stops: const <double>[0.0, 0.34, 0.68, 1.0],
+      ).createShader(rect);
+
+    canvas.drawRRect(rrect.deflate(0.6), rimPaint);
+  }
+
+  @override
+  bool shouldRepaint(covariant _PrismaticRimPainter oldDelegate) {
+    return oldDelegate.tilt != tilt || oldDelegate.borderRadius != borderRadius;
+  }
+}
+
+/// 56dp 珠宝级水滴光学液态玻璃圆形播放按钮（替代旧版土味长条粉钮）。
+class JewelPlayButton extends StatelessWidget {
+  const JewelPlayButton({
+    super.key,
+    required this.onPressed,
+    this.tilt = Offset.zero,
+    this.size = 56.0,
+    this.icon = Icons.play_arrow_rounded,
+    this.semanticLabel = '播放回忆，进入电影级多风格回忆短片',
+  });
+
+  final VoidCallback onPressed;
+  final Offset tilt;
+  final double size;
+  final IconData icon;
+  final String semanticLabel;
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      button: true,
+      label: semanticLabel,
+      child: SpringPressable(
+        onTap: onPressed,
+        borderRadius: size / 2,
+        rippleColor: AppTheme.accentGold,
+        hapticCue: 'glass_switch',
+        playGlassSound: true,
+        child: SizedBox(
+          width: size,
+          height: size,
+          child: LiquidGlassContainer(
+            borderRadius: size / 2,
+            blurSigma: 20,
+            isDark: true,
+            tilt: tilt,
+            fillColor: const Color(0x52A84E68),
+            child: ShimmerSweep(
+              borderRadius: size / 2,
+              child: Center(
+                child: Icon(
+                  icon,
+                  size: size * 0.48,
+                  color: AppTheme.onAccent,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 周期性斜向流光扫光遮罩。
+class ShimmerSweep extends StatefulWidget {
+  const ShimmerSweep({
+    super.key,
+    required this.child,
+    this.borderRadius = 999.0,
+    this.enabled = true,
+  });
+
+  final Widget child;
+  final double borderRadius;
+  final bool enabled;
+
+  @override
+  State<ShimmerSweep> createState() => _ShimmerSweepState();
+}
+
+class _ShimmerSweepState extends State<ShimmerSweep>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 3400),
+    );
+    if (widget.enabled) {
+      _controller.repeat();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant ShimmerSweep oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.enabled != oldWidget.enabled) {
+      if (widget.enabled) {
+        _controller.repeat();
+      } else {
+        _controller.stop();
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final reduceMotion = MediaQuery.disableAnimationsOf(context);
+    if (!widget.enabled || reduceMotion) {
+      return widget.child;
+    }
+
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(widget.borderRadius),
+      child: Stack(
+        fit: StackFit.passthrough,
+        children: <Widget>[
+          widget.child,
+          Positioned.fill(
+            child: IgnorePointer(
+              child: AnimatedBuilder(
+                animation: _controller,
+                builder: (context, _) {
+                  final t = _controller.value;
+                  if (t > 0.44) {
+                    return const SizedBox.shrink();
+                  }
+                  final p = (t / 0.44) * 2.4 - 1.2;
+                  return DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment(p - 0.55, -1.0),
+                        end: Alignment(p + 0.55, 1.0),
+                        colors: <Color>[
+                          Colors.transparent,
+                          Colors.white.withValues(alpha: 0.28),
+                          AppTheme.accentGold.withValues(alpha: 0.20),
+                          Colors.transparent,
+                        ],
+                        stops: const <double>[0.0, 0.45, 0.55, 1.0],
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
