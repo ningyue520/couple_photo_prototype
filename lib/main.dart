@@ -1,9 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'models/album_model.dart';
-import 'pages/album_page.dart';
-import 'services/album_repository.dart';
+import 'pages/home_shell_page.dart';
+import 'services/album_library_store.dart';
 import 'services/memory_interaction_store.dart';
 import 'services/photo_warmup_service.dart';
 import 'theme/app_theme.dart';
@@ -27,15 +29,17 @@ Future<void> main() async {
   runApp(const CouplePhotoApp());
 }
 
-/// 《与你同框》V3 流光丝绸高定画册主入口。
+/// 《与你同框》V4 高定摄影画廊 × 自适应流动光影多相册主入口。
 class CouplePhotoApp extends StatefulWidget {
   const CouplePhotoApp({
     super.key,
     this.albumOverride,
+    this.libraryStoreOverride,
     this.skipIntro = false,
   });
 
   final AlbumModel? albumOverride;
+  final AlbumLibraryStore? libraryStoreOverride;
   final bool skipIntro;
 
   @override
@@ -43,23 +47,32 @@ class CouplePhotoApp extends StatefulWidget {
 }
 
 class _CouplePhotoAppState extends State<CouplePhotoApp> {
-  late final Future<AlbumModel> _albumFuture;
-  final MemoryInteractionStore _store = MemoryInteractionStore();
+  late final MemoryInteractionStore _interactionStore;
+  late final AlbumLibraryStore _libraryStore;
+  late final bool _ownsLibraryStore;
+  late final Future<void> _initFuture;
   bool _introFinished = false;
 
   @override
   void initState() {
     super.initState();
     _introFinished = widget.skipIntro;
-    _store.load();
-    _albumFuture = widget.albumOverride != null
-        ? Future<AlbumModel>.value(widget.albumOverride)
-        : const AlbumRepository().loadSeasideAlbum();
+    _interactionStore = MemoryInteractionStore();
+    _ownsLibraryStore = widget.libraryStoreOverride == null;
+    _libraryStore = widget.libraryStoreOverride ?? AlbumLibraryStore();
+
+    _initFuture = Future.wait<void>(<Future<void>>[
+      _interactionStore.load(),
+      _libraryStore.load(initialSeedAlbum: widget.albumOverride),
+    ]);
   }
 
   @override
   void dispose() {
-    _store.dispose();
+    _interactionStore.dispose();
+    if (_ownsLibraryStore) {
+      _libraryStore.dispose();
+    }
     super.dispose();
   }
 
@@ -69,8 +82,8 @@ class _CouplePhotoAppState extends State<CouplePhotoApp> {
       title: '与你同框',
       debugShowCheckedModeBanner: false,
       theme: AppTheme.buildTheme(),
-      home: FutureBuilder<AlbumModel>(
-        future: _albumFuture,
+      home: FutureBuilder<void>(
+        future: _initFuture,
         builder: (context, snapshot) {
           if (snapshot.connectionState != ConnectionState.done) {
             return const Scaffold(
@@ -88,7 +101,7 @@ class _CouplePhotoAppState extends State<CouplePhotoApp> {
             );
           }
 
-          if (snapshot.hasError || !snapshot.hasData) {
+          if (snapshot.hasError) {
             return Scaffold(
               backgroundColor: AppTheme.pageBg,
               body: Center(
@@ -106,19 +119,22 @@ class _CouplePhotoAppState extends State<CouplePhotoApp> {
             );
           }
 
-          final album = snapshot.data!;
           final reduceMotion = MediaQuery.disableAnimationsOf(context);
+          final shouldShowIntro =
+              !_introFinished && !_libraryStore.hasSeenIntro && !reduceMotion;
+
           return Stack(
             fit: StackFit.expand,
             children: <Widget>[
-              AlbumPage(
-                album: album,
-                store: _store,
+              HomeShellPage(
+                libraryStore: _libraryStore,
+                interactionStore: _interactionStore,
               ),
-              if (!_introFinished && !reduceMotion)
+              if (shouldShowIntro)
                 IntroRitualOverlay(
-                  coupleLabel: album.coupleLabel,
+                  coupleLabel: _libraryStore.coupleLabel,
                   onFinished: () {
+                    _libraryStore.markIntroSeen();
                     if (mounted) {
                       setState(() => _introFinished = true);
                     }

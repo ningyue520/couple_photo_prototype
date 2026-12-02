@@ -6,7 +6,8 @@ import 'package:material_ui/material_ui.dart';
 import '../theme/app_theme.dart';
 import 'spring_pressable.dart';
 
-/// 液态光学玻璃容器：毛玻璃折射 + 随倾角流动的香槟玫瑰金微色散描边。
+/// iOS Liquid Glass 液态光学玻璃容器：
+/// 根据当前照片主色与明暗自动切换清透白雾或深邃光学基底，边缘带动态色散光晕。
 class LiquidGlassContainer extends StatelessWidget {
   const LiquidGlassContainer({
     super.key,
@@ -14,6 +15,8 @@ class LiquidGlassContainer extends StatelessWidget {
     this.borderRadius = 22.0,
     this.blurSigma = 18.0,
     this.isDark = true,
+    this.theme,
+    this.accentOverride,
     this.fillColor,
     this.padding,
     this.tilt = Offset.zero,
@@ -24,6 +27,8 @@ class LiquidGlassContainer extends StatelessWidget {
   final double borderRadius;
   final double blurSigma;
   final bool isDark;
+  final AdaptivePhotoTheme? theme;
+  final Color? accentOverride;
   final Color? fillColor;
   final EdgeInsetsGeometry? padding;
   final Offset tilt;
@@ -32,8 +37,13 @@ class LiquidGlassContainer extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final radius = BorderRadius.circular(borderRadius);
-    final baseFill = fillColor ??
-        (isDark ? AppTheme.glassDarkFill : AppTheme.glassLightFill);
+    final bool effectiveDark = theme != null ? !theme!.isLight : isDark;
+    final Color effectiveAccent =
+        accentOverride ?? theme?.accent ?? AppTheme.accentGold;
+    final Color baseFill = fillColor ??
+        (theme != null
+            ? theme!.glassFill
+            : (effectiveDark ? AppTheme.glassDarkFill : AppTheme.glassLightFill));
 
     Widget content = Container(
       padding: padding,
@@ -42,7 +52,9 @@ class LiquidGlassContainer extends StatelessWidget {
         borderRadius: radius,
         boxShadow: <BoxShadow>[
           BoxShadow(
-            color: Colors.black.withValues(alpha: 0.28),
+            color: effectiveDark
+                ? Colors.black.withValues(alpha: 0.28)
+                : effectiveAccent.withValues(alpha: 0.14),
             blurRadius: 22,
             offset: const Offset(0, 10),
           ),
@@ -73,6 +85,8 @@ class LiquidGlassContainer extends StatelessWidget {
                 painter: _PrismaticRimPainter(
                   borderRadius: borderRadius,
                   tilt: tilt,
+                  isDark: effectiveDark,
+                  accent: effectiveAccent,
                 ),
               ),
             ),
@@ -87,10 +101,14 @@ class _PrismaticRimPainter extends CustomPainter {
   _PrismaticRimPainter({
     required this.borderRadius,
     required this.tilt,
+    required this.isDark,
+    required this.accent,
   });
 
   final double borderRadius;
   final Offset tilt;
+  final bool isDark;
+  final Color accent;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -105,29 +123,39 @@ class _PrismaticRimPainter extends CustomPainter {
 
     final rimPaint = Paint()
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.25
+      ..strokeWidth = 1.0
       ..shader = LinearGradient(
         begin: Alignment(-dx, -dy),
         end: Alignment(dx, dy),
-        colors: <Color>[
-          Colors.white.withValues(alpha: 0.56),
-          AppTheme.accentGold.withValues(alpha: 0.38),
-          Colors.white.withValues(alpha: 0.08),
-          AppTheme.accentRoseGlow.withValues(alpha: 0.42),
-        ],
+        colors: isDark
+            ? <Color>[
+                Colors.white.withValues(alpha: 0.52),
+                accent.withValues(alpha: 0.42),
+                Colors.white.withValues(alpha: 0.08),
+                accent.withValues(alpha: 0.34),
+              ]
+            : <Color>[
+                Colors.white.withValues(alpha: 0.92),
+                accent.withValues(alpha: 0.32),
+                Colors.white.withValues(alpha: 0.35),
+                accent.withValues(alpha: 0.26),
+              ],
         stops: const <double>[0.0, 0.34, 0.68, 1.0],
       ).createShader(rect);
 
-    canvas.drawRRect(rrect.deflate(0.6), rimPaint);
+    canvas.drawRRect(rrect.deflate(0.5), rimPaint);
   }
 
   @override
   bool shouldRepaint(covariant _PrismaticRimPainter oldDelegate) {
-    return oldDelegate.tilt != tilt || oldDelegate.borderRadius != borderRadius;
+    return oldDelegate.tilt != tilt ||
+        oldDelegate.borderRadius != borderRadius ||
+        oldDelegate.isDark != isDark ||
+        oldDelegate.accent != accent;
   }
 }
 
-/// 56dp 珠宝级水滴光学液态玻璃圆形播放按钮（替代旧版土味长条粉钮）。
+/// 56dp 珠宝级水滴光学液态玻璃圆形播放按钮（随当前照片主色动态联动）。
 class JewelPlayButton extends StatelessWidget {
   const JewelPlayButton({
     super.key,
@@ -135,7 +163,9 @@ class JewelPlayButton extends StatelessWidget {
     this.tilt = Offset.zero,
     this.size = 56.0,
     this.icon = Icons.play_arrow_rounded,
-    this.semanticLabel = '播放回忆，进入电影级多风格回忆短片',
+    this.semanticLabel = '播放回忆',
+    this.accentColor,
+    this.theme,
   });
 
   final VoidCallback onPressed;
@@ -143,16 +173,24 @@ class JewelPlayButton extends StatelessWidget {
   final double size;
   final IconData icon;
   final String semanticLabel;
+  final Color? accentColor;
+  final AdaptivePhotoTheme? theme;
 
   @override
   Widget build(BuildContext context) {
+    final Color accent =
+        accentColor ?? theme?.accent ?? AppTheme.accentRose;
+    final Color fill = accent.withValues(alpha: 0.78);
+    final Color iconColor =
+        accent.computeLuminance() > 0.46 ? AppTheme.textInkDark : Colors.white;
+
     return Semantics(
       button: true,
       label: semanticLabel,
       child: SpringPressable(
         onTap: onPressed,
         borderRadius: size / 2,
-        rippleColor: AppTheme.accentGold,
+        rippleColor: accent,
         hapticCue: 'glass_switch',
         playGlassSound: true,
         child: SizedBox(
@@ -161,16 +199,18 @@ class JewelPlayButton extends StatelessWidget {
           child: LiquidGlassContainer(
             borderRadius: size / 2,
             blurSigma: 20,
-            isDark: true,
+            theme: theme,
+            accentOverride: accent,
             tilt: tilt,
-            fillColor: const Color(0x52A84E68),
+            fillColor: fill,
             child: ShimmerSweep(
               borderRadius: size / 2,
+              tintColor: accent,
               child: Center(
                 child: Icon(
                   icon,
                   size: size * 0.48,
-                  color: AppTheme.onAccent,
+                  color: iconColor,
                 ),
               ),
             ),
@@ -188,11 +228,13 @@ class ShimmerSweep extends StatefulWidget {
     required this.child,
     this.borderRadius = 999.0,
     this.enabled = true,
+    this.tintColor = AppTheme.accentGold,
   });
 
   final Widget child;
   final double borderRadius;
   final bool enabled;
+  final Color tintColor;
 
   @override
   State<ShimmerSweep> createState() => _ShimmerSweepState();
@@ -263,7 +305,7 @@ class _ShimmerSweepState extends State<ShimmerSweep>
                         colors: <Color>[
                           Colors.transparent,
                           Colors.white.withValues(alpha: 0.28),
-                          AppTheme.accentGold.withValues(alpha: 0.20),
+                          widget.tintColor.withValues(alpha: 0.22),
                           Colors.transparent,
                         ],
                         stops: const <double>[0.0, 0.45, 0.55, 1.0],

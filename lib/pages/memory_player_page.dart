@@ -346,17 +346,44 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
     final media = MediaQuery.of(context);
     final reduceMotion = media.disableAnimations;
     final photos = widget.album.photos;
-    final currentPhoto = photos[_currentIndex];
+    if (photos.isEmpty) {
+      return Scaffold(
+        backgroundColor: AppTheme.obsidianDeep,
+        body: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Text(
+                '这本相册里还没有照片可以放映',
+                style: AppTheme.chapterQuoteStyle.copyWith(
+                  color: AppTheme.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 16),
+              TextButton(
+                onPressed: _closePlayer,
+                child: const Text('返回相册'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    final currentPhoto = photos[_currentIndex.clamp(0, photos.length - 1)];
     final PhotoItem? outgoingPhoto =
-        _outgoingIndex != null ? photos[_outgoingIndex!] : null;
+        (_outgoingIndex != null && _outgoingIndex! < photos.length)
+            ? photos[_outgoingIndex!]
+            : null;
 
     final double fadeProgress = _outgoingIndex == null
         ? 1.0
         : (_fadeElapsedMs / _crossFadeMs).clamp(0.0, 1.0);
 
-    final PhotoItem ambientPhoto =
-        _stage == _PlaybackStage.intro ? widget.album.coverPhoto : currentPhoto;
-    final palette = VelvetSilkPalette.fromPhoto(ambientPhoto);
+    final PhotoItem ambientPhoto = _stage == _PlaybackStage.intro
+        ? (widget.album.coverPhotoOrNull ?? currentPhoto)
+        : currentPhoto;
+    final theme = AdaptivePhotoTheme.fromPhoto(ambientPhoto);
     final bool showHud = _stage == _PlaybackStage.intro ||
         _stage == _PlaybackStage.ending ||
         _isPaused ||
@@ -422,9 +449,9 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                 child: Stack(
                   fit: StackFit.expand,
                   children: <Widget>[
-                    // 1. V3 GPU 流光丝绸底布
+                    // 1. V4 随图自适应 GPU 流光丝绸底布
                     SilkShaderCanvas(
-                      palette: palette,
+                      theme: theme,
                       tilt: tilt,
                       tyndallIntensity:
                           _stylePreset == MemoryStylePreset.warmFilm
@@ -440,9 +467,7 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                           child: _BokehParticlesLayer(
                             paused:
                                 _isPaused || _stage == _PlaybackStage.ending,
-                            tintColor: _stylePreset == MemoryStylePreset.warmFilm
-                                ? AppTheme.accentGold
-                                : AppTheme.accentRoseGlow,
+                            tintColor: theme.accent,
                           ),
                         ),
                       ),
@@ -604,13 +629,13 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                                                   gradient: selected
                                                       ? LinearGradient(
                                                           colors: <Color>[
-                                                            AppTheme.accentRose
+                                                            theme.accent
                                                                 .withValues(
-                                                              alpha: 0.72,
+                                                              alpha: 0.78,
                                                             ),
-                                                            AppTheme.accentGold
+                                                            theme.accentSoft
                                                                 .withValues(
-                                                              alpha: 0.36,
+                                                              alpha: 0.45,
                                                             ),
                                                           ],
                                                         )

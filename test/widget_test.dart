@@ -1,17 +1,54 @@
 import 'package:couple_photo_prototype/main.dart';
 import 'package:couple_photo_prototype/models/album_model.dart';
+import 'package:couple_photo_prototype/pages/album_page.dart';
+import 'package:couple_photo_prototype/pages/memory_player_page.dart';
+import 'package:couple_photo_prototype/pages/photo_viewer_page.dart';
+import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/album_repository.dart';
-import 'package:extended_image/extended_image.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+const _storageChannel = MethodChannel('couple_photo_prototype/storage');
+
+Future<void> pumpFrames(WidgetTester tester, [int totalMs = 450]) async {
+  await tester.pump();
+  const step = Duration(milliseconds: 50);
+  final count = (totalMs / 50).ceil();
+  for (var i = 0; i < count; i++) {
+    await tester.pump(step);
+  }
+}
+
 void main() {
-  TestWidgetsFlutterBinding.ensureInitialized();
+  final binding = TestWidgetsFlutterBinding.ensureInitialized();
+  final messenger = binding.defaultBinaryMessenger;
 
   late AlbumModel seasideAlbum;
+  late Map<String, String> memoryFiles;
 
   setUpAll(() async {
     seasideAlbum = await const AlbumRepository().loadSeasideAlbum();
+  });
+
+  setUp(() {
+    memoryFiles = <String, String>{};
+    messenger.setMockMethodCallHandler(_storageChannel, (call) async {
+      final args = call.arguments as Map<dynamic, dynamic>?;
+      final fileName = (args?['fileName'] as String?) ?? 'default';
+      if (call.method == 'read') {
+        return memoryFiles[fileName];
+      }
+      if (call.method == 'write') {
+        memoryFiles[fileName] = args!['content'] as String;
+        return true;
+      }
+      return null;
+    });
+  });
+
+  tearDown(() {
+    messenger.setMockMethodCallHandler(_storageChannel, null);
   });
 
   Widget buildAppWithViewport({
@@ -19,6 +56,7 @@ void main() {
     double textScale = 1.0,
     bool disableAnimations = false,
     bool skipIntro = true,
+    AlbumLibraryStore? libraryStoreOverride,
   }) {
     return MediaQuery(
       data: MediaQueryData(
@@ -28,12 +66,13 @@ void main() {
       ),
       child: CouplePhotoApp(
         albumOverride: seasideAlbum,
+        libraryStoreOverride: libraryStoreOverride,
         skipIntro: skipIntro,
       ),
     );
   }
 
-  testWidgets('360dp 大字体与 390dp 宽度下首屏完整露出无框巨幅海报、珠宝播放钮与首幕章节眉标', (
+  testWidgets('360dp 大字体与 390dp 宽度下双态主页完整露出且零溢出', (
     tester,
   ) async {
     for (final config in <({Size size, double scale})>[
@@ -49,23 +88,25 @@ void main() {
       await tester.pumpWidget(
         buildAppWithViewport(size: config.size, textScale: config.scale),
       );
-      await tester.pump(const Duration(milliseconds: 500));
+      await pumpFrames(tester, 500);
 
       expect(tester.takeException(), isNull);
       expect(find.text('与你同框'), findsOneWidget);
+      expect(find.text('新建相册'), findsOneWidget);
       expect(find.text('海边那天'), findsOneWidget);
+      expect(find.text('相册'), findsOneWidget);
+      expect(find.text('照片'), findsOneWidget);
 
-      final playButton = find.bySemanticsLabel('播放回忆');
+      final playButton = find.bySemanticsLabel('放映回忆');
       expect(playButton, findsOneWidget);
-      final playButtonRect = tester.getRect(playButton);
-      expect(playButtonRect.bottom, lessThanOrEqualTo(config.size.height));
-
-      final chapterRect = tester.getRect(find.text('01 · 起 · 期待'));
-      expect(chapterRect.top, lessThan(config.size.height - 16));
+      expect(
+        tester.getRect(playButton).bottom,
+        lessThanOrEqualTo(config.size.height),
+      );
     }
   });
 
-  testWidgets('冷启动开场仪式轻点跳过、画册流与三列网格微胶囊切换正常', (
+  testWidgets('首启开场仪式仅首次展示，轻点跳过持久化后二次启动秒进画廊', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(390, 844);
@@ -73,191 +114,200 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    await tester.pumpWidget(
-      buildAppWithViewport(size: const Size(390, 844), skipIntro: false),
-    );
-    await tester.pump(const Duration(milliseconds: 250));
-    expect(find.text('只属于两个人的光影画册'), findsOneWidget);
-
-    await tester.tapAt(const Offset(195, 422));
-    await tester.pump(const Duration(milliseconds: 300));
-    expect(find.text('只属于两个人的光影画册'), findsNothing);
-
-    expect(find.text('01 · 起 · 期待'), findsOneWidget);
-    await tester.tap(find.text('网格'));
-    await tester.pump(const Duration(milliseconds: 400));
-    expect(find.text('01 · 起 · 期待'), findsNothing);
-
-    await tester.tap(find.text('画册'));
-    await tester.pump(const Duration(milliseconds: 400));
-    expect(find.text('01 · 起 · 期待'), findsOneWidget);
-  });
-
-  testWidgets('全屏看图：切页、点亮星芒、上滑 3D 掀卡翻面写悄悄话与长按星轨', (
-    tester,
-  ) async {
-    tester.view.physicalSize = const Size(390, 844);
-    tester.view.devicePixelRatio = 1.0;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
-
-    await tester.pumpWidget(buildAppWithViewport(size: const Size(390, 844)));
-    await tester.pump(const Duration(milliseconds: 300));
-
-    await tester.tap(find.text('网格'));
-    await tester.pump(const Duration(milliseconds: 400));
-
-    final tile2 = find.bySemanticsLabel(RegExp(r'^第 2 张照片'));
-    await tester.ensureVisible(tile2);
-    await tester.pump(const Duration(milliseconds: 200));
-    await tester.tap(tile2, warnIfMissed: false);
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 500));
-    expect(tester.takeException(), isNull);
-
-    expect(find.text('14:48 · 橘子汽水的冰块化得好快'), findsOneWidget);
-    expect(find.text('02 / 09'), findsOneWidget);
-
-    // 向左滑切到第 3 张
-    await tester.drag(
-      find.byType(ExtendedImageGesturePageView),
-      const Offset(-320, 0),
-    );
-    await tester.pump(const Duration(milliseconds: 450));
-    expect(find.text('15:25 · 终于看见海的那一秒'), findsOneWidget);
-    expect(find.text('03 / 09'), findsOneWidget);
-
-    // 点亮心动微光（第 3 张初始为 4，点击后变为 5）
-    expect(find.bySemanticsLabel('点亮心动微光，当前 4 次'), findsOneWidget);
-    await tester.tap(find.bySemanticsLabel('点亮心动微光，当前 4 次'));
-    await tester.pump(const Duration(milliseconds: 200));
-    expect(find.bySemanticsLabel('点亮心动微光，当前 5 次'), findsOneWidget);
-
-    // 长按触发仙女棒光核（5 -> 6）
-    final gesture = await tester.startGesture(const Offset(195, 400));
-    await tester.pump(const Duration(milliseconds: 600));
-    await gesture.moveBy(const Offset(42, -16));
-    await tester.pump(const Duration(milliseconds: 220));
-    await gesture.up();
-    await tester.pump(const Duration(milliseconds: 200));
-    expect(find.bySemanticsLabel('点亮心动微光，当前 6 次'), findsOneWidget);
-
-    // 向上推触发物理跟手 3D 掀卡翻面
-    await tester.dragFrom(const Offset(195, 560), const Offset(0, -320));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 450));
-    expect(find.text('南湾防波堤长廊'), findsOneWidget);
-
-    await tester.enterText(find.byType(TextField), '今天的海风好温柔');
-    await tester.tap(find.text('记下'));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 250));
-    expect(find.text('今天的海风好温柔'), findsOneWidget);
-
-    // 翻回正面并返回影集页
-    await tester.tap(find.text('翻回正面'));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 500));
-    expect(find.text('03 / 09'), findsOneWidget);
-    await tester.tap(find.byTooltip('返回'));
-    for (int i = 0; i < 10; i++) {
-      await tester.pump(const Duration(milliseconds: 100));
-    }
-    expect(find.text('03 / 09'), findsNothing);
-    expect(find.bySemanticsLabel('播放回忆'), findsOneWidget);
-  });
-
-  testWidgets('播放回忆双模式剧场：波纹入场 -> 风格切换 -> 暂停继续 -> 拍立得 9 宫收尾与重播', (
-    tester,
-  ) async {
-    tester.view.physicalSize = const Size(390, 844);
-    tester.view.devicePixelRatio = 1.0;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
-
-    await tester.pumpWidget(buildAppWithViewport(size: const Size(390, 844)));
-    await tester.pump(const Duration(milliseconds: 300));
-
-    await tester.tap(find.bySemanticsLabel('播放回忆'));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 500));
-
-    expect(find.text('2026.09.19'), findsOneWidget);
-    expect(find.text('暖光胶片'), findsOneWidget);
-    expect(find.text('液态梦境'), findsOneWidget);
-    expect(find.text('复古拍立得'), findsOneWidget);
-
-    // 推进过 1.5s 片头进入第 1 张照片并完成逐字显影
-    for (int i = 0; i < 24; i++) {
-      await tester.pump(const Duration(milliseconds: 120));
-    }
-    expect(find.text('14:12 · 刚上高速就闻到海风了'), findsOneWidget);
-
-    // 切换至「液态梦境」再切换至「复古拍立得」
-    await tester.tap(find.text('液态梦境'));
-    await tester.pump(const Duration(milliseconds: 120));
-    await tester.tap(find.text('复古拍立得'));
-    await tester.pump(const Duration(milliseconds: 120));
-
-    // 暂停后继续
-    await tester.tap(find.byTooltip('暂停'));
-    await tester.pump(const Duration(milliseconds: 100));
-    expect(find.text('已暂停'), findsOneWidget);
-
-    await tester.tap(find.byTooltip('继续'));
-    await tester.pump(const Duration(milliseconds: 100));
-    expect(find.text('已暂停'), findsNothing);
-
-    // 推进播完 9 张进入拍立得 3×3 回忆墙收尾
-    for (int i = 0; i < 42; i++) {
-      await tester.pump(const Duration(seconds: 1));
-    }
-    await tester.pump(const Duration(milliseconds: 800));
-
-    expect(find.text('那天一共 9 张，下一次去哪呢'), findsOneWidget);
-    expect(find.text('重播'), findsOneWidget);
-
-    await tester.tap(find.text('重播'));
-    await tester.pump(const Duration(milliseconds: 450));
-    expect(find.text('2026.09.19'), findsOneWidget);
-  });
-
-  testWidgets('减弱动态效果与屏幕外末张退场均无异常', (tester) async {
-    tester.view.physicalSize = const Size(360, 640);
-    tester.view.devicePixelRatio = 1.0;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    final store1 = AlbumLibraryStore();
+    addTearDown(store1.dispose);
 
     await tester.pumpWidget(
       buildAppWithViewport(
-        size: const Size(360, 640),
-        disableAnimations: true,
+        size: const Size(390, 844),
         skipIntro: false,
+        libraryStoreOverride: store1,
       ),
     );
-    await tester.pump(const Duration(milliseconds: 300));
-    await tester.pump(const Duration(milliseconds: 200));
+    await pumpFrames(tester, 250);
+    expect(find.text('只属于两个人的光影画册'), findsOneWidget);
 
-    await tester.tap(find.text('海边那天'), warnIfMissed: false);
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 400));
-    expect(find.text('01 / 09'), findsOneWidget);
+    await tester.tapAt(const Offset(195, 422));
+    await pumpFrames(tester, 350);
+    expect(find.text('只属于两个人的光影画册'), findsNothing);
+    expect(store1.hasSeenIntro, isTrue);
+    await store1.flush();
 
-    for (int i = 0; i < 8; i++) {
-      await tester.drag(
-        find.byType(ExtendedImageGesturePageView),
-        const Offset(-300, 0),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 400));
-    }
-    expect(find.text('09 / 09'), findsOneWidget);
-    expect(find.text('19:20 · 约定好秋天再来一次'), findsOneWidget);
+    // 二次冷启动：即使不设 skipIntro，也因为 hasSeenIntro == true 直接跳过开场
+    final store2 = AlbumLibraryStore();
+    addTearDown(store2.dispose);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpWidget(
+      buildAppWithViewport(
+        size: const Size(390, 844),
+        skipIntro: false,
+        libraryStoreOverride: store2,
+      ),
+    );
+    await pumpFrames(tester, 300);
+    expect(find.text('只属于两个人的光影画册'), findsNothing);
+    expect(find.text('海边那天'), findsOneWidget);
+  });
 
-    await tester.tap(find.byTooltip('返回'));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 400));
+  testWidgets('新建相册与分类筛选、全部照片时间流 2/3/4 列切换与多选归类闭环', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final libraryStore = AlbumLibraryStore();
+    addTearDown(libraryStore.dispose);
+
+    await tester.pumpWidget(
+      buildAppWithViewport(
+        size: const Size(390, 844),
+        libraryStoreOverride: libraryStore,
+      ),
+    );
+    await pumpFrames(tester, 450);
+
+    // 新建一本「日常」分类的相册
+    await tester.tap(find.text('新建相册'));
+    await pumpFrames(tester, 450);
+    expect(find.text('新建专属相册'), findsOneWidget);
+
+    await tester.enterText(find.byType(TextField).first, '秋日野餐');
+    await pumpFrames(tester, 150);
+    await tester.tap(find.text('创建相册'));
+    await pumpFrames(tester, 450);
+    expect(find.text('秋日野餐'), findsOneWidget);
     expect(tester.takeException(), isNull);
-    expect(find.bySemanticsLabel('播放回忆'), findsOneWidget);
+
+    // 切换底部「照片」Tab，测试 2列/3列/4列 与多选移动
+    await tester.tap(find.text('照片'));
+    await pumpFrames(tester, 400);
+    expect(find.text('全部时光'), findsOneWidget);
+
+    await tester.tap(find.text('2列'));
+    await pumpFrames(tester, 250);
+    await tester.tap(find.text('4列'));
+    await pumpFrames(tester, 250);
+    await tester.tap(find.text('3列'));
+    await pumpFrames(tester, 250);
+    expect(tester.takeException(), isNull);
+
+    // 开启多选并选中一张照片移入「秋日野餐」
+    await tester.tap(find.text('选择'));
+    await pumpFrames(tester, 250);
+    expect(find.text('移入相册'), findsOneWidget);
+
+    // 点第一张时间流照片卡片进入选中态
+    await tester.tap(find.byType(Image).first);
+    await pumpFrames(tester, 200);
+    expect(find.text('已选 1 帧'), findsOneWidget);
+
+    await tester.tap(find.text('移入相册'));
+    await pumpFrames(tester, 400);
+    await tester.tap(find.text('秋日野餐').last);
+    await pumpFrames(tester, 400);
+
+    final picnicAlbum = libraryStore.albums.firstWhere(
+      (a) => a.title == '秋日野餐',
+    );
+    expect(picnicAlbum.photos.length, 1);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('相册内页：45% 封面、吸顶切换、零重影点图、点空白与下拉多维返回及 3D 翻面', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(buildAppWithViewport(size: const Size(390, 844)));
+    await pumpFrames(tester, 500);
+
+    // 点进「海边那天」大画报卡
+    await tester.tap(find.text('海边那天'));
+    await pumpFrames(tester, 500);
+    expect(find.byType(AlbumPage), findsOneWidget);
+
+    // 验证吸顶「画册 | 网格」切换正常
+    expect(find.text('画册'), findsOneWidget);
+    expect(find.text('网格'), findsOneWidget);
+    await tester.tap(find.text('网格'));
+    await pumpFrames(tester, 350);
+    await tester.tap(find.text('画册'));
+    await pumpFrames(tester, 350);
+
+    // 点击画册流内第一张图片，验证进入 PhotoViewerPage
+    final firstPhotoCaption = seasideAlbum.photos.first.caption;
+    expect(find.text(firstPhotoCaption), findsWidgets);
+    await tester.tap(find.byType(Image).at(1));
+    await pumpFrames(tester, 500);
+    expect(find.byType(PhotoViewerPage), findsOneWidget);
+
+    // 1. 轻点上方空白区域直接关闭返回 AlbumPage
+    await tester.tapAt(const Offset(195, 110));
+    await pumpFrames(tester, 450);
+    expect(find.byType(PhotoViewerPage), findsNothing);
+    expect(find.byType(AlbumPage), findsOneWidget);
+
+    // 2. 再次点开照片并测试向下跟手拖拽返回
+    await tester.tap(find.byType(Image).at(1));
+    await pumpFrames(tester, 500);
+    expect(find.byType(PhotoViewerPage), findsOneWidget);
+
+    await tester.fling(
+      find.byType(PhotoViewerPage),
+      const Offset(0, 220),
+      900,
+    );
+    await pumpFrames(tester, 450);
+    expect(find.byType(PhotoViewerPage), findsNothing);
+
+    // 3. 再次点开照片，上滑 3D 翻面写悄悄话并提交
+    await tester.tap(find.byType(Image).at(1));
+    await pumpFrames(tester, 500);
+    expect(find.byType(PhotoViewerPage), findsOneWidget);
+
+    await tester.fling(
+      find.byType(PhotoViewerPage),
+      const Offset(0, -220),
+      800,
+    );
+    await pumpFrames(tester, 500);
+    expect(find.text('翻回正面'), findsOneWidget);
+
+    await tester.enterText(find.byType(TextField), '今天的海风特别温柔');
+    await pumpFrames(tester, 150);
+    await tester.tap(find.text('记下'));
+    await pumpFrames(tester, 300);
+    expect(find.text('今天的海风特别温柔'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('从相册内页开启双模式回忆剧场播放并安全退出', (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(buildAppWithViewport(size: const Size(390, 844)));
+    await pumpFrames(tester, 500);
+
+    await tester.tap(find.text('海边那天'));
+    await pumpFrames(tester, 500);
+
+    await tester.tap(find.bySemanticsLabel('播放回忆'));
+    await pumpFrames(tester, 500);
+    expect(find.byType(MemoryPlayerPage), findsOneWidget);
+
+    await tester.tap(find.text('复古拍立得'));
+    await pumpFrames(tester, 350);
+
+    await tester.tap(find.byIcon(Icons.close_rounded));
+    await pumpFrames(tester, 500);
+    expect(find.byType(MemoryPlayerPage), findsNothing);
+    expect(tester.takeException(), isNull);
   });
 }

@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/widgets.dart';
 
 enum PhotoDecodeTier {
@@ -14,6 +16,13 @@ class PhotoImageProviders {
   static const int _maximumProviders = 256;
   static final _cache = <(String, int), ImageProvider>{};
 
+  static ImageProvider<Object> resolveBase(String path) {
+    if (path.startsWith('assets/')) {
+      return AssetImage(path);
+    }
+    return FileImage(File(path));
+  }
+
   static ImageProvider _provider(String assetPath, int width) {
     final key = (assetPath, width);
     final existing = _cache.remove(key);
@@ -21,7 +30,7 @@ class PhotoImageProviders {
       _cache[key] = existing;
       return existing;
     }
-    final provider = ResizeImage(AssetImage(assetPath), width: width);
+    final provider = ResizeImage(resolveBase(assetPath), width: width);
     if (_cache.length >= _maximumProviders) _cache.remove(_cache.keys.first);
     _cache[key] = provider;
     return provider;

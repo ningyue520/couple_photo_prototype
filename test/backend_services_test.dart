@@ -2,12 +2,15 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:couple_photo_prototype/models/album_model.dart';
+import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/album_repository.dart';
 import 'package:couple_photo_prototype/services/haptics_service.dart';
 import 'package:couple_photo_prototype/services/memory_interaction_store.dart';
+import 'package:couple_photo_prototype/services/photo_palette_extractor.dart';
 import 'package:couple_photo_prototype/services/photo_warmup_service.dart';
 import 'package:couple_photo_prototype/services/sound_service.dart';
 import 'package:couple_photo_prototype/services/tilt_sensor_service.dart';
+import 'package:couple_photo_prototype/theme/app_theme.dart';
 import 'package:couple_photo_prototype/utils/image_providers.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -441,6 +444,168 @@ void main() {
       expect(service.tilt.value, const Offset(-0.75, 1));
       service.detach();
       expect(service.tilt.value, Offset.zero);
+    },
+  );
+
+  test(
+    'extracts light and dark adaptive palettes and derives matching UI themes',
+    () {
+      // 构造 8x8 高明度暖米白像素块
+      final lightRgba = Uint8List(8 * 8 * 4);
+      for (var i = 0; i < 8 * 8; i++) {
+        lightRgba[i * 4] = 246;
+        lightRgba[i * 4 + 1] = 236;
+        lightRgba[i * 4 + 2] = 222;
+        lightRgba[i * 4 + 3] = 255;
+      }
+      final lightExtracted = PhotoPaletteExtractor.extractFromRgba(
+        lightRgba,
+        width: 8,
+        height: 8,
+      );
+      expect(lightExtracted.isLight, isTrue);
+
+      final lightPhoto = PhotoItem(
+        id: 'light_1',
+        assetPath: 'assets/photos/01.jpg',
+        timeLabel: '10:00',
+        caption: '日光',
+        aspectHint: 'portrait',
+        primaryAuraHex: lightExtracted.primaryHex,
+        secondaryAuraHex: lightExtracted.secondaryHex,
+        highlightAuraHex: lightExtracted.highlightHex,
+        isLightTone: lightExtracted.isLight,
+      );
+      final lightTheme = AdaptivePhotoTheme.fromPhoto(lightPhoto);
+      expect(lightTheme.isLight, isTrue);
+      expect(lightTheme.statusBarIconBrightness, Brightness.dark);
+      expect(
+        lightTheme.textPrimary.computeLuminance(),
+        lessThan(0.25),
+      );
+
+      // 构造 8x8 深海夜蓝像素块
+      final darkRgba = Uint8List(8 * 8 * 4);
+      for (var i = 0; i < 8 * 8; i++) {
+        darkRgba[i * 4] = 18;
+        darkRgba[i * 4 + 1] = 44;
+        darkRgba[i * 4 + 2] = 96;
+        darkRgba[i * 4 + 3] = 255;
+      }
+      final darkExtracted = PhotoPaletteExtractor.extractFromRgba(
+        darkRgba,
+        width: 8,
+        height: 8,
+      );
+      expect(darkExtracted.isLight, isFalse);
+
+      final darkPhoto = PhotoItem(
+        id: 'dark_1',
+        assetPath: 'assets/photos/09.jpg',
+        timeLabel: '21:00',
+        caption: '夜蓝',
+        aspectHint: 'portrait',
+        primaryAuraHex: darkExtracted.primaryHex,
+        secondaryAuraHex: darkExtracted.secondaryHex,
+        highlightAuraHex: darkExtracted.highlightHex,
+        isLightTone: darkExtracted.isLight,
+      );
+      final darkTheme = AdaptivePhotoTheme.fromPhoto(darkPhoto);
+      expect(darkTheme.isLight, isFalse);
+      expect(darkTheme.statusBarIconBrightness, Brightness.light);
+      expect(
+        darkTheme.textPrimary.computeLuminance(),
+        greaterThan(0.70),
+      );
+    },
+  );
+
+  test(
+    'AlbumLibraryStore manages categories, albums, photo moves, and disk persistence',
+    () async {
+      final files = <String, String>{};
+      messenger.setMockMethodCallHandler(_storage, (call) async {
+        final args = call.arguments as Map<dynamic, dynamic>?;
+        final fileName = (args?['fileName'] as String?) ?? 'default';
+        if (call.method == 'read') {
+          return files[fileName];
+        }
+        if (call.method == 'write') {
+          files[fileName] = args!['content'] as String;
+          return true;
+        }
+        return null;
+      });
+
+      final seed = await const AlbumRepository().loadSeasideAlbum();
+      final store1 = AlbumLibraryStore();
+      addTearDown(store1.dispose);
+      await store1.load(initialSeedAlbum: seed);
+
+      expect(store1.albums.length, 1);
+      expect(store1.hasSeenIntro, isFalse);
+      expect(store1.categories, contains('旅行'));
+
+      store1.markIntroSeen();
+      store1.updateCoupleLabel('星星 & 阿屿');
+      expect(store1.addCategory('胶片'), isTrue);
+      expect(store1.addCategory('全部'), isFalse);
+
+      final created = store1.createAlbum(
+        title: '周末漫步',
+        subtitle: '梧桐树下的午后',
+        category: '胶片',
+        isPinned: true,
+      );
+      expect(store1.albums.first.albumId, created.albumId);
+
+      // 跨相册移动照片并更新元信息
+      final movingId = seed.photos.first.id;
+      store1.movePhotos(
+        fromAlbumId: seed.albumId,
+        toAlbumId: created.albumId,
+        photoIds: <String>[movingId],
+      );
+      expect(
+        store1.albumById(created.albumId)!.photos.map((p) => p.id),
+        contains(movingId),
+      );
+      expect(
+        store1.albumById(seed.albumId)!.photos.map((p) => p.id),
+        isNot(contains(movingId)),
+      );
+
+      store1.updatePhotoMeta(
+        albumId: created.albumId,
+        photoId: movingId,
+        caption: '阳光正好落在肩头',
+        location: '安福路',
+      );
+      expect(
+        store1.albumById(created.albumId)!.photos.first.location,
+        '安福路',
+      );
+
+      // 重命名和删除分类后相册自动保留并重分类
+      expect(store1.renameCategory('胶片', '街拍'), isTrue);
+      expect(store1.albumById(created.albumId)!.category, '街拍');
+      store1.deleteCategory('街拍');
+      expect(store1.albumById(created.albumId)!.category, '旅行');
+
+      await store1.flush();
+      expect(files['library_state.json'], isNotNull);
+
+      // 模拟冷启动重建实例，验证持久化数据完整恢复
+      final store2 = AlbumLibraryStore();
+      addTearDown(store2.dispose);
+      await store2.load();
+      expect(store2.hasSeenIntro, isTrue);
+      expect(store2.coupleLabel, '星星 & 阿屿');
+      expect(store2.albumById(created.albumId)?.title, '周末漫步');
+      expect(
+        store2.albumById(created.albumId)?.photos.first.caption,
+        '阳光正好落在肩头',
+      );
     },
   );
 }

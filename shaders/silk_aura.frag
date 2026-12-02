@@ -7,6 +7,7 @@ uniform vec3 uColorA;
 uniform vec3 uColorB;
 uniform vec3 uHighlight;
 uniform float uRays;
+uniform float uLightMode;
 
 out vec4 fragColor;
 
@@ -41,14 +42,16 @@ void main() {
   float waveB = 0.5 + 0.5 * cos(shifted.y * 2.1 - r.y * 1.25 - t * 0.5);
   float silkMix = smoothstep(0.15, 0.88, waveA * 0.62 + waveB * 0.38);
 
-  // 深丝绒基底色彩混合
-  vec3 baseDark = vec3(0.065, 0.055, 0.072);
-  vec3 col = mix(uColorA, uColorB, silkMix);
-  col = mix(baseDark, col, 0.78);
+  // 自适应明暗双重流光丝绸基底（暗态浓郁深邃 / 亮态通透浅雾光感）
+  vec3 silk = mix(uColorA, uColorB, silkMix);
+  vec3 darkBase = mix(vec3(0.075, 0.065, 0.085), silk, 0.88);
+  vec3 lightBase = mix(vec3(0.955, 0.945, 0.935), silk, 0.86);
+  vec3 col = mix(darkBase, lightBase, clamp(uLightMode, 0.0, 1.0));
 
   // 柔和微光丝绸脊线
   float ridge = pow(max(0.0, sin(r.x * 2.4 + r.y * 1.8 + t)), 4.0);
-  col += uHighlight * (ridge * 0.085);
+  vec3 ridgeTint = mix(uHighlight * 0.11, vec3(1.0) * 0.08, uLightMode);
+  col += ridgeTint * ridge;
 
   // 丁达尔斜射体积光束（uRays 控制强度）
   if (uRays > 0.001) {
@@ -57,17 +60,19 @@ void main() {
     float beam2 = pow(max(0.0, 1.0 - abs(diag - 0.58) * 4.6), 3.0);
     float verticalFade = smoothstep(0.85, 0.05, uv.y);
     float rays = (beam1 * 0.65 + beam2 * 0.45) * verticalFade * uRays;
-    col += uHighlight * (rays * 0.16);
+    vec3 rayColor = mix(uHighlight * 0.18, vec3(1.0) * 0.14, uLightMode);
+    col += rayColor * rays;
   }
 
-  // 暗角凝聚画面高级感 + 细腻 35mm 胶片银盐颗粒
-  float vignette = smoothstep(1.18, 0.25, length(p));
-  col *= (0.78 + 0.22 * vignette);
-  float grain = (hash21(fragCoord + fract(uTime) * 37.0) - 0.5) * 0.018;
+  // 轻微暗角/雾边凝聚 + 细腻 35mm 胶片银盐颗粒
+  float vignette = smoothstep(1.22, 0.24, length(p));
+  float vigWeight = mix(0.20, 0.04, uLightMode);
+  col *= (1.0 - vigWeight + vigWeight * vignette);
+  float grain = (hash21(fragCoord + fract(uTime) * 37.0) - 0.5) * 0.014;
   col += grain;
 
-  // 深丝绒对比度安全上限钳制，保障雾白与香槟金细衬线字 100% 清晰锐利
-  col = clamp(col, vec3(0.04, 0.035, 0.045), vec3(0.46, 0.39, 0.42));
+  // 平滑范围约束，保留清透亮雾与浓郁暗房色彩张力
+  col = clamp(col, vec3(0.04, 0.035, 0.045), vec3(0.975, 0.97, 0.965));
 
   fragColor = vec4(col, 1.0);
 }

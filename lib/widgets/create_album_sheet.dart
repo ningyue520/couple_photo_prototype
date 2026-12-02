@@ -1,0 +1,504 @@
+import 'dart:async';
+
+import 'package:material_ui/material_ui.dart';
+
+import '../models/album_model.dart';
+import '../services/album_library_store.dart';
+import '../services/media_import_service.dart';
+import '../services/photo_palette_extractor.dart';
+import '../theme/app_theme.dart';
+import '../utils/image_providers.dart';
+import 'album_action_sheets.dart';
+import 'liquid_glass.dart';
+import 'spring_pressable.dart';
+
+/// 新建或编辑相册弹窗：
+/// 支持命名、副标题、日期、选择或新建分类、挑封面（选定封面瞬间浮层氛围色实时同步变色！）。
+Future<AlbumModel?> showCreateOrEditAlbumSheet(
+  BuildContext context, {
+  required AlbumLibraryStore libraryStore,
+  required AdaptivePhotoTheme theme,
+  AlbumModel? existingAlbum,
+}) {
+  V3HapticsBridge.trigger('light_tap');
+  return showModalBottomSheet<AlbumModel>(
+    context: context,
+    isScrollControlled: true,
+    backgroundColor: Colors.transparent,
+    builder: (sheetCtx) {
+      return _CreateAlbumSheetContent(
+        libraryStore: libraryStore,
+        initialTheme: theme,
+        existingAlbum: existingAlbum,
+      );
+    },
+  );
+}
+
+class _CreateAlbumSheetContent extends StatefulWidget {
+  const _CreateAlbumSheetContent({
+    required this.libraryStore,
+    required this.initialTheme,
+    this.existingAlbum,
+  });
+
+  final AlbumLibraryStore libraryStore;
+  final AdaptivePhotoTheme initialTheme;
+  final AlbumModel? existingAlbum;
+
+  @override
+  State<_CreateAlbumSheetContent> createState() =>
+      _CreateAlbumSheetContentState();
+}
+
+class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
+  late final TextEditingController _titleCtrl;
+  late final TextEditingController _subtitleCtrl;
+  late final TextEditingController _dateCtrl;
+
+  late String _selectedCategory;
+  final List<PhotoItem> _pickedPhotos = <PhotoItem>[];
+  late AdaptivePhotoTheme _liveTheme;
+
+  @override
+  void initState() {
+    super.initState();
+    final existing = widget.existingAlbum;
+    final now = DateTime.now();
+    final today =
+        '${now.year}.${now.month.toString().padLeft(2, '0')}.${now.day.toString().padLeft(2, '0')}';
+
+    _titleCtrl = TextEditingController(text: existing?.title ?? '');
+    _subtitleCtrl = TextEditingController(text: existing?.subtitle ?? '');
+    _dateCtrl = TextEditingController(text: existing?.date ?? today);
+    _selectedCategory = existing?.category ??
+        (widget.libraryStore.categories.isNotEmpty
+            ? widget.libraryStore.categories.first
+            : '日常');
+    _liveTheme = widget.initialTheme;
+  }
+
+  @override
+  void dispose() {
+    _titleCtrl.dispose();
+    _subtitleCtrl.dispose();
+    _dateCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _pickInitialPhotos() async {
+    final records = await MediaImportService.instance.pickPhotos();
+    if (!mounted || records.isEmpty) return;
+    final baseTs = DateTime.now().millisecondsSinceEpoch;
+    final List<PhotoItem> newItems = <PhotoItem>[];
+    for (int i = 0; i < records.length; i++) {
+      final r = records[i];
+      final palette = await PhotoPaletteExtractor.extractFromPath(r.path);
+      newItems.add(
+        PhotoItem(
+          id: 'u_${baseTs}_$i',
+          assetPath: r.path,
+          timeLabel: r.timeLabel,
+          dateLabel: r.dateLabel,
+          caption: '此刻的光影碎片',
+          aspectHint: r.aspectHint,
+          location: '此刻所在',
+          weatherTag: '日常记录',
+          primaryAuraHex: palette.primaryHex,
+          secondaryAuraHex: palette.secondaryHex,
+          highlightAuraHex: palette.highlightHex,
+          isLightTone: palette.isLight,
+          exifTag: '${r.width}×${r.height} · Digital',
+          initialHearts: 1,
+          createdAtMs: r.createdAtMs,
+        ),
+      );
+    }
+    if (!mounted) return;
+    setState(() {
+      _pickedPhotos.addAll(newItems);
+      _liveTheme = AdaptivePhotoTheme.fromPhoto(_pickedPhotos.first);
+    });
+    V3HapticsBridge.trigger('glass_switch');
+  }
+
+  Future<void> _addInlineCategory() async {
+    final newCat = await showCategoryNameDialog(
+      context,
+      theme: _liveTheme,
+      title: '新建分类',
+    );
+    if (newCat == null || !mounted) return;
+    widget.libraryStore.addCategory(newCat);
+    setState(() {
+      _selectedCategory = newCat;
+    });
+  }
+
+  void _submit() {
+    final title = _titleCtrl.text.trim();
+    if (widget.existingAlbum != null) {
+      widget.libraryStore.updateAlbum(
+        albumId: widget.existingAlbum!.albumId,
+        title: title.isEmpty ? widget.existingAlbum!.title : title,
+        subtitle: _subtitleCtrl.text.trim(),
+        date: _dateCtrl.text.trim(),
+        category: _selectedCategory,
+      );
+      if (_pickedPhotos.isNotEmpty) {
+        widget.libraryStore.addPhotoItemsToAlbum(
+          widget.existingAlbum!.albumId,
+          _pickedPhotos,
+        );
+      }
+      V3HapticsBridge.trigger('glass_switch');
+      Navigator.of(context).pop(
+        widget.libraryStore.albumById(widget.existingAlbum!.albumId),
+      );
+      return;
+    }
+
+    final created = widget.libraryStore.createAlbum(
+      title: title.isEmpty ? '新的时光相册' : title,
+      subtitle: _subtitleCtrl.text.trim(),
+      date: _dateCtrl.text.trim(),
+      category: _selectedCategory,
+      initialPhotos: _pickedPhotos,
+    );
+    V3HapticsBridge.trigger('glass_switch');
+    Navigator.of(context).pop(created);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final screenHeight = MediaQuery.sizeOf(context).height;
+    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+    final cats = widget.libraryStore.categories;
+    final isEdit = widget.existingAlbum != null;
+    final maxSheetHeight = (screenHeight - bottomInset - 36).clamp(320.0, screenHeight * 0.84);
+
+    return Padding(
+      padding: EdgeInsets.fromLTRB(12, 0, 12, bottomInset + 12),
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: maxSheetHeight),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 280),
+          curve: Curves.easeOutCubic,
+          child: LiquidGlassContainer(
+            theme: _liveTheme,
+            fillColor: _liveTheme.glassFillElevated,
+            borderRadius: 28,
+            blurSigma: 24,
+            padding: const EdgeInsets.fromLTRB(22, 16, 22, 18),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                Center(
+                  child: Container(
+                    width: 36,
+                    height: 3.5,
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(99),
+                      color: _liveTheme.textSecondary.withValues(alpha: 0.35),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: Text(
+                        isEdit ? '编辑相册信息' : '新建专属相册',
+                        style: AppTheme.albumTitleStyle.copyWith(
+                          fontSize: 21,
+                          color: _liveTheme.textPrimary,
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      onPressed: () => Navigator.of(context).pop(),
+                      icon: Icon(
+                        Icons.close_rounded,
+                        color: _liveTheme.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+                Flexible(
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _titleCtrl,
+                  style: AppTheme.bodyStyle.copyWith(
+                    color: _liveTheme.textPrimary,
+                    fontSize: 16,
+                  ),
+                  cursorColor: _liveTheme.accent,
+                  decoration: InputDecoration(
+                    labelText: '相册名称',
+                    hintText: '例如：秋日山野、周末探店…',
+                    hintStyle: TextStyle(
+                      color: _liveTheme.textSecondary.withValues(alpha: 0.6),
+                      fontSize: 13.5,
+                    ),
+                    labelStyle: TextStyle(
+                      color: _liveTheme.textSecondary,
+                      fontSize: 13,
+                    ),
+                    enabledBorder: UnderlineInputBorder(
+                      borderSide: BorderSide(color: _liveTheme.dividerColor),
+                    ),
+                    focusedBorder: UnderlineInputBorder(
+                      borderSide: BorderSide(color: _liveTheme.accent),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: <Widget>[
+                    Expanded(
+                      flex: 3,
+                      child: TextField(
+                        controller: _subtitleCtrl,
+                        style: AppTheme.bodyStyle.copyWith(
+                          color: _liveTheme.textPrimary,
+                          fontSize: 14,
+                        ),
+                        cursorColor: _liveTheme.accent,
+                        decoration: InputDecoration(
+                          labelText: '副标题 / 一句话描述',
+                          labelStyle: TextStyle(
+                            color: _liveTheme.textSecondary,
+                            fontSize: 12.5,
+                          ),
+                          enabledBorder: UnderlineInputBorder(
+                            borderSide: BorderSide(
+                              color: _liveTheme.dividerColor,
+                            ),
+                          ),
+                          focusedBorder: UnderlineInputBorder(
+                            borderSide: BorderSide(color: _liveTheme.accent),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      flex: 2,
+                      child: TextField(
+                        controller: _dateCtrl,
+                        style: AppTheme.bodyStyle.copyWith(
+                          color: _liveTheme.textPrimary,
+                          fontSize: 14,
+                        ),
+                        cursorColor: _liveTheme.accent,
+                        decoration: InputDecoration(
+                          labelText: '日期',
+                          labelStyle: TextStyle(
+                            color: _liveTheme.textSecondary,
+                            fontSize: 12.5,
+                          ),
+                          enabledBorder: UnderlineInputBorder(
+                            borderSide: BorderSide(
+                              color: _liveTheme.dividerColor,
+                            ),
+                          ),
+                          focusedBorder: UnderlineInputBorder(
+                            borderSide: BorderSide(color: _liveTheme.accent),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 18),
+                Text(
+                  '所属分类',
+                  style: AppTheme.secondaryMetaStyle.copyWith(
+                    color: _liveTheme.textSecondary,
+                    fontSize: 12,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: <Widget>[
+                    for (final cat in cats)
+                      GestureDetector(
+                        onTap: () {
+                          V3HapticsBridge.trigger('light_tap');
+                          setState(() => _selectedCategory = cat);
+                        },
+                        child: AnimatedContainer(
+                          duration: const Duration(milliseconds: 220),
+                          curve: Curves.easeOutCubic,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 7,
+                          ),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
+                            color: _selectedCategory == cat
+                                ? _liveTheme.accent
+                                : _liveTheme.accentSoft,
+                          ),
+                          child: Text(
+                            cat,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: _selectedCategory == cat
+                                  ? _liveTheme.onAccent
+                                  : _liveTheme.textPrimary,
+                              fontWeight: _selectedCategory == cat
+                                  ? FontWeight.w500
+                                  : FontWeight.w400,
+                            ),
+                          ),
+                        ),
+                      ),
+                    GestureDetector(
+                      onTap: _addInlineCategory,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 7,
+                        ),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(color: _liveTheme.dividerColor),
+                        ),
+                        child: Text(
+                          '+ 新分类',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: _liveTheme.accent,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 18),
+                Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: SpringPressable(
+                        onTap: _pickInitialPhotos,
+                        borderRadius: 16,
+                        rippleColor: _liveTheme.accent,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 12,
+                          ),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(16),
+                            border: Border.all(
+                              color: _liveTheme.accent.withValues(alpha: 0.42),
+                            ),
+                            color: _liveTheme.accentSoft.withValues(alpha: 0.5),
+                          ),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: <Widget>[
+                              Icon(
+                                Icons.add_photo_alternate_outlined,
+                                size: 19,
+                                color: _liveTheme.accent,
+                              ),
+                              const SizedBox(width: 8),
+                              Text(
+                                _pickedPhotos.isEmpty
+                                    ? (isEdit ? '追加照片' : '从手机挑照片并自动取色')
+                                    : '已挑 ${_pickedPhotos.length} 张（可继续追加）',
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  color: _liveTheme.textPrimary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                if (_pickedPhotos.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 12),
+                  SizedBox(
+                    height: 60,
+                    child: ListView.separated(
+                      scrollDirection: Axis.horizontal,
+                      itemCount: _pickedPhotos.length,
+                      separatorBuilder: (_, _) => const SizedBox(width: 8),
+                      itemBuilder: (context, idx) {
+                        final p = _pickedPhotos[idx];
+                        return ClipRRect(
+                          borderRadius: BorderRadius.circular(10),
+                          child: SizedBox(
+                            width: 60,
+                            height: 60,
+                            child: Image(
+                              image: PhotoImageProviders.forTier(
+                                p.assetPath,
+                                tier: PhotoDecodeTier.microGrid,
+                                logicalScreenWidth: 360,
+                                devicePixelRatio: 2,
+                              ),
+                              fit: BoxFit.cover,
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                ],
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                SpringPressable(
+                  onTap: _submit,
+                  borderRadius: 999,
+                  rippleColor: _liveTheme.accent,
+                  hapticCue: 'glass_switch',
+                  child: Container(
+                    height: 48,
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(999),
+                      color: _liveTheme.accent,
+                      boxShadow: <BoxShadow>[
+                        BoxShadow(
+                          color: _liveTheme.accent.withValues(alpha: 0.34),
+                          blurRadius: 18,
+                          offset: const Offset(0, 8),
+                        ),
+                      ],
+                    ),
+                    alignment: Alignment.center,
+                    child: Text(
+                      isEdit ? '保存修改' : '创建相册',
+                      style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w500,
+                        letterSpacing: 1.5,
+                        color: _liveTheme.onAccent,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

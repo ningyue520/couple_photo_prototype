@@ -2,12 +2,12 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
 import '../services/haptics_service.dart';
+import '../services/photo_palette_extractor.dart';
 
-/// 《与你同框》V3 流光丝绸高定画册设计令牌（Apple Music 动态丝绸 × 杂志策展排印）。
+/// 《与你同框》V4 自适应旗舰相册设计令牌（iOS Liquid Glass × 高定摄影画廊）。
 class AppTheme {
   AppTheme._();
 
-  // 深丝绒流光基底与高反差雾白/香槟金文字体系
   static const Color pageBg = Color(0xFF141116);
   static const Color obsidianDeep = Color(0xFF0E0B10);
   static const Color cardSurface = Color(0xFFFAF5F2);
@@ -15,8 +15,8 @@ class AppTheme {
 
   static const Color textPrimary = Color(0xFFFAF5F2);
   static const Color textSecondary = Color(0xFFC4BAC0);
-  static const Color textInkDark = Color(0xFF231C20);
-  static const Color textInkMuted = Color(0xFF6B5D65);
+  static const Color textInkDark = Color(0xFF1A171C);
+  static const Color textInkMuted = Color(0xFF5D5560);
 
   static const Color accentRose = Color(0xFFA84E68);
   static const Color accentRoseGlow = Color(0xFFDF8FA3);
@@ -24,21 +24,18 @@ class AppTheme {
   static const Color accentGold = Color(0xFFE2B887);
   static const Color onAccent = Color(0xFFFFFFFF);
 
-  // 液态光学玻璃填充与全屏色板
-  static const Color glassLightFill = Color(0x24FAF5F2);
+  static const Color glassLightFill = Color(0x96FAF7F4);
   static const Color glassDarkFill = Color(0x781B161E);
   static const Color viewerBg = Color(0xFF120F14);
   static const Color viewerFg = Color(0xFFFAF5F2);
   static const Color viewerFgMuted = Color(0xFFBDB2B8);
 
-  // 布局与触控常量
-  static const double pageHorizontalPadding = 22.0;
+  static const double pageHorizontalPadding = 20.0;
   static const double coverCardRadius = 24.0;
   static const double gridSpacing = 8.0;
-  static const double gridTileRadius = 10.0;
+  static const double gridTileRadius = 12.0;
   static const double minTapTarget = 48.0;
 
-  // 轻量衬线字体回退链
   static const List<String> serifFallback = <String>[
     'Noto Serif SC',
     'Source Han Serif SC',
@@ -48,13 +45,12 @@ class AppTheme {
     'serif',
   ];
 
-  // 杂志级刊头大标题（34sp 雾白细衬线）
   static const TextStyle albumTitleStyle = TextStyle(
     fontFamily: 'serif',
     fontFamilyFallback: serifFallback,
-    fontSize: 34,
+    fontSize: 32,
     fontWeight: FontWeight.w400,
-    letterSpacing: 1.8,
+    letterSpacing: 1.6,
     height: 1.18,
     color: textPrimary,
   );
@@ -64,7 +60,7 @@ class AppTheme {
     fontFamilyFallback: serifFallback,
     fontSize: 12.5,
     fontWeight: FontWeight.w400,
-    letterSpacing: 1.6,
+    letterSpacing: 1.5,
     height: 1.35,
     color: accentGold,
   );
@@ -72,7 +68,7 @@ class AppTheme {
   static const TextStyle eyebrowStyle = TextStyle(
     fontSize: 11,
     fontWeight: FontWeight.w500,
-    letterSpacing: 2.2,
+    letterSpacing: 2.0,
     height: 1.3,
     color: accentGold,
   );
@@ -80,11 +76,11 @@ class AppTheme {
   static const TextStyle editorialNumeralStyle = TextStyle(
     fontFamily: 'serif',
     fontFamilyFallback: serifFallback,
-    fontSize: 44,
+    fontSize: 36,
     fontWeight: FontWeight.w300,
     letterSpacing: 1.0,
     height: 1.0,
-    color: Color(0x66E2B887),
+    color: Color(0x88E2B887),
   );
 
   static const TextStyle chapterTagStyle = TextStyle(
@@ -92,7 +88,7 @@ class AppTheme {
     fontFamilyFallback: serifFallback,
     fontSize: 12.5,
     fontWeight: FontWeight.w500,
-    letterSpacing: 2.0,
+    letterSpacing: 1.8,
     height: 1.3,
     color: accentGold,
   );
@@ -102,7 +98,7 @@ class AppTheme {
     fontFamilyFallback: serifFallback,
     fontSize: 15,
     fontWeight: FontWeight.w400,
-    letterSpacing: 0.6,
+    letterSpacing: 0.5,
     height: 1.55,
     color: textPrimary,
   );
@@ -127,7 +123,7 @@ class AppTheme {
   static const TextStyle secondaryMetaStyle = TextStyle(
     fontSize: 12.5,
     fontWeight: FontWeight.w400,
-    letterSpacing: 0.4,
+    letterSpacing: 0.3,
     height: 1.35,
     color: textSecondary,
   );
@@ -155,7 +151,213 @@ class AppTheme {
   }
 }
 
-/// V3 丝绸流光色盘（前端对比度安全桥接器，兼容任何版本 PhotoItem）。
+/// V4 真·随图自适应明暗动态主题：
+/// 根据照片或相册封面的真实像素主色与平均亮度，实时派生清透浅雾或浓郁深邃两套高对比度配色。
+class AdaptivePhotoTheme {
+  const AdaptivePhotoTheme({
+    required this.surfacePrimary,
+    required this.surfaceSecondary,
+    required this.accent,
+    required this.isLight,
+    required this.lightFactor,
+  });
+
+  final Color surfacePrimary;
+  final Color surfaceSecondary;
+  final Color accent;
+  final bool isLight;
+  final double lightFactor;
+
+  Color get textPrimary =>
+      Color.lerp(AppTheme.textPrimary, AppTheme.textInkDark, lightFactor)!;
+
+  Color get textSecondary =>
+      Color.lerp(AppTheme.textSecondary, AppTheme.textInkMuted, lightFactor)!;
+
+  Color get accentSoft => accent.withValues(alpha: isLight ? 0.16 : 0.24);
+
+  Color get onAccent =>
+      accent.computeLuminance() > 0.45 ? AppTheme.textInkDark : Colors.white;
+
+  Color get glassFill => Color.lerp(
+    const Color(0x781B161E),
+    const Color(0x9EF9F6F2),
+    lightFactor,
+  )!;
+
+  Color get glassFillElevated => Color.lerp(
+    const Color(0xCC221C26),
+    const Color(0xE6FCF9F6),
+    lightFactor,
+  )!;
+
+  Color get dividerColor => isLight
+      ? AppTheme.textInkDark.withValues(alpha: 0.10)
+      : Colors.white.withValues(alpha: 0.12);
+
+  Color get photoShadowColor => isLight
+      ? surfacePrimary.withValues(alpha: 0.36)
+      : Colors.black.withValues(alpha: 0.48);
+
+  Color get photoAmbientGlowColor => surfacePrimary.withValues(
+    alpha: isLight ? 0.28 : 0.34,
+  );
+
+  Color get innerHighlightColor =>
+      Colors.white.withValues(alpha: isLight ? 0.65 : 0.24);
+
+  Brightness get statusBarIconBrightness =>
+      isLight ? Brightness.dark : Brightness.light;
+
+  VelvetSilkPalette toSilkPalette() => VelvetSilkPalette(
+    primary: surfacePrimary,
+    secondary: surfaceSecondary,
+    highlight: accent,
+  );
+
+  static const AdaptivePhotoTheme fallbackDark = AdaptivePhotoTheme(
+    surfacePrimary: Color(0xFF33262E),
+    surfaceSecondary: Color(0xFF1D2E3B),
+    accent: Color(0xFFE2B887),
+    isLight: false,
+    lightFactor: 0.0,
+  );
+
+  factory AdaptivePhotoTheme.fromPhoto(PhotoItem photo) {
+    final cached = PhotoPaletteExtractor.cachedFor(photo.assetPath);
+    if (cached != null) {
+      return _buildFromColors(
+        primary: _parseHex(cached.primaryHex, photo.primaryAuraColor),
+        secondary: _parseHex(cached.secondaryHex, photo.secondaryAuraColor),
+        accent: _parseHex(cached.highlightHex, photo.highlightAuraColor),
+        isLight: cached.isLight,
+      );
+    }
+
+    final rawP = photo.primaryAuraColor;
+    final rawS = photo.secondaryAuraColor;
+    final rawH = photo.highlightAuraColor;
+    final bool inferLight = photo.isLightTone ?? _defaultIsLight(photo);
+
+    return _buildFromColors(
+      primary: _adjustSurface(rawP, isLight: inferLight),
+      secondary: _adjustSurface(rawS, isLight: inferLight),
+      accent: _adjustAccent(rawH, isLight: inferLight),
+      isLight: inferLight,
+    );
+  }
+
+  factory AdaptivePhotoTheme.fromAlbum(AlbumModel album) {
+    final cover = album.coverPhotoOrNull;
+    if (cover == null) return fallbackDark;
+    return AdaptivePhotoTheme.fromPhoto(cover);
+  }
+
+  static AdaptivePhotoTheme forAlbumProgress(
+    AlbumModel album,
+    double progress,
+  ) {
+    if (album.photos.isEmpty) return fallbackDark;
+    final scaled =
+        (progress.isNaN ? 0.0 : progress.clamp(0.0, 1.0)) *
+        (album.photos.length - 1);
+    return forAlbumPage(album, scaled);
+  }
+
+  static AdaptivePhotoTheme forAlbumPage(AlbumModel album, double page) {
+    if (album.photos.isEmpty) return fallbackDark;
+    final clamped =
+        (page.isNaN ? 0.0 : page).clamp(0.0, (album.photos.length - 1).toDouble());
+    final idx = clamped.floor();
+    final nextIdx = (idx + 1).clamp(0, album.photos.length - 1);
+    final t = clamped - idx;
+    return lerp(
+      AdaptivePhotoTheme.fromPhoto(album.photos[idx]),
+      AdaptivePhotoTheme.fromPhoto(album.photos[nextIdx]),
+      t,
+    );
+  }
+
+  static AdaptivePhotoTheme lerp(
+    AdaptivePhotoTheme a,
+    AdaptivePhotoTheme b,
+    double t,
+  ) {
+    final v = t.isNaN ? 0.0 : t.clamp(0.0, 1.0);
+    final lf = a.lightFactor + (b.lightFactor - a.lightFactor) * v;
+    return AdaptivePhotoTheme(
+      surfacePrimary: Color.lerp(a.surfacePrimary, b.surfacePrimary, v)!,
+      surfaceSecondary: Color.lerp(a.surfaceSecondary, b.surfaceSecondary, v)!,
+      accent: Color.lerp(a.accent, b.accent, v)!,
+      isLight: lf >= 0.5,
+      lightFactor: lf,
+    );
+  }
+
+  static AdaptivePhotoTheme _buildFromColors({
+    required Color primary,
+    required Color secondary,
+    required Color accent,
+    required bool isLight,
+  }) {
+    return AdaptivePhotoTheme(
+      surfacePrimary: primary,
+      surfaceSecondary: secondary,
+      accent: accent,
+      isLight: isLight,
+      lightFactor: isLight ? 1.0 : 0.0,
+    );
+  }
+
+  static bool _defaultIsLight(PhotoItem photo) {
+    final pLum = photo.primaryAuraColor.computeLuminance();
+    if (pLum >= 0.36) return true;
+    final ambientLum = photo.ambientColor.computeLuminance();
+    // 对内置白天晴景先给温和自适应初始判断，随后异步 Pixel 取色会覆盖为精确值
+    return ambientLum >= 0.72 &&
+        photo.id != 'photo_08' &&
+        photo.id != 'photo_09';
+  }
+
+  static Color _adjustSurface(Color color, {required bool isLight}) {
+    final hsl = HSLColor.fromColor(color);
+    if (isLight) {
+      return hsl
+          .withSaturation(hsl.saturation.clamp(0.20, 0.48))
+          .withLightness(hsl.lightness.clamp(0.81, 0.92))
+          .toColor();
+    }
+    return hsl
+        .withSaturation(hsl.saturation.clamp(0.26, 0.64))
+        .withLightness(hsl.lightness.clamp(0.20, 0.38))
+        .toColor();
+  }
+
+  static Color _adjustAccent(Color color, {required bool isLight}) {
+    final hsl = HSLColor.fromColor(color);
+    if (isLight) {
+      return hsl
+          .withSaturation(hsl.saturation.clamp(0.45, 0.80))
+          .withLightness(hsl.lightness.clamp(0.32, 0.46))
+          .toColor();
+    }
+    return hsl
+        .withSaturation(hsl.saturation.clamp(0.40, 0.85))
+        .withLightness(hsl.lightness.clamp(0.60, 0.76))
+        .toColor();
+  }
+
+  static Color _parseHex(String hex, Color fallback) {
+    final cleaned = hex.replaceFirst('#', '').trim();
+    if (cleaned.length == 6) {
+      final value = int.tryParse('FF$cleaned', radix: 16);
+      if (value != null) return Color(value);
+    }
+    return fallback;
+  }
+}
+
+/// 兼容 V3 `SilkShaderCanvas` 与渐变组件的丝绸色板封装。
 class VelvetSilkPalette {
   const VelvetSilkPalette({
     required this.primary,
@@ -168,15 +370,10 @@ class VelvetSilkPalette {
   final Color highlight;
 
   factory VelvetSilkPalette.fromPhoto(PhotoItem photo) {
-    final aura = photo.velvetAura;
-    return VelvetSilkPalette(
-      primary: aura.primary,
-      secondary: aura.secondary,
-      highlight: aura.highlight,
-    );
+    final theme = AdaptivePhotoTheme.fromPhoto(photo);
+    return theme.toSilkPalette();
   }
 
-  /// 将主辅底色 HSL 明度钳制在 [0.16, 0.28]，保证雾白与香槟金细衬线字永远清晰锐利。
   factory VelvetSilkPalette.clampVelvet({
     required Color primary,
     required Color secondary,
@@ -207,26 +404,14 @@ class VelvetSilkPalette {
     );
   }
 
-  static VelvetSilkPalette forProgress(AlbumModel album, double progress) {
-    final aura = album.auraAtProgress(progress);
-    return VelvetSilkPalette(
-      primary: aura.primary,
-      secondary: aura.secondary,
-      highlight: aura.highlight,
-    );
-  }
+  static VelvetSilkPalette forProgress(AlbumModel album, double progress) =>
+      AdaptivePhotoTheme.forAlbumProgress(album, progress).toSilkPalette();
 
-  static VelvetSilkPalette forPage(AlbumModel album, double page) {
-    final aura = album.auraAtPage(page);
-    return VelvetSilkPalette(
-      primary: aura.primary,
-      secondary: aura.secondary,
-      highlight: aura.highlight,
-    );
-  }
+  static VelvetSilkPalette forPage(AlbumModel album, double page) =>
+      AdaptivePhotoTheme.forAlbumPage(album, page).toSilkPalette();
 }
 
-/// 胶片型号读取辅助（直接复用后端 PhotoItem.exifTag）。
+/// 胶片型号读取辅助。
 class FilmExifHelper {
   FilmExifHelper._();
 

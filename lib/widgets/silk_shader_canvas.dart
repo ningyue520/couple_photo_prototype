@@ -6,18 +6,20 @@ import 'package:material_ui/material_ui.dart';
 
 import '../theme/app_theme.dart';
 
-/// Apple Music 级 GPU 片元着色器（GLSL）丝绸流光画布。
-/// 自动加载 `shaders/silk_aura.frag`，在不支持着色器的环境优雅回退为多层丝绸径向渐变。
+/// Apple Music 级 GPU 片元着色器（GLSL）自适应流光丝绸画布。
+/// 支持浓郁深邃暗房与清透浅雾光感双态丝滑过渡，并在不支持着色器时优雅回退。
 class SilkShaderCanvas extends StatefulWidget {
   const SilkShaderCanvas({
     super.key,
-    required this.palette,
+    this.theme,
+    this.palette,
     this.tilt = Offset.zero,
     this.tyndallIntensity = 0.65,
     this.child,
-  });
+  }) : assert(theme != null || palette != null);
 
-  final VelvetSilkPalette palette;
+  final AdaptivePhotoTheme? theme;
+  final VelvetSilkPalette? palette;
   final Offset tilt;
   final double tyndallIntensity;
   final Widget? child;
@@ -100,49 +102,81 @@ class _SilkShaderCanvasState extends State<SilkShaderCanvas>
   Widget build(BuildContext context) {
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
     final effectiveTilt = reduceMotion ? Offset.zero : widget.tilt;
+    final VelvetSilkPalette targetPalette =
+        widget.palette ?? widget.theme!.toSilkPalette();
+    final double targetLightFactor = widget.theme?.lightFactor ?? 0.0;
+    final duration = Duration(milliseconds: reduceMotion ? 80 : 420);
 
     return TweenAnimationBuilder<Color?>(
-      tween: ColorTween(begin: widget.palette.primary, end: widget.palette.primary),
-      duration: Duration(milliseconds: reduceMotion ? 100 : 520),
+      tween: ColorTween(
+        begin: targetPalette.primary,
+        end: targetPalette.primary,
+      ),
+      duration: duration,
       builder: (context, animPrimary, _) {
         return TweenAnimationBuilder<Color?>(
           tween: ColorTween(
-            begin: widget.palette.secondary,
-            end: widget.palette.secondary,
+            begin: targetPalette.secondary,
+            end: targetPalette.secondary,
           ),
-          duration: Duration(milliseconds: reduceMotion ? 100 : 520),
+          duration: duration,
           builder: (context, animSecondary, _) {
-            final smoothedPalette = VelvetSilkPalette(
-              primary: animPrimary ?? widget.palette.primary,
-              secondary: animSecondary ?? widget.palette.secondary,
-              highlight: widget.palette.highlight,
-            );
-
-            return Stack(
-              fit: StackFit.expand,
-              children: <Widget>[
-                const ColoredBox(color: AppTheme.obsidianDeep),
-                Positioned.fill(
-                  child: IgnorePointer(
-                    child: CustomPaint(
-                      painter: _shader != null
-                          ? _SilkShaderPainter(
-                              shader: _shader!,
-                              time: _time,
-                              tilt: effectiveTilt,
-                              palette: smoothedPalette,
-                              tyndall: widget.tyndallIntensity,
-                            )
-                          : _SilkFallbackPainter(
-                              palette: smoothedPalette,
-                              tilt: effectiveTilt,
-                              tyndall: widget.tyndallIntensity,
-                            ),
-                    ),
+            return TweenAnimationBuilder<Color?>(
+              tween: ColorTween(
+                begin: targetPalette.highlight,
+                end: targetPalette.highlight,
+              ),
+              duration: duration,
+              builder: (context, animHighlight, _) {
+                return TweenAnimationBuilder<double>(
+                  tween: Tween<double>(
+                    begin: targetLightFactor,
+                    end: targetLightFactor,
                   ),
-                ),
-                if (widget.child != null) widget.child!,
-              ],
+                  duration: duration,
+                  builder: (context, animLightFactor, _) {
+                    final smoothedPalette = VelvetSilkPalette(
+                      primary: animPrimary ?? targetPalette.primary,
+                      secondary: animSecondary ?? targetPalette.secondary,
+                      highlight: animHighlight ?? targetPalette.highlight,
+                    );
+                    final anchorBase = Color.lerp(
+                      AppTheme.obsidianDeep,
+                      const Color(0xFFF6F2EE),
+                      animLightFactor,
+                    )!;
+
+                    return Stack(
+                      fit: StackFit.expand,
+                      children: <Widget>[
+                        ColoredBox(color: anchorBase),
+                        Positioned.fill(
+                          child: IgnorePointer(
+                            child: CustomPaint(
+                              painter: _shader != null
+                                  ? _SilkShaderPainter(
+                                      shader: _shader!,
+                                      time: _time,
+                                      tilt: effectiveTilt,
+                                      palette: smoothedPalette,
+                                      tyndall: widget.tyndallIntensity,
+                                      lightMode: animLightFactor,
+                                    )
+                                  : _SilkFallbackPainter(
+                                      palette: smoothedPalette,
+                                      tilt: effectiveTilt,
+                                      tyndall: widget.tyndallIntensity,
+                                      lightMode: animLightFactor,
+                                    ),
+                            ),
+                          ),
+                        ),
+                        if (widget.child != null) widget.child!,
+                      ],
+                    );
+                  },
+                );
+              },
             );
           },
         );
@@ -158,6 +192,7 @@ class _SilkShaderPainter extends CustomPainter {
     required this.tilt,
     required this.palette,
     required this.tyndall,
+    required this.lightMode,
   });
 
   final ui.FragmentShader shader;
@@ -165,6 +200,7 @@ class _SilkShaderPainter extends CustomPainter {
   final Offset tilt;
   final VelvetSilkPalette palette;
   final double tyndall;
+  final double lightMode;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -186,7 +222,8 @@ class _SilkShaderPainter extends CustomPainter {
       ..setFloat(11, palette.highlight.r)
       ..setFloat(12, palette.highlight.g)
       ..setFloat(13, palette.highlight.b)
-      ..setFloat(14, tyndall);
+      ..setFloat(14, tyndall)
+      ..setFloat(15, lightMode);
 
     canvas.drawRect(Offset.zero & size, Paint()..shader = shader);
   }
@@ -197,7 +234,9 @@ class _SilkShaderPainter extends CustomPainter {
         oldDelegate.tilt != tilt ||
         oldDelegate.palette.primary != palette.primary ||
         oldDelegate.palette.secondary != palette.secondary ||
-        oldDelegate.tyndall != tyndall;
+        oldDelegate.palette.highlight != palette.highlight ||
+        oldDelegate.tyndall != tyndall ||
+        oldDelegate.lightMode != lightMode;
   }
 }
 
@@ -206,11 +245,13 @@ class _SilkFallbackPainter extends CustomPainter {
     required this.palette,
     required this.tilt,
     required this.tyndall,
+    required this.lightMode,
   });
 
   final VelvetSilkPalette palette;
   final Offset tilt;
   final double tyndall;
+  final double lightMode;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -249,13 +290,14 @@ class _SilkFallbackPainter extends CustomPainter {
     );
 
     if (tyndall > 0.01) {
+      final rayColor = lightMode >= 0.5 ? Colors.white : palette.highlight;
       final rayPaint = Paint()
         ..blendMode = BlendMode.plus
         ..shader = LinearGradient(
           begin: const Alignment(-0.8, -1.0),
           end: const Alignment(0.5, 0.5),
           colors: <Color>[
-            palette.highlight.withValues(alpha: 0.10 * tyndall),
+            rayColor.withValues(alpha: (lightMode >= 0.5 ? 0.16 : 0.12) * tyndall),
             Colors.transparent,
           ],
         ).createShader(Offset.zero & size);
@@ -267,6 +309,8 @@ class _SilkFallbackPainter extends CustomPainter {
   bool shouldRepaint(covariant _SilkFallbackPainter oldDelegate) {
     return oldDelegate.palette.primary != palette.primary ||
         oldDelegate.palette.secondary != palette.secondary ||
-        oldDelegate.tilt != tilt;
+        oldDelegate.palette.highlight != palette.highlight ||
+        oldDelegate.tilt != tilt ||
+        oldDelegate.lightMode != lightMode;
   }
 }

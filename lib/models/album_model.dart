@@ -80,7 +80,7 @@ class WhisperNote {
   };
 }
 
-/// 单张照片条目模型（含四幕情绪章节、背面印章与昼夜氛围色）。
+/// 单张照片条目模型（兼容内置示例资源与用户本地导入/拍摄照片）。
 class PhotoItem {
   const PhotoItem({
     required this.id,
@@ -100,6 +100,9 @@ class PhotoItem {
     this.exifTag = '35mm · Film',
     this.initialHearts = 1,
     this.presetWhispers = const <WhisperNote>[],
+    this.dateLabel = '2026.09.19',
+    this.createdAtMs = 0,
+    this.isLightTone,
   });
 
   final String id;
@@ -119,29 +122,112 @@ class PhotoItem {
   final String exifTag;
   final int initialHearts;
   final List<WhisperNote> presetWhispers;
+  final String dateLabel;
+  final int createdAtMs;
+  final bool? isLightTone;
 
   bool get isLandscape => aspectHint == 'landscape';
 
+  bool get isLocalFile => !assetPath.startsWith('assets/');
+
   Color get ambientColor => _parseHexColor(ambientHex, const Color(0xFFF5DEC8));
 
+  Color get primaryAuraColor =>
+      _parseHexColor(primaryAuraHex, const Color(0xFF4A332D));
+
+  Color get secondaryAuraColor =>
+      _parseHexColor(secondaryAuraHex, const Color(0xFF243B4A));
+
+  Color get highlightAuraColor =>
+      _parseHexColor(highlightAuraHex, const Color(0xFFE0B488));
+
   AuraPalette get velvetAura => AuraPalette.velvetSafe(
-    primary: _parseHexColor(primaryAuraHex, const Color(0xFF4A332D)),
-    secondary: _parseHexColor(secondaryAuraHex, const Color(0xFF243B4A)),
-    highlight: _parseHexColor(highlightAuraHex, const Color(0xFFE0B488)),
+    primary: primaryAuraColor,
+    secondary: secondaryAuraColor,
+    highlight: highlightAuraColor,
   );
+
+  PhotoItem copyWith({
+    String? id,
+    String? assetPath,
+    String? timeLabel,
+    String? caption,
+    String? aspectHint,
+    int? chapterIndex,
+    String? chapterTag,
+    String? chapterNote,
+    String? location,
+    String? weatherTag,
+    String? ambientHex,
+    String? primaryAuraHex,
+    String? secondaryAuraHex,
+    String? highlightAuraHex,
+    String? exifTag,
+    int? initialHearts,
+    List<WhisperNote>? presetWhispers,
+    String? dateLabel,
+    int? createdAtMs,
+    bool? isLightTone,
+  }) {
+    return PhotoItem(
+      id: id ?? this.id,
+      assetPath: assetPath ?? this.assetPath,
+      timeLabel: timeLabel ?? this.timeLabel,
+      caption: caption ?? this.caption,
+      aspectHint: aspectHint ?? this.aspectHint,
+      chapterIndex: chapterIndex ?? this.chapterIndex,
+      chapterTag: chapterTag ?? this.chapterTag,
+      chapterNote: chapterNote ?? this.chapterNote,
+      location: location ?? this.location,
+      weatherTag: weatherTag ?? this.weatherTag,
+      ambientHex: ambientHex ?? this.ambientHex,
+      primaryAuraHex: primaryAuraHex ?? this.primaryAuraHex,
+      secondaryAuraHex: secondaryAuraHex ?? this.secondaryAuraHex,
+      highlightAuraHex: highlightAuraHex ?? this.highlightAuraHex,
+      exifTag: exifTag ?? this.exifTag,
+      initialHearts: initialHearts ?? this.initialHearts,
+      presetWhispers: presetWhispers ?? this.presetWhispers,
+      dateLabel: dateLabel ?? this.dateLabel,
+      createdAtMs: createdAtMs ?? this.createdAtMs,
+      isLightTone: isLightTone ?? this.isLightTone,
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'id': id,
+    'assetPath': assetPath,
+    'timeLabel': timeLabel,
+    'caption': caption,
+    'aspectHint': aspectHint,
+    'chapterIndex': chapterIndex,
+    'chapterTag': chapterTag,
+    'chapterNote': chapterNote,
+    'location': location,
+    'weatherTag': weatherTag,
+    'ambientHex': ambientHex,
+    'primaryAuraHex': primaryAuraHex,
+    'secondaryAuraHex': secondaryAuraHex,
+    'highlightAuraHex': highlightAuraHex,
+    'exifTag': exifTag,
+    'initialHearts': initialHearts,
+    'presetWhispers': presetWhispers.map((w) => w.toJson()).toList(),
+    'dateLabel': dateLabel,
+    'createdAtMs': createdAtMs,
+    if (isLightTone != null) 'isLightTone': isLightTone,
+  };
 
   factory PhotoItem.fromJson(Map<String, dynamic> json) {
     final rawWhispers = json['presetWhispers'] as List<dynamic>?;
     return PhotoItem(
       id: json['id'] as String,
       assetPath: json['assetPath'] as String,
-      timeLabel: json['timeLabel'] as String,
-      caption: json['caption'] as String,
+      timeLabel: (json['timeLabel'] as String?) ?? '12:00',
+      caption: (json['caption'] as String?) ?? '',
       aspectHint: (json['aspectHint'] as String?) ?? 'landscape',
       chapterIndex: (json['chapterIndex'] as num?)?.toInt() ?? 0,
       chapterTag: (json['chapterTag'] as String?) ?? '',
       chapterNote: (json['chapterNote'] as String?) ?? '',
-      location: (json['location'] as String?) ?? '海边',
+      location: (json['location'] as String?) ?? '此刻',
       weatherTag: (json['weatherTag'] as String?) ?? '微风',
       ambientHex: (json['ambientHex'] as String?) ?? '#F5DEC8',
       primaryAuraHex: (json['primaryAuraHex'] as String?) ?? '#4A332D',
@@ -156,6 +242,9 @@ class PhotoItem {
                   (item) => WhisperNote.fromJson(item as Map<String, dynamic>),
                 )
                 .toList(growable: false),
+      dateLabel: (json['dateLabel'] as String?) ?? '2026.09.19',
+      createdAtMs: (json['createdAtMs'] as num?)?.toInt() ?? 0,
+      isLightTone: json['isLightTone'] as bool?,
     );
   }
 
@@ -171,7 +260,7 @@ class PhotoItem {
   }
 }
 
-/// 情侣影集模型。
+/// 相册模型（支持多相册、自定义分类与封面配置）。
 class AlbumModel {
   const AlbumModel({
     required this.albumId,
@@ -182,6 +271,9 @@ class AlbumModel {
     required this.coverPhotoId,
     required this.closingLine,
     required this.photos,
+    this.category = '旅行',
+    this.createdAtMs = 0,
+    this.isPinned = false,
   });
 
   final String albumId;
@@ -192,6 +284,9 @@ class AlbumModel {
   final String coverPhotoId;
   final String closingLine;
   final List<PhotoItem> photos;
+  final String category;
+  final int createdAtMs;
+  final bool isPinned;
 
   AuraPalette auraAtProgress(double progress) => auraAtPage(
     (progress.isNaN ? 0.0 : progress.clamp(0.0, 1.0)) *
@@ -218,7 +313,8 @@ class AlbumModel {
     );
   }
 
-  PhotoItem get coverPhoto {
+  PhotoItem? get coverPhotoOrNull {
+    if (photos.isEmpty) return null;
     for (final photo in photos) {
       if (photo.id == coverPhotoId) {
         return photo;
@@ -227,23 +323,79 @@ class AlbumModel {
     return photos.first;
   }
 
+  PhotoItem get coverPhoto => coverPhotoOrNull ?? photos.first;
+
   int get coverIndex {
+    if (photos.isEmpty) return 0;
     final index = photos.indexWhere((photo) => photo.id == coverPhotoId);
     return index >= 0 ? index : 0;
   }
 
+  AlbumModel copyWith({
+    String? albumId,
+    String? title,
+    String? date,
+    String? subtitle,
+    String? coupleLabel,
+    String? coverPhotoId,
+    String? closingLine,
+    List<PhotoItem>? photos,
+    String? category,
+    int? createdAtMs,
+    bool? isPinned,
+  }) {
+    return AlbumModel(
+      albumId: albumId ?? this.albumId,
+      title: title ?? this.title,
+      date: date ?? this.date,
+      subtitle: subtitle ?? this.subtitle,
+      coupleLabel: coupleLabel ?? this.coupleLabel,
+      coverPhotoId: coverPhotoId ?? this.coverPhotoId,
+      closingLine: closingLine ?? this.closingLine,
+      photos: photos ?? this.photos,
+      category: category ?? this.category,
+      createdAtMs: createdAtMs ?? this.createdAtMs,
+      isPinned: isPinned ?? this.isPinned,
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'albumId': albumId,
+    'title': title,
+    'date': date,
+    'subtitle': subtitle,
+    'coupleLabel': coupleLabel,
+    'coverPhotoId': coverPhotoId,
+    'closingLine': closingLine,
+    'category': category,
+    'createdAtMs': createdAtMs,
+    'isPinned': isPinned,
+    'photos': photos.map((p) => p.toJson()).toList(),
+  };
+
   factory AlbumModel.fromJson(Map<String, dynamic> json) {
-    final rawPhotos = json['photos'] as List<dynamic>;
+    final rawPhotos = (json['photos'] as List<dynamic>?) ?? const <dynamic>[];
+    final date = (json['date'] as String?) ?? '2026.09.19';
     return AlbumModel(
       albumId: json['albumId'] as String,
-      title: json['title'] as String,
-      date: json['date'] as String,
-      subtitle: json['subtitle'] as String,
-      coupleLabel: json['coupleLabel'] as String,
-      coverPhotoId: json['coverPhotoId'] as String,
-      closingLine: json['closingLine'] as String,
+      title: (json['title'] as String?) ?? '未命名相册',
+      date: date,
+      subtitle: (json['subtitle'] as String?) ?? '',
+      coupleLabel: (json['coupleLabel'] as String?) ?? '小满 & 阿泽',
+      coverPhotoId: (json['coverPhotoId'] as String?) ?? '',
+      closingLine: (json['closingLine'] as String?) ?? '下一次一起去哪里呢',
+      category: (json['category'] as String?) ?? '旅行',
+      createdAtMs: (json['createdAtMs'] as num?)?.toInt() ?? 0,
+      isPinned: (json['isPinned'] as bool?) ?? false,
       photos: rawPhotos
-          .map((item) => PhotoItem.fromJson(item as Map<String, dynamic>))
+          .map(
+            (item) => PhotoItem.fromJson(item as Map<String, dynamic>),
+          )
+          .map(
+            (photo) => photo.dateLabel == '2026.09.19' && date != '2026.09.19'
+                ? photo.copyWith(dateLabel: date)
+                : photo,
+          )
           .toList(growable: false),
     );
   }

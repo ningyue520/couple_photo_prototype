@@ -1,41 +1,53 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:extended_image/extended_image.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
+import '../services/album_library_store.dart';
 import '../services/memory_interaction_store.dart';
 import '../services/sound_service.dart';
 import '../services/tilt_sensor_service.dart';
 import '../theme/app_theme.dart';
 import '../utils/image_providers.dart';
 import '../widgets/liquid_glass.dart';
+import '../widgets/photo_zoom_route.dart';
 import '../widgets/silk_shader_canvas.dart';
 import '../widgets/sparkle_burst_overlay.dart';
 import '../widgets/spring_pressable.dart';
 
-typedef TargetVisibilityChecker = bool Function(String photoId, {bool isCover});
-
-/// 页面二：全屏看图页（V3 极简正面 × 0.6x 视差窗帘切页 × 跟手 3D 掀卡翻面 × 仙女棒星轨）。
+/// 页面二：全屏看图页（V4 零重影单图层转场 × 随手多维返回 × 真·随图自适应明暗配色 × 3D 翻面水晶明信片）。
 class PhotoViewerPage extends StatefulWidget {
   const PhotoViewerPage({
     super.key,
-    required this.album,
-    required this.store,
+    required this.entries,
     required this.initialIndex,
-    required this.openedFromCover,
+    required this.interactionStore,
+    required this.libraryStore,
     required this.thumbnailProviders,
-    required this.isTargetVisible,
+    this.zoomHandle,
+    this.hideViewerPhotoNotifier,
+    this.hiddenSourcePhotoIdNotifier,
+    this.onRequestEditPhoto,
+    this.onRequestMovePhoto,
   });
 
-  final AlbumModel album;
-  final MemoryInteractionStore store;
+  final List<LibraryPhotoEntry> entries;
   final int initialIndex;
-  final bool openedFromCover;
+  final MemoryInteractionStore interactionStore;
+  final AlbumLibraryStore libraryStore;
   final Map<String, ImageProvider> thumbnailProviders;
-  final TargetVisibilityChecker isTargetVisible;
+  final PhotoZoomHandle? zoomHandle;
+  final ValueListenable<bool>? hideViewerPhotoNotifier;
+  final ValueNotifier<String?>? hiddenSourcePhotoIdNotifier;
+  final Future<void> Function(BuildContext context, LibraryPhotoEntry entry)?
+  onRequestEditPhoto;
+  final Future<void> Function(BuildContext context, LibraryPhotoEntry entry)?
+  onRequestMovePhoto;
 
   @override
   State<PhotoViewerPage> createState() => _PhotoViewerPageState();
@@ -43,15 +55,16 @@ class PhotoViewerPage extends StatefulWidget {
 
 class _PhotoViewerPageState extends State<PhotoViewerPage>
     with TickerProviderStateMixin {
+  static final ValueNotifier<bool> _neverHideFallback = ValueNotifier<bool>(false);
   late final ExtendedPageController _pageController;
-  final GlobalKey<ExtendedImageSlidePageState> _slidePageKey =
-      GlobalKey<ExtendedImageSlidePageState>();
   final Map<int, GlobalKey<ExtendedImageGestureState>> _gestureKeys =
       <int, GlobalKey<ExtendedImageGestureState>>{};
+  final Map<String, double> _resolvedAspects = <String, double>{};
 
   late final AnimationController _doubleTapAnimationController;
   late final AnimationController _flipController;
   late final AnimationController _peekController;
+  late final AnimationController _pullResetController;
   final SparkleBurstController _sparkleController = SparkleBurstController();
   final GlobalKey _heartButtonKey = GlobalKey();
   final TextEditingController _whisperController = TextEditingController();
@@ -61,17 +74,12 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   Timer? _flipPeekTimer;
 
   late int _currentIndex;
-  bool _hasChangedPage = false;
   bool _showOverlay = true;
-  bool _isSlidingDown = false;
-  double _slideProgress = 0.0;
   bool _isPopping = false;
-  bool _heroEnabledForPop = true;
-  bool _heroEnabledForSlide = true;
   bool _isFlipped = false;
-  String _activeAuthor = '小满';
+  late String _activeAuthor;
 
-  // 跟手 3D 掀卡翻面指针状态
+  // 单指向下跟手拉回 / 向上 3D 掀卡翻面指针状态
   int _activePointers = 0;
   int? _trackingPointer;
   Offset? _pointerStartPos;
@@ -79,7 +87,14 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   int _lastPointerTimeMs = 0;
   double _pointerVelocityY = 0.0;
   bool _isDraggingFlipUp = false;
+  bool _isPullingDown = false;
   bool _magneticSnapFired = false;
+  Offset _pullOffset = Offset.zero;
+  double _pullScale = 1.0;
+
+  // 双指捏合退出追踪
+  bool _pinchStartedUnzoomed = false;
+  double _pinchMinScaleReached = 1.0;
 
   // 仙女棒星轨节流记数状态
   Offset? _lastWandHeartPos;
@@ -87,29 +102,54 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
 
   final List<double> _doubleTapScales = <double>[1.0, 2.2];
 
+  List<LibraryPhotoEntry> get _liveEntries {
+    // 跟随仓库同步最新元数据与删除变化
+    final List<LibraryPhotoEntry> synced = <LibraryPhotoEntry>[];
+    for (final entry in widget.entries) {
+      final latestAlbum = widget.libraryStore.albumById(entry.album.albumId);
+      if (latestAlbum == null) continue;
+      final idx = latestAlbum.photos.indexWhere((p) => p.id == entry.photo.id);
+      if (idx >= 0) {
+        synced.add(
+          LibraryPhotoEntry(album: latestAlbum, photo: latestAlbum.photos[idx]),
+        );
+      }
+    }
+    return synced;
+  }
+
   @override
   void initState() {
     super.initState();
-    _currentIndex = widget.initialIndex;
-    _pageController = ExtendedPageController(initialPage: widget.initialIndex);
+    _currentIndex = widget.initialIndex.clamp(
+      0,
+      math.max(0, widget.entries.length - 1),
+    );
+    _pageController = ExtendedPageController(initialPage: _currentIndex);
+    _activeAuthor = _extractFirstAuthor(widget.libraryStore.coupleLabel);
+
     _doubleTapAnimationController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 220),
     );
     _flipController = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 520),
+      duration: const Duration(milliseconds: 460),
     );
     _peekController = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 520),
+      duration: const Duration(milliseconds: 480),
     );
+    _pullResetController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 220),
+    );
+
     TiltSensorService.instance.attach();
     _enterImmersiveMode();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) {
-        return;
-      }
+      if (!mounted) return;
+      _syncZoomHandle(_currentIndex);
       _precacheNeighbors(_currentIndex);
       _scheduleFlipPeekIfNeeded();
     });
@@ -124,6 +164,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     _doubleTapAnimationController.dispose();
     _flipController.dispose();
     _peekController.dispose();
+    _pullResetController.dispose();
     _sparkleController.dispose();
     _whisperController.dispose();
     _pageController.dispose();
@@ -131,8 +172,25 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     super.dispose();
   }
 
+  List<String> _authorOptions() {
+    final parts = widget.libraryStore.coupleLabel
+        .split('&')
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    if (parts.length >= 2) {
+      return <String>[parts[0], parts[1]];
+    }
+    return const <String>['小满', '阿泽'];
+  }
+
+  String _extractFirstAuthor(String coupleLabel) {
+    final opts = _authorOptions();
+    return opts.first;
+  }
+
   void _scheduleFlipPeekIfNeeded() {
-    if (widget.store.hasDiscoveredFlip ||
+    if (widget.interactionStore.hasDiscoveredFlip ||
         MediaQuery.disableAnimationsOf(context)) {
       return;
     }
@@ -141,7 +199,8 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
           _isFlipped ||
           _isPopping ||
           _isDraggingFlipUp ||
-          widget.store.hasDiscoveredFlip) {
+          _isPullingDown ||
+          widget.interactionStore.hasDiscoveredFlip) {
         return;
       }
       try {
@@ -159,7 +218,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     try {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     } catch (_) {
-      // 测试或平台不支持时忽略
+      // 测试环境忽略
     }
   }
 
@@ -178,16 +237,58 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     }
   }
 
+  void _syncZoomHandle(int index) {
+    final entries = _liveEntries;
+    if (entries.isEmpty || index < 0 || index >= entries.length) return;
+    final photo = entries[index].photo;
+    final media = MediaQuery.of(context);
+    final provider = PhotoImageProviders.fullScreen(
+      photo.assetPath,
+      logicalScreenWidth: media.size.width,
+      devicePixelRatio: media.devicePixelRatio,
+    );
+    if (widget.zoomHandle != null) {
+      widget.zoomHandle!.activePhoto = photo;
+      widget.zoomHandle!.activeProvider = provider;
+      widget.zoomHandle!.activeAspectRatio = _resolvedAspects[photo.id];
+    }
+    _resolvePhotoAspect(photo, provider);
+  }
+
+  void _resolvePhotoAspect(PhotoItem photo, ImageProvider provider) {
+    if (_resolvedAspects.containsKey(photo.id)) return;
+    final stream = provider.resolve(ImageConfiguration.empty);
+    late final ImageStreamListener listener;
+    listener = ImageStreamListener(
+      (ImageInfo info, bool sync) {
+        stream.removeListener(listener);
+        final ui.Image img = info.image;
+        if (img.width > 0 && img.height > 0 && mounted) {
+          final ratio = img.width / img.height;
+          _resolvedAspects[photo.id] = ratio;
+          if (widget.zoomHandle?.activePhoto.id == photo.id) {
+            widget.zoomHandle!.activeAspectRatio = ratio;
+          }
+        }
+      },
+      onError: (_, _) {
+        stream.removeListener(listener);
+      },
+    );
+    stream.addListener(listener);
+  }
+
   void _precacheNeighbors(int index) {
     final media = MediaQuery.of(context);
-    final photos = widget.album.photos;
+    final entries = _liveEntries;
     for (final offset in const <int>[-1, 1]) {
       final neighborIndex = index + offset;
-      if (neighborIndex < 0 || neighborIndex >= photos.length) {
+      if (neighborIndex < 0 || neighborIndex >= entries.length) {
         continue;
       }
+      final photo = entries[neighborIndex].photo;
       final provider = PhotoImageProviders.fullScreen(
-        photos[neighborIndex].assetPath,
+        photo.assetPath,
         logicalScreenWidth: media.size.width,
         devicePixelRatio: media.devicePixelRatio,
       );
@@ -200,33 +301,26 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     return state?.gestureDetails?.totalScale ?? 1.0;
   }
 
-  bool _shouldUseHeroOnExit({required bool isSlideDismiss}) {
-    if (MediaQuery.disableAnimationsOf(context)) {
-      return false;
+  Rect _currentDisplayImageRect(PhotoItem photo) {
+    final size = MediaQuery.sizeOf(context);
+    final baseRect = PhotoZoomRoute.computeContainedPhotoRect(
+      screenSize: size,
+      photo: photo,
+      aspectOverride: _resolvedAspects[photo.id],
+    );
+    if (!_isPullingDown && _pullOffset == Offset.zero && _pullScale == 1.0) {
+      return baseRect;
     }
-    final currentPhoto = widget.album.photos[_currentIndex];
-    final bool returnToCover =
-        !isSlideDismiss && widget.openedFromCover && !_hasChangedPage;
-    return widget.isTargetVisible(
-      currentPhoto.id,
-      isCover: returnToCover,
+    final center = baseRect.center + _pullOffset;
+    return Rect.fromCenter(
+      center: center,
+      width: baseRect.width * _pullScale,
+      height: baseRect.height * _pullScale,
     );
   }
 
-  String _heroTagForPhoto(PhotoItem photo, {required bool isSlideDismiss}) {
-    if (!isSlideDismiss &&
-        widget.openedFromCover &&
-        !_hasChangedPage &&
-        photo.id == widget.album.coverPhoto.id) {
-      return 'cover_${photo.id}';
-    }
-    return 'grid_${photo.id}';
-  }
-
   void _handleDoubleTap(ExtendedImageGestureState state) {
-    if (_isFlipped) {
-      return;
-    }
+    if (_isFlipped) return;
     final Offset? pointerDownPosition = state.pointerDownPosition;
     final double begin = state.gestureDetails?.totalScale ?? 1.0;
     final double end = (begin - _doubleTapScales[0]).abs() < 0.05
@@ -262,7 +356,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
 
   void _snapFlipTo(bool flipToBack) {
     if (flipToBack) {
-      widget.store.markFlipDiscovered();
+      widget.interactionStore.markFlipDiscovered();
     }
     V3HapticsBridge.trigger(flipToBack ? 'magnetic_snap' : 'glass_switch');
     SoundService.instance.playSfx(AppSoundEffect.shutter);
@@ -278,13 +372,13 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     } else if (flipToBack) {
       _flipController.animateTo(
         1.0,
-        duration: const Duration(milliseconds: 360),
+        duration: const Duration(milliseconds: 340),
         curve: Curves.easeOutBack,
       );
     } else {
       _flipController.animateTo(
         0.0,
-        duration: const Duration(milliseconds: 340),
+        duration: const Duration(milliseconds: 300),
         curve: Curves.easeOutCubic,
       );
     }
@@ -293,13 +387,23 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   void _onPointerDown(PointerDownEvent event) {
     _activePointers += 1;
     if (_activePointers == 1 && !_isFlipped && !_isPopping) {
+      _pullResetController.stop();
       _trackingPointer = event.pointer;
       _pointerStartPos = event.position;
       _lastPointerPos = event.position;
       _lastPointerTimeMs = event.timeStamp.inMilliseconds;
       _pointerVelocityY = 0.0;
       _isDraggingFlipUp = false;
+      _isPullingDown = false;
       _magneticSnapFired = false;
+      _pinchStartedUnzoomed = false;
+      _pinchMinScaleReached = 1.0;
+    } else if (_activePointers == 2 && !_isFlipped && !_isPopping) {
+      _trackingPointer = null;
+      _isDraggingFlipUp = false;
+      _isPullingDown = false;
+      _pinchStartedUnzoomed = _currentImageScale() <= 1.04;
+      _pinchMinScaleReached = _currentImageScale();
     } else {
       _trackingPointer = null;
       _isDraggingFlipUp = false;
@@ -307,13 +411,21 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   }
 
   void _onPointerMove(PointerMoveEvent event) {
+    if (_activePointers >= 2 && _pinchStartedUnzoomed && !_isFlipped && !_isPopping) {
+      final scaleNow = _currentImageScale();
+      if (scaleNow < _pinchMinScaleReached) {
+        _pinchMinScaleReached = scaleNow;
+      }
+      return;
+    }
+
     if (_activePointers != 1 ||
         event.pointer != _trackingPointer ||
         _pointerStartPos == null ||
         _isFlipped ||
         _isPopping ||
         _sparkleController.isWandActive ||
-        _currentImageScale() > 1.05) {
+        _currentImageScale() > 1.04) {
       return;
     }
 
@@ -327,47 +439,165 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     _lastPointerTimeMs = nowMs;
 
     final totalDelta = event.position - _pointerStartPos!;
-    if (!_isDraggingFlipUp) {
-      if (totalDelta.dy < -14.0 &&
-          totalDelta.dy.abs() > totalDelta.dx.abs() * 1.15) {
-        setState(() {
-          _isDraggingFlipUp = true;
-        });
+
+    // 1. 下拉跟手缩回返回判定
+    if (_isPullingDown) {
+      final screenH = MediaQuery.sizeOf(context).height.clamp(420.0, 1400.0);
+      final clampedDy = totalDelta.dy.clamp(0.0, screenH * 0.75);
+      final nextScale = (1.0 - clampedDy / (screenH * 1.35)).clamp(0.66, 1.0);
+      setState(() {
+        _pullOffset = Offset(totalDelta.dx * 0.45, clampedDy);
+        _pullScale = nextScale;
+      });
+      return;
+    }
+
+    // 2. 上推 3D 掀卡翻面判定
+    if (_isDraggingFlipUp) {
+      final screenH = MediaQuery.sizeOf(context).height.clamp(420.0, 1400.0);
+      final v = ((-totalDelta.dy - 12.0) / (screenH * 0.38)).clamp(0.0, 1.0);
+      _flipController.value = v;
+      if (!_magneticSnapFired && v >= 0.42) {
+        _magneticSnapFired = true;
+        V3HapticsBridge.trigger('magnetic_snap');
       }
       return;
     }
 
-    final screenH = MediaQuery.sizeOf(context).height.clamp(420.0, 1400.0);
-    final v = ((-totalDelta.dy - 14.0) / (screenH * 0.40)).clamp(0.0, 1.0);
-    _flipController.value = v;
-    if (!_magneticSnapFired && v >= 0.42) {
-      _magneticSnapFired = true;
-      V3HapticsBridge.trigger('magnetic_snap');
+    // 初次进入单向手势分流（低门槛竖向分流，横划依然留给左右切页）
+    if (totalDelta.dy.abs() > 10.0 &&
+        totalDelta.dy.abs() > totalDelta.dx.abs() * 1.15) {
+      if (totalDelta.dy > 0) {
+        final entries = _liveEntries;
+        if (entries.isNotEmpty && _currentIndex < entries.length) {
+          widget.hiddenSourcePhotoIdNotifier?.value =
+              entries[_currentIndex].photo.id;
+        }
+        setState(() {
+          _isPullingDown = true;
+        });
+      } else {
+        setState(() {
+          _isDraggingFlipUp = true;
+        });
+      }
     }
   }
 
   void _onPointerUpOrCancel(int pointerId) {
     _activePointers = (_activePointers - 1).clamp(0, 10);
+
+    // 双指捏合缩小退出判定
+    if (_activePointers == 0 && _pinchStartedUnzoomed) {
+      final minReached = _pinchMinScaleReached;
+      _pinchStartedUnzoomed = false;
+      _pinchMinScaleReached = 1.0;
+      if (minReached < 0.88 && !_isFlipped && !_isPopping) {
+        _exitViewerWithCurrentRect();
+        return;
+      }
+    }
+
     if (pointerId != _trackingPointer) {
       return;
     }
     _trackingPointer = null;
-    if (!_isDraggingFlipUp) {
+
+    if (_isPullingDown) {
+      final bool shouldDismiss =
+          _pullOffset.dy > 58.0 || _pointerVelocityY > 360.0;
+      if (shouldDismiss) {
+        _exitViewerWithCurrentRect();
+      } else {
+        _springBackPull();
+      }
       return;
     }
-    final bool shouldSnapToBack =
-        _flipController.value >= 0.42 || _pointerVelocityY < -420.0;
-    setState(() {
-      _isDraggingFlipUp = false;
-    });
-    _snapFlipTo(shouldSnapToBack);
+
+    if (_isDraggingFlipUp) {
+      final bool shouldSnapToBack =
+          _flipController.value >= 0.42 || _pointerVelocityY < -400.0;
+      setState(() {
+        _isDraggingFlipUp = false;
+      });
+      _snapFlipTo(shouldSnapToBack);
+    }
   }
 
-  void _triggerHeartSparkle({Offset? origin}) {
-    final currentPhoto = widget.album.photos[_currentIndex];
+  void _springBackPull() {
+    final startOffset = _pullOffset;
+    final startScale = _pullScale;
+    setState(() {
+      _isPullingDown = false;
+    });
+    _pullResetController.stop();
+    _pullResetController.reset();
+
+    void listener() {
+      final t = Curves.easeOutCubic.transform(_pullResetController.value);
+      if (!mounted) return;
+      setState(() {
+        _pullOffset = Offset.lerp(startOffset, Offset.zero, t)!;
+        _pullScale = startScale + (1.0 - startScale) * t;
+      });
+    }
+
+    _pullResetController.addListener(listener);
+    _pullResetController.forward().whenComplete(() {
+      _pullResetController.removeListener(listener);
+      if (mounted && !_isPopping) {
+        widget.hiddenSourcePhotoIdNotifier?.value = null;
+      }
+    });
+  }
+
+  void _handleSurfaceTapUp(TapUpDetails details, PhotoItem currentPhoto) {
+    if (_isFlipped || _isPullingDown || _isDraggingFlipUp || _isPopping) {
+      return;
+    }
+    if (_currentImageScale() > 1.04) {
+      setState(() => _showOverlay = !_showOverlay);
+      return;
+    }
+    final imageRect = _currentDisplayImageRect(currentPhoto);
+    if (!imageRect.contains(details.globalPosition)) {
+      // 轻点照片外上下空白区直接返回
+      _exitViewerWithCurrentRect();
+    } else {
+      // 轻点照片本体切换纯净无字看图
+      setState(() => _showOverlay = !_showOverlay);
+    }
+  }
+
+  void _exitViewerWithCurrentRect() {
+    if (_isFlipped) {
+      _snapFlipTo(false);
+      return;
+    }
+    if (_isPopping) return;
+
+    final entries = _liveEntries;
+    if (entries.isNotEmpty && _currentIndex < entries.length) {
+      final activePhoto = entries[_currentIndex].photo;
+      _syncZoomHandle(_currentIndex);
+      if (widget.zoomHandle != null) {
+        widget.zoomHandle!.departureVisualRect =
+            _currentDisplayImageRect(activePhoto);
+      }
+      widget.hiddenSourcePhotoIdNotifier?.value = activePhoto.id;
+    }
+
+    setState(() {
+      _isPopping = true;
+      _isPullingDown = false;
+    });
+    Navigator.of(context).pop();
+  }
+
+  void _triggerHeartSparkle(PhotoItem photo, {Offset? origin}) {
     V3HapticsBridge.trigger('light_tap');
     SoundService.instance.playSfx(AppSoundEffect.sparkle);
-    widget.store.addHearts(currentPhoto.id);
+    widget.interactionStore.addHearts(photo.id);
 
     Offset burstPoint = origin ?? MediaQuery.sizeOf(context).center(Offset.zero);
     if (origin == null) {
@@ -381,22 +611,22 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   }
 
   void _handleWandStart(LongPressStartDetails details) {
-    if (_isFlipped || _isDraggingFlipUp) {
-      return;
-    }
-    final currentPhoto = widget.album.photos[_currentIndex];
+    if (_isFlipped || _isDraggingFlipUp || _isPullingDown) return;
+    final entries = _liveEntries;
+    if (_currentIndex >= entries.length) return;
+    final currentPhoto = entries[_currentIndex].photo;
     _lastWandHeartPos = details.globalPosition;
     _lastWandHeartMs = DateTime.now().millisecondsSinceEpoch;
     _sparkleController.startWandAt(details.globalPosition);
     V3HapticsBridge.trigger('sparkle_charge');
     SoundService.instance.playSfx(AppSoundEffect.sparkle);
-    widget.store.addHearts(currentPhoto.id);
+    widget.interactionStore.addHearts(currentPhoto.id);
   }
 
   void _handleWandMove(LongPressMoveUpdateDetails details) {
-    if (!_sparkleController.isWandActive) {
-      return;
-    }
+    if (!_sparkleController.isWandActive) return;
+    final entries = _liveEntries;
+    if (_currentIndex >= entries.length) return;
     _sparkleController.moveWandTo(details.globalPosition);
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     final movedDist = _lastWandHeartPos == null
@@ -406,7 +636,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       _lastWandHeartPos = details.globalPosition;
       _lastWandHeartMs = nowMs;
       V3HapticsBridge.trigger('sparkle_charge');
-      widget.store.addHearts(widget.album.photos[_currentIndex].id);
+      widget.interactionStore.addHearts(entries[_currentIndex].photo.id);
     }
   }
 
@@ -417,15 +647,12 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     _lastWandHeartPos = null;
   }
 
-  void _submitWhisper() {
+  void _submitWhisper(PhotoItem currentPhoto) {
     final text = _whisperController.text.trim();
-    if (text.isEmpty) {
-      return;
-    }
-    final currentPhoto = widget.album.photos[_currentIndex];
+    if (text.isEmpty) return;
     V3HapticsBridge.trigger('light_tap');
     SoundService.instance.playSfx(AppSoundEffect.sparkle);
-    widget.store.addWhisper(
+    widget.interactionStore.addWhisper(
       photoId: currentPhoto.id,
       author: _activeAuthor,
       text: text,
@@ -441,462 +668,397 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     }
   }
 
-  void _exitViewer() {
-    if (_isFlipped) {
-      _snapFlipTo(false);
-      return;
-    }
-    if (_isPopping) {
-      return;
-    }
-    final useHero = _shouldUseHeroOnExit(isSlideDismiss: false);
-    setState(() {
-      _isPopping = true;
-      _heroEnabledForPop = useHero;
-    });
-    _slidePageKey.currentState?.popPage();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) {
-        Navigator.of(context).pop();
-      }
-    });
+  Future<void> _openMoreActions(LibraryPhotoEntry entry, AdaptivePhotoTheme theme) async {
+    V3HapticsBridge.trigger('light_tap');
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (sheetContext) {
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+            child: LiquidGlassContainer(
+              theme: theme,
+              fillColor: theme.glassFillElevated,
+              borderRadius: 24,
+              padding: const EdgeInsets.symmetric(vertical: 10),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  _SheetActionTile(
+                    icon: Icons.edit_note_rounded,
+                    label: '编辑心情短句与地点',
+                    theme: theme,
+                    onTap: () async {
+                      Navigator.of(sheetContext).pop();
+                      if (widget.onRequestEditPhoto != null) {
+                        await widget.onRequestEditPhoto!(context, entry);
+                      }
+                    },
+                  ),
+                  _SheetActionTile(
+                    icon: Icons.photo_album_outlined,
+                    label: '设为「${entry.album.title}」封面',
+                    theme: theme,
+                    onTap: () {
+                      Navigator.of(sheetContext).pop();
+                      widget.libraryStore.setAlbumCover(
+                        albumId: entry.album.albumId,
+                        photoId: entry.photo.id,
+                      );
+                      V3HapticsBridge.trigger('glass_switch');
+                    },
+                  ),
+                  if (widget.onRequestMovePhoto != null)
+                    _SheetActionTile(
+                      icon: Icons.drive_file_move_outlined,
+                      label: '移动到其他相册',
+                      theme: theme,
+                      onTap: () async {
+                        Navigator.of(sheetContext).pop();
+                        await widget.onRequestMovePhoto!(context, entry);
+                      },
+                    ),
+                  _SheetActionTile(
+                    icon: Icons.delete_outline_rounded,
+                    label: '删除这张照片',
+                    theme: theme,
+                    isDestructive: true,
+                    onTap: () async {
+                      Navigator.of(sheetContext).pop();
+                      final remainingCount = _liveEntries.length - 1;
+                      await widget.libraryStore.deletePhotos(
+                        albumId: entry.album.albumId,
+                        photoIds: <String>[entry.photo.id],
+                      );
+                      if (!mounted) return;
+                      if (remainingCount <= 0) {
+                        Navigator.of(context).pop();
+                      } else {
+                        setState(() {
+                          _currentIndex =
+                              _currentIndex.clamp(0, remainingCount - 1);
+                        });
+                        _syncZoomHandle(_currentIndex);
+                      }
+                    },
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final media = MediaQuery.of(context);
     final reduceMotion = media.disableAnimations;
-    final currentPhoto = widget.album.photos[_currentIndex];
-    final bool overlayVisible =
-        (_showOverlay && !_isSlidingDown && !_isPopping && !_isDraggingFlipUp) ||
-            _isFlipped;
-    final String indexText =
-        '${(_currentIndex + 1).toString().padLeft(2, '0')} / ${widget.album.photos.length.toString().padLeft(2, '0')}';
 
     return PopScope(
       canPop: false,
-      onPopInvokedWithResult: (didPop, result) {
+      onPopInvokedWithResult: (didPop, _) {
         if (!didPop) {
-          _exitViewer();
+          _exitViewerWithCurrentRect();
         }
       },
-      child: Stack(
-        fit: StackFit.expand,
-        children: <Widget>[
-          // 底层实时流光丝绸背景（随 PageView 连续滑动平滑过渡，下拉退场时渐隐透出主页）
-          ValueListenableBuilder<Offset>(
-            valueListenable: TiltSensorService.instance.tilt,
-            builder: (context, tilt, _) {
-              return AnimatedBuilder(
-                animation: _pageController,
-                builder: (context, _) {
-                  final double livePage = (_pageController.hasClients &&
-                          _pageController.position.haveDimensions)
-                      ? (_pageController.page ?? _currentIndex.toDouble())
-                      : _currentIndex.toDouble();
-                  final palette = VelvetSilkPalette.forPage(
-                    widget.album,
-                    livePage,
-                  );
-                  final bgAlpha = (1.0 - _slideProgress * 0.92).clamp(0.0, 1.0);
-                  return Opacity(
-                    opacity: bgAlpha,
-                    child: SilkShaderCanvas(
-                      palette: palette,
-                      tilt: tilt,
-                      tyndallIntensity: _isFlipped ? 0.52 : 0.40,
-                    ),
-                  );
-                },
+      child: ListenableBuilder(
+        listenable: Listenable.merge(<Listenable>[
+          widget.interactionStore,
+          widget.libraryStore,
+        ]),
+        builder: (context, _) {
+          final entries = _liveEntries;
+          if (entries.isEmpty) {
+            return const SizedBox.shrink();
+          }
+          final safeIdx = _currentIndex.clamp(0, entries.length - 1);
+          final currentEntry = entries[safeIdx];
+          final currentPhoto = currentEntry.photo;
+          final whispers = widget.interactionStore.whispersFor(currentPhoto);
+          final bool overlayVisible =
+              (_showOverlay && !_isPullingDown && !_isPopping && !_isDraggingFlipUp) ||
+              _isFlipped;
+          final String indexText =
+              '${(safeIdx + 1).toString().padLeft(2, '0')} / ${entries.length.toString().padLeft(2, '0')}';
+
+          final double pullFade = _isPullingDown
+              ? (1.0 - _pullOffset.dy / (media.size.height * 0.45)).clamp(
+                  0.0,
+                  1.0,
+                )
+              : 1.0;
+
+          return AnimatedBuilder(
+            animation: _pageController,
+            builder: (context, _) {
+              final double livePage = (_pageController.hasClients &&
+                      _pageController.position.haveDimensions)
+                  ? (_pageController.page ?? safeIdx.toDouble())
+                  : safeIdx.toDouble();
+              final int firstIdx = livePage.floor().clamp(0, entries.length - 1);
+              final int nextIdx = livePage.ceil().clamp(0, entries.length - 1);
+              final double frac = (livePage - firstIdx).clamp(0.0, 1.0);
+              final AdaptivePhotoTheme theme = AdaptivePhotoTheme.lerp(
+                AdaptivePhotoTheme.fromPhoto(entries[firstIdx].photo),
+                AdaptivePhotoTheme.fromPhoto(entries[nextIdx].photo),
+                frac,
               );
-            },
-          ),
 
-          Listener(
-            onPointerDown: _onPointerDown,
-            onPointerMove: _onPointerMove,
-            onPointerUp: (e) => _onPointerUpOrCancel(e.pointer),
-            onPointerCancel: (e) => _onPointerUpOrCancel(e.pointer),
-            child: ExtendedImageSlidePage(
-              key: _slidePageKey,
-              slideAxis: SlideAxis.vertical,
-              slideType: SlideType.onlyImage,
-              resetPageDuration: const Duration(milliseconds: 260),
-              slidePageBackgroundHandler: (offset, pageSize) =>
-                  Colors.transparent,
-              slideScaleHandler: (offset, {ExtendedImageSlidePageState? state}) {
-                if (_isFlipped || _isDraggingFlipUp || offset.dy <= 0) {
-                  return 1.0;
-                }
-                final height = MediaQuery.sizeOf(context).height;
-                final ratio = (offset.dy / height).clamp(0.0, 0.5);
-                return (1.0 - ratio * 0.35).clamp(0.72, 1.0);
-              },
-              slideOffsetHandler: (offset, {ExtendedImageSlidePageState? state}) {
-                if (_isFlipped || _isDraggingFlipUp || offset.dy < 0) {
-                  return Offset.zero;
-                }
-                return offset;
-              },
-              slideEndHandler: (
-                offset, {
-                ExtendedImageSlidePageState? state,
-                ScaleEndDetails? details,
-              }) {
-                if (_isFlipped || _isDraggingFlipUp || offset.dy <= 0) {
-                  return false;
-                }
-                final velocityY = details?.velocity.pixelsPerSecond.dy ?? 0.0;
-                final shouldPop =
-                    offset.dy > 96 || (offset.dy > 42 && velocityY > 550);
-                if (shouldPop) {
-                  final useHero = _shouldUseHeroOnExit(isSlideDismiss: true);
-                  if (mounted) {
-                    setState(() {
-                      _isPopping = true;
-                      _heroEnabledForPop = useHero;
-                    });
-                  }
-                }
-                return shouldPop;
-              },
-              onSlidingPage: (state) {
-                final dy = state.offset.dy;
-                final pageH = MediaQuery.sizeOf(context).height.clamp(400.0, 1400.0);
-                final nextProgress = dy > 0
-                    ? (dy / (pageH * 0.42)).clamp(0.0, 1.0)
-                    : 0.0;
-                final isSlidingDownNow =
-                    !_isDraggingFlipUp && state.isSliding && dy > 2.0;
-                if ((nextProgress - _slideProgress).abs() > 0.02 ||
-                    isSlidingDownNow != _isSlidingDown) {
-                  if (mounted) {
-                    final canUseHero = isSlidingDownNow
-                        ? _shouldUseHeroOnExit(isSlideDismiss: true)
-                        : true;
-                    setState(() {
-                      _slideProgress = nextProgress;
-                      _isSlidingDown = isSlidingDownNow;
-                      _heroEnabledForSlide = canUseHero;
-                    });
-                  }
-                }
-              },
-              child: Scaffold(
-                backgroundColor: Colors.transparent,
-                resizeToAvoidBottomInset: true,
-                body: ListenableBuilder(
-                  listenable: widget.store,
-                  builder: (context, _) {
-                    final whispers = widget.store.whispersFor(currentPhoto);
-
-                    return Stack(
-                      fit: StackFit.expand,
-                      children: <Widget>[
-                        // 3D 物理掀卡容器：复合透视 (rotateX + 微 rotateY + 中点 0.90x 后撤 + 镜面高光扫光)
-                        AnimatedBuilder(
-                          animation: Listenable.merge(<Listenable>[
-                            _flipController,
-                            _peekController,
-                          ]),
-                          builder: (context, _) {
-                            final peekV = _peekController.value * 0.045;
-                            final v = (_flipController.value + peekV).clamp(
-                              0.0,
-                              1.0,
-                            );
-                            final angleX = -v * math.pi;
-                            final angleY = math.sin(v * math.pi) * 0.08;
-                            final scale =
-                                1.0 - 0.10 * math.sin(math.pi * v);
-                            final showBack = v > 0.5;
-
-                            final matrix = Matrix4.identity()
-                              ..setEntry(3, 2, 0.0011)
-                              ..scaleByDouble(scale, scale, 1.0, 1.0)
-                              ..rotateX(angleX)
-                              ..rotateY(angleY);
-
-                            return Transform(
-                              transform: matrix,
-                              alignment: Alignment.center,
-                              child: showBack
-                                  ? Transform(
-                                      alignment: Alignment.center,
-                                      transform: Matrix4.rotationX(math.pi),
-                                      child: ValueListenableBuilder<Offset>(
-                                        valueListenable:
-                                            TiltSensorService.instance.tilt,
-                                        builder: (context, tilt, _) {
-                                          return _FloatingCrystalPostcard(
-                                            photo: currentPhoto,
-                                            whispers: whispers,
-                                            activeAuthor: _activeAuthor,
-                                            tilt: tilt,
-                                            textController: _whisperController,
-                                            onAuthorChanged: (author) {
-                                              V3HapticsBridge.trigger(
-                                                'glass_switch',
-                                              );
-                                              setState(
-                                                () => _activeAuthor = author,
-                                              );
-                                            },
-                                            onSubmit: _submitWhisper,
-                                            onFlipBack: () => _snapFlipTo(false),
-                                          );
-                                        },
-                                      ),
-                                    )
-                                  : Stack(
-                                      fit: StackFit.expand,
-                                      children: <Widget>[
-                                        _buildFrontPhotoPageView(
-                                          media,
-                                          reduceMotion,
-                                        ),
-                                        if (v > 0.01 && v < 0.5)
-                                          Positioned.fill(
-                                            child: IgnorePointer(
-                                              child: DecoratedBox(
-                                                decoration: BoxDecoration(
-                                                  gradient: LinearGradient(
-                                                    begin: Alignment(
-                                                      -0.6,
-                                                      1.2 - v * 3.8,
-                                                    ),
-                                                    end: Alignment(
-                                                      0.6,
-                                                      0.4 - v * 3.8,
-                                                    ),
-                                                    colors: <Color>[
-                                                      Colors.transparent,
-                                                      Colors.white.withValues(
-                                                        alpha: 0.24 *
-                                                            math.sin(
-                                                              v * math.pi,
-                                                            ),
-                                                      ),
-                                                      AppTheme.accentGold
-                                                          .withValues(
-                                                        alpha: 0.14 *
-                                                            math.sin(
-                                                              v * math.pi,
-                                                            ),
-                                                      ),
-                                                      Colors.transparent,
-                                                    ],
-                                                  ),
-                                                ),
-                                              ),
-                                            ),
-                                          ),
-                                      ],
-                                    ),
-                            );
-                          },
+              return Stack(
+                fit: StackFit.expand,
+                children: <Widget>[
+                  // 自适应流光背景（下滑拉回时淡出透出下方原页面）
+                  ValueListenableBuilder<Offset>(
+                    valueListenable: TiltSensorService.instance.tilt,
+                    builder: (context, tilt, _) {
+                      return Opacity(
+                        opacity: pullFade,
+                        child: SilkShaderCanvas(
+                          theme: theme,
+                          tilt: tilt,
+                          tyndallIntensity: _isFlipped ? 0.56 : 0.42,
                         ),
+                      );
+                    },
+                  ),
 
-                        // 顶部极简透明返回与细字序号（仅在未翻面或顶部控制需要时显示）
-                        Positioned(
-                          top: 0,
-                          left: 0,
-                          right: 0,
-                          child: IgnorePointer(
-                            ignoring: !overlayVisible,
-                            child: AnimatedOpacity(
-                              opacity: overlayVisible ? 1.0 : 0.0,
-                              duration: const Duration(milliseconds: 180),
-                              child: SafeArea(
-                                bottom: false,
-                                child: Padding(
-                                  padding:
-                                      const EdgeInsets.fromLTRB(10, 6, 18, 8),
-                                  child: Row(
-                                    children: <Widget>[
-                                      Semantics(
-                                        button: true,
-                                        label: _isFlipped ? '翻回正面' : '返回影集页',
-                                        child: IconButton(
-                                          onPressed: _exitViewer,
-                                          style: IconButton.styleFrom(
-                                            minimumSize: const Size(
-                                              AppTheme.minTapTarget,
-                                              AppTheme.minTapTarget,
-                                            ),
-                                            foregroundColor: AppTheme.viewerFg,
-                                          ),
-                                          icon: const Icon(
-                                            Icons.arrow_back_ios_new_rounded,
-                                            size: 20,
-                                          ),
-                                          tooltip: '返回',
-                                        ),
-                                      ),
-                                      const Spacer(),
-                                      if (!_isFlipped)
-                                        Text(
-                                          indexText,
-                                          style: AppTheme.eyebrowStyle.copyWith(
-                                            fontSize: 12,
-                                            letterSpacing: 1.6,
-                                            color: AppTheme.viewerFg.withValues(
-                                              alpha: 0.88,
-                                            ),
-                                          ),
-                                        ),
-                                    ],
+                  Listener(
+                    onPointerDown: _onPointerDown,
+                    onPointerMove: _onPointerMove,
+                    onPointerUp: (e) => _onPointerUpOrCancel(e.pointer),
+                    onPointerCancel: (e) => _onPointerUpOrCancel(e.pointer),
+                    child: Scaffold(
+                      backgroundColor: Colors.transparent,
+                      resizeToAvoidBottomInset: true,
+                      body: Stack(
+                        fit: StackFit.expand,
+                        children: <Widget>[
+                          // 零重影转场协调：当路由正在做单图层展开/归位时隐藏内部主图
+                          ValueListenableBuilder<bool>(
+                            valueListenable:
+                                widget.hideViewerPhotoNotifier ??
+                                _neverHideFallback,
+                            builder: (context, hideMainPhoto, _) {
+                              return Visibility(
+                                visible: !hideMainPhoto,
+                                maintainState: true,
+                                maintainAnimation: true,
+                                maintainSize: true,
+                                child: Transform.translate(
+                                  offset: _pullOffset,
+                                  child: Transform.scale(
+                                    scale: _pullScale,
+                                    child: AnimatedBuilder(
+                                      animation: Listenable.merge(<Listenable>[
+                                        _flipController,
+                                        _peekController,
+                                      ]),
+                                      builder: (context, _) {
+                                        final peekV = _peekController.value * 0.045;
+                                        final v =
+                                            (_flipController.value + peekV).clamp(
+                                              0.0,
+                                              1.0,
+                                            );
+                                        final angleX = -v * math.pi;
+                                        final angleY =
+                                            math.sin(v * math.pi) * 0.08;
+                                        final scale =
+                                            1.0 - 0.10 * math.sin(math.pi * v);
+                                        final showBack = v > 0.5;
+
+                                        final matrix = Matrix4.identity()
+                                          ..setEntry(3, 2, 0.0011)
+                                          ..scaleByDouble(scale, scale, 1.0, 1.0)
+                                          ..rotateX(angleX)
+                                          ..rotateY(angleY);
+
+                                        return Transform(
+                                          transform: matrix,
+                                          alignment: Alignment.center,
+                                          child: showBack
+                                              ? Transform(
+                                                  alignment: Alignment.center,
+                                                  transform:
+                                                      Matrix4.rotationX(math.pi),
+                                                  child: ValueListenableBuilder<
+                                                    Offset
+                                                  >(
+                                                    valueListenable:
+                                                        TiltSensorService
+                                                            .instance
+                                                            .tilt,
+                                                    builder:
+                                                        (context, tilt, _) {
+                                                      return _FloatingCrystalPostcard(
+                                                        photo: currentPhoto,
+                                                        whispers: whispers,
+                                                        activeAuthor:
+                                                            _activeAuthor,
+                                                        authorOptions:
+                                                            _authorOptions(),
+                                                        theme: theme,
+                                                        tilt: tilt,
+                                                        textController:
+                                                            _whisperController,
+                                                        onAuthorChanged: (
+                                                          author,
+                                                        ) {
+                                                          V3HapticsBridge.trigger(
+                                                            'glass_switch',
+                                                          );
+                                                          setState(
+                                                            () =>
+                                                                _activeAuthor =
+                                                                    author,
+                                                          );
+                                                        },
+                                                        onSubmit: () =>
+                                                            _submitWhisper(
+                                                              currentPhoto,
+                                                            ),
+                                                        onFlipBack: () =>
+                                                            _snapFlipTo(false),
+                                                      );
+                                                    },
+                                                  ),
+                                                )
+                                              : Stack(
+                                                  fit: StackFit.expand,
+                                                  children: <Widget>[
+                                                    _buildFrontPhotoPageView(
+                                                      media,
+                                                      reduceMotion,
+                                                      entries,
+                                                      currentPhoto,
+                                                      theme,
+                                                    ),
+                                                    if (v > 0.01 && v < 0.5)
+                                                      Positioned.fill(
+                                                        child: IgnorePointer(
+                                                          child: DecoratedBox(
+                                                            decoration: BoxDecoration(
+                                                              gradient: LinearGradient(
+                                                                begin: Alignment(
+                                                                  -0.6,
+                                                                  1.2 - v * 3.8,
+                                                                ),
+                                                                end: Alignment(
+                                                                  0.6,
+                                                                  0.4 - v * 3.8,
+                                                                ),
+                                                                colors: <Color>[
+                                                                  Colors
+                                                                      .transparent,
+                                                                  Colors.white
+                                                                      .withValues(
+                                                                        alpha:
+                                                                            0.24 *
+                                                                            math.sin(
+                                                                              v * math.pi,
+                                                                            ),
+                                                                      ),
+                                                                  theme.accent
+                                                                      .withValues(
+                                                                        alpha:
+                                                                            0.16 *
+                                                                            math.sin(
+                                                                              v * math.pi,
+                                                                            ),
+                                                                      ),
+                                                                  Colors
+                                                                      .transparent,
+                                                                ],
+                                                              ),
+                                                            ),
+                                                          ),
+                                                        ),
+                                                      ),
+                                                  ],
+                                                ),
+                                        );
+                                      },
+                                    ),
                                   ),
                                 ),
-                              ),
-                            ),
+                              );
+                            },
                           ),
-                        ),
 
-                        // 极简正面底部：左侧短句与天气地点 + 右下 32dp 呼吸香槟星芒 + 最底微光上浮提示条
-                        if (!_isFlipped)
+                          // 顶部极简透明返回、页码与更多管理菜单
                           Positioned(
+                            top: 0,
                             left: 0,
                             right: 0,
-                            bottom: 0,
                             child: IgnorePointer(
                               ignoring: !overlayVisible,
                               child: AnimatedOpacity(
                                 opacity: overlayVisible ? 1.0 : 0.0,
                                 duration: const Duration(milliseconds: 180),
-                                child: Container(
-                                  decoration: BoxDecoration(
-                                    gradient: LinearGradient(
-                                      begin: Alignment.bottomCenter,
-                                      end: Alignment.topCenter,
-                                      colors: <Color>[
-                                        AppTheme.obsidianDeep.withValues(
-                                          alpha: 0.82,
-                                        ),
-                                        AppTheme.obsidianDeep.withValues(
-                                          alpha: 0.32,
-                                        ),
-                                        Colors.transparent,
-                                      ],
+                                child: SafeArea(
+                                  bottom: false,
+                                  child: Padding(
+                                    padding: const EdgeInsets.fromLTRB(
+                                      10,
+                                      6,
+                                      12,
+                                      8,
                                     ),
-                                  ),
-                                  child: SafeArea(
-                                    top: false,
-                                    child: Padding(
-                                      padding: const EdgeInsets.fromLTRB(
-                                        20,
-                                        26,
-                                        18,
-                                        10,
-                                      ),
-                                      child: Column(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: <Widget>[
-                                          Row(
-                                            crossAxisAlignment:
-                                                CrossAxisAlignment.end,
-                                            children: <Widget>[
-                                              Expanded(
-                                                child: Column(
-                                                  crossAxisAlignment:
-                                                      CrossAxisAlignment.start,
-                                                  children: <Widget>[
-                                                    Text(
-                                                      '${currentPhoto.timeLabel} · ${currentPhoto.caption}',
-                                                      style: AppTheme
-                                                          .captionLightStyle
-                                                          .copyWith(
-                                                        fontSize: 15,
-                                                      ),
-                                                    ),
-                                                    const SizedBox(height: 4),
-                                                    Text(
-                                                      '${currentPhoto.location} · ${currentPhoto.weatherTag}',
-                                                      style: AppTheme
-                                                          .secondaryMetaStyle
-                                                          .copyWith(
-                                                        fontSize: 11.5,
-                                                        color: AppTheme
-                                                            .viewerFgMuted,
-                                                      ),
-                                                    ),
-                                                  ],
-                                                ),
+                                    child: Row(
+                                      children: <Widget>[
+                                        Semantics(
+                                          button: true,
+                                          label: _isFlipped ? '翻回正面' : '返回相册',
+                                          child: IconButton(
+                                            onPressed:
+                                                _exitViewerWithCurrentRect,
+                                            style: IconButton.styleFrom(
+                                              minimumSize: const Size(
+                                                AppTheme.minTapTarget,
+                                                AppTheme.minTapTarget,
                                               ),
-                                              const SizedBox(width: 12),
-                                              ValueListenableBuilder<int>(
-                                                valueListenable: widget.store
-                                                    .extraHeartListenableFor(
-                                                  currentPhoto.id,
-                                                ),
-                                                builder: (context, extra, _) {
-                                                  return _BreathingSparkleBadge(
-                                                    key: _heartButtonKey,
-                                                    hearts: currentPhoto
-                                                            .initialHearts +
-                                                        extra,
-                                                    onTap: () =>
-                                                        _triggerHeartSparkle(),
-                                                  );
-                                                },
-                                              ),
-                                            ],
+                                              foregroundColor: theme.textPrimary,
+                                            ),
+                                            icon: const Icon(
+                                              Icons.arrow_back_ios_new_rounded,
+                                              size: 20,
+                                            ),
+                                            tooltip: '返回',
                                           ),
-                                          const SizedBox(height: 10),
-                                          Semantics(
-                                            button: true,
-                                            excludeSemantics: true,
-                                            label: '上滑翻面查看悄悄话',
-                                            child: GestureDetector(
-                                              behavior:
-                                                  HitTestBehavior.opaque,
-                                              onTap: () => _snapFlipTo(true),
-                                              child: Padding(
-                                                padding:
-                                                    const EdgeInsets.symmetric(
-                                                  horizontal: 24,
-                                                  vertical: 6,
+                                        ),
+                                        const Spacer(),
+                                        if (!_isFlipped) ...<Widget>[
+                                          Text(
+                                            indexText,
+                                            style: AppTheme.eyebrowStyle
+                                                .copyWith(
+                                                  fontSize: 12,
+                                                  letterSpacing: 1.6,
+                                                  color: theme.textPrimary
+                                                      .withValues(alpha: 0.88),
                                                 ),
-                                                child: Row(
-                                                  mainAxisSize:
-                                                      MainAxisSize.min,
-                                                  children: <Widget>[
-                                                    Container(
-                                                      width: 28,
-                                                      height: 2.5,
-                                                      decoration: BoxDecoration(
-                                                        borderRadius:
-                                                            BorderRadius
-                                                                .circular(99),
-                                                        color: AppTheme
-                                                            .accentGold
-                                                            .withValues(
-                                                          alpha: 0.55,
-                                                        ),
-                                                      ),
-                                                    ),
-                                                    const SizedBox(width: 8),
-                                                    Text(
-                                                      '上滑翻面 (${whispers.length})',
-                                                      style: AppTheme
-                                                          .secondaryMetaStyle
-                                                          .copyWith(
-                                                        fontSize: 11,
-                                                        letterSpacing: 1.0,
-                                                        color: AppTheme
-                                                            .viewerFgMuted
-                                                            .withValues(
-                                                          alpha: 0.78,
-                                                        ),
-                                                      ),
-                                                    ),
-                                                  ],
-                                                ),
-                                              ),
+                                          ),
+                                          const SizedBox(width: 6),
+                                          IconButton(
+                                            tooltip: '更多操作',
+                                            onPressed: () => _openMoreActions(
+                                              currentEntry,
+                                              theme,
+                                            ),
+                                            style: IconButton.styleFrom(
+                                              minimumSize: const Size(42, 42),
+                                              foregroundColor: theme.textPrimary,
+                                            ),
+                                            icon: const Icon(
+                                              Icons.more_horiz_rounded,
+                                              size: 22,
                                             ),
                                           ),
                                         ],
-                                      ),
+                                      ],
                                     ),
                                   ),
                                 ),
@@ -904,49 +1066,213 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                             ),
                           ),
 
-                        // 顶层 Additive Glow 星尘与仙女棒流光星轨画布
-                        Positioned.fill(
-                          child: SparkleBurstOverlay(
-                            controller: _sparkleController,
+                          // 极简正面底部：自适应背景过渡 + 短句地点 + 右下呼吸星芒 + 底端上滑提示
+                          if (!_isFlipped)
+                            Positioned(
+                              left: 0,
+                              right: 0,
+                              bottom: 0,
+                              child: IgnorePointer(
+                                ignoring: !overlayVisible,
+                                child: AnimatedOpacity(
+                                  opacity: overlayVisible ? 1.0 : 0.0,
+                                  duration: const Duration(milliseconds: 180),
+                                  child: Container(
+                                    decoration: BoxDecoration(
+                                      gradient: LinearGradient(
+                                        begin: Alignment.bottomCenter,
+                                        end: Alignment.topCenter,
+                                        colors: <Color>[
+                                          theme.surfacePrimary.withValues(
+                                            alpha: 0.90,
+                                          ),
+                                          theme.surfacePrimary.withValues(
+                                            alpha: 0.44,
+                                          ),
+                                          Colors.transparent,
+                                        ],
+                                      ),
+                                    ),
+                                    child: SafeArea(
+                                      top: false,
+                                      child: Padding(
+                                        padding: const EdgeInsets.fromLTRB(
+                                          20,
+                                          24,
+                                          18,
+                                          10,
+                                        ),
+                                        child: Column(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: <Widget>[
+                                            Row(
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.end,
+                                              children: <Widget>[
+                                                Expanded(
+                                                  child: Column(
+                                                    crossAxisAlignment:
+                                                        CrossAxisAlignment
+                                                            .start,
+                                                    children: <Widget>[
+                                                      Text(
+                                                        '${currentPhoto.timeLabel} · ${currentPhoto.caption}',
+                                                        style: AppTheme
+                                                            .captionLightStyle
+                                                            .copyWith(
+                                                              fontSize: 15,
+                                                              color: theme
+                                                                  .textPrimary,
+                                                            ),
+                                                      ),
+                                                      const SizedBox(height: 4),
+                                                      Text(
+                                                        '${currentPhoto.location} · ${currentPhoto.weatherTag}',
+                                                        style: AppTheme
+                                                            .secondaryMetaStyle
+                                                            .copyWith(
+                                                              fontSize: 11.5,
+                                                              color: theme
+                                                                  .textSecondary,
+                                                            ),
+                                                      ),
+                                                    ],
+                                                  ),
+                                                ),
+                                                const SizedBox(width: 12),
+                                                ValueListenableBuilder<int>(
+                                                  valueListenable: widget
+                                                      .interactionStore
+                                                      .extraHeartListenableFor(
+                                                        currentPhoto.id,
+                                                      ),
+                                                  builder: (context, extra, _) {
+                                                    return _BreathingSparkleBadge(
+                                                      key: _heartButtonKey,
+                                                      hearts:
+                                                          currentPhoto
+                                                              .initialHearts +
+                                                          extra,
+                                                      theme: theme,
+                                                      onTap: () =>
+                                                          _triggerHeartSparkle(
+                                                            currentPhoto,
+                                                          ),
+                                                    );
+                                                  },
+                                                ),
+                                              ],
+                                            ),
+                                            const SizedBox(height: 10),
+                                            Semantics(
+                                              button: true,
+                                              excludeSemantics: true,
+                                              label: '上滑翻面查看悄悄话',
+                                              child: GestureDetector(
+                                                behavior:
+                                                    HitTestBehavior.opaque,
+                                                onTap: () => _snapFlipTo(true),
+                                                child: Padding(
+                                                  padding:
+                                                      const EdgeInsets.symmetric(
+                                                        horizontal: 24,
+                                                        vertical: 6,
+                                                      ),
+                                                  child: Row(
+                                                    mainAxisSize:
+                                                        MainAxisSize.min,
+                                                    children: <Widget>[
+                                                      Container(
+                                                        width: 28,
+                                                        height: 2.5,
+                                                        decoration:
+                                                            BoxDecoration(
+                                                              borderRadius:
+                                                                  BorderRadius.circular(
+                                                                    99,
+                                                                  ),
+                                                              color: theme
+                                                                  .accent
+                                                                  .withValues(
+                                                                    alpha: 0.72,
+                                                                  ),
+                                                            ),
+                                                      ),
+                                                      const SizedBox(width: 8),
+                                                      Text(
+                                                        '上滑翻面 (${whispers.length})',
+                                                        style: AppTheme
+                                                            .secondaryMetaStyle
+                                                            .copyWith(
+                                                              fontSize: 11,
+                                                              letterSpacing:
+                                                                  1.0,
+                                                              color: theme
+                                                                  .textSecondary
+                                                                  .withValues(
+                                                                    alpha: 0.85,
+                                                                  ),
+                                                            ),
+                                                      ),
+                                                    ],
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+
+                          Positioned.fill(
+                            child: SparkleBurstOverlay(
+                              controller: _sparkleController,
+                            ),
                           ),
-                        ),
-                      ],
-                    );
-                  },
-                ),
-              ),
-            ),
-          ),
-        ],
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              );
+            },
+          );
+        },
       ),
     );
   }
 
-  Widget _buildFrontPhotoPageView(MediaQueryData media, bool reduceMotion) {
+  Widget _buildFrontPhotoPageView(
+    MediaQueryData media,
+    bool reduceMotion,
+    List<LibraryPhotoEntry> entries,
+    PhotoItem currentPhoto,
+    AdaptivePhotoTheme theme,
+  ) {
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
-      onTap: () {
-        setState(() {
-          _showOverlay = !_showOverlay;
-        });
-      },
+      onTapUp: (details) => _handleSurfaceTapUp(details, currentPhoto),
       onLongPressStart: _handleWandStart,
       onLongPressMoveUpdate: _handleWandMove,
       onLongPressEnd: (_) => _handleWandEnd(),
       onLongPressCancel: _handleWandEnd,
       child: ExtendedImageGesturePageView.builder(
         controller: _pageController,
-        itemCount: widget.album.photos.length,
+        itemCount: entries.length,
         scrollDirection: Axis.horizontal,
         onPageChanged: (index) {
           setState(() {
             _currentIndex = index;
-            _hasChangedPage = index != widget.initialIndex || _hasChangedPage;
           });
+          _syncZoomHandle(index);
           _precacheNeighbors(index);
         },
         itemBuilder: (context, index) {
-          final photo = widget.album.photos[index];
+          final photo = entries[index].photo;
           final fullProvider = PhotoImageProviders.fullScreen(
             photo.assetPath,
             logicalScreenWidth: media.size.width,
@@ -963,14 +1289,14 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
             image: fullProvider,
             fit: BoxFit.contain,
             mode: ExtendedImageMode.gesture,
-            enableSlideOutPage: true,
+            enableSlideOutPage: false,
             gaplessPlayback: true,
             clearMemoryCacheWhenDispose: false,
             filterQuality: FilterQuality.medium,
             semanticLabel: '${photo.timeLabel}，${photo.caption}',
             initGestureConfigHandler: (state) {
               return GestureConfig(
-                minScale: 1.0,
+                minScale: 0.78,
                 maxScale: 3.0,
                 initialScale: 1.0,
                 speed: 1.0,
@@ -980,33 +1306,6 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
               );
             },
             onDoubleTap: _handleDoubleTap,
-            heroBuilderForSlidingPage: (child) {
-              if (reduceMotion ||
-                  (_isPopping && !_heroEnabledForPop) ||
-                  (_isSlidingDown && !_heroEnabledForSlide)) {
-                return child;
-              }
-              final tag = _heroTagForPhoto(
-                photo,
-                isSlideDismiss: _isSlidingDown,
-              );
-              return Hero(
-                tag: tag,
-                flightShuttleBuilder: (
-                  flightContext,
-                  animation,
-                  flightDirection,
-                  fromHeroContext,
-                  toHeroContext,
-                ) {
-                  return Material(
-                    color: Colors.transparent,
-                    child: toHeroContext.widget,
-                  );
-                },
-                child: child,
-              );
-            },
             loadStateChanged: (state) {
               switch (state.extendedImageLoadState) {
                 case LoadState.loading:
@@ -1018,23 +1317,25 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                       excludeFromSemantics: true,
                     );
                   }
-                  return const Center(
+                  return Center(
                     child: SizedBox(
                       width: 24,
                       height: 24,
                       child: CircularProgressIndicator(
                         strokeWidth: 2,
-                        color: AppTheme.accentGold,
+                        color: theme.accent,
                       ),
                     ),
                   );
                 case LoadState.completed:
                   return null;
                 case LoadState.failed:
-                  return const Center(
+                  return Center(
                     child: Text(
                       '照片暂时无法显示',
-                      style: AppTheme.captionLightStyle,
+                      style: AppTheme.captionLightStyle.copyWith(
+                        color: theme.textPrimary,
+                      ),
                     ),
                   );
               }
@@ -1045,7 +1346,6 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
             return imageWidget;
           }
 
-          // 0.6x 视差窗帘切页：左离场页以 0.6x 速度滞后退出，叠加轻微景深退让并裁剪视口防越界
           return ClipRect(
             child: AnimatedBuilder(
               animation: _pageController,
@@ -1077,14 +1377,55 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   }
 }
 
+class _SheetActionTile extends StatelessWidget {
+  const _SheetActionTile({
+    required this.icon,
+    required this.label,
+    required this.theme,
+    required this.onTap,
+    this.isDestructive = false,
+  });
+
+  final IconData icon;
+  final String label;
+  final AdaptivePhotoTheme theme;
+  final VoidCallback onTap;
+  final bool isDestructive;
+
+  @override
+  Widget build(BuildContext context) {
+    final Color fg = isDestructive
+        ? (theme.isLight ? const Color(0xFFB3394A) : const Color(0xFFFF8F9B))
+        : theme.textPrimary;
+    return InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 15),
+        child: Row(
+          children: <Widget>[
+            Icon(icon, size: 20, color: fg),
+            const SizedBox(width: 14),
+            Text(
+              label,
+              style: AppTheme.bodyStyle.copyWith(color: fg, fontSize: 15),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _BreathingSparkleBadge extends StatelessWidget {
   const _BreathingSparkleBadge({
     super.key,
     required this.hearts,
+    required this.theme,
     required this.onTap,
   });
 
   final int hearts;
+  final AdaptivePhotoTheme theme;
   final VoidCallback onTap;
 
   @override
@@ -1096,34 +1437,24 @@ class _BreathingSparkleBadge extends StatelessWidget {
       child: SpringPressable(
         onTap: onTap,
         borderRadius: 999,
-        rippleColor: AppTheme.accentGold,
+        rippleColor: theme.accent,
         hapticCue: 'light_tap',
-        child: Container(
-          constraints: const BoxConstraints(minWidth: 48, minHeight: 36),
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(999),
-            color: Colors.white.withValues(alpha: 0.08),
-            border: Border.all(
-              color: AppTheme.accentGold.withValues(alpha: 0.36),
-              width: 0.9,
-            ),
-          ),
+        child: LiquidGlassContainer(
+          borderRadius: 999,
+          blurSigma: 14,
+          theme: theme,
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
-              const Icon(
-                Icons.auto_awesome,
-                size: 16,
-                color: AppTheme.accentGold,
-              ),
+              Icon(Icons.auto_awesome, size: 16, color: theme.accent),
               const SizedBox(width: 5),
               Text(
                 '$hearts',
                 style: AppTheme.eyebrowStyle.copyWith(
                   fontSize: 12,
                   letterSpacing: 0.6,
-                  color: AppTheme.viewerFg,
+                  color: theme.textPrimary,
                 ),
               ),
             ],
@@ -1134,12 +1465,14 @@ class _BreathingSparkleBadge extends StatelessWidget {
   }
 }
 
-/// 背面「悬浮磨砂水晶明信片」：去气泡化杂志引文体 + 细金下划线输入栏。
+/// 背面「悬浮磨砂水晶明信片」：自适应明暗 + 杂志引文体悄悄话 + 细下划线输入栏。
 class _FloatingCrystalPostcard extends StatelessWidget {
   const _FloatingCrystalPostcard({
     required this.photo,
     required this.whispers,
     required this.activeAuthor,
+    required this.authorOptions,
+    required this.theme,
     required this.tilt,
     required this.textController,
     required this.onAuthorChanged,
@@ -1150,6 +1483,8 @@ class _FloatingCrystalPostcard extends StatelessWidget {
   final PhotoItem photo;
   final List<WhisperNote> whispers;
   final String activeAuthor;
+  final List<String> authorOptions;
+  final AdaptivePhotoTheme theme;
   final Offset tilt;
   final TextEditingController textController;
   final ValueChanged<String> onAuthorChanged;
@@ -1159,6 +1494,12 @@ class _FloatingCrystalPostcard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final media = MediaQuery.of(context);
+    final String nextAuthor = authorOptions.length >= 2
+        ? (activeAuthor == authorOptions[0]
+              ? authorOptions[1]
+              : authorOptions[0])
+        : (activeAuthor == '小满' ? '阿泽' : '小满');
+
     return SafeArea(
       child: Center(
         child: Padding(
@@ -1171,14 +1512,13 @@ class _FloatingCrystalPostcard extends StatelessWidget {
           child: LiquidGlassContainer(
             borderRadius: 24,
             blurSigma: 24,
-            isDark: true,
+            theme: theme,
             tilt: tilt,
-            fillColor: const Color(0x961D1721),
+            fillColor: theme.glassFillElevated,
             padding: const EdgeInsets.fromLTRB(22, 22, 22, 18),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
-                // 顶部邮戳印章与胶片 EXIF
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
@@ -1187,10 +1527,11 @@ class _FloatingCrystalPostcard extends StatelessWidget {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: <Widget>[
                           Text(
-                            '${photo.timeLabel} · ${photo.weatherTag}',
+                            '${photo.dateLabel} · ${photo.timeLabel} · ${photo.weatherTag}',
                             style: AppTheme.eyebrowStyle.copyWith(
                               fontSize: 11,
-                              letterSpacing: 1.6,
+                              letterSpacing: 1.5,
+                              color: theme.accent,
                             ),
                           ),
                           const SizedBox(height: 6),
@@ -1199,6 +1540,7 @@ class _FloatingCrystalPostcard extends StatelessWidget {
                             style: AppTheme.albumTitleStyle.copyWith(
                               fontSize: 22,
                               letterSpacing: 1.2,
+                              color: theme.textPrimary,
                             ),
                           ),
                           const SizedBox(height: 4),
@@ -1207,7 +1549,7 @@ class _FloatingCrystalPostcard extends StatelessWidget {
                             style: AppTheme.secondaryMetaStyle.copyWith(
                               fontSize: 11,
                               letterSpacing: 0.8,
-                              color: AppTheme.accentGold.withValues(alpha: 0.72),
+                              color: theme.accent.withValues(alpha: 0.80),
                             ),
                           ),
                         ],
@@ -1220,7 +1562,7 @@ class _FloatingCrystalPostcard extends StatelessWidget {
                       child: SpringPressable(
                         onTap: onFlipBack,
                         borderRadius: 999,
-                        rippleColor: AppTheme.accentGold,
+                        rippleColor: theme.accent,
                         hapticCue: 'glass_switch',
                         child: Container(
                           padding: const EdgeInsets.symmetric(
@@ -1230,14 +1572,14 @@ class _FloatingCrystalPostcard extends StatelessWidget {
                           decoration: BoxDecoration(
                             borderRadius: BorderRadius.circular(999),
                             border: Border.all(
-                              color: AppTheme.accentGold.withValues(alpha: 0.42),
+                              color: theme.accent.withValues(alpha: 0.45),
                             ),
                           ),
-                          child: const Text(
+                          child: Text(
                             '翻回正面',
                             style: TextStyle(
                               fontSize: 12,
-                              color: AppTheme.textPrimary,
+                              color: theme.textPrimary,
                               letterSpacing: 0.8,
                             ),
                           ),
@@ -1247,13 +1589,8 @@ class _FloatingCrystalPostcard extends StatelessWidget {
                   ],
                 ),
                 const SizedBox(height: 16),
-                Container(
-                  height: 0.75,
-                  color: AppTheme.accentGold.withValues(alpha: 0.28),
-                ),
+                Container(height: 0.75, color: theme.dividerColor),
                 const SizedBox(height: 14),
-
-                // 中部杂志引文体悄悄话列表
                 Expanded(
                   child: whispers.isEmpty
                       ? Center(
@@ -1261,6 +1598,7 @@ class _FloatingCrystalPostcard extends StatelessWidget {
                             '写下这一刻想告诉对方的话吧',
                             style: AppTheme.secondaryMetaStyle.copyWith(
                               fontStyle: FontStyle.italic,
+                              color: theme.textSecondary,
                             ),
                           ),
                         )
@@ -1277,12 +1615,10 @@ class _FloatingCrystalPostcard extends StatelessWidget {
                                 children: <Widget>[
                                   Container(
                                     width: 1.5,
-                                    color: note.author == '阿泽'
-                                        ? AppTheme.accentGold.withValues(
-                                            alpha: 0.72,
-                                          )
-                                        : AppTheme.accentRoseGlow.withValues(
-                                            alpha: 0.72,
+                                    color: index.isEven
+                                        ? theme.accent.withValues(alpha: 0.80)
+                                        : theme.textSecondary.withValues(
+                                            alpha: 0.55,
                                           ),
                                   ),
                                   const SizedBox(width: 14),
@@ -1295,9 +1631,10 @@ class _FloatingCrystalPostcard extends StatelessWidget {
                                           note.text,
                                           style: AppTheme.chapterQuoteStyle
                                               .copyWith(
-                                            fontSize: 15,
-                                            height: 1.6,
-                                          ),
+                                                fontSize: 15,
+                                                height: 1.6,
+                                                color: theme.textPrimary,
+                                              ),
                                         ),
                                         const SizedBox(height: 6),
                                         Align(
@@ -1306,10 +1643,10 @@ class _FloatingCrystalPostcard extends StatelessWidget {
                                             '— ${note.author} · ${note.timeLabel}',
                                             style: AppTheme.secondaryMetaStyle
                                                 .copyWith(
-                                              fontSize: 11.5,
-                                              color: AppTheme.accentGold
-                                                  .withValues(alpha: 0.85),
-                                            ),
+                                                  fontSize: 11.5,
+                                                  color: theme.accent
+                                                      .withValues(alpha: 0.88),
+                                                ),
                                           ),
                                         ),
                                       ],
@@ -1321,16 +1658,13 @@ class _FloatingCrystalPostcard extends StatelessWidget {
                           },
                         ),
                 ),
-
                 const SizedBox(height: 12),
-
-                // 底部无框细金下划线输入栏
                 Container(
                   padding: const EdgeInsets.only(bottom: 4),
                   decoration: BoxDecoration(
                     border: Border(
                       bottom: BorderSide(
-                        color: AppTheme.accentGold.withValues(alpha: 0.55),
+                        color: theme.accent.withValues(alpha: 0.55),
                         width: 1.0,
                       ),
                     ),
@@ -1339,9 +1673,7 @@ class _FloatingCrystalPostcard extends StatelessWidget {
                     children: <Widget>[
                       GestureDetector(
                         behavior: HitTestBehavior.opaque,
-                        onTap: () => onAuthorChanged(
-                          activeAuthor == '小满' ? '阿泽' : '小满',
-                        ),
+                        onTap: () => onAuthorChanged(nextAuthor),
                         child: Container(
                           padding: const EdgeInsets.symmetric(
                             horizontal: 8,
@@ -1352,6 +1684,7 @@ class _FloatingCrystalPostcard extends StatelessWidget {
                             style: AppTheme.eyebrowStyle.copyWith(
                               fontSize: 12,
                               letterSpacing: 1.0,
+                              color: theme.accent,
                             ),
                           ),
                         ),
@@ -1360,8 +1693,11 @@ class _FloatingCrystalPostcard extends StatelessWidget {
                       Expanded(
                         child: TextField(
                           controller: textController,
-                          style: AppTheme.bodyStyle.copyWith(fontSize: 14),
-                          cursorColor: AppTheme.accentGold,
+                          style: AppTheme.bodyStyle.copyWith(
+                            fontSize: 14,
+                            color: theme.textPrimary,
+                          ),
+                          cursorColor: theme.accent,
                           textInputAction: TextInputAction.send,
                           onSubmitted: (_) => onSubmit(),
                           decoration: InputDecoration(
@@ -1370,9 +1706,7 @@ class _FloatingCrystalPostcard extends StatelessWidget {
                             hintText: '写一句此刻想说的话…',
                             hintStyle: AppTheme.secondaryMetaStyle.copyWith(
                               fontSize: 13,
-                              color: AppTheme.textSecondary.withValues(
-                                alpha: 0.58,
-                              ),
+                              color: theme.textSecondary.withValues(alpha: 0.65),
                             ),
                           ),
                         ),
@@ -1380,10 +1714,10 @@ class _FloatingCrystalPostcard extends StatelessWidget {
                       SpringPressable(
                         onTap: onSubmit,
                         borderRadius: 999,
-                        rippleColor: AppTheme.accentGold,
+                        rippleColor: theme.accent,
                         hapticCue: 'light_tap',
-                        child: const Padding(
-                          padding: EdgeInsets.symmetric(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
                             horizontal: 10,
                             vertical: 6,
                           ),
@@ -1392,7 +1726,7 @@ class _FloatingCrystalPostcard extends StatelessWidget {
                             style: TextStyle(
                               fontSize: 13,
                               fontWeight: FontWeight.w500,
-                              color: AppTheme.accentGold,
+                              color: theme.accent,
                               letterSpacing: 1.2,
                             ),
                           ),
