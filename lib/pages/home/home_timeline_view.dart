@@ -1,0 +1,451 @@
+import 'package:flutter/foundation.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../../services/album_library_store.dart';
+import '../../services/memory_interaction_store.dart';
+import '../../theme/app_theme.dart';
+import '../../utils/image_providers.dart';
+import '../../widgets/gallery_photo_card.dart';
+import '../../widgets/liquid_glass.dart';
+import '../../widgets/spring_pressable.dart';
+import 'home_types.dart';
+
+/// 首页「全部时光」照片时间流视图（支持筛选、2/3/4 列切换与多选归类）。
+class HomeTimelineView extends StatelessWidget {
+  const HomeTimelineView({
+    super.key,
+    required this.scrollController,
+    required this.theme,
+    required this.interactionStore,
+    required this.filteredEntries,
+    required this.gridColumns,
+    required this.timelineFilter,
+    required this.isSelecting,
+    required this.selectedCompositeKeys,
+    required this.hiddenSourcePhotoId,
+    required this.safeBottom,
+    required this.compositeKeyFor,
+    required this.keyForPhotoId,
+    required this.onGridColumnsChanged,
+    required this.onToggleSelecting,
+    required this.onFilterChanged,
+    required this.onEmptyActionTap,
+    required this.onToggleSelectEntry,
+    required this.onStartSelectEntry,
+    required this.onOpenPhoto,
+  });
+
+  final ScrollController scrollController;
+  final AdaptivePhotoTheme theme;
+  final MemoryInteractionStore interactionStore;
+  final List<LibraryPhotoEntry> filteredEntries;
+  final int gridColumns;
+  final TimelineFilter timelineFilter;
+  final bool isSelecting;
+  final Set<String> selectedCompositeKeys;
+  final ValueListenable<String?> hiddenSourcePhotoId;
+  final double safeBottom;
+  final String Function(LibraryPhotoEntry entry) compositeKeyFor;
+  final GlobalKey Function(String photoId) keyForPhotoId;
+  final ValueChanged<int> onGridColumnsChanged;
+  final VoidCallback onToggleSelecting;
+  final ValueChanged<TimelineFilter> onFilterChanged;
+  final VoidCallback onEmptyActionTap;
+  final void Function(String compositeKey, bool currentlySelected)
+      onToggleSelectEntry;
+  final ValueChanged<String> onStartSelectEntry;
+  final void Function(List<LibraryPhotoEntry> entries, int index) onOpenPhoto;
+
+  List<({String dateLabel, List<LibraryPhotoEntry> entries})> _groupByDate(
+    List<LibraryPhotoEntry> entries,
+  ) {
+    final map = <String, List<LibraryPhotoEntry>>{};
+    for (final entry in entries) {
+      map
+          .putIfAbsent(entry.photo.dateLabel, () => <LibraryPhotoEntry>[])
+          .add(entry);
+    }
+    return map.entries
+        .map((e) => (dateLabel: e.key, entries: e.value))
+        .toList(growable: false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final groups = _groupByDate(filteredEntries);
+    final screenWidth = MediaQuery.sizeOf(context).width;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final decodeTier = gridColumns <= 2
+        ? PhotoDecodeTier.editorialCard
+        : PhotoDecodeTier.microGrid;
+
+    final indexMap = <String, int>{};
+    for (var i = 0; i < filteredEntries.length; i++) {
+      indexMap[compositeKeyFor(filteredEntries[i])] = i;
+    }
+
+    return CustomScrollView(
+      key: const ValueKey<String>('home_timeline_tab'),
+      controller: scrollController,
+      physics: const BouncingScrollPhysics(
+        parent: AlwaysScrollableScrollPhysics(),
+      ),
+      slivers: <Widget>[
+        SliverToBoxAdapter(
+          child: SafeArea(
+            bottom: false,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 12, 20, 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: <Widget>[
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            Text(
+                              '全部时光',
+                              style: AppTheme.albumTitleStyle.copyWith(
+                                fontSize: 28,
+                                color: theme.textPrimary,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              '共 ${filteredEntries.length} 帧温柔瞬间',
+                              style: AppTheme.secondaryMetaStyle.copyWith(
+                                fontSize: 12,
+                                color: theme.textSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      LiquidGlassContainer(
+                        theme: theme,
+                        borderRadius: 999,
+                        blurSigma: 0,
+                        enableBlur: false,
+                        fillColor: theme.glassFillElevated,
+                        padding: const EdgeInsets.all(3),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <int>[2, 3, 4].map((cols) {
+                            final active = gridColumns == cols;
+                            return GestureDetector(
+                              onTap: () {
+                                if (gridColumns != cols) {
+                                  V3HapticsBridge.trigger('light_tap');
+                                  onGridColumnsChanged(cols);
+                                }
+                              },
+                              child: AnimatedContainer(
+                                duration: const Duration(milliseconds: 220),
+                                curve: Curves.easeOutCubic,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 9,
+                                  vertical: 5,
+                                ),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(999),
+                                  color: active
+                                      ? theme.controlActiveBg
+                                      : Colors.transparent,
+                                ),
+                                child: Text(
+                                  '$cols列',
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: active
+                                        ? FontWeight.w600
+                                        : FontWeight.w400,
+                                    color: active
+                                        ? theme.controlActiveFg
+                                        : theme.textSecondary,
+                                  ),
+                                ),
+                              ),
+                            );
+                          }).toList(growable: false),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      SpringPressable(
+                        onTap: () {
+                          V3HapticsBridge.trigger('light_tap');
+                          onToggleSelecting();
+                        },
+                        borderRadius: 999,
+                        rippleColor: theme.accent,
+                        child: LiquidGlassContainer(
+                          theme: theme,
+                          borderRadius: 999,
+                          blurSigma: 0,
+                          enableBlur: false,
+                          fillColor: isSelecting
+                              ? theme.controlActiveBg
+                              : theme.glassFillElevated,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 7,
+                          ),
+                          child: Text(
+                            isSelecting ? '完成' : '选择',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w500,
+                              color: isSelecting
+                                  ? theme.controlActiveFg
+                                  : theme.textPrimary,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    physics: const BouncingScrollPhysics(),
+                    child: Row(
+                      children: TimelineFilter.values.map((filter) {
+                        final active = timelineFilter == filter;
+                        return Padding(
+                          padding: const EdgeInsets.only(right: 8),
+                          child: SpringPressable(
+                            onTap: () {
+                              if (timelineFilter != filter) {
+                                V3HapticsBridge.trigger('light_tap');
+                                onFilterChanged(filter);
+                              }
+                            },
+                            borderRadius: 999,
+                            rippleColor: theme.accent,
+                            child: AnimatedContainer(
+                              duration: const Duration(milliseconds: 220),
+                              curve: Curves.easeOutCubic,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 13,
+                                vertical: 6,
+                              ),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(999),
+                                color: active
+                                    ? theme.controlActiveBg
+                                    : theme.cardSurfaceBg,
+                                border: Border.all(
+                                  color: active
+                                      ? theme.controlActiveBg
+                                      : theme.cardBorderColor,
+                                ),
+                              ),
+                              child: Text(
+                                filter.label,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: active
+                                      ? FontWeight.w600
+                                      : FontWeight.w400,
+                                  color: active
+                                      ? theme.controlActiveFg
+                                      : theme.textPrimary,
+                                ),
+                              ),
+                            ),
+                          ),
+                        );
+                      }).toList(growable: false),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        if (groups.isEmpty)
+          SliverFillRemaining(
+            hasScrollBody: false,
+            fillOverscroll: false,
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(32, 0, 32, safeBottom + 76),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: <Widget>[
+                  Icon(
+                    timelineFilter == TimelineFilter.all
+                        ? Icons.photo_outlined
+                        : Icons.auto_awesome_outlined,
+                    size: 42,
+                    color: theme.textSecondary.withValues(alpha: 0.6),
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    timelineFilter == TimelineFilter.all
+                        ? '还没有收入照片'
+                        : '暂无符合「${timelineFilter.label}」的照片',
+                    style: AppTheme.chapterQuoteStyle.copyWith(
+                      color: theme.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  SpringPressable(
+                    onTap: onEmptyActionTap,
+                    borderRadius: 999,
+                    rippleColor: theme.accent,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 20,
+                        vertical: 10,
+                      ),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(999),
+                        color: theme.controlActiveBg,
+                      ),
+                      child: Text(
+                        timelineFilter == TimelineFilter.all
+                            ? '导入第一张照片'
+                            : '查看全部照片',
+                        style: TextStyle(
+                          color: theme.controlActiveFg,
+                          fontSize: 13.5,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          )
+        else ...<Widget>[
+          for (final group in groups) ...<Widget>[
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(20, 14, 20, 8),
+                child: Row(
+                  children: <Widget>[
+                    Text(
+                      group.dateLabel,
+                      style: AppTheme.chapterQuoteStyle.copyWith(
+                        fontSize: 15,
+                        color: theme.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      '${group.entries.length}张',
+                      style: AppTheme.secondaryMetaStyle.copyWith(
+                        fontSize: 11.5,
+                        color: theme.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            SliverPadding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              sliver: SliverGrid(
+                delegate: SliverChildBuilderDelegate(
+                  (context, idx) {
+                    final entry = group.entries[idx];
+                    final cKey = compositeKeyFor(entry);
+                    final selected = selectedCompositeKeys.contains(cKey);
+                    final provider = PhotoImageProviders.forTier(
+                      entry.photo.assetPath,
+                      tier: decodeTier,
+                      logicalScreenWidth: screenWidth / gridColumns,
+                      devicePixelRatio: dpr,
+                    );
+                    final totalHearts =
+                        interactionStore.heartCountFor(entry.photo);
+                    final hasWhisper =
+                        interactionStore.whispersFor(entry.photo).isNotEmpty;
+
+                    return Stack(
+                      fit: StackFit.expand,
+                      children: <Widget>[
+                        GalleryPhotoCard(
+                          photo: entry.photo,
+                          provider: provider,
+                          theme: theme,
+                          lightweight: true,
+                          sourceKey: keyForPhotoId(entry.photo.id),
+                          hiddenPhotoIdListenable: hiddenSourcePhotoId,
+                          borderRadius: gridColumns == 4 ? 8 : 11,
+                          selectionMode: isSelecting,
+                          isSelected: selected,
+                          onTap: () {
+                            if (isSelecting) {
+                              V3HapticsBridge.trigger('light_tap');
+                              onToggleSelectEntry(cKey, selected);
+                            } else {
+                              final fullIdx = indexMap[cKey] ?? 0;
+                              onOpenPhoto(filteredEntries, fullIdx);
+                            }
+                          },
+                          onLongPress: () {
+                            V3HapticsBridge.trigger('light_tap');
+                            onStartSelectEntry(cKey);
+                          },
+                        ),
+                        if (gridColumns <= 3 &&
+                            !isSelecting &&
+                            (hasWhisper || totalHearts >= 2))
+                          Positioned(
+                            right: 6,
+                            bottom: 6,
+                            child: IgnorePointer(
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 5,
+                                  vertical: 3,
+                                ),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(999),
+                                  color: Colors.black.withValues(alpha: 0.48),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    if (hasWhisper)
+                                      const Icon(
+                                        Icons.chat_bubble_outline_rounded,
+                                        size: 9.5,
+                                        color: Colors.white,
+                                      ),
+                                    if (hasWhisper && totalHearts >= 2)
+                                      const SizedBox(width: 3),
+                                    if (totalHearts >= 2)
+                                      Icon(
+                                        Icons.favorite_rounded,
+                                        size: 9.5,
+                                        color: theme.accent,
+                                      ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    );
+                  },
+                  childCount: group.entries.length,
+                ),
+                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: gridColumns,
+                  crossAxisSpacing: gridColumns == 4 ? 5 : 8,
+                  mainAxisSpacing: gridColumns == 4 ? 5 : 8,
+                  childAspectRatio: 1.0,
+                ),
+              ),
+            ),
+          ],
+          SliverToBoxAdapter(child: SizedBox(height: safeBottom + 104)),
+        ],
+      ],
+    );
+  }
+}

@@ -1,0 +1,371 @@
+import 'package:flutter/foundation.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../../models/album_model.dart';
+import '../../theme/app_theme.dart';
+import '../../widgets/liquid_glass.dart';
+import '../../widgets/spring_pressable.dart';
+
+/// 全屏看图顶部悬浮透明栏（返回 / 翻回正面、页码与更多操作）。
+class ViewerTopOverlayBar extends StatelessWidget {
+  const ViewerTopOverlayBar({
+    super.key,
+    required this.visible,
+    required this.isFlipped,
+    required this.indexText,
+    required this.theme,
+    required this.onBackTap,
+    required this.onMoreTap,
+  });
+
+  final bool visible;
+  final bool isFlipped;
+  final String indexText;
+  final AdaptivePhotoTheme theme;
+  final VoidCallback onBackTap;
+  final VoidCallback onMoreTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return IgnorePointer(
+      ignoring: !visible,
+      child: AnimatedOpacity(
+        opacity: visible ? 1.0 : 0.0,
+        duration: const Duration(milliseconds: 180),
+        child: SafeArea(
+          bottom: false,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(10, 6, 12, 8),
+            child: Row(
+              children: <Widget>[
+                Semantics(
+                  button: true,
+                  label: isFlipped ? '翻回正面' : '返回相册',
+                  child: IconButton(
+                    onPressed: onBackTap,
+                    style: IconButton.styleFrom(
+                      minimumSize: const Size(
+                        AppTheme.minTapTarget,
+                        AppTheme.minTapTarget,
+                      ),
+                      foregroundColor: theme.textPrimary,
+                    ),
+                    icon: const Icon(
+                      Icons.arrow_back_ios_new_rounded,
+                      size: 20,
+                    ),
+                    tooltip: '返回',
+                  ),
+                ),
+                const Spacer(),
+                if (!isFlipped) ...<Widget>[
+                  Text(
+                    indexText,
+                    style: AppTheme.eyebrowStyle.copyWith(
+                      fontSize: 12,
+                      letterSpacing: 1.6,
+                      color: theme.textPrimary.withValues(alpha: 0.88),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  IconButton(
+                    tooltip: '更多操作',
+                    onPressed: onMoreTap,
+                    style: IconButton.styleFrom(
+                      minimumSize: const Size(42, 42),
+                      foregroundColor: theme.textPrimary,
+                    ),
+                    icon: const Icon(Icons.more_horiz_rounded, size: 22),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 全屏看图底部悬浮信息岛（自适应渐变、短句地点、心动呼吸徽章与上滑翻面引导）。
+class ViewerBottomOverlayBar extends StatelessWidget {
+  const ViewerBottomOverlayBar({
+    super.key,
+    required this.visible,
+    required this.photo,
+    required this.whisperCount,
+    required this.extraHeartListenable,
+    required this.heartButtonKey,
+    required this.theme,
+    required this.onHeartTap,
+    required this.onFlipToBackTap,
+  });
+
+  final bool visible;
+  final PhotoItem photo;
+  final int whisperCount;
+  final ValueListenable<int> extraHeartListenable;
+  final GlobalKey heartButtonKey;
+  final AdaptivePhotoTheme theme;
+  final VoidCallback onHeartTap;
+  final VoidCallback onFlipToBackTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return IgnorePointer(
+      ignoring: !visible,
+      child: AnimatedOpacity(
+        opacity: visible ? 1.0 : 0.0,
+        duration: const Duration(milliseconds: 180),
+        child: Container(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.bottomCenter,
+              end: Alignment.topCenter,
+              colors: <Color>[
+                theme.surfacePrimary.withValues(alpha: 0.90),
+                theme.surfacePrimary.withValues(alpha: 0.44),
+                Colors.transparent,
+              ],
+            ),
+          ),
+          child: SafeArea(
+            top: false,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 24, 18, 10),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: <Widget>[
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            Text(
+                              '${photo.timeLabel} · ${photo.caption}',
+                              style: AppTheme.captionLightStyle.copyWith(
+                                fontSize: 15,
+                                color: theme.textPrimary,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              '${photo.location} · ${photo.weatherTag}',
+                              style: AppTheme.secondaryMetaStyle.copyWith(
+                                fontSize: 11.5,
+                                color: theme.textSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      ValueListenableBuilder<int>(
+                        valueListenable: extraHeartListenable,
+                        builder: (context, extra, _) {
+                          return BreathingSparkleBadge(
+                            key: heartButtonKey,
+                            hearts: photo.initialHearts + extra,
+                            theme: theme,
+                            onTap: onHeartTap,
+                          );
+                        },
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Semantics(
+                    button: true,
+                    excludeSemantics: true,
+                    label: '上滑翻面查看悄悄话',
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: onFlipToBackTap,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 24,
+                          vertical: 6,
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            Container(
+                              width: 28,
+                              height: 2.5,
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(99),
+                                color: theme.accent.withValues(alpha: 0.72),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Text(
+                              '上滑翻面 ($whisperCount)',
+                              style: AppTheme.secondaryMetaStyle.copyWith(
+                                fontSize: 11,
+                                letterSpacing: 1.0,
+                                color: theme.textSecondary.withValues(
+                                  alpha: 0.85,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 呼吸星芒微光心动计数徽章。
+class BreathingSparkleBadge extends StatefulWidget {
+  const BreathingSparkleBadge({
+    super.key,
+    required this.hearts,
+    required this.theme,
+    required this.onTap,
+  });
+
+  final int hearts;
+  final AdaptivePhotoTheme theme;
+  final VoidCallback onTap;
+
+  @override
+  State<BreathingSparkleBadge> createState() => _BreathingSparkleBadgeState();
+}
+
+class _BreathingSparkleBadgeState extends State<BreathingSparkleBadge>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _popCtrl;
+  late final Animation<double> _popScale;
+
+  @override
+  void initState() {
+    super.initState();
+    _popCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 280),
+    );
+    _popScale = TweenSequence<double>(<TweenSequenceItem<double>>[
+      TweenSequenceItem<double>(
+        tween: Tween<double>(
+          begin: 1.0,
+          end: 1.22,
+        ).chain(CurveTween(curve: Curves.easeOutCubic)),
+        weight: 45,
+      ),
+      TweenSequenceItem<double>(
+        tween: Tween<double>(
+          begin: 1.22,
+          end: 1.0,
+        ).chain(CurveTween(curve: Curves.easeOutBack)),
+        weight: 55,
+      ),
+    ]).animate(_popCtrl);
+  }
+
+  @override
+  void didUpdateWidget(covariant BreathingSparkleBadge oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.hearts > oldWidget.hearts &&
+        !MediaQuery.disableAnimationsOf(context)) {
+      _popCtrl.forward(from: 0.0);
+    }
+  }
+
+  @override
+  void dispose() {
+    _popCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      button: true,
+      excludeSemantics: true,
+      label: '点亮心动微光，当前 ${widget.hearts} 次',
+      child: ScaleTransition(
+        scale: _popScale,
+        child: SpringPressable(
+          onTap: widget.onTap,
+          borderRadius: 999,
+          rippleColor: widget.theme.accent,
+          hapticCue: 'light_tap',
+          child: LiquidGlassContainer(
+            borderRadius: 999,
+            blurSigma: 0,
+            enableBlur: false,
+            fillColor: widget.theme.glassFillElevated,
+            theme: widget.theme,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Icon(Icons.auto_awesome, size: 16, color: widget.theme.accent),
+                const SizedBox(width: 5),
+                Text(
+                  '${widget.hearts}',
+                  style: AppTheme.eyebrowStyle.copyWith(
+                    fontSize: 12,
+                    letterSpacing: 0.6,
+                    color: widget.theme.textPrimary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 更多操作弹窗中的单行菜单项。
+class ViewerSheetActionTile extends StatelessWidget {
+  const ViewerSheetActionTile({
+    super.key,
+    required this.icon,
+    required this.label,
+    required this.theme,
+    required this.onTap,
+    this.isDestructive = false,
+  });
+
+  final IconData icon;
+  final String label;
+  final AdaptivePhotoTheme theme;
+  final VoidCallback onTap;
+  final bool isDestructive;
+
+  @override
+  Widget build(BuildContext context) {
+    final Color fg = isDestructive
+        ? (theme.isLight ? const Color(0xFFB3394A) : const Color(0xFFFF8F9B))
+        : theme.textPrimary;
+    return InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 15),
+        child: Row(
+          children: <Widget>[
+            Icon(icon, size: 20, color: fg),
+            const SizedBox(width: 14),
+            Text(
+              label,
+              style: AppTheme.bodyStyle.copyWith(color: fg, fontSize: 15),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

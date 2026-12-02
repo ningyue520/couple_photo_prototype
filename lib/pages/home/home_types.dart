@@ -1,0 +1,10 @@
+enum HomeTab { albums, timeline }
+
+enum TimelineFilter {
+  all('全部'),
+  hearts('心动精选'),
+  whispers('有悄悄话');
+
+  const TimelineFilter(this.label);
+  final String label;
+}

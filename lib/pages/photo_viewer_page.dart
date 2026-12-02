@@ -21,7 +21,8 @@ import '../widgets/photo_zoom_route.dart';
 import '../widgets/postcard_export_sheet.dart';
 import '../widgets/silk_shader_canvas.dart';
 import '../widgets/sparkle_burst_overlay.dart';
-import '../widgets/spring_pressable.dart';
+import 'viewer/viewer_overlay_chrome.dart';
+import 'viewer/viewer_postcard_back.dart';
 
 /// 页面二：全屏看图页（V4 零重影单图层转场 × 随手多维返回 × 真·随图自适应明暗配色 × 3D 翻面水晶明信片）。
 class PhotoViewerPage extends StatefulWidget {
@@ -722,7 +723,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: <Widget>[
-                  _SheetActionTile(
+                  ViewerSheetActionTile(
                     icon: Icons.auto_awesome_mosaic_outlined,
                     label: '生成明信片分享',
                     theme: theme,
@@ -737,7 +738,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                       );
                     },
                   ),
-                  _SheetActionTile(
+                  ViewerSheetActionTile(
                     icon: Icons.edit_note_rounded,
                     label: '编辑心情短句与地点',
                     theme: theme,
@@ -748,7 +749,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                       }
                     },
                   ),
-                  _SheetActionTile(
+                  ViewerSheetActionTile(
                     icon: Icons.photo_album_outlined,
                     label: '设为「${entry.album.title}」封面',
                     theme: theme,
@@ -768,7 +769,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                     },
                   ),
                   if (widget.onRequestMovePhoto != null)
-                    _SheetActionTile(
+                    ViewerSheetActionTile(
                       icon: Icons.drive_file_move_outlined,
                       label: '移动到其他相册',
                       theme: theme,
@@ -777,7 +778,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                         await widget.onRequestMovePhoto!(context, entry);
                       },
                     ),
-                  _SheetActionTile(
+                  ViewerSheetActionTile(
                     icon: Icons.delete_outline_rounded,
                     label: '删除这张照片',
                     theme: theme,
@@ -975,7 +976,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                                                             .tilt,
                                                     builder:
                                                         (context, tilt, _) {
-                                                      return _FloatingCrystalPostcard(
+                                                      return FloatingCrystalPostcard(
                                                         photo: currentPhoto,
                                                         whispers: whispers,
                                                         activeAuthor:
@@ -1091,76 +1092,14 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                             top: 0,
                             left: 0,
                             right: 0,
-                            child: IgnorePointer(
-                              ignoring: !overlayVisible,
-                              child: AnimatedOpacity(
-                                opacity: overlayVisible ? 1.0 : 0.0,
-                                duration: const Duration(milliseconds: 180),
-                                child: SafeArea(
-                                  bottom: false,
-                                  child: Padding(
-                                    padding: const EdgeInsets.fromLTRB(
-                                      10,
-                                      6,
-                                      12,
-                                      8,
-                                    ),
-                                    child: Row(
-                                      children: <Widget>[
-                                        Semantics(
-                                          button: true,
-                                          label: _isFlipped ? '翻回正面' : '返回相册',
-                                          child: IconButton(
-                                            onPressed:
-                                                _exitViewerWithCurrentRect,
-                                            style: IconButton.styleFrom(
-                                              minimumSize: const Size(
-                                                AppTheme.minTapTarget,
-                                                AppTheme.minTapTarget,
-                                              ),
-                                              foregroundColor: theme.textPrimary,
-                                            ),
-                                            icon: const Icon(
-                                              Icons.arrow_back_ios_new_rounded,
-                                              size: 20,
-                                            ),
-                                            tooltip: '返回',
-                                          ),
-                                        ),
-                                        const Spacer(),
-                                        if (!_isFlipped) ...<Widget>[
-                                          Text(
-                                            indexText,
-                                            style: AppTheme.eyebrowStyle
-                                                .copyWith(
-                                                  fontSize: 12,
-                                                  letterSpacing: 1.6,
-                                                  color: theme.textPrimary
-                                                      .withValues(alpha: 0.88),
-                                                ),
-                                          ),
-                                          const SizedBox(width: 6),
-                                          IconButton(
-                                            tooltip: '更多操作',
-                                            onPressed: () => _openMoreActions(
-                                              currentEntry,
-                                              theme,
-                                            ),
-                                            style: IconButton.styleFrom(
-                                              minimumSize: const Size(42, 42),
-                                              foregroundColor: theme.textPrimary,
-                                            ),
-                                            icon: const Icon(
-                                              Icons.more_horiz_rounded,
-                                              size: 22,
-                                            ),
-                                          ),
-                                        ],
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                              ),
+                            child: ViewerTopOverlayBar(
+                              visible: overlayVisible,
+                              isFlipped: _isFlipped,
+                              indexText: indexText,
+                              theme: theme,
+                              onBackTap: _exitViewerWithCurrentRect,
+                              onMoreTap: () =>
+                                  _openMoreActions(currentEntry, theme),
                             ),
                           ),
 
@@ -1170,159 +1109,17 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                               left: 0,
                               right: 0,
                               bottom: 0,
-                              child: IgnorePointer(
-                                ignoring: !overlayVisible,
-                                child: AnimatedOpacity(
-                                  opacity: overlayVisible ? 1.0 : 0.0,
-                                  duration: const Duration(milliseconds: 180),
-                                  child: Container(
-                                    decoration: BoxDecoration(
-                                      gradient: LinearGradient(
-                                        begin: Alignment.bottomCenter,
-                                        end: Alignment.topCenter,
-                                        colors: <Color>[
-                                          theme.surfacePrimary.withValues(
-                                            alpha: 0.90,
-                                          ),
-                                          theme.surfacePrimary.withValues(
-                                            alpha: 0.44,
-                                          ),
-                                          Colors.transparent,
-                                        ],
-                                      ),
-                                    ),
-                                    child: SafeArea(
-                                      top: false,
-                                      child: Padding(
-                                        padding: const EdgeInsets.fromLTRB(
-                                          20,
-                                          24,
-                                          18,
-                                          10,
-                                        ),
-                                        child: Column(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: <Widget>[
-                                            Row(
-                                              crossAxisAlignment:
-                                                  CrossAxisAlignment.end,
-                                              children: <Widget>[
-                                                Expanded(
-                                                  child: Column(
-                                                    crossAxisAlignment:
-                                                        CrossAxisAlignment
-                                                            .start,
-                                                    children: <Widget>[
-                                                      Text(
-                                                        '${currentPhoto.timeLabel} · ${currentPhoto.caption}',
-                                                        style: AppTheme
-                                                            .captionLightStyle
-                                                            .copyWith(
-                                                              fontSize: 15,
-                                                              color: theme
-                                                                  .textPrimary,
-                                                            ),
-                                                      ),
-                                                      const SizedBox(height: 4),
-                                                      Text(
-                                                        '${currentPhoto.location} · ${currentPhoto.weatherTag}',
-                                                        style: AppTheme
-                                                            .secondaryMetaStyle
-                                                            .copyWith(
-                                                              fontSize: 11.5,
-                                                              color: theme
-                                                                  .textSecondary,
-                                                            ),
-                                                      ),
-                                                    ],
-                                                  ),
-                                                ),
-                                                const SizedBox(width: 12),
-                                                ValueListenableBuilder<int>(
-                                                  valueListenable: widget
-                                                      .interactionStore
-                                                      .extraHeartListenableFor(
-                                                        currentPhoto.id,
-                                                      ),
-                                                  builder: (context, extra, _) {
-                                                    return _BreathingSparkleBadge(
-                                                      key: _heartButtonKey,
-                                                      hearts:
-                                                          currentPhoto
-                                                              .initialHearts +
-                                                          extra,
-                                                      theme: theme,
-                                                      onTap: () =>
-                                                          _triggerHeartSparkle(
-                                                            currentPhoto,
-                                                          ),
-                                                    );
-                                                  },
-                                                ),
-                                              ],
-                                            ),
-                                            const SizedBox(height: 10),
-                                            Semantics(
-                                              button: true,
-                                              excludeSemantics: true,
-                                              label: '上滑翻面查看悄悄话',
-                                              child: GestureDetector(
-                                                behavior:
-                                                    HitTestBehavior.opaque,
-                                                onTap: () => _snapFlipTo(true),
-                                                child: Padding(
-                                                  padding:
-                                                      const EdgeInsets.symmetric(
-                                                        horizontal: 24,
-                                                        vertical: 6,
-                                                      ),
-                                                  child: Row(
-                                                    mainAxisSize:
-                                                        MainAxisSize.min,
-                                                    children: <Widget>[
-                                                      Container(
-                                                        width: 28,
-                                                        height: 2.5,
-                                                        decoration:
-                                                            BoxDecoration(
-                                                              borderRadius:
-                                                                  BorderRadius.circular(
-                                                                    99,
-                                                                  ),
-                                                              color: theme
-                                                                  .accent
-                                                                  .withValues(
-                                                                    alpha: 0.72,
-                                                                  ),
-                                                            ),
-                                                      ),
-                                                      const SizedBox(width: 8),
-                                                      Text(
-                                                        '上滑翻面 (${whispers.length})',
-                                                        style: AppTheme
-                                                            .secondaryMetaStyle
-                                                            .copyWith(
-                                                              fontSize: 11,
-                                                              letterSpacing:
-                                                                  1.0,
-                                                              color: theme
-                                                                  .textSecondary
-                                                                  .withValues(
-                                                                    alpha: 0.85,
-                                                                  ),
-                                                            ),
-                                                      ),
-                                                    ],
-                                                  ),
-                                                ),
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ),
+                              child: ViewerBottomOverlayBar(
+                                visible: overlayVisible,
+                                photo: currentPhoto,
+                                whisperCount: whispers.length,
+                                extraHeartListenable: widget.interactionStore
+                                    .extraHeartListenableFor(currentPhoto.id),
+                                heartButtonKey: _heartButtonKey,
+                                theme: theme,
+                                onHeartTap: () =>
+                                    _triggerHeartSparkle(currentPhoto),
+                                onFlipToBackTap: () => _snapFlipTo(true),
                               ),
                             ),
 
@@ -1472,470 +1269,6 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
             ),
           );
         },
-      ),
-    );
-  }
-}
-
-class _SheetActionTile extends StatelessWidget {
-  const _SheetActionTile({
-    required this.icon,
-    required this.label,
-    required this.theme,
-    required this.onTap,
-    this.isDestructive = false,
-  });
-
-  final IconData icon;
-  final String label;
-  final AdaptivePhotoTheme theme;
-  final VoidCallback onTap;
-  final bool isDestructive;
-
-  @override
-  Widget build(BuildContext context) {
-    final Color fg = isDestructive
-        ? (theme.isLight ? const Color(0xFFB3394A) : const Color(0xFFFF8F9B))
-        : theme.textPrimary;
-    return InkWell(
-      onTap: onTap,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 15),
-        child: Row(
-          children: <Widget>[
-            Icon(icon, size: 20, color: fg),
-            const SizedBox(width: 14),
-            Text(
-              label,
-              style: AppTheme.bodyStyle.copyWith(color: fg, fontSize: 15),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _BreathingSparkleBadge extends StatefulWidget {
-  const _BreathingSparkleBadge({
-    super.key,
-    required this.hearts,
-    required this.theme,
-    required this.onTap,
-  });
-
-  final int hearts;
-  final AdaptivePhotoTheme theme;
-  final VoidCallback onTap;
-
-  @override
-  State<_BreathingSparkleBadge> createState() => _BreathingSparkleBadgeState();
-}
-
-class _BreathingSparkleBadgeState extends State<_BreathingSparkleBadge>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _popCtrl;
-  late final Animation<double> _popScale;
-
-  @override
-  void initState() {
-    super.initState();
-    _popCtrl = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 280),
-    );
-    _popScale = TweenSequence<double>(<TweenSequenceItem<double>>[
-      TweenSequenceItem<double>(
-        tween: Tween<double>(
-          begin: 1.0,
-          end: 1.22,
-        ).chain(CurveTween(curve: Curves.easeOutCubic)),
-        weight: 45,
-      ),
-      TweenSequenceItem<double>(
-        tween: Tween<double>(
-          begin: 1.22,
-          end: 1.0,
-        ).chain(CurveTween(curve: Curves.easeOutBack)),
-        weight: 55,
-      ),
-    ]).animate(_popCtrl);
-  }
-
-  @override
-  void didUpdateWidget(covariant _BreathingSparkleBadge oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.hearts > oldWidget.hearts &&
-        !MediaQuery.disableAnimationsOf(context)) {
-      _popCtrl.forward(from: 0.0);
-    }
-  }
-
-  @override
-  void dispose() {
-    _popCtrl.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Semantics(
-      button: true,
-      excludeSemantics: true,
-      label: '点亮心动微光，当前 ${widget.hearts} 次',
-      child: ScaleTransition(
-        scale: _popScale,
-        child: SpringPressable(
-          onTap: widget.onTap,
-          borderRadius: 999,
-          rippleColor: widget.theme.accent,
-          hapticCue: 'light_tap',
-          child: LiquidGlassContainer(
-            borderRadius: 999,
-            blurSigma: 0,
-            enableBlur: false,
-            fillColor: widget.theme.glassFillElevated,
-            theme: widget.theme,
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                Icon(Icons.auto_awesome, size: 16, color: widget.theme.accent),
-                const SizedBox(width: 5),
-                Text(
-                  '${widget.hearts}',
-                  style: AppTheme.eyebrowStyle.copyWith(
-                    fontSize: 12,
-                    letterSpacing: 0.6,
-                    color: widget.theme.textPrimary,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// 背面「悬浮磨砂水晶明信片」：自适应明暗 + 顶部下拉翻回引导 + 杂志引文体悄悄话 + 细下划线输入栏。
-class _FloatingCrystalPostcard extends StatelessWidget {
-  const _FloatingCrystalPostcard({
-    required this.photo,
-    required this.whispers,
-    required this.activeAuthor,
-    required this.authorOptions,
-    required this.theme,
-    required this.tilt,
-    required this.textController,
-    required this.scrollController,
-    this.disableListScroll = false,
-    required this.onAuthorChanged,
-    required this.onSubmit,
-    required this.onFlipBack,
-    required this.onExportPostcard,
-  });
-
-  final PhotoItem photo;
-  final List<WhisperNote> whispers;
-  final String activeAuthor;
-  final List<String> authorOptions;
-  final AdaptivePhotoTheme theme;
-  final Offset tilt;
-  final TextEditingController textController;
-  final ScrollController scrollController;
-  final bool disableListScroll;
-  final ValueChanged<String> onAuthorChanged;
-  final VoidCallback onSubmit;
-  final VoidCallback onFlipBack;
-  final VoidCallback onExportPostcard;
-
-  @override
-  Widget build(BuildContext context) {
-    final media = MediaQuery.of(context);
-    final String nextAuthor = authorOptions.length >= 2
-        ? (activeAuthor == authorOptions[0]
-              ? authorOptions[1]
-              : authorOptions[0])
-        : (activeAuthor == '小满' ? '阿泽' : '小满');
-
-    return SafeArea(
-      child: Center(
-        child: Padding(
-          padding: EdgeInsets.fromLTRB(
-            20,
-            48,
-            20,
-            math.max(16, media.viewInsets.bottom > 0 ? 12 : 24),
-          ),
-          child: LiquidGlassContainer(
-            borderRadius: 24,
-            blurSigma: 12,
-            theme: theme,
-            tilt: tilt,
-            fillColor: theme.glassFillElevated,
-            padding: const EdgeInsets.fromLTRB(22, 12, 22, 18),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                Center(
-                  child: Semantics(
-                    button: true,
-                    excludeSemantics: true,
-                    label: '下拉翻回正面',
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: onFlipBack,
-                      child: Padding(
-                        padding: const EdgeInsets.only(bottom: 10),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: <Widget>[
-                            Container(
-                              width: 34,
-                              height: 3,
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(99),
-                                color: theme.accent.withValues(alpha: 0.45),
-                              ),
-                            ),
-                            const SizedBox(height: 5),
-                            Text(
-                              '下拉翻回正面',
-                              style: AppTheme.secondaryMetaStyle.copyWith(
-                                fontSize: 10.5,
-                                letterSpacing: 1.0,
-                                color: theme.textSecondary.withValues(
-                                  alpha: 0.72,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: <Widget>[
-                          Text(
-                            '${photo.dateLabel} · ${photo.timeLabel} · ${photo.weatherTag}',
-                            style: AppTheme.eyebrowStyle.copyWith(
-                              fontSize: 11,
-                              letterSpacing: 1.5,
-                              color: theme.accent,
-                            ),
-                          ),
-                          const SizedBox(height: 6),
-                          Text(
-                            photo.location,
-                            style: AppTheme.albumTitleStyle.copyWith(
-                              fontSize: 22,
-                              letterSpacing: 1.2,
-                              color: theme.textPrimary,
-                            ),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            FilmExifHelper.tagFor(photo),
-                            style: AppTheme.secondaryMetaStyle.copyWith(
-                              fontSize: 11,
-                              letterSpacing: 0.8,
-                              color: theme.accent.withValues(alpha: 0.80),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Semantics(
-                      button: true,
-                      label: '导出明信片',
-                      child: SpringPressable(
-                        onTap: onExportPostcard,
-                        borderRadius: 999,
-                        rippleColor: theme.accent,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 11,
-                            vertical: 8,
-                          ),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(999),
-                            color: theme.cardSurfaceBg,
-                            border: Border.all(color: theme.cardBorderColor),
-                          ),
-                          child: Icon(
-                            Icons.auto_awesome_mosaic_outlined,
-                            size: 16,
-                            color: theme.textPrimary,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 16),
-                Container(height: 0.75, color: theme.dividerColor),
-                const SizedBox(height: 14),
-                Expanded(
-                  child: whispers.isEmpty
-                      ? Center(
-                          child: Text(
-                            '写下这一刻想告诉对方的话吧',
-                            style: AppTheme.secondaryMetaStyle.copyWith(
-                              fontStyle: FontStyle.italic,
-                              color: theme.textSecondary,
-                            ),
-                          ),
-                        )
-                      : ListView.separated(
-                          controller: scrollController,
-                          physics: disableListScroll
-                              ? const NeverScrollableScrollPhysics()
-                              : const BouncingScrollPhysics(),
-                          padding: const EdgeInsets.symmetric(vertical: 4),
-                          itemCount: whispers.length,
-                          separatorBuilder: (_, _) =>
-                              const SizedBox(height: 18),
-                          itemBuilder: (context, index) {
-                            final note = whispers[index];
-                            return IntrinsicHeight(
-                              child: Row(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: <Widget>[
-                                  Container(
-                                    width: 1.5,
-                                    color: index.isEven
-                                        ? theme.accent.withValues(alpha: 0.80)
-                                        : theme.textSecondary.withValues(
-                                            alpha: 0.55,
-                                          ),
-                                  ),
-                                  const SizedBox(width: 14),
-                                  Expanded(
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: <Widget>[
-                                        Text(
-                                          note.text,
-                                          style: AppTheme.chapterQuoteStyle
-                                              .copyWith(
-                                                fontSize: 15,
-                                                height: 1.6,
-                                                color: theme.textPrimary,
-                                              ),
-                                        ),
-                                        const SizedBox(height: 6),
-                                        Align(
-                                          alignment: Alignment.centerRight,
-                                          child: Text(
-                                            '— ${note.author} · ${note.timeLabel}',
-                                            style: AppTheme.secondaryMetaStyle
-                                                .copyWith(
-                                                  fontSize: 11.5,
-                                                  color: theme.accent
-                                                      .withValues(alpha: 0.88),
-                                                ),
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            );
-                          },
-                        ),
-                ),
-                const SizedBox(height: 12),
-                Container(
-                  padding: const EdgeInsets.only(bottom: 4),
-                  decoration: BoxDecoration(
-                    border: Border(
-                      bottom: BorderSide(
-                        color: theme.accent.withValues(alpha: 0.55),
-                        width: 1.0,
-                      ),
-                    ),
-                  ),
-                  child: Row(
-                    children: <Widget>[
-                      GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        onTap: () => onAuthorChanged(nextAuthor),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 6,
-                          ),
-                          child: Text(
-                            activeAuthor,
-                            style: AppTheme.eyebrowStyle.copyWith(
-                              fontSize: 12,
-                              letterSpacing: 1.0,
-                              color: theme.accent,
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: TextField(
-                          controller: textController,
-                          style: AppTheme.bodyStyle.copyWith(
-                            fontSize: 14,
-                            color: theme.textPrimary,
-                          ),
-                          cursorColor: theme.accent,
-                          textInputAction: TextInputAction.send,
-                          onSubmitted: (_) => onSubmit(),
-                          decoration: InputDecoration(
-                            isDense: true,
-                            border: InputBorder.none,
-                            hintText: '写一句此刻想说的话…',
-                            hintStyle: AppTheme.secondaryMetaStyle.copyWith(
-                              fontSize: 13,
-                              color: theme.textSecondary.withValues(alpha: 0.65),
-                            ),
-                          ),
-                        ),
-                      ),
-                      SpringPressable(
-                        onTap: onSubmit,
-                        borderRadius: 999,
-                        rippleColor: theme.accent,
-                        hapticCue: 'light_tap',
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 6,
-                          ),
-                          child: Text(
-                            '记下',
-                            style: TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w500,
-                              color: theme.accent,
-                              letterSpacing: 1.2,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
       ),
     );
   }
