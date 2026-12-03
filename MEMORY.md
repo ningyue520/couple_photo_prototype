@@ -10,3 +10,4 @@
 - V5 persists pending photo cleanup in the same library snapshot as a batch removal. Cleanup can retry on restart and must recheck shared references; profile and import saves may wait for the snapshot independently of cleanup.
 - Keep a missing anniversary unset and compute elapsed days from civil dates. Postcard export waits for a decoded image and a settled layout; private notes require opt-in. Android export uses a worker separate from the state writer.
 - V5.1 flushes dirty snapshots when Flutter hides the app. Background palette hydration invalidates query caches on each replacement and still notifies listeners once per batch. Image decode tiers cap height at twice the requested width while keeping the source aspect ratio.
+- In editorial albums, the viewer can swipe to a photo whose source card is outside the scroll cache. Preserve the zoom route's fallback when the source rectangle is unavailable.

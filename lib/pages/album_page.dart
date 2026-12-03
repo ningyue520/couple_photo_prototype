@@ -515,7 +515,7 @@ class _AlbumPageState extends State<AlbumPage> {
                       )
                     else ...<Widget>[
                       if (_layoutMode == AlbumLayoutMode.editorial)
-                        ..._buildEditorialSlivers(album, theme)
+                        _buildEditorialSliver(album, theme)
                       else
                         _buildGridSliver(album, theme),
                       // 4. 浪漫章末收束与播放回忆邀请
@@ -888,37 +888,27 @@ class _AlbumPageState extends State<AlbumPage> {
     }
   }
 
-  List<Widget> _buildEditorialSlivers(
+  Widget _buildEditorialSliver(
     AlbumModel album,
     AdaptivePhotoTheme theme,
   ) {
     final screenWidth = MediaQuery.sizeOf(context).width;
     final dpr = MediaQuery.devicePixelRatioOf(context);
-    final slivers = <Widget>[];
+    final chapterStarts = <int>{};
+    final photoIndices = <String, int>{};
     String lastChapterTag = '';
 
     for (var i = 0; i < album.photos.length; i++) {
       final photo = album.photos[i];
+      photoIndices[photo.id] = i;
       if (photo.chapterTag.isNotEmpty && photo.chapterTag != lastChapterTag) {
         lastChapterTag = photo.chapterTag;
-        slivers.add(
-          SliverToBoxAdapter(
-            child: Padding(
-              padding: EdgeInsets.fromLTRB(20, i == 0 ? 18 : 34, 20, 14),
-              child: _buildChapterHeading(
-                eyebrow: photo.chapterTag,
-                quote: photo.chapterNote.isNotEmpty
-                    ? photo.chapterNote
-                    : photo.caption,
-                theme: theme,
-              ),
-            ),
-          ),
-        );
-      } else if (i == 0) {
-        slivers.add(const SliverToBoxAdapter(child: SizedBox(height: 16)));
+        chapterStarts.add(i);
       }
+    }
 
+    Widget buildPhoto(int i) {
+      final photo = album.photos[i];
       final ratio = _aspectRatioForHint(photo.aspectHint).clamp(0.68, 1.55);
       final isLandscape = ratio >= 1.05;
       final horizontalPad = isLandscape ? 16.0 : 18.0;
@@ -1065,10 +1055,34 @@ class _AlbumPageState extends State<AlbumPage> {
         );
       }
 
-      slivers.add(SliverToBoxAdapter(child: itemBlock));
+      return Column(
+        key: ValueKey<String>(photo.id),
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          if (chapterStarts.contains(i))
+            Padding(
+              padding: EdgeInsets.fromLTRB(20, i == 0 ? 18 : 34, 20, 14),
+              child: _buildChapterHeading(
+                eyebrow: photo.chapterTag,
+                quote: photo.chapterNote.isNotEmpty
+                    ? photo.chapterNote
+                    : photo.caption,
+                theme: theme,
+              ),
+            )
+          else if (i == 0)
+            const SizedBox(height: 16),
+          itemBlock,
+        ],
+      );
     }
 
-    return slivers;
+    return SliverList.builder(
+      itemCount: album.photos.length,
+      itemBuilder: (_, index) => buildPhoto(index),
+      findChildIndexCallback: (key) =>
+          key is ValueKey<String> ? photoIndices[key.value] : null,
+    );
   }
 
   Widget _buildChapterHeading({
