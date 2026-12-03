@@ -32,53 +32,69 @@ class ViewerTopOverlayBar extends StatelessWidget {
       child: AnimatedOpacity(
         opacity: visible ? 1.0 : 0.0,
         duration: const Duration(milliseconds: 180),
-        child: SafeArea(
-          bottom: false,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(10, 4, 12, 4),
-            child: Row(
-              children: <Widget>[
-                Semantics(
-                  button: true,
-                  label: isFlipped ? '翻回正面' : '返回相册',
-                  child: IconButton(
-                    onPressed: onBackTap,
-                    style: IconButton.styleFrom(
-                      minimumSize: const Size(
-                        AppTheme.minTapTarget,
-                        AppTheme.minTapTarget,
-                      ),
-                      foregroundColor: theme.textPrimary,
-                    ),
-                    icon: const Icon(
-                      Icons.arrow_back_ios_new_rounded,
-                      size: 20,
-                    ),
-                    tooltip: '返回',
+        child: DecoratedBox(
+          decoration: isFlipped
+              ? const BoxDecoration()
+              : BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: <Color>[
+                      theme.surfacePrimary.withValues(alpha: 0.88),
+                      theme.surfacePrimary.withValues(alpha: 0.56),
+                      Colors.transparent,
+                    ],
+                    stops: const <double>[0.0, 0.65, 1.0],
                   ),
                 ),
-                const Spacer(),
-                if (!isFlipped) ...<Widget>[
-                  Text(
-                    indexText,
-                    style: AppTheme.eyebrowStyle.copyWith(
-                      fontSize: 12,
-                      letterSpacing: 1.6,
-                      color: theme.textPrimary.withValues(alpha: 0.88),
+          child: SafeArea(
+            bottom: false,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(10, 4, 12, 8),
+              child: Row(
+                children: <Widget>[
+                  Semantics(
+                    button: true,
+                    label: isFlipped ? '翻回正面' : '返回相册',
+                    child: IconButton(
+                      onPressed: onBackTap,
+                      style: IconButton.styleFrom(
+                        minimumSize: const Size(
+                          AppTheme.minTapTarget,
+                          AppTheme.minTapTarget,
+                        ),
+                        foregroundColor: theme.textPrimary,
+                      ),
+                      icon: const Icon(
+                        Icons.arrow_back_ios_new_rounded,
+                        size: 20,
+                      ),
+                      tooltip: '返回',
                     ),
                   ),
-                  const SizedBox(width: 6),
-                  IconButton(
-                    tooltip: '更多操作',
-                    onPressed: onMoreTap,
-                    style: IconButton.styleFrom(
-                      minimumSize: const Size(42, 42),
-                      foregroundColor: theme.textPrimary,
+                  const Spacer(),
+                  if (!isFlipped) ...<Widget>[
+                    Text(
+                      indexText,
+                      style: AppTheme.eyebrowStyle.copyWith(
+                        fontSize: 12,
+                        letterSpacing: 1.6,
+                        color: theme.textPrimary.withValues(alpha: 0.88),
+                      ),
                     ),
-                    icon: const Icon(Icons.more_horiz_rounded, size: 22),
-                  ),
+                    const SizedBox(width: 6),
+                    IconButton(
+                      tooltip: '更多操作',
+                      onPressed: onMoreTap,
+                      style: IconButton.styleFrom(
+                        minimumSize: const Size(42, 42),
+                        foregroundColor: theme.textPrimary,
+                      ),
+                      icon: const Icon(Icons.more_horiz_rounded, size: 22),
+                    ),
+                  ],
                 ],
-              ],
+              ),
             ),
           ),
         ),
@@ -123,17 +139,17 @@ class ViewerBottomOverlayBar extends StatelessWidget {
               begin: Alignment.bottomCenter,
               end: Alignment.topCenter,
               colors: <Color>[
-                theme.surfacePrimary.withValues(alpha: 0.94),
-                theme.surfacePrimary.withValues(alpha: 0.76),
+                theme.surfacePrimary.withValues(alpha: 0.96),
+                theme.surfacePrimary.withValues(alpha: 0.84),
                 Colors.transparent,
               ],
-              stops: const <double>[0.0, 0.72, 1.0],
+              stops: const <double>[0.0, 0.78, 1.0],
             ),
           ),
           child: SafeArea(
             top: false,
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(20, 8, 18, 4),
+              padding: const EdgeInsets.fromLTRB(20, 12, 18, 4),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: <Widget>[

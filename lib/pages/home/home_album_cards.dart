@@ -240,10 +240,11 @@ class HomeFeaturedAlbumCard extends StatelessWidget {
                             children: <Widget>[
                               Text(
                                 album.title,
-                                maxLines: 1,
+                                maxLines: 2,
                                 overflow: TextOverflow.ellipsis,
                                 style: AppTheme.albumTitleStyle.copyWith(
                                   fontSize: 22,
+                                  height: 1.2,
                                   color: Colors.white,
                                   shadows: <Shadow>[
                                     Shadow(
@@ -511,42 +512,49 @@ class _HomeHorizontalAlbumCardState extends State<HomeHorizontalAlbumCard> {
                       const SizedBox(height: 6),
                       Text(
                         album.title,
-                        maxLines: 1,
+                        maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: AppTheme.chapterQuoteStyle.copyWith(
                           fontSize: 17,
+                          height: 1.22,
                           fontWeight: FontWeight.w500,
                           color: pageTheme.textPrimary,
                         ),
                       ),
                       const SizedBox(height: 4),
                       Expanded(
-                        child: Align(
-                          alignment: Alignment.centerLeft,
-                          child: AnimatedSwitcher(
-                            duration: const Duration(milliseconds: 240),
-                            layoutBuilder: (currentChild, previousChildren) =>
-                                Stack(
+                        child: LayoutBuilder(
+                          builder: (context, constraints) {
+                            final int snippetLines =
+                                constraints.maxHeight >= 34 ? 2 : 1;
+                            return Align(
                               alignment: Alignment.centerLeft,
-                              children: <Widget>[
-                                ...previousChildren,
-                                ?currentChild,
-                              ],
-                            ),
-                            child: Text(
-                              snippet,
-                              key: ValueKey<String>(
-                                '${album.albumId}_${_frontIndex}_$snippet',
+                              child: AnimatedSwitcher(
+                                duration: const Duration(milliseconds: 240),
+                                layoutBuilder:
+                                    (currentChild, previousChildren) => Stack(
+                                  alignment: Alignment.centerLeft,
+                                  children: <Widget>[
+                                    ...previousChildren,
+                                    ?currentChild,
+                                  ],
+                                ),
+                                child: Text(
+                                  snippet,
+                                  key: ValueKey<String>(
+                                    '${album.albumId}_${_frontIndex}_$snippet',
+                                  ),
+                                  maxLines: snippetLines,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: AppTheme.secondaryMetaStyle.copyWith(
+                                    fontSize: 12.5,
+                                    height: 1.4,
+                                    color: pageTheme.textSecondary,
+                                  ),
+                                ),
                               ),
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: AppTheme.secondaryMetaStyle.copyWith(
-                                fontSize: 12.5,
-                                height: 1.4,
-                                color: pageTheme.textSecondary,
-                              ),
-                            ),
-                          ),
+                            );
+                          },
                         ),
                       ),
                       Row(

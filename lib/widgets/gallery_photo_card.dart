@@ -144,19 +144,28 @@ class GalleryPhotoCard extends StatelessWidget {
             if (badgeText != null)
               Positioned(
                 left: 8,
-                bottom: 6,
-                child: Text(
-                  badgeText!,
-                  style: AppTheme.eyebrowStyle.copyWith(
-                    fontSize: 10.5,
-                    letterSpacing: 1.2,
-                    color: Colors.white.withValues(alpha: 0.92),
-                    shadows: <Shadow>[
-                      Shadow(
-                        color: Colors.black.withValues(alpha: 0.5),
-                        blurRadius: 6,
-                      ),
-                    ],
+                bottom: 8,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 2.5,
+                  ),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(999),
+                    color: const Color(0x8A11131A),
+                    border: Border.all(
+                      color: Colors.white.withValues(alpha: 0.20),
+                      width: 0.5,
+                    ),
+                  ),
+                  child: Text(
+                    badgeText!,
+                    style: AppTheme.eyebrowStyle.copyWith(
+                      fontSize: 10,
+                      height: 1.15,
+                      letterSpacing: 1.0,
+                      color: Colors.white.withValues(alpha: 0.96),
+                    ),
                   ),
                 ),
               ),

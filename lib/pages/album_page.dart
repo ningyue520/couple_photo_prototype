@@ -436,12 +436,17 @@ class _AlbumPageState extends State<AlbumPage> {
         final heroHeight = (screenSize.height * 0.45).clamp(245.0, 385.0);
         _lastHeroHeight = heroHeight;
 
+        final bool useLightStatusBar =
+            !_isHeaderPinned && album.coverPhotoOrNull != null;
         return AnnotatedRegion<SystemUiOverlayStyle>(
           value: SystemUiOverlayStyle(
             statusBarColor: Colors.transparent,
-            statusBarIconBrightness: theme.statusBarIconBrightness,
-            statusBarBrightness:
-                theme.isLight ? Brightness.light : Brightness.dark,
+            statusBarIconBrightness: useLightStatusBar
+                ? Brightness.light
+                : theme.statusBarIconBrightness,
+            statusBarBrightness: useLightStatusBar
+                ? Brightness.dark
+                : (theme.isLight ? Brightness.light : Brightness.dark),
             systemNavigationBarColor: theme.surfacePrimary,
             systemNavigationBarIconBrightness: theme.statusBarIconBrightness,
           ),
@@ -626,7 +631,7 @@ class _AlbumPageState extends State<AlbumPage> {
                   begin: Alignment.topCenter,
                   end: Alignment.bottomCenter,
                   colors: <Color>[
-                    Colors.black.withValues(alpha: 0.38),
+                    Colors.black.withValues(alpha: 0.42),
                     Colors.transparent,
                   ],
                 ),
@@ -720,10 +725,11 @@ class _AlbumPageState extends State<AlbumPage> {
                       const SizedBox(height: 6),
                       Text(
                         album.title,
-                        maxLines: 1,
+                        maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: AppTheme.albumTitleStyle.copyWith(
                           fontSize: 28,
+                          height: 1.18,
                           color: theme.isLight
                               ? theme.textPrimary
                               : Colors.white,
