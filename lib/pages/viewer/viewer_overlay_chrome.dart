@@ -35,7 +35,7 @@ class ViewerTopOverlayBar extends StatelessWidget {
         child: SafeArea(
           bottom: false,
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(10, 6, 12, 8),
+            padding: const EdgeInsets.fromLTRB(10, 4, 12, 4),
             child: Row(
               children: <Widget>[
                 Semantics(
@@ -123,21 +123,22 @@ class ViewerBottomOverlayBar extends StatelessWidget {
               begin: Alignment.bottomCenter,
               end: Alignment.topCenter,
               colors: <Color>[
-                theme.surfacePrimary.withValues(alpha: 0.90),
-                theme.surfacePrimary.withValues(alpha: 0.44),
+                theme.surfacePrimary.withValues(alpha: 0.94),
+                theme.surfacePrimary.withValues(alpha: 0.76),
                 Colors.transparent,
               ],
+              stops: const <double>[0.0, 0.72, 1.0],
             ),
           ),
           child: SafeArea(
             top: false,
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(20, 24, 18, 10),
+              padding: const EdgeInsets.fromLTRB(20, 8, 18, 4),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: <Widget>[
                   Row(
-                    crossAxisAlignment: CrossAxisAlignment.end,
+                    crossAxisAlignment: CrossAxisAlignment.center,
                     children: <Widget>[
                       Expanded(
                         child: Column(
@@ -145,16 +146,22 @@ class ViewerBottomOverlayBar extends StatelessWidget {
                           children: <Widget>[
                             Text(
                               '${photo.timeLabel} · ${photo.caption}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
                               style: AppTheme.captionLightStyle.copyWith(
-                                fontSize: 15,
+                                fontSize: 14.5,
+                                height: 1.25,
                                 color: theme.textPrimary,
                               ),
                             ),
-                            const SizedBox(height: 4),
+                            const SizedBox(height: 2),
                             Text(
                               '${photo.location} · ${photo.weatherTag}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
                               style: AppTheme.secondaryMetaStyle.copyWith(
                                 fontSize: 11.5,
+                                height: 1.25,
                                 color: theme.textSecondary,
                               ),
                             ),
@@ -175,7 +182,7 @@ class ViewerBottomOverlayBar extends StatelessWidget {
                       ),
                     ],
                   ),
-                  const SizedBox(height: 10),
+                  const SizedBox(height: 5),
                   Semantics(
                     button: true,
                     excludeSemantics: true,
@@ -185,15 +192,15 @@ class ViewerBottomOverlayBar extends StatelessWidget {
                       onTap: onFlipToBackTap,
                       child: Padding(
                         padding: const EdgeInsets.symmetric(
-                          horizontal: 24,
-                          vertical: 6,
+                          horizontal: 20,
+                          vertical: 3,
                         ),
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: <Widget>[
                             Container(
-                              width: 28,
-                              height: 2.5,
+                              width: 22,
+                              height: 2.0,
                               decoration: BoxDecoration(
                                 borderRadius: BorderRadius.circular(99),
                                 color: theme.accent.withValues(alpha: 0.72),
@@ -306,7 +313,7 @@ class _BreathingSparkleBadgeState extends State<BreathingSparkleBadge>
             enableBlur: false,
             fillColor: widget.theme.glassFillElevated,
             theme: widget.theme,
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: <Widget>[
