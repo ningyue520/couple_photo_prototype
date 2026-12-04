@@ -132,17 +132,17 @@ class _SurfaceTexturePainter extends CustomPainter {
 
   /// 海盐晴空：海风竖向亚麻细纹 + 顶部晴朗柔白晨光梯度。
   void _paintSeaMistLinen(Canvas canvas, Size size) {
-    // 顶部晴朗柔白晨光梯度
+    // 顶部晴朗柔白晨光梯度（克制 16%，保住 #E4EEF3 画布与白卡色阶反差）
     final morningWash = Paint()
       ..shader = LinearGradient(
         begin: Alignment.topCenter,
         end: Alignment.bottomCenter,
         colors: <Color>[
-          Colors.white.withValues(alpha: 0.42),
-          Colors.white.withValues(alpha: 0.12),
+          Colors.white.withValues(alpha: 0.16),
+          Colors.white.withValues(alpha: 0.05),
           Colors.transparent,
         ],
-        stops: const <double>[0.0, 0.36, 0.72],
+        stops: const <double>[0.0, 0.34, 0.68],
       ).createShader(Offset.zero & size);
     canvas.drawRect(Offset.zero & size, morningWash);
 
@@ -251,17 +251,17 @@ class _SurfaceTexturePainter extends CustomPainter {
 
   /// 釉白画集：冷灰石膏极净建筑微网格 + 素面展墙顶射高光。
   void _paintPorcelainMatte(Canvas canvas, Size size) {
-    // 素面展墙顶射洗墙高光
+    // 素面展墙顶射洗墙高光（克制 17%，保住 #EAEAE6 冷灰石膏与纯白展卡反差）
     final wallLight = Paint()
       ..shader = RadialGradient(
         center: const Alignment(0.0, -0.82),
         radius: 1.08,
         colors: <Color>[
-          Colors.white.withValues(alpha: 0.40),
-          Colors.white.withValues(alpha: 0.12),
+          Colors.white.withValues(alpha: 0.17),
+          Colors.white.withValues(alpha: 0.05),
           Colors.transparent,
         ],
-        stops: const <double>[0.0, 0.42, 1.0],
+        stops: const <double>[0.0, 0.40, 1.0],
       ).createShader(Offset.zero & size);
     canvas.drawRect(Offset.zero & size, wallLight);
 

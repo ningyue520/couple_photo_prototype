@@ -1,5 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
+import 'app_motion.dart';
+
 /// 《与你同框》V7.1 五套五维深度主题标识：
 /// 覆盖午后暖纸、海盐晴空、山野茶笺、晚风映室、釉白画集五种迥异实体材质与装帧骨骼，
 /// 严禁大红大紫、科技蓝与暧昧感。
@@ -78,6 +80,7 @@ class GalleryThemePack {
     required this.textPrimary,
     required this.textSecondary,
     required this.accent,
+    required this.onAccent,
     required this.secondaryAccent,
     required this.dangerColor,
     required this.controlActiveBg,
@@ -112,6 +115,7 @@ class GalleryThemePack {
   final Color textPrimary;
   final Color textSecondary;
   final Color accent;
+  final Color onAccent;
   final Color secondaryAccent;
   final Color dangerColor;
   final Color controlActiveBg;
@@ -143,7 +147,14 @@ class GalleryThemePack {
   double get controlPillRadius =>
       dockRadius >= 24.0 ? 999.0 : (dockRadius * 0.75).clamp(3.0, 12.0);
 
-  /// 午后暖纸：燕麦亚麻画布（S≈9.6%）+ 温润亮白拍立得相纸 + 柔和暖陶点缀。
+  /// 尊重系统无障碍「减少动态效果」的主题形变过渡时长。
+  Duration effectiveSwitchDuration(BuildContext context) =>
+      AppMotion.reduceMotionOf(context) ? Duration.zero : switchDuration;
+
+  /// 山野茶笺刊头「同框」小方印深茶墨字色（WCAG AA >= 4.5:1）。
+  static const Color teaHerbSealInk = Color(0xFF425A44);
+
+  /// 午后暖纸：燕麦亚麻画布（S≈9.6%）+ 温润亮白拍立得相纸 + 沉静暖陶点缀（对比度 >= 4.5:1）。
   static const GalleryThemePack warmPaper = GalleryThemePack(
     id: GalleryThemeId.warmPaper,
     isDark: false,
@@ -153,7 +164,8 @@ class GalleryThemePack {
     surfaceSecondary: Color(0xFFE4D8C7),
     textPrimary: Color(0xFF241E19),
     textSecondary: Color(0xFF72665B),
-    accent: Color(0xFFA97164),
+    accent: Color(0xFF8C5A4F),
+    onAccent: Colors.white,
     secondaryAccent: Color(0xFFC2A586),
     dangerColor: Color(0xFFB83B4E),
     controlActiveBg: Color(0xFF241E19),
@@ -179,7 +191,7 @@ class GalleryThemePack {
     switchCurve: Curves.easeOutCubic,
   );
 
-  /// 海盐晴空：晴雾浅灰蓝画布（S≈6.2%）+ 24px 大圆角清透白卡 + 四角插角邮戳。
+  /// 海盐晴空：晴雾浅灰蓝画布（S≈6.2%）+ 24px 大圆角清透白卡 + 10px 贴合插角相窗 + 邮戳。
   static const GalleryThemePack seaSalt = GalleryThemePack(
     id: GalleryThemeId.seaSalt,
     isDark: false,
@@ -188,8 +200,9 @@ class GalleryThemePack {
     cardSurface: Color(0xF8FAFCFD),
     surfaceSecondary: Color(0xFFD7E5EC),
     textPrimary: Color(0xFF1D2930),
-    textSecondary: Color(0xFF5F717C),
+    textSecondary: Color(0xFF4E606B),
     accent: Color(0xFF5C7E94),
+    onAccent: Colors.white,
     secondaryAccent: Color(0xFFBFA889),
     dangerColor: Color(0xFFB64957),
     controlActiveBg: Color(0xFF1D2930),
@@ -198,7 +211,7 @@ class GalleryThemePack {
     glassFillElevated: Color(0xF5F5FAFC),
     cardBorder: Color(0x225C7E94),
     cardRadius: 24.0,
-    photoRadius: 18.0,
+    photoRadius: 10.0,
     dockRadius: 28.0,
     usesHardEditorialOutline: false,
     shadowStrength: 0.72,
@@ -226,6 +239,7 @@ class GalleryThemePack {
     textPrimary: Color(0xFF212A22),
     textSecondary: Color(0xFF5E6B5F),
     accent: Color(0xFF5D775F),
+    onAccent: Colors.white,
     secondaryAccent: Color(0xFF9A7F63),
     dangerColor: Color(0xFFB54D54),
     controlActiveBg: Color(0xFF212A22),
@@ -251,7 +265,7 @@ class GalleryThemePack {
     switchCurve: Curves.easeInOutCubic,
   );
 
-  /// 晚风映室：深胡桃暖炭暗房（S≈16.7%）+ 8px 35mm 齿孔胶片框 + 暖金微描边。
+  /// 晚风映室：深胡桃暖炭暗房（S≈16.7%）+ 8px 35mm 齿孔胶片框 + 暖金微描边（深炭 onAccent 对比度 7.6:1）。
   static const GalleryThemePack eveningCinema = GalleryThemePack(
     id: GalleryThemeId.eveningCinema,
     isDark: true,
@@ -262,6 +276,7 @@ class GalleryThemePack {
     textPrimary: Color(0xFFF0EAE1),
     textSecondary: Color(0xFFA3998C),
     accent: Color(0xFFC6A272),
+    onAccent: Color(0xFF181614),
     secondaryAccent: Color(0xFF8F7C67),
     dangerColor: Color(0xFFE07A86),
     controlActiveBg: Color(0xFFF0EAE1),
@@ -298,6 +313,7 @@ class GalleryThemePack {
     textPrimary: Color(0xFF1A1A19),
     textSecondary: Color(0xFF666662),
     accent: Color(0xFF6E5649),
+    onAccent: Colors.white,
     secondaryAccent: Color(0xFF4B4D4B),
     dangerColor: Color(0xFFB04450),
     controlActiveBg: Color(0xFF1A1A19),

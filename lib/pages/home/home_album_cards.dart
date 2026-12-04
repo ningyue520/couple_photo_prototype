@@ -33,18 +33,26 @@ class HomeEmptyCategoryState extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (customBody != null) {
-      return customBody!;
+    final Widget content = customBody ??
+        Padding(
+          padding: EdgeInsets.fromLTRB(24, 8, 24, safeBottom + 104),
+          child: Center(
+            child: HomeEmptyGalleryCard(
+              category: category,
+              theme: theme,
+              onCreateAlbum: onCreateAlbum,
+            ),
+          ),
+        );
+    // 已处于外层纵向 CustomScrollView(SliverFillRemaining) 内时复用外层滚动，避免双 Scrollable 冲突；
+    // 独立嵌入固定高度容器时自动套 SingleChildScrollView 防止极小屏遇手势条溢出。
+    if (Scrollable.maybeOf(context, axis: Axis.vertical) != null) {
+      return content;
     }
-    return Padding(
-      padding: EdgeInsets.fromLTRB(24, 8, 24, safeBottom + 76),
-      child: Center(
-        child: HomeEmptyGalleryCard(
-          category: category,
-          theme: theme,
-          onCreateAlbum: onCreateAlbum,
-        ),
-      ),
+    return SingleChildScrollView(
+      primary: false,
+      physics: const BouncingScrollPhysics(),
+      child: content,
     );
   }
 }
@@ -69,6 +77,7 @@ class HomeEmptyGalleryCard extends StatelessWidget {
     final style = pack.frameStyle;
     final bool isPorcelain = pack.usesHardEditorialOutline;
     final double ctaRadius = pack.controlPillRadius;
+    final Duration switchDuration = pack.effectiveSwitchDuration(context);
 
     final Color borderColor = switch (style) {
       GalleryFrameStyle.specimenDoubleLine => pack.accent.withValues(alpha: 0.56),
@@ -117,7 +126,7 @@ class HomeEmptyGalleryCard extends StatelessWidget {
           borderRadius: ctaRadius,
           rippleColor: theme.accent,
           child: AnimatedContainer(
-            duration: pack.switchDuration,
+            duration: switchDuration,
             curve: pack.switchCurve,
             padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 9.5),
             decoration: BoxDecoration(
@@ -141,7 +150,7 @@ class HomeEmptyGalleryCard extends StatelessWidget {
     return ConstrainedBox(
       constraints: const BoxConstraints(maxWidth: 320),
       child: AnimatedContainer(
-        duration: pack.switchDuration,
+        duration: switchDuration,
         curve: pack.switchCurve,
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(pack.cardRadius),
@@ -758,6 +767,7 @@ class HomeFeaturedAlbumCard extends StatelessWidget {
     required this.onOpenAlbum,
     required this.onLongPress,
     required this.onPlayAlbum,
+    this.coverAspectRatio,
   });
 
   final AlbumModel album;
@@ -769,6 +779,7 @@ class HomeFeaturedAlbumCard extends StatelessWidget {
   final VoidCallback onOpenAlbum;
   final VoidCallback onLongPress;
   final VoidCallback onPlayAlbum;
+  final double? coverAspectRatio;
 
   @override
   Widget build(BuildContext context) {
@@ -832,7 +843,7 @@ class HomeFeaturedAlbumCard extends StatelessWidget {
             ),
           ),
           child: AspectRatio(
-            aspectRatio: 1.62,
+            aspectRatio: coverAspectRatio ?? 1.62,
             child: Stack(
               fit: StackFit.expand,
               children: <Widget>[
@@ -1069,7 +1080,7 @@ class _HomeHorizontalAlbumCardState extends State<HomeHorizontalAlbumCard> {
       behavior: HitTestBehavior.opaque,
       onLongPress: widget.onLongPress,
       child: AnimatedContainer(
-        duration: pageTheme.pack.switchDuration,
+        duration: pageTheme.effectiveSwitchDuration(context),
         curve: pageTheme.pack.switchCurve,
         padding: const EdgeInsets.fromLTRB(12, 12, 14, 12),
         decoration: BoxDecoration(
@@ -1310,7 +1321,7 @@ class HomeCreateAlbumInlineTile extends StatelessWidget {
       borderRadius: tileRadius,
       rippleColor: theme.accent,
       child: AnimatedContainer(
-        duration: theme.pack.switchDuration,
+        duration: theme.effectiveSwitchDuration(context),
         curve: theme.pack.switchCurve,
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
         decoration: BoxDecoration(

@@ -28,6 +28,7 @@ class GalleryPhotoCard extends StatelessWidget {
     this.overlayBottomLeft,
     this.rippleColor,
     this.lightweight = false,
+    this.suppressShadow = false,
   });
 
   final PhotoItem photo;
@@ -45,11 +46,16 @@ class GalleryPhotoCard extends StatelessWidget {
   final Widget? overlayBottomLeft;
   final Color? rippleColor;
   final bool lightweight;
+  final bool suppressShadow;
 
   @override
   Widget build(BuildContext context) {
+    final bool hideShadow = suppressShadow ||
+        lightweight ||
+        theme.usesHardEditorialOutline ||
+        theme.pack.shadowStrength <= 0.01;
     final AdaptivePhotoTheme? photoTheme =
-        lightweight ? null : AdaptivePhotoTheme.fromPhoto(photo);
+        (lightweight || hideShadow) ? null : AdaptivePhotoTheme.fromPhoto(photo);
     final effectiveAccent = rippleColor ?? theme.accent;
     final placeholderSurface =
         photoTheme?.surfaceSecondary ?? theme.surfaceSecondary;
@@ -81,16 +87,8 @@ class GalleryPhotoCard extends StatelessWidget {
       key: sourceKey,
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(borderRadius),
-        boxShadow: lightweight
-            ? <BoxShadow>[
-                BoxShadow(
-                  color: Colors.black.withValues(
-                    alpha: theme.isLight ? 0.08 : 0.22,
-                  ),
-                  blurRadius: 6,
-                  offset: const Offset(0, 2),
-                ),
-              ]
+        boxShadow: hideShadow
+            ? const <BoxShadow>[]
             : <BoxShadow>[
                 BoxShadow(
                   color: photoTheme!.photoAmbientGlowColor,

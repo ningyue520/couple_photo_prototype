@@ -10,7 +10,9 @@ import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/memory_interaction_store.dart';
 import 'package:couple_photo_prototype/theme/app_theme.dart';
 import 'package:couple_photo_prototype/theme/gallery_theme_pack.dart';
+import 'package:couple_photo_prototype/widgets/create_album_sheet.dart';
 import 'package:couple_photo_prototype/widgets/framed_photo_shell.dart';
+import 'package:couple_photo_prototype/widgets/gallery_photo_card.dart';
 import 'package:couple_photo_prototype/widgets/glass_toast.dart';
 import 'package:couple_photo_prototype/widgets/liquid_glass.dart';
 import 'package:couple_photo_prototype/widgets/postcard_export_sheet.dart';
@@ -140,7 +142,7 @@ void main() {
     expect(GalleryThemePack.warmPaper.photoRadius, 12.0);
     expect(GalleryThemePack.warmPaper.dockRadius, 28.0);
     expect(GalleryThemePack.seaSalt.cardRadius, 24.0);
-    expect(GalleryThemePack.seaSalt.photoRadius, 18.0);
+    expect(GalleryThemePack.seaSalt.photoRadius, 10.0);
     expect(GalleryThemePack.seaSalt.dockRadius, 28.0);
     expect(GalleryThemePack.teaHerb.cardRadius, 10.0);
     expect(GalleryThemePack.teaHerb.photoRadius, 6.0);
@@ -155,6 +157,50 @@ void main() {
     expect(GalleryThemePack.porcelain.usesHardEditorialOutline, isTrue);
     expect(GalleryThemePack.porcelain.shadowStrength, 0.0);
     expect(GalleryThemePack.porcelain.showHeaderEditorialRule, isTrue);
+
+    // WCAG 对比度红线校验：eveningCinema onAccent、seaSalt textSecondary、warmPaper accent、teaHerb 方印字色
+    double contrastRatio(Color fg, Color bg) {
+      final l1 = fg.computeLuminance();
+      final l2 = bg.computeLuminance();
+      final hi = math.max(l1, l2);
+      final lo = math.min(l1, l2);
+      return (hi + 0.05) / (lo + 0.05);
+    }
+
+    final cinemaTheme = AdaptivePhotoTheme.fromGalleryTheme(
+      themeId: GalleryThemeId.eveningCinema,
+      ambientTintEnabled: false,
+    );
+    expect(cinemaTheme.onAccent, const Color(0xFF181614));
+    expect(
+      contrastRatio(cinemaTheme.onAccent, GalleryThemePack.eveningCinema.accent),
+      greaterThanOrEqualTo(4.5),
+      reason: 'eveningCinema 暖金按钮上的 onAccent 必须满足 WCAG AA >= 4.5:1',
+    );
+    expect(
+      contrastRatio(
+        GalleryThemePack.seaSalt.textSecondary,
+        GalleryThemePack.seaSalt.canvasBase,
+      ),
+      greaterThanOrEqualTo(4.8),
+      reason: 'seaSalt 次要文字在晴雾画布上对比度必须 >= 4.8:1',
+    );
+    expect(
+      contrastRatio(
+        GalleryThemePack.warmPaper.accent,
+        GalleryThemePack.warmPaper.canvasBase,
+      ),
+      greaterThanOrEqualTo(4.5),
+      reason: 'warmPaper 暖陶强调色在燕麦画布上对比度必须 >= 4.5:1',
+    );
+    expect(
+      contrastRatio(
+        GalleryThemePack.teaHerbSealInk,
+        GalleryThemePack.teaHerb.canvasBase,
+      ),
+      greaterThanOrEqualTo(4.5),
+      reason: 'teaHerb 刊头「同框」方印字色在宣竹画布上对比度必须 >= 4.5:1',
+    );
   });
 
   test('AlbumLibraryStore 支持五套主题与封面微光开关持久化恢复', () async {
@@ -648,5 +694,205 @@ void main() {
         reason: '${theme.pack.label} 在 320x568 @1.5x 下必须零溢出零异常',
       );
     }
+  });
+
+  testWidgets('GalleryPhotoCard 在 porcelain/suppressShadow/lightweight 下零糊影且 FramedPhotoShell 支持无动画退化', (
+    tester,
+  ) async {
+    final seed = buildTestSeasideAlbum();
+    final photo = seed.photos.first;
+    final porcelainTheme = AdaptivePhotoTheme.fromGalleryTheme(
+      themeId: GalleryThemeId.porcelain,
+      ambientTintEnabled: false,
+    );
+    final warmTheme = AdaptivePhotoTheme.fromGalleryTheme(
+      themeId: GalleryThemeId.warmPaper,
+      ambientTintEnabled: false,
+    );
+    final memProvider = MemoryImage(
+      Uint8List.fromList(<int>[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+        0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+        0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+        0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+      ]),
+    );
+
+    bool hasAnyCardShadow(WidgetTester t, Finder root) {
+      final containers = t.widgetList<Container>(
+        find.descendant(of: root, matching: find.byType(Container)),
+      );
+      for (final c in containers) {
+        final dec = c.decoration;
+        if (dec is BoxDecoration &&
+            dec.boxShadow != null &&
+            dec.boxShadow!.isNotEmpty) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Column(
+            children: <Widget>[
+              SizedBox(
+                key: const Key('card_porcelain'),
+                width: 120,
+                height: 120,
+                child: GalleryPhotoCard(
+                  photo: photo,
+                  provider: memProvider,
+                  theme: porcelainTheme,
+                  onTap: () {},
+                ),
+              ),
+              SizedBox(
+                key: const Key('card_suppressed'),
+                width: 120,
+                height: 120,
+                child: GalleryPhotoCard(
+                  photo: photo,
+                  provider: memProvider,
+                  theme: warmTheme,
+                  suppressShadow: true,
+                  onTap: () {},
+                ),
+              ),
+              SizedBox(
+                key: const Key('shell_static'),
+                width: 160,
+                child: FramedPhotoShell(
+                  theme: warmTheme,
+                  animateThemeTransition: false,
+                  child: const SizedBox(height: 80),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(
+      hasAnyCardShadow(tester, find.byKey(const Key('card_porcelain'))),
+      isFalse,
+      reason: 'porcelain 主题下 GalleryPhotoCard 必须严格零糊影',
+    );
+    expect(
+      hasAnyCardShadow(tester, find.byKey(const Key('card_suppressed'))),
+      isFalse,
+      reason: 'suppressShadow: true 时 GalleryPhotoCard 必须零阴影防止多层叠套',
+    );
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('shell_static')),
+        matching: find.byType(AnimatedContainer),
+      ),
+      findsNothing,
+      reason: 'FramedPhotoShell(animateThemeTransition: false) 必须退化为无状态 Container',
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('空分类建册自动预选当前分类且跨多格点分类与中途手势接管无状态失步', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(GlassToast.dismiss);
+
+    final store = AlbumLibraryStore();
+    addTearDown(store.dispose);
+
+    await tester.pumpWidget(
+      CouplePhotoApp(
+        albumOverride: buildTestSeasideAlbum(),
+        libraryStoreOverride: store,
+        skipIntro: true,
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 1. 跨多格点击分类：从第 0 页「全部」直接跨多格跳至最后一项「日常」（下标 3），绝不被途经页劫持
+    await tester.tap(find.text('日常'));
+    await tester.pumpAndSettle();
+
+    final dailyPage = find.byKey(const PageStorageKey<String>('cat_scroll_日常'));
+    expect(dailyPage, findsOneWidget);
+    expect(tester.getTopLeft(dailyPage).dx.abs(), lessThan(5.0));
+    expect(find.text('「日常」里还没有相册'), findsOneWidget);
+
+    // 2. 在空分类「日常」直接点「创建「日常」相册」，应自动预选「日常」并建册归入该分类
+    await tester.tap(find.text('创建「日常」相册'));
+    await tester.pumpAndSettle();
+
+    final titleField = find.widgetWithText(TextField, '相册名称');
+    expect(titleField, findsOneWidget);
+    await tester.enterText(titleField, '日常咖啡小记');
+    await tester.pumpAndSettle();
+
+    final submitBtn = find.text('创建相册');
+    await tester.ensureVisible(submitBtn);
+    await tester.pumpAndSettle();
+    await tester.tap(submitBtn);
+    await tester.pumpAndSettle();
+
+    final created = store.albums.firstWhere((a) => a.title == '日常咖啡小记');
+    expect(
+      created.category,
+      '日常',
+      reason: '从空分类入口建册必须自动预选当前分类并保存至该分类',
+    );
+    expect(find.text('日常咖啡小记'), findsOneWidget);
+
+    // 3. 跨多格返回「全部」动画途中手指抢拖接管，落定后页面与选中状态同步且后续仍可正常切换（绝不残留脏守卫卡死）
+    await tester.tap(find.text('全部'));
+    await tester.pump(const Duration(milliseconds: 90));
+    await tester.fling(
+      find.byType(PageView),
+      const Offset(-220, 0),
+      900,
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+
+    // 验证抢拖打断后仍可立即点击「纪念日」精准落位
+    await tester.tap(find.text('纪念日'));
+    await tester.pumpAndSettle();
+    final annivPage = find.byKey(const PageStorageKey<String>('cat_scroll_纪念日'));
+    expect(annivPage, findsOneWidget);
+    expect(tester.getTopLeft(annivPage).dx.abs(), lessThan(5.0));
+    expect(tester.takeException(), isNull);
+
+    // 4. 直接调用 showCreateOrEditAlbumSheet 传入非法分类应安全回退至首合法分类
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (ctx) => Scaffold(
+            body: ElevatedButton(
+              onPressed: () => showCreateOrEditAlbumSheet(
+                ctx,
+                libraryStore: store,
+                theme: AdaptivePhotoTheme.fallbackLight,
+                initialCategory: '不存在的分类',
+              ),
+              child: const Text('测试非法预选'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('测试非法预选'));
+    await tester.pumpAndSettle();
+    expect(find.text('所属分类'), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 }

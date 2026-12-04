@@ -39,6 +39,7 @@ class HomeMagazineHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final pack = theme.pack;
+    final Duration switchDuration = pack.effectiveSwitchDuration(context);
     final double toolRadius = pack.dockRadius;
     final double actionRadius = pack.controlPillRadius;
     final bool isPorcelain = pack.usesHardEditorialOutline;
@@ -53,15 +54,16 @@ class HomeMagazineHeader extends StatelessWidget {
                 ? pack.accent.withValues(alpha: 0.40)
                 : theme.cardBorderColor;
 
-    final List<BoxShadow> toolShadows = isPorcelain || pack.shadowStrength <= 0.01
-        ? const <BoxShadow>[]
-        : <BoxShadow>[
-            BoxShadow(
-              color: theme.subtleShadowColor,
-              blurRadius: 12,
-              offset: const Offset(0, 4),
-            ),
-          ];
+    final List<BoxShadow> toolShadows =
+        isPorcelain || pack.shadowStrength <= 0.01
+            ? const <BoxShadow>[]
+            : <BoxShadow>[
+                BoxShadow(
+                  color: theme.subtleShadowColor,
+                  blurRadius: 12,
+                  offset: const Offset(0, 4),
+                ),
+              ];
 
     return SafeArea(
       bottom: false,
@@ -99,7 +101,7 @@ class HomeMagazineHeader extends StatelessWidget {
                               ),
                               if (pack.showHeaderSeal) ...<Widget>[
                                 const SizedBox(width: 7),
-                                _HeaderSquareSeal(pack: pack),
+                                const _HeaderSquareSeal(),
                               ],
                             ],
                           ),
@@ -108,7 +110,7 @@ class HomeMagazineHeader extends StatelessWidget {
                     ),
                     const SizedBox(width: 8),
                     AnimatedContainer(
-                      duration: pack.switchDuration,
+                      duration: switchDuration,
                       curve: pack.switchCurve,
                       padding: const EdgeInsets.symmetric(
                         horizontal: 4,
@@ -178,7 +180,7 @@ class HomeMagazineHeader extends StatelessWidget {
                         borderRadius: actionRadius,
                         rippleColor: theme.accent,
                         child: AnimatedContainer(
-                          duration: pack.switchDuration,
+                          duration: switchDuration,
                           curve: pack.switchCurve,
                           padding: const EdgeInsets.symmetric(
                             vertical: 2.5,
@@ -252,7 +254,7 @@ class HomeMagazineHeader extends StatelessWidget {
           ),
           // 釉白画集：顶栏与下方内容区之间的 1px 石墨 Editorial Rule 通栏细线
           AnimatedContainer(
-            duration: pack.switchDuration,
+            duration: switchDuration,
             curve: pack.switchCurve,
             height: pack.showHeaderEditorialRule ? 1.0 : 0.0,
             margin: const EdgeInsets.symmetric(horizontal: 20),
@@ -266,22 +268,21 @@ class HomeMagazineHeader extends StatelessWidget {
   }
 }
 
-/// 山野茶笺专属刊头端正小方印「同框」（低饱和茶墨印框，端正清晰无花哨手写体）。
+/// 山野茶笺专属刊头端正小方印「同框」（低饱和深茶墨 #425A44，WCAG AA >= 4.5:1）。
 class _HeaderSquareSeal extends StatelessWidget {
-  const _HeaderSquareSeal({required this.pack});
-
-  final GalleryThemePack pack;
+  const _HeaderSquareSeal();
 
   @override
   Widget build(BuildContext context) {
+    const Color sealInk = GalleryThemePack.teaHerbSealInk;
     return ExcludeSemantics(
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 4.5, vertical: 2),
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(2.5),
-          color: pack.accent.withValues(alpha: 0.12),
+          color: sealInk.withValues(alpha: 0.10),
           border: Border.all(
-            color: pack.accent.withValues(alpha: 0.72),
+            color: sealInk.withValues(alpha: 0.78),
             width: 0.95,
           ),
         ),
@@ -290,7 +291,7 @@ class _HeaderSquareSeal extends StatelessWidget {
           maxLines: 1,
           textScaler: TextScaler.noScaling,
           style: ThemeTypography.sectionHeadingStyle(
-            color: pack.accent,
+            color: sealInk,
             fontSize: 9.5,
             letterSpacing: 0.8,
             height: 1.15,
@@ -344,7 +345,9 @@ class _HeaderCapsuleAction extends StatelessWidget {
   }
 }
 
-/// 轻盈杂志风分类联动导航条（含 5 套主题专属选中装帧态与新建分类入口）。
+/// 轻盈杂志风分类联动导航条（含 5 套主题专属选中装帧态与新建分类入口）：
+/// - 120Hz 横滑零重排（teaHerb 括弧采用 Stack 浮层不改变 Tab 宽，seaSalt 虚线框采用固定色静态层 + Opacity）；
+/// - 透明热区铺满整条 barHeight，不撑大视觉外框。
 class HomeCategoryTabBar extends StatefulWidget {
   const HomeCategoryTabBar({
     super.key,
@@ -426,6 +429,7 @@ class _HomeCategoryTabBarState extends State<HomeCategoryTabBar> {
                   tabKey: keys.putIfAbsent(widget.tabs[i], GlobalKey.new),
                   index: i,
                   currentPageValue: currentPageValue,
+                  barHeight: barHeight,
                   theme: widget.theme,
                   editable: i > 0,
                   onSelect: () {
@@ -436,35 +440,38 @@ class _HomeCategoryTabBarState extends State<HomeCategoryTabBar> {
                       ? () => widget.onLongPressCategory(widget.tabs[i])
                       : null,
                 ),
-              Center(
-                child: Padding(
-                  padding: const EdgeInsets.only(left: 2),
-                  child: SpringPressable(
-                    onTap: widget.onAddCategoryTap,
-                    borderRadius: addRadius,
-                    rippleColor: widget.theme.accent,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 5,
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          Icon(
-                            Icons.add_rounded,
-                            size: 14,
-                            color: widget.theme.textSecondary,
-                          ),
-                          const SizedBox(width: 2),
-                          Text(
-                            '分类',
-                            style: ThemeTypography.metaStyle(
-                              fontSize: 12.5,
+              SizedBox(
+                height: barHeight,
+                child: Center(
+                  child: Padding(
+                    padding: const EdgeInsets.only(left: 2),
+                    child: SpringPressable(
+                      onTap: widget.onAddCategoryTap,
+                      borderRadius: addRadius,
+                      rippleColor: widget.theme.accent,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 5,
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            Icon(
+                              Icons.add_rounded,
+                              size: 14,
                               color: widget.theme.textSecondary,
                             ),
-                          ),
-                        ],
+                            const SizedBox(width: 2),
+                            Text(
+                              '分类',
+                              style: ThemeTypography.metaStyle(
+                                fontSize: 12.5,
+                                color: widget.theme.textSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ),
@@ -484,6 +491,7 @@ class _CategoryTabItem extends StatelessWidget {
     required this.tabKey,
     required this.index,
     required this.currentPageValue,
+    required this.barHeight,
     required this.theme,
     required this.editable,
     required this.onSelect,
@@ -494,6 +502,7 @@ class _CategoryTabItem extends StatelessWidget {
   final GlobalKey tabKey;
   final int index;
   final double currentPageValue;
+  final double barHeight;
   final AdaptivePhotoTheme theme;
   final bool editable;
   final VoidCallback onSelect;
@@ -504,41 +513,45 @@ class _CategoryTabItem extends StatelessWidget {
     final double delta = index - currentPageValue;
     final double proximity = (1.0 - delta.abs()).clamp(0.0, 1.0);
     final style = theme.categoryIndicatorStyle;
+    final double rightGap = switch (style) {
+      GalleryCategoryIndicatorStyle.porcelainSolidBox => 10.0,
+      GalleryCategoryIndicatorStyle.herbBracketLabel => 20.0,
+      _ => 14.0,
+    };
+
+    final Widget visualTab = switch (style) {
+      GalleryCategoryIndicatorStyle.terracottaUnderline => _buildUnderlineTab(
+        proximity: proximity,
+        delta: delta,
+        isCinemaGold: false,
+      ),
+      GalleryCategoryIndicatorStyle.cinemaGoldLine => _buildUnderlineTab(
+        proximity: proximity,
+        delta: delta,
+        isCinemaGold: true,
+      ),
+      GalleryCategoryIndicatorStyle.seaPostcardCapsule => _buildSeaPostcardTab(
+        proximity: proximity,
+      ),
+      GalleryCategoryIndicatorStyle.herbBracketLabel =>
+        _buildTeaHerbBracketTab(proximity: proximity),
+      GalleryCategoryIndicatorStyle.porcelainSolidBox =>
+        _buildPorcelainSolidTab(proximity: proximity),
+    };
 
     return Padding(
       key: tabKey,
-      padding: EdgeInsets.only(
-        right: style == GalleryCategoryIndicatorStyle.porcelainSolidBox
-            ? 10
-            : 14,
-      ),
-      child: Center(
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onLongPress: editable ? onLongPress : null,
-          onTap: () {
-            V3HapticsBridge.trigger('glass_switch');
-            onSelect();
-          },
-          child: switch (style) {
-            GalleryCategoryIndicatorStyle.terracottaUnderline =>
-              _buildUnderlineTab(
-                proximity: proximity,
-                delta: delta,
-                isCinemaGold: false,
-              ),
-            GalleryCategoryIndicatorStyle.cinemaGoldLine => _buildUnderlineTab(
-              proximity: proximity,
-              delta: delta,
-              isCinemaGold: true,
-            ),
-            GalleryCategoryIndicatorStyle.seaPostcardCapsule =>
-              _buildSeaPostcardTab(proximity: proximity),
-            GalleryCategoryIndicatorStyle.herbBracketLabel =>
-              _buildTeaHerbBracketTab(proximity: proximity),
-            GalleryCategoryIndicatorStyle.porcelainSolidBox =>
-              _buildPorcelainSolidTab(proximity: proximity),
-          },
+      padding: EdgeInsets.only(right: rightGap),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onLongPress: editable ? onLongPress : null,
+        onTap: () {
+          V3HapticsBridge.trigger('glass_switch');
+          onSelect();
+        },
+        child: SizedBox(
+          height: barHeight,
+          child: Center(child: visualTab),
         ),
       ),
     );
@@ -626,25 +639,39 @@ class _CategoryTabItem extends StatelessWidget {
     );
   }
 
-  /// 海盐晴空：浅雾邮简虚线胶囊。
+  /// 海盐晴空：浅雾邮简虚线胶囊（底框独立 Opacity + 静态固定色 CustomPaint，120Hz 零 computeMetrics 重算）。
   Widget _buildSeaPostcardTab({required double proximity}) {
     final Color labelColor = Color.lerp(
       theme.textSecondary,
       theme.textPrimary,
       proximity,
     )!;
-    return RepaintBoundary(
-      child: CustomPaint(
-        painter: _DashedCapsuleTabPainter(
-          color: theme.accent.withValues(alpha: 0.62 * proximity),
-          radius: 999,
-        ),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4.5),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(999),
-            color: theme.accent.withValues(alpha: 0.12 * proximity),
+    return Stack(
+      alignment: Alignment.center,
+      children: <Widget>[
+        Positioned.fill(
+          child: IgnorePointer(
+            child: Opacity(
+              opacity: proximity,
+              child: RepaintBoundary(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(999),
+                    color: theme.accent.withValues(alpha: 0.12),
+                  ),
+                  child: CustomPaint(
+                    painter: _DashedCapsuleTabPainter(
+                      color: theme.accent.withValues(alpha: 0.65),
+                      radius: 999,
+                    ),
+                  ),
+                ),
+              ),
+            ),
           ),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4.5),
           child: Text(
             category,
             style: AppTheme.secondaryMetaStyle.copyWith(
@@ -654,38 +681,32 @@ class _CategoryTabItem extends StatelessWidget {
             ),
           ),
         ),
-      ),
+      ],
     );
   }
 
-  /// 山野茶笺：端正古籍括弧签「 分类 」（保留独立原始 Text(category) 节点以供精准命中）。
+  /// 山野茶笺：端正古籍括弧签「 分类 」（0-relayout 浮层括弧，恒定占位宽与首项自然左对齐）。
   Widget _buildTeaHerbBracketTab({required double proximity}) {
     final Color labelColor = Color.lerp(
       theme.textSecondary,
       theme.textPrimary,
       proximity,
     )!;
-    final Color bracketColor = theme.accent.withValues(alpha: 0.92 * proximity);
+    final TextStyle bracketStyle = ThemeTypography.sectionHeadingStyle(
+      color: theme.accent,
+      fontSize: 13.5,
+      letterSpacing: 0,
+      height: 1.2,
+      fontWeight: FontWeight.w500,
+    );
 
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 3),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.center,
-        children: <Widget>[
-          ExcludeSemantics(
-            child: Text(
-              '「',
-              style: ThemeTypography.sectionHeadingStyle(
-                color: bracketColor,
-                fontSize: 13.5,
-                letterSpacing: 0,
-                height: 1.2,
-                fontWeight: FontWeight.w500,
-              ),
-            ),
-          ),
-          Text(
+    return Stack(
+      clipBehavior: Clip.none,
+      alignment: Alignment.center,
+      children: <Widget>[
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 1, vertical: 3),
+          child: Text(
             category,
             style: AppTheme.secondaryMetaStyle.copyWith(
               fontSize: 13.8,
@@ -693,20 +714,30 @@ class _CategoryTabItem extends StatelessWidget {
               color: labelColor,
             ),
           ),
-          ExcludeSemantics(
-            child: Text(
-              '」',
-              style: ThemeTypography.sectionHeadingStyle(
-                color: bracketColor,
-                fontSize: 13.5,
-                letterSpacing: 0,
-                height: 1.2,
-                fontWeight: FontWeight.w500,
+        ),
+        Positioned(
+          left: -12,
+          child: IgnorePointer(
+            child: ExcludeSemantics(
+              child: Opacity(
+                opacity: proximity,
+                child: Text('「', style: bracketStyle),
               ),
             ),
           ),
-        ],
-      ),
+        ),
+        Positioned(
+          right: -12,
+          child: IgnorePointer(
+            child: ExcludeSemantics(
+              child: Opacity(
+                opacity: proximity,
+                child: Text('」', style: bracketStyle),
+              ),
+            ),
+          ),
+        ),
+      ],
     );
   }
 
@@ -759,7 +790,8 @@ class _DashedCapsuleTabPainter extends CustomPainter {
     if (color.a <= 0.01 || size.isEmpty) return;
     final rect = Rect.fromLTWH(0.6, 0.6, size.width - 1.2, size.height - 1.2);
     final double r = math.min(radius, size.height * 0.5);
-    final path = Path()..addRRect(RRect.fromRectAndRadius(rect, Radius.circular(r)));
+    final path = Path()
+      ..addRRect(RRect.fromRectAndRadius(rect, Radius.circular(r)));
     final paint = Paint()
       ..color = color
       ..style = PaintingStyle.stroke
