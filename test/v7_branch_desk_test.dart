@@ -756,4 +756,185 @@ void main() {
       expect(tester.getTopLeft(annivPage).dx.abs(), lessThan(5.0));
     });
   });
+
+  testWidgets('9. 0 本相册阳光桌面专属空态：5 主题在 320x568 @1.5x 与 600x960 零溢出且建册按钮直接可命中', (
+    tester,
+  ) async {
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final viewports = <({Size size, double scale})>[
+      (size: const Size(320, 568), scale: 1.5),
+      (size: const Size(360, 680), scale: 1.3),
+      (size: const Size(600, 960), scale: 1.0),
+    ];
+
+    for (final vp in viewports) {
+      for (final themeId in GalleryThemeId.values) {
+        final label =
+            'EmptyDesk ${vp.size.width.toInt()}x${vp.size.height.toInt()} '
+            '@${vp.scale}x ${themeId.name}';
+        await _runZeroError(tester, label, () async {
+          tester.view.physicalSize = vp.size;
+          tester.view.devicePixelRatio = 1.0;
+
+          final stores = await createDeskStores(
+            albumCount: 0,
+            withCapsule: false,
+            withMotion: false,
+          );
+          addTearDown(stores.lib.dispose);
+          addTearDown(stores.mem.dispose);
+          stores.lib.setGalleryTheme(themeId);
+
+          await tester.pumpWidget(
+            _wrapViewport(
+              size: vp.size,
+              textScale: vp.scale,
+              child: HomeShellPage(
+                libraryStore: stores.lib,
+                interactionStore: stores.mem,
+              ),
+            ),
+          );
+          await _pumpFrames(tester, 400);
+
+          // 专属阳光桌面空态核心组件齐全且保留 HomeEmptyCategoryState 兼容锚点
+          expect(find.byType(DeskSunlightOverlay), findsOneWidget);
+          expect(find.byType(HomeEmptyCategoryState), findsOneWidget);
+          expect(find.byKey(const Key('desk_empty_gallery_stage')), findsOneWidget);
+          expect(find.byKey(const Key('desk_empty_frame_stage')), findsOneWidget);
+          expect(find.byKey(const Key('desk_frame_plinth_base')), findsOneWidget);
+          expect(find.text('私人画廊还是空的'), findsOneWidget);
+
+          // 建册按钮在首屏直接可见且可命中（不被底部 Dock 遮挡）
+          final ctaFinder = find.text('创建第一本相册');
+          expect(ctaFinder.hitTestable(), findsOneWidget, reason: label);
+          final dockRect = tester.getRect(find.byType(HomeFloatingDock));
+          expect(
+            tester.getRect(ctaFinder).bottom,
+            lessThanOrEqualTo(dockRect.top + 1.0),
+            reason: '$label: 空态建册按钮不得被底部浮动 Dock 遮挡',
+          );
+
+          // 滚至底部后，空白相纸叠与活页双孔台历便签完整露在 Dock 之上
+          final scrollable = find
+              .descendant(
+                of: find.byType(CustomScrollView).first,
+                matching: find.byType(Scrollable),
+              )
+              .first;
+          final scrollState = tester.state<ScrollableState>(scrollable);
+          scrollState.position.jumpTo(scrollState.position.maxScrollExtent);
+          await _pumpFrames(tester, 180);
+
+          final printStack = find.byKey(const Key('desk_empty_print_stack'));
+          final memoCard = find.byKey(const Key('desk_calendar_memo_card'));
+          expect(printStack, findsOneWidget);
+          expect(memoCard, findsOneWidget);
+          expect(
+            tester.getRect(memoCard).bottom,
+            lessThanOrEqualTo(dockRect.top + 1.0),
+            reason: '$label: 滚到底部后空态台历便签不得被 Dock 遮挡',
+          );
+
+          // 验证主题特征标号在空装裱主相框中正确呈现
+          if (themeId == GalleryThemeId.eveningCinema) {
+            expect(find.text('FILM · 00A'), findsOneWidget);
+          }
+          if (themeId == GalleryThemeId.porcelain) {
+            expect(find.text('FIG.00'), findsOneWidget);
+          }
+
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+        });
+      }
+    }
+  });
+
+  testWidgets('10. 5 主题窗光、立体底座、几何圆角联动（含 porcelain 3px 零糊影）与抽牌/详情页验证', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await _runZeroError(tester, 'DeskV71GeometryAndPlinth', () async {
+      final stores = await createDeskStores(
+        albumCount: 3,
+        withCapsule: false,
+        withMotion: false,
+      );
+      addTearDown(stores.lib.dispose);
+      addTearDown(stores.mem.dispose);
+
+      await tester.pumpWidget(
+        _wrapViewport(
+          size: const Size(390, 844),
+          textScale: 1.0,
+          child: HomeShellPage(
+            libraryStore: stores.lib,
+            interactionStore: stores.mem,
+          ),
+        ),
+      );
+      await _pumpFrames(tester, 400);
+
+      for (final themeId in GalleryThemeId.values) {
+        final pack = GalleryThemePack.of(themeId);
+        stores.lib.setGalleryTheme(themeId);
+        await _pumpFrames(tester, 360);
+
+        expect(find.byType(DeskSunlightOverlay), findsOneWidget);
+        expect(find.byKey(const Key('desk_main_frame_stage')), findsOneWidget);
+        expect(find.byKey(const Key('desk_frame_plinth_base')), findsOneWidget);
+
+        // 校验右侧活页台历便签卡 AnimatedContainer 精确同步 GalleryThemePack.cardRadius 与零糊影规则
+        final memoContainer = tester.widget<AnimatedContainer>(
+          find.byKey(const Key('desk_calendar_memo_card')),
+        );
+        final memoDeco = memoContainer.decoration! as BoxDecoration;
+        expect(
+          memoDeco.borderRadius,
+          BorderRadius.circular(pack.cardRadius),
+          reason: '${pack.label} 台历便签圆角应精确同步 ${pack.cardRadius}px',
+        );
+
+        final stageContainer = tester.widget<AnimatedContainer>(
+          find.byKey(const Key('desk_main_frame_stage')),
+        );
+        final stageDeco = stageContainer.decoration! as BoxDecoration;
+
+        if (themeId == GalleryThemeId.porcelain) {
+          expect(pack.cardRadius, 3.0);
+          expect(memoDeco.boxShadow, isEmpty);
+          expect(stageDeco.boxShadow, isEmpty);
+          final border = memoDeco.border! as Border;
+          expect(border.top.width, 1.0);
+        } else {
+          expect(memoDeco.boxShadow, isNotEmpty);
+        }
+      }
+
+      // 在釉白画集主题下测试抽牌切换联动与进入详情页摊开相纸流
+      final deckFinder = find.byKey(const Key('desk_album_deck'));
+      final mainStage = find.byKey(const Key('desk_main_frame_stage'));
+      final expectedNextTitle = stores.lib.albums[1].title;
+      await tester.tap(deckFinder);
+      await _pumpFrames(tester, 480);
+      expect(
+        find.descendant(of: mainStage, matching: find.text(expectedNextTitle)),
+        findsOneWidget,
+      );
+
+      await tester.tap(
+        find.descendant(of: mainStage, matching: find.text(expectedNextTitle)),
+      );
+      await _pumpFrames(tester, 450);
+      expect(find.byType(DeskAlbumSpreadSliver), findsOneWidget);
+      expect(find.text('NO.01'), findsOneWidget);
+    });
+  });
 }

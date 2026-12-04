@@ -13,7 +13,8 @@ import '../../widgets/framed_photo_shell.dart';
 import '../../widgets/liquid_glass.dart';
 import '../../widgets/spring_pressable.dart';
 
-/// 分类空画廊引导状态：包裹随五套主题换装的实体空白装裱卡 [HomeEmptyGalleryCard]。
+/// 分类空画廊引导状态：默认包裹随五套主题换装的实体空白装裱卡 [HomeEmptyGalleryCard]，
+/// 亦支持各视觉分支注入专属桌面/陈列空态场景 [customBody]。
 class HomeEmptyCategoryState extends StatelessWidget {
   const HomeEmptyCategoryState({
     super.key,
@@ -21,15 +22,20 @@ class HomeEmptyCategoryState extends StatelessWidget {
     required this.theme,
     required this.safeBottom,
     required this.onCreateAlbum,
+    this.customBody,
   });
 
   final String category;
   final AdaptivePhotoTheme theme;
   final double safeBottom;
   final VoidCallback onCreateAlbum;
+  final Widget? customBody;
 
   @override
   Widget build(BuildContext context) {
+    if (customBody != null) {
+      return customBody!;
+    }
     return Padding(
       padding: EdgeInsets.fromLTRB(24, 8, 24, safeBottom + 76),
       child: Center(

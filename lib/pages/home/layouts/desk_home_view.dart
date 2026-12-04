@@ -11,13 +11,19 @@ import '../../../theme/app_theme.dart';
 import '../../../theme/gallery_theme_pack.dart';
 import '../../../theme/theme_typography.dart';
 import '../../../utils/image_providers.dart';
+import '../../../widgets/framed_photo_shell.dart';
 import '../../../widgets/spring_pressable.dart';
 import '../home_album_cards.dart';
 
 /// 分支 E（`ui-v7-desk`）：阳光桌面 · 相框陈列台。
 ///
-/// 在桌面左上角叠加一层 `RepaintBoundary` 隔离的静态自然斜射柔窗光影，
-/// 绝非激光射线、网格或荧光炫光；静止态零 Ticker、零额外重绘。
+/// 随五套 [GalleryThemePack] 呈现专属的静态自然漫射光影（`RepaintBoundary` 隔离，0fps 零 Ticker）：
+/// - `warmPaper`：午后温暖斜射百叶柔窗光
+/// - `seaSalt`：清朗海边柔白斜晨光
+/// - `teaHerb`：林间茶室斑驳柔和叶影光
+/// - `eveningCinema`：深夜桌角暖钨丝台灯柔和光晕
+/// - `porcelain`：美术馆顶部天窗极净漫射高光
+/// 严守零激光射线、零硬边网格与零荧光炫光。
 class DeskSunlightOverlay extends StatelessWidget {
   const DeskSunlightOverlay({
     super.key,
@@ -62,62 +68,295 @@ class _DeskSunlightPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     if (size.isEmpty) return;
 
-    final Color warmSpotColor = switch (themeId) {
-      GalleryThemeId.warmPaper => const Color(0xFFFFF8EC),
-      GalleryThemeId.seaSalt => const Color(0xFFFFFFFF),
-      GalleryThemeId.teaHerb => const Color(0xFFFAFDF6),
-      GalleryThemeId.eveningCinema => secondaryAccent,
-      GalleryThemeId.porcelain => const Color(0xFFFFFFFF),
-    };
+    switch (themeId) {
+      case GalleryThemeId.warmPaper:
+        _paintWarmAfternoonBlinds(canvas, size);
+      case GalleryThemeId.seaSalt:
+        _paintSeaMorningSunlight(canvas, size);
+      case GalleryThemeId.teaHerb:
+        _paintTeaDappledFoliage(canvas, size);
+      case GalleryThemeId.eveningCinema:
+        _paintEveningTungstenLamp(canvas, size);
+      case GalleryThemeId.porcelain:
+        _paintPorcelainSkylight(canvas, size);
+    }
+  }
 
-    final double baseOpacity = isLight ? 0.14 : 0.065;
-    final double secondaryOpacity = isLight ? 0.09 : 0.04;
+  /// 1. 午后暖纸：午后温暖斜射百叶柔窗光（三道宽窄错落、大半径羽化柔光带）。
+  void _paintWarmAfternoonBlinds(Canvas canvas, Size size) {
+    const Color warmCream = Color(0xFFFFF7E8);
+    const Color warmHoney = Color(0xFFF9EBD2);
+    final double factor = isLight ? 1.0 : 0.48;
 
-    // 1. 左上自然斜射柔窗漫射主光斑（大范围软边缘椭圆，柔和倾落桌面）
-    canvas.save();
-    canvas.translate(size.width * 0.12, size.height * 0.14);
-    canvas.rotate(0.46);
-    final Rect mainBeamRect = Rect.fromCenter(
-      center: Offset.zero,
-      width: size.width * 0.92,
-      height: size.height * 0.44,
+    void drawSoftSlat({
+      required double cx,
+      required double cy,
+      required double widthFactor,
+      required double heightFactor,
+      required double alpha,
+      required Color tint,
+    }) {
+      canvas.save();
+      canvas.translate(size.width * cx, size.height * cy);
+      canvas.rotate(0.47);
+      final Rect rect = Rect.fromCenter(
+        center: Offset.zero,
+        width: size.width * widthFactor,
+        height: size.height * heightFactor,
+      );
+      final Paint paint = Paint()
+        ..shader = RadialGradient(
+          center: const Alignment(-0.22, -0.18),
+          radius: 0.86,
+          colors: <Color>[
+            tint.withValues(alpha: alpha * factor),
+            tint.withValues(alpha: alpha * 0.44 * factor),
+            tint.withValues(alpha: 0.0),
+          ],
+          stops: const <double>[0.0, 0.54, 1.0],
+        ).createShader(rect);
+      canvas.drawOval(rect, paint);
+      canvas.restore();
+    }
+
+    drawSoftSlat(
+      cx: 0.14,
+      cy: 0.11,
+      widthFactor: 0.96,
+      heightFactor: 0.30,
+      alpha: 0.17,
+      tint: warmCream,
     );
-    final Paint mainBeamPaint = Paint()
-      ..shader = RadialGradient(
-        center: const Alignment(-0.25, -0.25),
-        radius: 0.85,
-        colors: <Color>[
-          warmSpotColor.withValues(alpha: baseOpacity),
-          warmSpotColor.withValues(alpha: baseOpacity * 0.45),
-          warmSpotColor.withValues(alpha: 0.0),
-        ],
-        stops: const <double>[0.0, 0.52, 1.0],
-      ).createShader(mainBeamRect);
-    canvas.drawOval(mainBeamRect, mainBeamPaint);
+    drawSoftSlat(
+      cx: 0.25,
+      cy: 0.24,
+      widthFactor: 0.84,
+      heightFactor: 0.20,
+      alpha: 0.125,
+      tint: warmHoney,
+    );
+    drawSoftSlat(
+      cx: 0.36,
+      cy: 0.37,
+      widthFactor: 0.68,
+      heightFactor: 0.15,
+      alpha: 0.085,
+      tint: warmCream,
+    );
+  }
+
+  /// 2. 海盐晴空：清朗海边柔白斜晨光（高透洁净斜光带 + 极轻晴雾散射）。
+  void _paintSeaMorningSunlight(Canvas canvas, Size size) {
+    const Color crispWhite = Color(0xFFFFFFFF);
+    const Color seaMistGlow = Color(0xFFF0F8FC);
+    final double factor = isLight ? 1.0 : 0.45;
+
+    canvas.save();
+    canvas.translate(size.width * 0.10, size.height * 0.12);
+    canvas.rotate(0.58);
+    final Rect mainRect = Rect.fromCenter(
+      center: Offset.zero,
+      width: size.width * 1.05,
+      height: size.height * 0.38,
+    );
+    canvas.drawOval(
+      mainRect,
+      Paint()
+        ..shader = RadialGradient(
+          center: const Alignment(-0.30, -0.20),
+          radius: 0.88,
+          colors: <Color>[
+            crispWhite.withValues(alpha: 0.22 * factor),
+            seaMistGlow.withValues(alpha: 0.10 * factor),
+            crispWhite.withValues(alpha: 0.0),
+          ],
+          stops: const <double>[0.0, 0.52, 1.0],
+        ).createShader(mainRect),
+    );
     canvas.restore();
 
-    // 2. 第二道平行微光斑（模拟自然窗棂间的软漫射余光，极克制存在感）
     canvas.save();
-    canvas.translate(size.width * 0.28, size.height * 0.30);
-    canvas.rotate(0.46);
-    final Rect subBeamRect = Rect.fromCenter(
+    canvas.translate(size.width * 0.32, size.height * 0.27);
+    canvas.rotate(0.58);
+    final Rect mistRect = Rect.fromCenter(
       center: Offset.zero,
       width: size.width * 0.72,
-      height: size.height * 0.24,
+      height: size.height * 0.22,
     );
-    final Paint subBeamPaint = Paint()
-      ..shader = RadialGradient(
-        center: const Alignment(-0.15, -0.1),
-        radius: 0.82,
-        colors: <Color>[
-          warmSpotColor.withValues(alpha: secondaryOpacity),
-          accent.withValues(alpha: secondaryOpacity * 0.22),
-          warmSpotColor.withValues(alpha: 0.0),
-        ],
-        stops: const <double>[0.0, 0.48, 1.0],
-      ).createShader(subBeamRect);
-    canvas.drawOval(subBeamRect, subBeamPaint);
+    canvas.drawOval(
+      mistRect,
+      Paint()
+        ..shader = RadialGradient(
+          center: const Alignment(-0.15, -0.10),
+          radius: 0.84,
+          colors: <Color>[
+            crispWhite.withValues(alpha: 0.13 * factor),
+            accent.withValues(alpha: 0.025 * factor),
+            crispWhite.withValues(alpha: 0.0),
+          ],
+          stops: const <double>[0.0, 0.50, 1.0],
+        ).createShader(mistRect),
+    );
     canvas.restore();
+  }
+
+  /// 3. 山野茶笺：林间茶室斑驳柔和叶影光（柔焦日光斑 + 轻盈林荫隙影）。
+  void _paintTeaDappledFoliage(Canvas canvas, Size size) {
+    const Color teaSun = Color(0xFFFCFDF6);
+    const Color leafShade = Color(0xFF536954);
+    final double factor = isLight ? 1.0 : 0.45;
+
+    // 左上整体自然采光柔底
+    final Rect ambientRect = Rect.fromCircle(
+      center: Offset(size.width * 0.16, size.height * 0.14),
+      radius: size.width * 0.68,
+    );
+    canvas.drawOval(
+      ambientRect,
+      Paint()
+        ..shader = RadialGradient(
+          colors: <Color>[
+            teaSun.withValues(alpha: 0.15 * factor),
+            teaSun.withValues(alpha: 0.05 * factor),
+            teaSun.withValues(alpha: 0.0),
+          ],
+          stops: const <double>[0.0, 0.55, 1.0],
+        ).createShader(ambientRect),
+    );
+
+    // 错落分布的柔和斑驳叶隙光点（全部大羽化径向渐变，绝无硬圆斑）
+    final List<({double x, double y, double rx, double ry, double angle, double a})>
+        dapples = <({double x, double y, double rx, double ry, double angle, double a})>[
+      (x: 0.12, y: 0.09, rx: 0.22, ry: 0.11, angle: 0.42, a: 0.14),
+      (x: 0.30, y: 0.16, rx: 0.18, ry: 0.09, angle: 0.36, a: 0.11),
+      (x: 0.18, y: 0.26, rx: 0.24, ry: 0.10, angle: 0.50, a: 0.10),
+      (x: 0.44, y: 0.24, rx: 0.16, ry: 0.08, angle: 0.32, a: 0.08),
+      (x: 0.28, y: 0.38, rx: 0.19, ry: 0.085, angle: 0.46, a: 0.075),
+    ];
+
+    for (final d in dapples) {
+      canvas.save();
+      canvas.translate(size.width * d.x, size.height * d.y);
+      canvas.rotate(d.angle);
+      final Rect spotRect = Rect.fromCenter(
+        center: Offset.zero,
+        width: size.width * d.rx * 2,
+        height: size.width * d.ry * 2,
+      );
+      canvas.drawOval(
+        spotRect,
+        Paint()
+          ..shader = RadialGradient(
+            colors: <Color>[
+              teaSun.withValues(alpha: d.a * factor),
+              teaSun.withValues(alpha: d.a * 0.35 * factor),
+              teaSun.withValues(alpha: 0.0),
+            ],
+            stops: const <double>[0.0, 0.58, 1.0],
+          ).createShader(spotRect),
+      );
+      canvas.restore();
+    }
+
+    // 极克制的两缕浅叶影（给斑驳感增加层次，存在感极轻）
+    canvas.save();
+    canvas.translate(size.width * 0.05, size.height * 0.20);
+    canvas.rotate(0.55);
+    final Rect shadeRect = Rect.fromCenter(
+      center: Offset.zero,
+      width: size.width * 0.46,
+      height: size.width * 0.14,
+    );
+    canvas.drawOval(
+      shadeRect,
+      Paint()
+        ..shader = RadialGradient(
+          colors: <Color>[
+            leafShade.withValues(alpha: 0.032 * factor),
+            leafShade.withValues(alpha: 0.0),
+          ],
+        ).createShader(shadeRect),
+    );
+    canvas.restore();
+  }
+
+  /// 4. 晚风映室：深夜桌角暖钨丝台灯柔和光晕（温柔倾洒的台灯暖光池，零科技感）。
+  void _paintEveningTungstenLamp(Canvas canvas, Size size) {
+    const Color tungstenCore = Color(0xFFEBD0A4);
+    final Color tungstenWarm = Color.lerp(secondaryAccent, accent, 0.55)!;
+
+    // 台灯灯罩在左上桌角形成的柔和主光晕
+    final Offset lampOrigin = Offset(size.width * 0.18, size.height * 0.08);
+    final Rect haloRect = Rect.fromCenter(
+      center: lampOrigin,
+      width: size.width * 0.92,
+      height: size.height * 0.54,
+    );
+    canvas.drawOval(
+      haloRect,
+      Paint()
+        ..shader = RadialGradient(
+          center: const Alignment(-0.24, -0.36),
+          radius: 0.92,
+          colors: <Color>[
+            tungstenCore.withValues(alpha: 0.135),
+            tungstenWarm.withValues(alpha: 0.068),
+            tungstenWarm.withValues(alpha: 0.0),
+          ],
+          stops: const <double>[0.0, 0.48, 1.0],
+        ).createShader(haloRect),
+    );
+
+    // 暖钨丝向桌中主相框轻落的第二层柔漫射光池
+    canvas.save();
+    canvas.translate(size.width * 0.34, size.height * 0.28);
+    canvas.rotate(0.28);
+    final Rect spillRect = Rect.fromCenter(
+      center: Offset.zero,
+      width: size.width * 0.86,
+      height: size.height * 0.36,
+    );
+    canvas.drawOval(
+      spillRect,
+      Paint()
+        ..shader = RadialGradient(
+          center: const Alignment(-0.12, -0.20),
+          radius: 0.85,
+          colors: <Color>[
+            tungstenCore.withValues(alpha: 0.065),
+            tungstenWarm.withValues(alpha: 0.024),
+            tungstenWarm.withValues(alpha: 0.0),
+          ],
+          stops: const <double>[0.0, 0.55, 1.0],
+        ).createShader(spillRect),
+    );
+    canvas.restore();
+  }
+
+  /// 5. 釉白画集：美术馆顶部天窗极净漫射高光（极克制顶部中央漫射冷白光）。
+  void _paintPorcelainSkylight(Canvas canvas, Size size) {
+    const Color galleryWhite = Color(0xFFFFFFFF);
+    final double factor = isLight ? 1.0 : 0.42;
+
+    final Rect skylightRect = Rect.fromCenter(
+      center: Offset(size.width * 0.50, size.height * 0.06),
+      width: size.width * 1.16,
+      height: size.height * 0.42,
+    );
+    canvas.drawOval(
+      skylightRect,
+      Paint()
+        ..shader = RadialGradient(
+          center: const Alignment(0.0, -0.45),
+          radius: 0.92,
+          colors: <Color>[
+            galleryWhite.withValues(alpha: 0.20 * factor),
+            galleryWhite.withValues(alpha: 0.075 * factor),
+            galleryWhite.withValues(alpha: 0.0),
+          ],
+          stops: const <double>[0.0, 0.50, 1.0],
+        ).createShader(skylightRect),
+    );
   }
 
   @override
@@ -327,6 +566,27 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
                 theme: theme,
                 safeBottom: widget.safeBottom,
                 onCreateAlbum: widget.onCreateAlbum,
+                customBody: constrainStage(
+                  DeskEmptyGalleryStage(
+                    category: widget.category,
+                    theme: theme,
+                    screenWidth: screenWidth,
+                    hPad: hPad,
+                    compactHeight: isCompactHeight,
+                    safeBottom: widget.safeBottom,
+                    coupleLabel: widget.coupleLabel,
+                    coupleSignature: widget.coupleSignature,
+                    togetherDays: widget.togetherDays,
+                    nextMilestoneSummary: widget.nextMilestoneSummary,
+                    capsule: widget.capsule,
+                    capsuleDismissed: widget.capsuleDismissed,
+                    motionCount: widget.motionEntries.length,
+                    onCreateAlbum: widget.onCreateAlbum,
+                    onCoupleProfileTap: widget.onCoupleProfileTap,
+                    onOpenMotionMoments: widget.onOpenMotionMoments,
+                    onCapsuleQuickTap: widget.onCapsuleQuickTap,
+                  ),
+                ),
               ),
             ),
           ] else ...<Widget>[
@@ -659,7 +919,7 @@ class _DeskDrawerSliverSectionState extends State<_DeskDrawerSliverSection> {
 }
 
 /// 中央立体装裱「桌立主相框」包装层：
-/// 为 [HomeFeaturedAlbumCard] 赋予双层自然光桌立投影、桌面陈列台衬线与切册温和过渡动效。
+/// 为 [HomeFeaturedAlbumCard] 赋予随 5 套主题调和的桌立落影、立体材质底座托槽 [DeskFramePlinthBase] 与切册过渡动效。
 class _DeskMainFrameStage extends StatelessWidget {
   const _DeskMainFrameStage({
     required this.album,
@@ -693,130 +953,824 @@ class _DeskMainFrameStage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final pack = pageTheme.pack;
+    final bool isPorcelain = pack.usesHardEditorialOutline;
     final bool reduceMotion = AppMotion.reduceMotionOf(context);
     final Duration switchDuration = Duration(
       milliseconds: reduceMotion ? 120 : 280,
     );
 
+    final List<BoxShadow> stageShadows =
+        isPorcelain || pack.shadowStrength <= 0.01
+            ? const <BoxShadow>[]
+            : <BoxShadow>[
+                // 左上自然窗光投向右下方的克制桌立着地影（配合 FramedPhotoShell 内部单层柔影，杜绝 3 层糊影）
+                BoxShadow(
+                  color: pageTheme.isLight
+                      ? const Color(0x1E221B15)
+                          .withValues(alpha: 0.14 * pack.shadowStrength)
+                      : Colors.black
+                          .withValues(alpha: 0.34 * pack.shadowStrength),
+                  blurRadius: 18,
+                  spreadRadius: -3,
+                  offset: const Offset(6, 12),
+                ),
+              ];
+
     return Padding(
-      padding: EdgeInsets.symmetric(horizontal: compactHeight ? 26 : 0),
+      padding: EdgeInsets.symmetric(horizontal: compactHeight ? 38 : 0),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
-        RepaintBoundary(
-          child: DecoratedBox(
-            key: const Key('desk_main_frame_stage'),
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(albumTheme.cardRadius + 2),
-              boxShadow: <BoxShadow>[
-                // 1. 相框底缘着地近影（稳重立于桌面）
-                BoxShadow(
-                  color: pageTheme.isLight
-                      ? const Color(0x221E1A16)
-                      : Colors.black.withValues(alpha: 0.45),
-                  blurRadius: 12,
-                  spreadRadius: -3,
-                  offset: const Offset(0, 8),
+          RepaintBoundary(
+            child: AnimatedContainer(
+              key: const Key('desk_main_frame_stage'),
+              duration: pack.switchDuration,
+              curve: pack.switchCurve,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(
+                  isPorcelain ? pack.cardRadius : pack.cardRadius + 1,
                 ),
-                // 2. 左上自然窗光投向右下方的长距柔漫射投影
-                BoxShadow(
-                  color: pageTheme.isLight
-                      ? const Color(0x16241E18)
-                      : Colors.black.withValues(alpha: 0.28),
-                  blurRadius: 28,
-                  spreadRadius: -4,
-                  offset: const Offset(8, 16),
-                ),
-              ],
-            ),
-            child: AnimatedSwitcher(
-              duration: switchDuration,
-              switchInCurve: Curves.easeOutCubic,
-              switchOutCurve: Curves.easeInCubic,
-              transitionBuilder: (child, animation) {
-                if (reduceMotion) {
-                  return FadeTransition(opacity: animation, child: child);
-                }
-                return FadeTransition(
-                  opacity: animation,
-                  child: ScaleTransition(
-                    scale: Tween<double>(begin: 0.985, end: 1.0).animate(
-                      animation,
+                boxShadow: stageShadows,
+              ),
+              child: AnimatedSwitcher(
+                duration: switchDuration,
+                switchInCurve: Curves.easeOutCubic,
+                switchOutCurve: Curves.easeInCubic,
+                transitionBuilder: (child, animation) {
+                  if (reduceMotion) {
+                    return FadeTransition(opacity: animation, child: child);
+                  }
+                  return FadeTransition(
+                    opacity: animation,
+                    child: ScaleTransition(
+                      scale: Tween<double>(begin: 0.985, end: 1.0).animate(
+                        animation,
+                      ),
+                      child: child,
                     ),
-                    child: child,
+                  );
+                },
+                child: KeyedSubtree(
+                  key: ValueKey<String>('desk_frame_${album.albumId}'),
+                  child: HomeFeaturedAlbumCard(
+                    album: album,
+                    albumTheme: albumTheme,
+                    screenWidth: screenWidth,
+                    dpr: dpr,
+                    tilt: tilt,
+                    highlightNew: highlightNew,
+                    onOpenAlbum: onOpenAlbum,
+                    onLongPress: onLongPress,
+                    onPlayAlbum: onPlayAlbum,
                   ),
-                );
-              },
-              child: KeyedSubtree(
-                key: ValueKey<String>('desk_frame_${album.albumId}'),
-                child: HomeFeaturedAlbumCard(
-                  album: album,
-                  albumTheme: albumTheme,
-                  screenWidth: screenWidth,
-                  dpr: dpr,
-                  tilt: tilt,
-                  highlightNew: highlightNew,
-                  onOpenAlbum: onOpenAlbum,
-                  onLongPress: onLongPress,
-                  onPlayAlbum: onPlayAlbum,
                 ),
               ),
             ),
           ),
+          // 随五套主题切换材质的立体相框托座 / 桌沿落影
+          DeskFramePlinthBase(
+            theme: pageTheme,
+            compact: compactHeight,
+            captionLabel: (!compactHeight && deckTotal >= 2)
+                ? '桌立 ${(deckIndex + 1).toString().padLeft(2, '0')} / ${deckTotal.toString().padLeft(2, '0')}'
+                : null,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 中央桌立主相框底部的「实体材质托座 / 桌沿落影」（有图态与 0 本空态共用）：
+/// - `warmPaper`：温润浅木座（橡木暖渐变 + 顶沿受光高光 + 相框插槽微凹线）
+/// - `seaSalt`：净白烤漆座（清透釉白烤漆 + 淡海盐描边）
+/// - `teaHerb`：茶褐细木条（宋式案几深茶褐木条 + 竹青顶线）
+/// - `eveningCinema`：暗胡桃铜边座（深胡桃木 + 顶部拉丝暖黄铜细嵌条）
+/// - `porcelain`：`2px` 建筑石墨细座且彻底零糊影
+class DeskFramePlinthBase extends StatelessWidget {
+  const DeskFramePlinthBase({
+    super.key,
+    required this.theme,
+    this.compact = false,
+    this.captionLabel,
+  });
+
+  final AdaptivePhotoTheme theme;
+  final bool compact;
+  final String? captionLabel;
+
+  @override
+  Widget build(BuildContext context) {
+    final pack = theme.pack;
+    final bool isPorcelain = pack.usesHardEditorialOutline;
+    final double barHeight = isPorcelain ? 2.0 : (compact ? 5.0 : 9.0);
+    final double hInset = compact ? 18.0 : 22.0;
+
+    Widget plinthBar;
+    if (isPorcelain) {
+      // 釉白画集：2px 建筑石墨细座，彻底零糊影，两端附 4px 建筑标尺短立脚
+      plinthBar = Padding(
+        padding: EdgeInsets.symmetric(horizontal: hInset),
+        child: Row(
+          children: <Widget>[
+            Container(width: 1.0, height: 5.0, color: pack.textPrimary),
+            Expanded(
+              child: Container(
+                height: 2.0,
+                color: pack.textPrimary.withValues(alpha: 0.88),
+              ),
+            ),
+            Container(width: 1.0, height: 5.0, color: pack.textPrimary),
+          ],
         ),
-        if (!compactHeight) ...<Widget>[
-          const SizedBox(height: 4),
-          // 桌立相框陈列台木质/瓷面微支撑线与台签指示
+      );
+    } else {
+      final (Color topColor, Color bottomColor, Color topRim, Color borderColor,
+          double radius) = switch (pack.id) {
+        GalleryThemeId.warmPaper => (
+            const Color(0xFFE4D3BC),
+            const Color(0xFFCBB293),
+            const Color(0xCCFFFBF4),
+            const Color(0x458A6E4E),
+            5.0,
+          ),
+        GalleryThemeId.seaSalt => (
+            const Color(0xFFFAFDFE),
+            const Color(0xFFE3EDF2),
+            const Color(0xEEFFFFFF),
+            pack.accent.withValues(alpha: 0.28),
+            6.0,
+          ),
+        GalleryThemeId.teaHerb => (
+            const Color(0xFF8C765E),
+            const Color(0xFF6E5A46),
+            pack.accent.withValues(alpha: 0.36),
+            const Color(0x554E3E2E),
+            3.0,
+          ),
+        GalleryThemeId.eveningCinema => (
+            const Color(0xFF312922),
+            const Color(0xFF1A1612),
+            pack.accent.withValues(alpha: 0.78),
+            pack.accent.withValues(alpha: 0.38),
+            2.5,
+          ),
+        GalleryThemeId.porcelain => (
+            pack.textPrimary,
+            pack.textPrimary,
+            pack.textPrimary,
+            pack.textPrimary,
+            0.0,
+          ),
+      };
+
+      plinthBar = Padding(
+        padding: EdgeInsets.symmetric(horizontal: hInset),
+        child: AnimatedContainer(
+          duration: pack.switchDuration,
+          curve: pack.switchCurve,
+          height: barHeight,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.vertical(
+              top: Radius.circular(radius * 0.45),
+              bottom: Radius.circular(radius),
+            ),
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: <Color>[topColor, bottomColor],
+            ),
+            border: Border.all(color: borderColor, width: 0.7),
+            boxShadow: <BoxShadow>[
+              BoxShadow(
+                color: theme.isLight
+                    ? const Color(0x22231B13)
+                        .withValues(alpha: 0.16 * pack.shadowStrength)
+                    : Colors.black.withValues(alpha: 0.42),
+                blurRadius: compact ? 6 : 10,
+                spreadRadius: -1,
+                offset: Offset(2, compact ? 3 : 5),
+              ),
+            ],
+          ),
+          child: Stack(
+            children: <Widget>[
+              // 托座顶沿受光高光 / 暗房拉丝黄铜细嵌条
+              Positioned(
+                left: 6,
+                right: 6,
+                top: 0.6,
+                child: Container(
+                  height: pack.id == GalleryThemeId.eveningCinema ? 1.1 : 0.9,
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(99),
+                    color: topRim,
+                  ),
+                ),
+              ),
+              // 中央实体相框卡槽细凹痕
+              Positioned(
+                left: 22,
+                right: 22,
+                top: 0,
+                child: Container(
+                  height: 1.5,
+                  color: Colors.black.withValues(
+                    alpha: theme.isLight ? 0.10 : 0.36,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return Column(
+      key: const Key('desk_frame_plinth_base'),
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        SizedBox(height: isPorcelain ? 3.0 : 1.5),
+        plinthBar,
+        if (captionLabel != null) ...<Widget>[
+          const SizedBox(height: 5),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 24),
             child: Row(
               children: <Widget>[
                 Expanded(
                   child: Container(
-                    height: 1.0,
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        colors: <Color>[
-                          Colors.transparent,
-                          pageTheme.cardBorderColor.withValues(alpha: 0.7),
-                          Colors.transparent,
-                        ],
-                      ),
-                    ),
+                    height: isPorcelain ? 0.8 : 1.0,
+                    decoration: isPorcelain
+                        ? BoxDecoration(
+                            color: pack.cardBorder.withValues(alpha: 0.45),
+                          )
+                        : BoxDecoration(
+                            gradient: LinearGradient(
+                              colors: <Color>[
+                                Colors.transparent,
+                                theme.cardBorderColor.withValues(alpha: 0.7),
+                                Colors.transparent,
+                              ],
+                            ),
+                          ),
                   ),
                 ),
-                if (deckTotal >= 2) ...<Widget>[
-                  const SizedBox(width: 8),
-                  Text(
-                    '桌立 ${(deckIndex + 1).toString().padLeft(2, '0')} / ${deckTotal.toString().padLeft(2, '0')}',
-                    style: ThemeTypography.metaStyle(
-                      color: pageTheme.textSecondary.withValues(alpha: 0.85),
-                      fontSize: 10.5,
-                      letterSpacing: 0.8,
-                    ),
+                const SizedBox(width: 8),
+                Text(
+                  captionLabel!,
+                  style: ThemeTypography.metaStyle(
+                    color: theme.textSecondary.withValues(alpha: 0.88),
+                    fontSize: 10.5,
+                    letterSpacing: 0.8,
                   ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Container(
-                      height: 1.0,
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          colors: <Color>[
-                            Colors.transparent,
-                            pageTheme.cardBorderColor.withValues(alpha: 0.7),
-                            Colors.transparent,
-                          ],
-                        ),
-                      ),
-                    ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Container(
+                    height: isPorcelain ? 0.8 : 1.0,
+                    decoration: isPorcelain
+                        ? BoxDecoration(
+                            color: pack.cardBorder.withValues(alpha: 0.45),
+                          )
+                        : BoxDecoration(
+                            gradient: LinearGradient(
+                              colors: <Color>[
+                                Colors.transparent,
+                                theme.cardBorderColor.withValues(alpha: 0.7),
+                                Colors.transparent,
+                              ],
+                            ),
+                          ),
                   ),
-                ],
+                ),
               ],
             ),
           ),
         ],
       ],
-    ),
+    );
+  }
+}
+
+/// 分支 E 专属「0 本相册 / 空分类阳光桌面空态」：
+/// 彻底告别孤立的通用占位卡，呈现完整温馨的桌面陈列场景——
+/// - 上半区：中央立着一幅带立体材质托座 [DeskFramePlinthBase] 的空装裱桌立主相框，
+///   深度随五套 [GalleryThemePack] 变形（拍立得压痕 / 四角插角邮戳 / 宋式双线折角 / 35mm 齿孔 / 3px 建筑展签）；
+/// - 下半区：左侧一叠待装入的实体空白相纸叠（轻触可建册）+ 右侧亮起今日日期与相伴天数的真实活页双孔台历便签卡；
+/// - 完整保留原有文案与按钮锚点，在 `320×568 @1.5x` / `360×680 @1.3x` / `390×844` / `600×960` 零溢出零遮挡。
+class DeskEmptyGalleryStage extends StatelessWidget {
+  const DeskEmptyGalleryStage({
+    super.key,
+    required this.category,
+    required this.theme,
+    required this.screenWidth,
+    required this.hPad,
+    required this.compactHeight,
+    required this.safeBottom,
+    required this.coupleLabel,
+    required this.coupleSignature,
+    required this.togetherDays,
+    required this.nextMilestoneSummary,
+    required this.capsule,
+    required this.capsuleDismissed,
+    required this.motionCount,
+    required this.onCreateAlbum,
+    required this.onCoupleProfileTap,
+    required this.onOpenMotionMoments,
+    required this.onCapsuleQuickTap,
+  });
+
+  final String category;
+  final AdaptivePhotoTheme theme;
+  final double screenWidth;
+  final double hPad;
+  final bool compactHeight;
+  final double safeBottom;
+  final String coupleLabel;
+  final String coupleSignature;
+  final int? togetherDays;
+  final String? nextMilestoneSummary;
+  final MemoriesCapsulePayload? capsule;
+  final bool capsuleDismissed;
+  final int motionCount;
+  final VoidCallback onCreateAlbum;
+  final VoidCallback onCoupleProfileTap;
+  final VoidCallback onOpenMotionMoments;
+  final VoidCallback onCapsuleQuickTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final bool ultraNarrow = screenWidth <= 340;
+    final double deckWidth = screenWidth >= 520
+        ? 146.0
+        : (ultraNarrow ? 104.0 : 120.0);
+    final double deckHeight = compactHeight ? 76.0 : 112.0;
+    final double gap = ultraNarrow ? 10.0 : 14.0;
+    final double topGap = compactHeight ? 2.0 : 8.0;
+    final double sectionGap = compactHeight ? 10.0 : 14.0;
+
+    return Padding(
+      key: const Key('desk_empty_gallery_stage'),
+      padding: EdgeInsets.fromLTRB(hPad, topGap, hPad, safeBottom + 104),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          // 1. 中央空装裱桌立主相框 + 立体材质底座托槽
+          _DeskEmptyMainFrame(
+            category: category,
+            theme: theme,
+            compactHeight: compactHeight,
+            onCreateAlbum: onCreateAlbum,
+          ),
+          SizedBox(height: sectionGap),
+          // 2. 下半区温馨桌面双小物：左待装入实体空白相纸叠 + 右真实活页双孔台历便签卡
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              _DeskEmptyPrintStack(
+                theme: theme,
+                width: deckWidth,
+                height: deckHeight,
+                onTap: onCreateAlbum,
+              ),
+              SizedBox(width: gap),
+              Expanded(
+                child: DeskCalendarMemoCard(
+                  theme: theme,
+                  coupleLabel: coupleLabel,
+                  coupleSignature: coupleSignature,
+                  togetherDays: togetherDays,
+                  nextMilestoneSummary: nextMilestoneSummary,
+                  capsule: capsule,
+                  capsuleDismissed: capsuleDismissed,
+                  motionCount: motionCount,
+                  albumCount: 0,
+                  compactHeight: compactHeight,
+                  onCoupleProfileTap: onCoupleProfileTap,
+                  onOpenMotionMoments: onOpenMotionMoments,
+                  onCapsuleQuickTap: onCapsuleQuickTap,
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _DeskEmptyMainFrame extends StatelessWidget {
+  const _DeskEmptyMainFrame({
+    required this.category,
+    required this.theme,
+    required this.compactHeight,
+    required this.onCreateAlbum,
+  });
+
+  final String category;
+  final AdaptivePhotoTheme theme;
+  final bool compactHeight;
+  final VoidCallback onCreateAlbum;
+
+  @override
+  Widget build(BuildContext context) {
+    final pack = theme.pack;
+    final bool isPorcelain = pack.usesHardEditorialOutline;
+    final double ctaRadius = pack.controlPillRadius;
+    final String heading =
+        category == '全部' ? '私人画廊还是空的' : '「$category」里还没有相册';
+    final String subtitle = category == '全部'
+        ? '在阳光桌面上摆出第一本影集，装裱属于你们的合照'
+        : '新建一本「$category」专属影集，收进此刻的光影与故事';
+    final String ctaLabel =
+        category == '全部' ? '创建第一本相册' : '创建「$category」相册';
+
+    final List<BoxShadow> stageShadows =
+        isPorcelain || pack.shadowStrength <= 0.01
+            ? const <BoxShadow>[]
+            : <BoxShadow>[
+                BoxShadow(
+                  color: theme.isLight
+                      ? const Color(0x1E221B15)
+                          .withValues(alpha: 0.13 * pack.shadowStrength)
+                      : Colors.black
+                          .withValues(alpha: 0.34 * pack.shadowStrength),
+                  blurRadius: 16,
+                  spreadRadius: -3,
+                  offset: const Offset(5, 10),
+                ),
+              ];
+
+    final Widget frameFooter = Padding(
+      padding: EdgeInsets.fromLTRB(
+        compactHeight ? 12 : 16,
+        compactHeight ? 6 : 10,
+        compactHeight ? 12 : 16,
+        compactHeight ? 8 : 13,
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Text(
+            heading,
+            textAlign: TextAlign.center,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: ThemeTypography.sectionHeadingStyle(
+              color: theme.textPrimary,
+              fontSize: compactHeight ? 14.5 : 16.0,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+          SizedBox(height: compactHeight ? 2.5 : 4.0),
+          Text(
+            subtitle,
+            textAlign: TextAlign.center,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: ThemeTypography.metaStyle(
+              color: theme.textSecondary,
+              fontSize: compactHeight ? 11.0 : 12.0,
+              height: 1.35,
+            ),
+          ),
+          SizedBox(height: compactHeight ? 8 : 12),
+          SpringPressable(
+            onTap: onCreateAlbum,
+            borderRadius: ctaRadius,
+            rippleColor: theme.accent,
+            child: AnimatedContainer(
+              duration: pack.switchDuration,
+              curve: pack.switchCurve,
+              padding: EdgeInsets.symmetric(
+                horizontal: compactHeight ? 16 : 20,
+                vertical: compactHeight ? 7.5 : 9.5,
+              ),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(ctaRadius),
+                color: theme.controlActiveBg,
+              ),
+              child: Text(
+                ctaLabel,
+                textAlign: TextAlign.center,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: ThemeTypography.bodyStyle(
+                  color: theme.controlActiveFg,
+                  fontSize: compactHeight ? 12.5 : 13.0,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        RepaintBoundary(
+          child: AnimatedContainer(
+            key: const Key('desk_empty_frame_stage'),
+            duration: pack.switchDuration,
+            curve: pack.switchCurve,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(
+                isPorcelain ? pack.cardRadius : pack.cardRadius + 1,
+              ),
+              boxShadow: stageShadows,
+            ),
+            child: FramedPhotoShell(
+              theme: theme,
+              compact: compactHeight,
+              borderRadius: pack.cardRadius,
+              photoRadius: pack.photoRadius,
+              frameIndexLabel: '00',
+              footer: frameFooter,
+              child: _DeskEmptyApertureWindow(
+                theme: theme,
+                compact: compactHeight,
+              ),
+            ),
+          ),
+        ),
+        DeskFramePlinthBase(
+          theme: theme,
+          compact: compactHeight,
+          captionLabel: compactHeight ? null : '桌面展位 · 待放入首册',
+        ),
+      ],
+    );
+  }
+}
+
+/// 空桌立主相框内部的优雅虚线取景画窗（静态 RepaintBoundary CustomPaint，0fps）。
+class _DeskEmptyApertureWindow extends StatelessWidget {
+  const _DeskEmptyApertureWindow({
+    required this.theme,
+    required this.compact,
+  });
+
+  final AdaptivePhotoTheme theme;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final pack = theme.pack;
+    final double height = compact ? 54.0 : 94.0;
+    final double iconBoxSize = compact ? 30.0 : 40.0;
+    final double iconRadius = pack.usesHardEditorialOutline
+        ? 2.0
+        : (pack.dockRadius >= 24 ? 99.0 : 7.0);
+
+    final Color apertureBg = switch (pack.id) {
+      GalleryThemeId.warmPaper => pack.canvasBase.withValues(alpha: 0.42),
+      GalleryThemeId.seaSalt => pack.canvasBase.withValues(alpha: 0.46),
+      GalleryThemeId.teaHerb => pack.canvasBase.withValues(alpha: 0.48),
+      GalleryThemeId.eveningCinema => const Color(0xFF191613),
+      GalleryThemeId.porcelain => pack.canvasBase.withValues(alpha: 0.52),
+    };
+
+    return SizedBox(
+      height: height,
+      width: double.infinity,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: apertureBg,
+          borderRadius: BorderRadius.circular(pack.photoRadius),
+        ),
+        child: Stack(
+          alignment: Alignment.center,
+          children: <Widget>[
+            Positioned.fill(
+              child: IgnorePointer(
+                child: RepaintBoundary(
+                  child: CustomPaint(
+                    painter: _DeskDashedAperturePainter(
+                      color: pack.usesHardEditorialOutline
+                          ? pack.textPrimary.withValues(alpha: 0.34)
+                          : pack.accent.withValues(
+                              alpha: theme.isLight ? 0.44 : 0.50,
+                            ),
+                      radius: pack.photoRadius,
+                      frameStyle: pack.frameStyle,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            Container(
+              width: iconBoxSize,
+              height: iconBoxSize,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(iconRadius),
+                color: theme.accent.withValues(
+                  alpha: theme.isLight ? 0.11 : 0.18,
+                ),
+                border: pack.usesHardEditorialOutline
+                    ? Border.all(
+                        color: pack.cardBorder.withValues(alpha: 0.65),
+                        width: 0.85,
+                      )
+                    : null,
+              ),
+              child: Icon(
+                pack.frameStyle == GalleryFrameStyle.cinema35mm
+                    ? Icons.local_movies_outlined
+                    : Icons.photo_album_outlined,
+                size: compact ? 16 : 20,
+                color: theme.accent,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _DeskDashedAperturePainter extends CustomPainter {
+  const _DeskDashedAperturePainter({
+    required this.color,
+    required this.radius,
+    required this.frameStyle,
+  });
+
+  final Color color;
+  final double radius;
+  final GalleryFrameStyle frameStyle;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
+    final Rect rect = Rect.fromLTWH(7, 7, size.width - 14, size.height - 14);
+    if (rect.width <= 8 || rect.height <= 8) return;
+
+    final double safeRadius =
+        (radius - 3.0).clamp(1.5, math.min(rect.width, rect.height) * 0.25);
+    final Path outline = Path()
+      ..addRRect(RRect.fromRectAndRadius(rect, Radius.circular(safeRadius)));
+
+    final Paint dashPaint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 0.95;
+
+    final double dashLen =
+        frameStyle == GalleryFrameStyle.galleryRecessedMat ? 4.5 : 5.5;
+    final double gapLen = 4.0;
+
+    for (final metric in outline.computeMetrics()) {
+      double dist = 0.0;
+      while (dist < metric.length) {
+        final double next = math.min(dist + dashLen, metric.length);
+        canvas.drawPath(metric.extractPath(dist, next), dashPaint);
+        dist = next + gapLen;
+      }
+    }
+
+    // 胶片 / 展墙主题四角极轻取景短准线
+    if (frameStyle == GalleryFrameStyle.cinema35mm ||
+        frameStyle == GalleryFrameStyle.galleryRecessedMat) {
+      final Paint tickPaint = Paint()
+        ..color = color.withValues(alpha: (color.a * 1.15).clamp(0.0, 1.0))
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.05;
+      const double arm = 6.0;
+      const double m = 3.5;
+      // 左上
+      canvas.drawLine(Offset(m, m + arm), const Offset(m, m), tickPaint);
+      canvas.drawLine(const Offset(m, m), Offset(m + arm, m), tickPaint);
+      // 右上
+      canvas.drawLine(
+        Offset(size.width - m - arm, m),
+        Offset(size.width - m, m),
+        tickPaint,
+      );
+      canvas.drawLine(
+        Offset(size.width - m, m),
+        Offset(size.width - m, m + arm),
+        tickPaint,
+      );
+      // 左下
+      canvas.drawLine(
+        Offset(m, size.height - m - arm),
+        Offset(m, size.height - m),
+        tickPaint,
+      );
+      canvas.drawLine(
+        Offset(m, size.height - m),
+        Offset(m + arm, size.height - m),
+        tickPaint,
+      );
+      // 右下
+      canvas.drawLine(
+        Offset(size.width - m - arm, size.height - m),
+        Offset(size.width - m, size.height - m),
+        tickPaint,
+      );
+      canvas.drawLine(
+        Offset(size.width - m, size.height - m - arm),
+        Offset(size.width - m, size.height - m),
+        tickPaint,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _DeskDashedAperturePainter oldDelegate) {
+    return oldDelegate.color != color ||
+        oldDelegate.radius != radius ||
+        oldDelegate.frameStyle != frameStyle;
+  }
+}
+
+/// 空态左下角：一叠 3 层错落叠放的「待装入空白实体相纸叠」，
+/// 圆角、描边、阴影与装帧元素同步跟随 5 套 [GalleryThemePack]，轻触即可新建第一本相册。
+class _DeskEmptyPrintStack extends StatelessWidget {
+  const _DeskEmptyPrintStack({
+    required this.theme,
+    required this.width,
+    required this.height,
+    required this.onTap,
+  });
+
+  final AdaptivePhotoTheme theme;
+  final double width;
+  final double height;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final pack = theme.pack;
+    final double cardW = (width - 14.0).clamp(76.0, 128.0);
+    final double cardH = height - 10.0;
+    final bool isPorcelain = pack.usesHardEditorialOutline;
+
+    return RepaintBoundary(
+      child: Semantics(
+        key: const Key('desk_empty_print_stack'),
+        button: true,
+        label: '待装入的空白相纸叠，轻触新建相册',
+        child: SpringPressable(
+          onTap: onTap,
+          borderRadius: pack.cardRadius,
+          pressedScale: 0.97,
+          rippleColor: theme.accent,
+          child: SizedBox(
+            width: width,
+            height: height,
+            child: Stack(
+              clipBehavior: Clip.none,
+              children: <Widget>[
+                // 底层空白相纸
+                Positioned(
+                  left: 11,
+                  top: 2,
+                  width: cardW,
+                  height: cardH,
+                  child: Transform.rotate(
+                    angle: isPorcelain ? 0.028 : 0.068,
+                    child: _DeskBlankPadSlab(theme: theme, depthLevel: 2),
+                  ),
+                ),
+                // 中层空白相纸
+                Positioned(
+                  left: 6,
+                  top: 4,
+                  width: cardW,
+                  height: cardH,
+                  child: Transform.rotate(
+                    angle: isPorcelain ? -0.022 : -0.052,
+                    child: _DeskBlankPadSlab(theme: theme, depthLevel: 1),
+                  ),
+                ),
+                // 顶层待装入实体相纸
+                Positioned(
+                  left: 2,
+                  top: 7,
+                  width: cardW,
+                  height: cardH,
+                  child: _DeskPrintPaperSlab(
+                    theme: theme,
+                    badgeText: '待装入',
+                    coverPath: null,
+                    isAnimatedCover: false,
+                    screenWidth: width,
+                    dpr: 1.0,
+                    showBadge: true,
+                    emptyPlaceholderIcon: Icons.add_photo_alternate_outlined,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 }
@@ -870,7 +1824,7 @@ class _DeskInteractivePropsRow extends StatelessWidget {
     final double deckWidth = screenWidth >= 520
         ? 146.0
         : (ultraNarrow ? 104.0 : 120.0);
-    final double deckHeight = compactHeight ? 82.0 : 112.0;
+    final double deckHeight = compactHeight ? 76.0 : 112.0;
     final double gap = ultraNarrow ? 10.0 : 14.0;
 
     return Row(
@@ -1337,24 +2291,48 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
 }
 
 class _DeskBlankPadSlab extends StatelessWidget {
-  const _DeskBlankPadSlab({required this.theme});
+  const _DeskBlankPadSlab({
+    required this.theme,
+    this.depthLevel = 1,
+  });
 
   final AdaptivePhotoTheme theme;
+  final int depthLevel;
 
   @override
   Widget build(BuildContext context) {
-    return Container(
+    final pack = theme.pack;
+    final bool isPorcelain = pack.usesHardEditorialOutline;
+    final Color borderColor = switch (pack.frameStyle) {
+      GalleryFrameStyle.specimenDoubleLine =>
+        pack.accent.withValues(alpha: 0.44),
+      GalleryFrameStyle.cinema35mm => pack.accent.withValues(alpha: 0.30),
+      GalleryFrameStyle.galleryRecessedMat => pack.cardBorder,
+      GalleryFrameStyle.postcardTape => pack.accent.withValues(alpha: 0.26),
+      GalleryFrameStyle.classicPaperBorder => theme.cardBorderColor,
+    };
+
+    return AnimatedContainer(
+      duration: pack.switchDuration,
+      curve: pack.switchCurve,
       decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(12),
-        color: theme.paperFrameBg.withValues(alpha: 0.82),
-        border: Border.all(color: theme.cardBorderColor, width: 0.8),
-        boxShadow: <BoxShadow>[
-          BoxShadow(
-            color: theme.subtleShadowColor,
-            blurRadius: 8,
-            offset: const Offset(1, 3),
-          ),
-        ],
+        borderRadius: BorderRadius.circular(pack.cardRadius),
+        color: theme.paperFrameBg.withValues(
+          alpha: depthLevel >= 2 ? 0.72 : 0.86,
+        ),
+        border: Border.all(
+          color: borderColor,
+          width: isPorcelain ? 1.0 : pack.cardBorderWidth,
+        ),
+        boxShadow: isPorcelain || pack.shadowStrength <= 0.01
+            ? const <BoxShadow>[]
+            : <BoxShadow>[
+                BoxShadow(
+                  color: theme.subtleShadowColor,
+                  blurRadius: 8,
+                  offset: const Offset(1, 3),
+                ),
+              ],
       ),
     );
   }
@@ -1369,6 +2347,7 @@ class _DeskPrintPaperSlab extends StatelessWidget {
     required this.screenWidth,
     required this.dpr,
     this.showBadge = false,
+    this.emptyPlaceholderIcon = Icons.photo_library_outlined,
   });
 
   final AdaptivePhotoTheme theme;
@@ -1378,92 +2357,150 @@ class _DeskPrintPaperSlab extends StatelessWidget {
   final double screenWidth;
   final double dpr;
   final bool showBadge;
+  final IconData emptyPlaceholderIcon;
 
   @override
   Widget build(BuildContext context) {
     final pack = theme.pack;
-    return Container(
-      padding: const EdgeInsets.fromLTRB(5, 5, 5, 6),
+    final bool isPorcelain = pack.usesHardEditorialOutline;
+    final double outerRadius = pack.cardRadius;
+    final double innerPhotoRadius = math.min(pack.photoRadius, 14.0);
+    final Color borderColor = switch (pack.frameStyle) {
+      GalleryFrameStyle.specimenDoubleLine =>
+        pack.accent.withValues(alpha: 0.56),
+      GalleryFrameStyle.cinema35mm => pack.accent.withValues(alpha: 0.36),
+      GalleryFrameStyle.galleryRecessedMat => pack.cardBorder,
+      GalleryFrameStyle.postcardTape => pack.accent.withValues(alpha: 0.30),
+      GalleryFrameStyle.classicPaperBorder => theme.cardBorderColor,
+    };
+
+    final List<BoxShadow> shadows =
+        isPorcelain || pack.shadowStrength <= 0.01
+            ? const <BoxShadow>[]
+            : <BoxShadow>[
+                BoxShadow(
+                  color: theme.isLight
+                      ? const Color(0x1C1F1A16)
+                          .withValues(alpha: 0.14 * pack.shadowStrength)
+                      : Colors.black.withValues(alpha: 0.36),
+                  blurRadius: 10,
+                  offset: const Offset(2, 4),
+                ),
+              ];
+
+    return AnimatedContainer(
+      duration: pack.switchDuration,
+      curve: pack.switchCurve,
       decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(outerRadius),
         color: theme.paperFrameBg,
         border: Border.all(
-          color: pack.frameStyle == GalleryFrameStyle.specimenDoubleLine
-              ? pack.accent.withValues(alpha: 0.28)
-              : theme.cardBorderColor,
-          width: 0.8,
+          color: borderColor,
+          width: isPorcelain ? 1.0 : pack.cardBorderWidth,
         ),
-        boxShadow: <BoxShadow>[
-          BoxShadow(
-            color: theme.isLight
-                ? const Color(0x1C1F1A16)
-                : Colors.black.withValues(alpha: 0.36),
-            blurRadius: 10,
-            offset: const Offset(2, 4),
-          ),
-        ],
+        boxShadow: shadows,
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
+      child: Stack(
         children: <Widget>[
-          Expanded(
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(8),
-              child: coverPath != null
-                  ? Image(
-                      image: PhotoImageProviders.stillForTier(
-                        coverPath!,
-                        tier: PhotoDecodeTier.microGrid,
-                        logicalScreenWidth: screenWidth * 0.32,
-                        devicePixelRatio: dpr,
-                        isAnimated: isAnimatedCover,
-                      ),
-                      fit: BoxFit.cover,
-                      alignment: const Alignment(0, -0.22),
-                      gaplessPlayback: true,
-                      errorBuilder: (context, _, _) => ColoredBox(
-                        color: theme.surfaceSecondary,
-                      ),
-                    )
-                  : Container(
-                      color: theme.surfaceSecondary,
-                      child: Icon(
-                        Icons.photo_library_outlined,
-                        size: 20,
-                        color: theme.textSecondary,
-                      ),
-                    ),
-            ),
-          ),
-          const SizedBox(height: 5),
-          Row(
-            children: <Widget>[
-              Icon(
-                Icons.layers_outlined,
-                size: 10.5,
-                color: theme.textSecondary.withValues(alpha: 0.78),
-              ),
-              const SizedBox(width: 4),
-              if (showBadge)
-                Expanded(
-                  child: Align(
-                    alignment: Alignment.centerRight,
-                    child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      alignment: Alignment.centerRight,
-                      child: Text(
-                        badgeText,
-                        maxLines: 1,
-                        style: ThemeTypography.metaStyle(
-                          color: theme.accent,
-                          fontSize: 9.5,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
+          if (pack.frameStyle == GalleryFrameStyle.specimenDoubleLine)
+            Positioned.fill(
+              child: IgnorePointer(
+                child: RepaintBoundary(
+                  child: CustomPaint(
+                    painter: _DeskTeaDoubleLinePainter(
+                      color: pack.accent.withValues(alpha: 0.32),
+                      outerRadius: outerRadius,
+                      inset: 3.0,
                     ),
                   ),
                 ),
-            ],
+              ),
+            ),
+          if (pack.frameStyle == GalleryFrameStyle.postcardTape)
+            Positioned(
+              right: 4,
+              bottom: 3,
+              child: IgnorePointer(
+                child: RepaintBoundary(
+                  child: CustomPaint(
+                    size: const Size(26, 12),
+                    painter: _DeskSeaPostmarkPainter(
+                      color: pack.accent.withValues(alpha: 0.22),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(5, 5, 5, 6),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                Expanded(
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(innerPhotoRadius),
+                    child: coverPath != null
+                        ? Image(
+                            image: PhotoImageProviders.stillForTier(
+                              coverPath!,
+                              tier: PhotoDecodeTier.microGrid,
+                              logicalScreenWidth: screenWidth * 0.32,
+                              devicePixelRatio: dpr,
+                              isAnimated: isAnimatedCover,
+                            ),
+                            fit: BoxFit.cover,
+                            alignment: const Alignment(0, -0.22),
+                            gaplessPlayback: true,
+                            errorBuilder: (context, _, _) => ColoredBox(
+                              color: theme.surfaceSecondary,
+                            ),
+                          )
+                        : Container(
+                            color: theme.surfaceSecondary.withValues(
+                              alpha: isPorcelain ? 0.55 : 0.72,
+                            ),
+                            child: Icon(
+                              emptyPlaceholderIcon,
+                              size: 18,
+                              color: theme.textSecondary,
+                            ),
+                          ),
+                  ),
+                ),
+                const SizedBox(height: 5),
+                Row(
+                  children: <Widget>[
+                    Icon(
+                      pack.frameStyle == GalleryFrameStyle.cinema35mm
+                          ? Icons.local_movies_outlined
+                          : Icons.layers_outlined,
+                      size: 10.5,
+                      color: theme.textSecondary.withValues(alpha: 0.78),
+                    ),
+                    const SizedBox(width: 4),
+                    if (showBadge)
+                      Expanded(
+                        child: Align(
+                          alignment: Alignment.centerRight,
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            alignment: Alignment.centerRight,
+                            child: Text(
+                              badgeText,
+                              maxLines: 1,
+                              style: ThemeTypography.metaStyle(
+                                color: theme.accent,
+                                fontSize: 9.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ],
+            ),
           ),
         ],
       ),
@@ -1471,8 +2508,10 @@ class _DeskPrintPaperSlab extends StatelessWidget {
   }
 }
 
-/// 右下角：实体桌面台历便签卡。
+/// 右下角：实体桌面活页双孔台历便签卡。
 ///
+/// 使用 [AnimatedContainer] 同步跟随 [GalleryThemePack] 的 `cardRadius`（20/24/10/8/3px）、
+/// `usesHardEditorialOutline`（`porcelain` 零弥散影 + `1px` 石墨实线、`teaHerb` 宋式双细线、`seaSalt` 邮戳波纹），
 /// 端正整合「相伴天数」「往年今日胶囊提示」「动态瞬间状态/入口」，
 /// 允许自然字体缩放与弹性折行，严格保证 320dp / 360dp / 600dp 及大字体下零溢出。
 class DeskCalendarMemoCard extends StatelessWidget {
@@ -1513,188 +2552,243 @@ class DeskCalendarMemoCard extends StatelessWidget {
     final String todayStr =
         '${now.month.toString().padLeft(2, '0')}.${now.day.toString().padLeft(2, '0')}';
     final pack = theme.pack;
+    final bool isPorcelain = pack.usesHardEditorialOutline;
+    final double cardRadius = pack.cardRadius;
+    final Color borderColor = switch (pack.frameStyle) {
+      GalleryFrameStyle.specimenDoubleLine =>
+        pack.accent.withValues(alpha: 0.54),
+      GalleryFrameStyle.cinema35mm => pack.accent.withValues(alpha: 0.36),
+      GalleryFrameStyle.galleryRecessedMat => pack.cardBorder,
+      GalleryFrameStyle.postcardTape => pack.accent.withValues(alpha: 0.28),
+      GalleryFrameStyle.classicPaperBorder => theme.cardBorderColor,
+    };
 
-    return Container(
+    final List<BoxShadow> cardShadows =
+        isPorcelain || pack.shadowStrength <= 0.01
+            ? const <BoxShadow>[]
+            : <BoxShadow>[
+                BoxShadow(
+                  color: theme.subtleShadowColor,
+                  blurRadius: 14,
+                  offset: const Offset(1, 5),
+                ),
+              ];
+
+    return AnimatedContainer(
       key: const Key('desk_calendar_memo_card'),
+      duration: pack.switchDuration,
+      curve: pack.switchCurve,
       constraints: BoxConstraints(minHeight: compactHeight ? 72 : 112),
-      padding: EdgeInsets.fromLTRB(
-        10,
-        compactHeight ? 3 : 7,
-        10,
-        compactHeight ? 3 : 8,
-      ),
       decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(16),
+        borderRadius: BorderRadius.circular(cardRadius),
         color: theme.paperFrameBg,
         border: Border.all(
-          color: pack.tagStyle == GalleryTagStyle.herbBookmark
-              ? pack.accent.withValues(alpha: 0.30)
-              : theme.cardBorderColor,
-          width: 0.85,
+          color: borderColor,
+          width: isPorcelain ? 1.0 : pack.cardBorderWidth,
         ),
-        boxShadow: <BoxShadow>[
-          BoxShadow(
-            color: theme.subtleShadowColor,
-            blurRadius: 14,
-            offset: const Offset(1, 5),
-          ),
-        ],
+        boxShadow: cardShadows,
       ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
+      child: Stack(
         children: <Widget>[
-          if (!compactHeight) ...<Widget>[
-            // 顶部台历活页装订双孔与今日日期眉标
-            Row(
-              children: <Widget>[
-                _CalendarBinderRing(theme: theme),
-                const SizedBox(width: 5),
-                _CalendarBinderRing(theme: theme),
-                const SizedBox(width: 7),
-                Expanded(
-                  child: Text(
-                    '台历便签 · $todayStr',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: ThemeTypography.metaStyle(
-                      color: theme.textSecondary,
-                      fontSize: 10,
-                      letterSpacing: 0.5,
+          if (pack.frameStyle == GalleryFrameStyle.specimenDoubleLine)
+            Positioned.fill(
+              child: IgnorePointer(
+                child: RepaintBoundary(
+                  child: CustomPaint(
+                    painter: _DeskTeaDoubleLinePainter(
+                      color: pack.accent.withValues(alpha: 0.30),
+                      outerRadius: cardRadius,
+                      inset: 3.5,
                     ),
                   ),
                 ),
-              ],
+              ),
             ),
-            const SizedBox(height: 4),
-            Container(
-              height: 0.7,
-              color: theme.dividerColor,
+          if (pack.frameStyle == GalleryFrameStyle.postcardTape)
+            Positioned(
+              right: 8,
+              top: compactHeight ? 3 : 6,
+              child: IgnorePointer(
+                child: RepaintBoundary(
+                  child: CustomPaint(
+                    size: const Size(34, 14),
+                    painter: _DeskSeaPostmarkPainter(
+                      color: pack.accent.withValues(alpha: 0.19),
+                    ),
+                  ),
+                ),
+              ),
             ),
-            const SizedBox(height: 5),
-          ],
+          Padding(
+            padding: EdgeInsets.fromLTRB(
+              10,
+              compactHeight ? 3 : 7,
+              10,
+              compactHeight ? 3 : 8,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                if (!compactHeight) ...<Widget>[
+                  // 顶部台历活页装订双孔与今日日期眉标
+                  Row(
+                    children: <Widget>[
+                      _CalendarBinderRing(theme: theme),
+                      const SizedBox(width: 5),
+                      _CalendarBinderRing(theme: theme),
+                      const SizedBox(width: 7),
+                      Expanded(
+                        child: Text(
+                          '台历便签 · $todayStr',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: ThemeTypography.metaStyle(
+                            color: theme.textSecondary,
+                            fontSize: 10,
+                            letterSpacing: 0.5,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Container(
+                    height: isPorcelain ? 0.8 : 0.7,
+                    color: isPorcelain
+                        ? pack.cardBorder.withValues(alpha: 0.55)
+                        : theme.dividerColor,
+                  ),
+                  const SizedBox(height: 5),
+                ],
 
-          // 核心：相伴天数（点击可编辑纪念日，响应无障碍缩放且由 FittedBox 保不溢出）
-          SpringPressable(
-            onTap: onCoupleProfileTap,
-            borderRadius: 8,
-            rippleColor: theme.accent,
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: <Widget>[
-                if (compactHeight) ...<Widget>[
-                  _CalendarBinderRing(theme: theme),
-                  const SizedBox(width: 4),
-                ],
-                Expanded(
-                  child: Align(
-                    alignment: Alignment.centerLeft,
-                    child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      alignment: Alignment.centerLeft,
-                      child: togetherDays != null
-                          ? Row(
-                              mainAxisSize: MainAxisSize.min,
-                              crossAxisAlignment: CrossAxisAlignment.baseline,
-                              textBaseline: TextBaseline.alphabetic,
-                              children: <Widget>[
-                                Text(
-                                  '相伴 ',
-                                  style: ThemeTypography.metaStyle(
-                                    color: theme.textSecondary,
-                                    fontSize: 11,
+                // 核心：相伴天数（点击可编辑纪念日，响应无障碍缩放且由 FittedBox 保不溢出）
+                SpringPressable(
+                  onTap: onCoupleProfileTap,
+                  borderRadius: isPorcelain ? 3.0 : 8.0,
+                  rippleColor: theme.accent,
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: <Widget>[
+                      if (compactHeight) ...<Widget>[
+                        _CalendarBinderRing(theme: theme),
+                        const SizedBox(width: 4),
+                      ],
+                      Expanded(
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            alignment: Alignment.centerLeft,
+                            child: togetherDays != null
+                                ? Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.baseline,
+                                    textBaseline: TextBaseline.alphabetic,
+                                    children: <Widget>[
+                                      Text(
+                                        '相伴 ',
+                                        style: ThemeTypography.metaStyle(
+                                          color: theme.textSecondary,
+                                          fontSize: 11,
+                                        ),
+                                      ),
+                                      Text(
+                                        '$togetherDays',
+                                        style: ThemeTypography.numeralStyle(
+                                          color: theme.textPrimary,
+                                          fontSize: compactHeight ? 15 : 20,
+                                          fontWeight: FontWeight.w500,
+                                        ),
+                                      ),
+                                      Text(
+                                        ' 天',
+                                        style: ThemeTypography.metaStyle(
+                                          color: theme.textSecondary,
+                                          fontSize: 11,
+                                        ),
+                                      ),
+                                    ],
+                                  )
+                                : Text(
+                                    '点此记录纪念日',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: ThemeTypography.sectionHeadingStyle(
+                                      color: theme.textPrimary,
+                                      fontSize: 13.5,
+                                    ),
                                   ),
-                                ),
-                                Text(
-                                  '$togetherDays',
-                                  style: ThemeTypography.numeralStyle(
-                                    color: theme.textPrimary,
-                                    fontSize: compactHeight ? 15 : 20,
-                                    fontWeight: FontWeight.w500,
-                                  ),
-                                ),
-                                Text(
-                                  ' 天',
-                                  style: ThemeTypography.metaStyle(
-                                    color: theme.textSecondary,
-                                    fontSize: 11,
-                                  ),
-                                ),
-                              ],
-                            )
-                          : Text(
-                              '点此记录纪念日',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: ThemeTypography.sectionHeadingStyle(
-                                color: theme.textPrimary,
-                                fontSize: 13.5,
-                              ),
-                            ),
-                    ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      Icon(
+                        Icons.edit_outlined,
+                        size: 11,
+                        color: theme.textSecondary.withValues(alpha: 0.75),
+                      ),
+                      if (compactHeight) ...<Widget>[
+                        const SizedBox(width: 4),
+                        Text(
+                          todayStr,
+                          style: ThemeTypography.metaStyle(
+                            color: theme.textSecondary,
+                            fontSize: 9.5,
+                          ),
+                        ),
+                      ],
+                    ],
                   ),
                 ),
-                const SizedBox(width: 4),
-                Icon(
-                  Icons.edit_outlined,
-                  size: 11,
-                  color: theme.textSecondary.withValues(alpha: 0.75),
-                ),
-                if (compactHeight) ...<Widget>[
-                  const SizedBox(width: 4),
-                  Text(
-                    todayStr,
-                    style: ThemeTypography.metaStyle(
-                      color: theme.textSecondary,
-                      fontSize: 9.5,
-                    ),
+                SizedBox(height: compactHeight ? 2 : 5),
+
+                // 次级便签条 1：往年今日胶囊快览或下一个里程碑
+                if (capsule != null)
+                  _DeskMemoChipRow(
+                    icon: Icons.auto_awesome_rounded,
+                    label: capsuleDismissed
+                        ? '${capsule!.badgeLabel}（已收起）'
+                        : '${capsule!.badgeLabel} · ${capsule!.title}',
+                    theme: theme,
+                    accentHighlight: true,
+                    compactHeight: compactHeight,
+                    onTap: onCapsuleQuickTap,
+                  )
+                else
+                  _DeskMemoChipRow(
+                    icon: Icons.event_note_outlined,
+                    label: nextMilestoneSummary ?? coupleSignature,
+                    theme: theme,
+                    compactHeight: compactHeight,
+                    onTap: onCoupleProfileTap,
                   ),
-                ],
+
+                SizedBox(height: compactHeight ? 1 : 4),
+
+                // 次级便签条 2：动态瞬间提示、桌面陈列计数或空态静候提示
+                if (motionCount > 0)
+                  _DeskMemoChipRow(
+                    icon: Icons.motion_photos_on_rounded,
+                    label: '动态瞬间 · $motionCount 帧',
+                    theme: theme,
+                    accentHighlight: true,
+                    compactHeight: compactHeight,
+                    onTap: onOpenMotionMoments,
+                  )
+                else
+                  _DeskMemoChipRow(
+                    icon: Icons.collections_bookmark_outlined,
+                    label: albumCount == 0
+                        ? '桌面待陈列 · 静候首册'
+                        : '桌面陈列 · $albumCount 册影集',
+                    theme: theme,
+                    compactHeight: compactHeight,
+                  ),
               ],
             ),
           ),
-          SizedBox(height: compactHeight ? 2 : 5),
-
-          // 次级便签条 1：往年今日胶囊快览或下一个里程碑
-          if (capsule != null)
-            _DeskMemoChipRow(
-              icon: Icons.auto_awesome_rounded,
-              label: capsuleDismissed
-                  ? '${capsule!.badgeLabel}（已收起）'
-                  : '${capsule!.badgeLabel} · ${capsule!.title}',
-              theme: theme,
-              accentHighlight: true,
-              compactHeight: compactHeight,
-              onTap: onCapsuleQuickTap,
-            )
-          else
-            _DeskMemoChipRow(
-              icon: Icons.event_note_outlined,
-              label: nextMilestoneSummary ?? coupleSignature,
-              theme: theme,
-              compactHeight: compactHeight,
-              onTap: onCoupleProfileTap,
-            ),
-
-          SizedBox(height: compactHeight ? 1 : 4),
-
-          // 次级便签条 2：动态瞬间提示或桌面陈列计数
-          if (motionCount > 0)
-            _DeskMemoChipRow(
-              icon: Icons.motion_photos_on_rounded,
-              label: '动态瞬间 · $motionCount 帧',
-              theme: theme,
-              accentHighlight: true,
-              compactHeight: compactHeight,
-              onTap: onOpenMotionMoments,
-            )
-          else
-            _DeskMemoChipRow(
-              icon: Icons.collections_bookmark_outlined,
-              label: '桌面陈列 · $albumCount 册影集',
-              theme: theme,
-              compactHeight: compactHeight,
-            ),
         ],
       ),
     );
@@ -1708,14 +2802,19 @@ class _CalendarBinderRing extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final pack = theme.pack;
+    final bool isPorcelain = pack.usesHardEditorialOutline;
     return Container(
       width: 7,
       height: 7,
       decoration: BoxDecoration(
-        shape: BoxShape.circle,
-        color: theme.surfaceSecondary,
+        shape: isPorcelain ? BoxShape.rectangle : BoxShape.circle,
+        borderRadius: isPorcelain ? BorderRadius.circular(1.5) : null,
+        color: isPorcelain ? Colors.transparent : theme.surfaceSecondary,
         border: Border.all(
-          color: theme.accent.withValues(alpha: 0.55),
+          color: isPorcelain
+              ? pack.textPrimary.withValues(alpha: 0.72)
+              : theme.accent.withValues(alpha: 0.55),
           width: 1.0,
         ),
       ),
@@ -1742,16 +2841,30 @@ class _DeskMemoChipRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final content = Container(
+    final pack = theme.pack;
+    final bool isPorcelain = pack.usesHardEditorialOutline;
+    final double chipRadius = isPorcelain
+        ? 2.5
+        : (pack.cardRadius * 0.42).clamp(4.0, 10.0);
+
+    final content = AnimatedContainer(
+      duration: pack.switchDuration,
+      curve: pack.switchCurve,
       padding: EdgeInsets.symmetric(
         horizontal: 7,
         vertical: compactHeight ? 1.5 : 4,
       ),
       decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(chipRadius),
         color: accentHighlight
             ? theme.accent.withValues(alpha: theme.isLight ? 0.10 : 0.18)
-            : theme.surfaceSecondary.withValues(alpha: 0.55),
+            : theme.surfaceSecondary.withValues(alpha: isPorcelain ? 0.48 : 0.55),
+        border: isPorcelain
+            ? Border.all(
+                color: pack.cardBorder.withValues(alpha: 0.35),
+                width: 0.7,
+              )
+            : null,
       ),
       child: Row(
         children: <Widget>[
@@ -1767,7 +2880,8 @@ class _DeskMemoChipRow extends StatelessWidget {
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: ThemeTypography.metaStyle(
-                color: accentHighlight ? theme.textPrimary : theme.textSecondary,
+                color:
+                    accentHighlight ? theme.textPrimary : theme.textSecondary,
                 fontSize: compactHeight ? 10 : 11,
                 fontWeight: accentHighlight ? FontWeight.w500 : FontWeight.w400,
               ).copyWith(height: compactHeight ? 1.15 : null),
@@ -1786,10 +2900,99 @@ class _DeskMemoChipRow extends StatelessWidget {
     if (onTap == null) return content;
     return SpringPressable(
       onTap: onTap,
-      borderRadius: 8,
+      borderRadius: chipRadius,
       rippleColor: theme.accent,
       child: content,
     );
+  }
+}
+
+/// 山野茶笺双细线内框静态绘制器（RepaintBoundary 隔离）。
+class _DeskTeaDoubleLinePainter extends CustomPainter {
+  const _DeskTeaDoubleLinePainter({
+    required this.color,
+    required this.outerRadius,
+    required this.inset,
+  });
+
+  final Color color;
+  final double outerRadius;
+  final double inset;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.width <= inset * 2 + 4 || size.height <= inset * 2 + 4) return;
+    final Rect innerRect = Rect.fromLTWH(
+      inset,
+      inset,
+      size.width - inset * 2,
+      size.height - inset * 2,
+    );
+    final double r = math.max(2.0, outerRadius - inset * 0.75);
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(innerRect, Radius.circular(r)),
+      Paint()
+        ..color = color
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 0.7,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _DeskTeaDoubleLinePainter oldDelegate) {
+    return oldDelegate.color != color ||
+        oldDelegate.outerRadius != outerRadius ||
+        oldDelegate.inset != inset;
+  }
+}
+
+/// 海盐晴空淡雅波纹邮戳静态绘制器（RepaintBoundary 隔离）。
+class _DeskSeaPostmarkPainter extends CustomPainter {
+  const _DeskSeaPostmarkPainter({required this.color});
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
+    final Paint stroke = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 0.85
+      ..strokeCap = StrokeCap.round;
+
+    final double r = math.min(size.height * 0.36, 5.2);
+    final Offset ringCenter = Offset(r + 1.5, size.height * 0.5);
+    canvas.drawCircle(ringCenter, r, stroke);
+
+    final double startX = ringCenter.dx + r + 3.0;
+    final double endX = size.width - 1.0;
+    if (endX <= startX + 4.0) return;
+
+    for (final double yFrac in const <double>[0.32, 0.68]) {
+      final Path wave = Path();
+      final double baseY = size.height * yFrac;
+      wave.moveTo(startX, baseY);
+      final double span = endX - startX;
+      wave.quadraticBezierTo(
+        startX + span * 0.25,
+        baseY - 1.6,
+        startX + span * 0.5,
+        baseY,
+      );
+      wave.quadraticBezierTo(
+        startX + span * 0.75,
+        baseY + 1.6,
+        endX,
+        baseY,
+      );
+      canvas.drawPath(wave, stroke);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _DeskSeaPostmarkPainter oldDelegate) {
+    return oldDelegate.color != color;
   }
 }
 
@@ -1809,6 +3012,7 @@ class _DeskDrawerSectionHeader extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final bool isPorcelain = theme.pack.usesHardEditorialOutline;
     final String countText = drawerCount == 0
         ? '共 $totalCount 册'
         : '其余 $drawerCount · 共 $totalCount 册';
@@ -1816,11 +3020,13 @@ class _DeskDrawerSectionHeader extends StatelessWidget {
       children: <Widget>[
         Container(
           width: 18,
-          height: 2.5,
+          height: isPorcelain ? 1.5 : 2.5,
           margin: const EdgeInsets.only(right: 8),
           decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(999),
-            color: theme.accent.withValues(alpha: 0.45),
+            borderRadius: BorderRadius.circular(isPorcelain ? 0 : 999),
+            color: isPorcelain
+                ? theme.textPrimary.withValues(alpha: 0.78)
+                : theme.accent.withValues(alpha: 0.45),
           ),
         ),
         Expanded(
