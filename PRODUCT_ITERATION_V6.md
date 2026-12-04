@@ -1,9 +1,9 @@
 # 《与你同框》V6 全栈迭代与动效升级定稿方案
 
 - **产品定位**：Flutter + Android 100% 离线私密情侣相册
-- **评审基线**：`1.0.1+2`（分支 `feat/v5-backend-reliability`，提交 `aec4fbb`）
-- **定稿日期**：2026-12-03
-- **文档状态**：已确认定稿，待分期实施
+- **评审基线**：`1.0.1+2`（分支 `feat/v5-backend-reliability`，V6.0 已于提交 `c63c911` 完成并推送；V6.1 已扩充动态照片与分类定稿）
+- **定稿日期**：2026-12-04
+- **文档状态**：V6.0 已实现待终验；V6.1（含动态照片与分类）已定稿待实施
 - **配套参考**：[BACKEND_OPTIMIZATION_V6.md](BACKEND_OPTIMIZATION_V6.md) · [ALBUM_SCROLL_PERFORMANCE.md](ALBUM_SCROLL_PERFORMANCE.md)
 
 ---
@@ -25,7 +25,7 @@ V6 的核心目标是在**不破坏现有“雾蓝月光银”高定视觉气质
 ```mermaid
 flowchart LR
     V60["V6.0 · 真实时光与丝滑手势\nEXIF时间+焦段 · 批量改地点/日期\n导入真实进度 · 看图物理弹簧手势\n3D叠牌380ms可打断连抽 · 后端P0自愈"]
-    V61["V6.1 · 离线换机与影院级剧场\n流式备份导出与预览原子恢复\n可选省空间高清开关 · 柔光景深页转场\n剧场局部刷新去动态Blur · 千图内存治理"]
+    V61["V6.1 · 动态照片、离线换机与高级剧场\n阶段A: 实况/GIF/WebP全链路与多维分类\n阶段B: 流式备份恢复 · 省空间 · 千图治理\n柔光景深转场 · 剧场局部刷新与静音连播"]
     V62["V6.2 · 情感仪式与细节收口\n往年今日/里程碑时光胶囊卡\n自定义本地剧场BGM · 明信片长留言2行\n全链路60/120Hz Profile量化验收"]
     V60 --> V61 --> V62
 ```
@@ -33,8 +33,8 @@ flowchart LR
 | 迭代阶段 | 用户可感知变化 | 前端核心改动 | Dart 与 Android 后端改动 |
 | --- | --- | --- | --- |
 | **V6.0 · 真实时光与丝滑手势** | 老照片自动按拍摄年月日排序；可看导入实时张数；支持一键批量改地点/日期；看图缩放下拉/回弹物理跟手；首页叠牌可连续快抽 | 统一 `AppMotion` 词典；`PhotoViewerPage` 局部刷新与物理弹簧；`PhotoZoomRoute` 视口展开；`CardSwapStack` `380ms` 可打断连抽；`SpringPressable` 分级；多选批量改地点/日期与真实进度浮条 | `MediaImportController` 三级拍摄时间 + 焦段提取 + `media_progress` 事件流 + 过期 `awaiting` 回收；`MemoryInteractionStore` 孤儿清理；`MainActivity` `.bak` 容灾与 `createAlbum` 防碰撞；`ImmutableBuffer.fromFilePath` 低内存取色 + 单飞队列 |
-| **V6.1 · 离线换机与高级剧场** | 设置内可整库打包备份、选包预览后安全恢复；可选开启「省空间高清模式（长边上限 3840px）」；首页进画册更显景深高级感；回忆剧场 120Hz 更丝滑 | `GalleryPageRoute` 柔光景深路由；备份导出/恢复预览弹窗与省空间开关；`MemoryPlayerPage` 局部刷新重构、去除动态 `blurSigma`、优化锁屏切回续播 | 原生流式 `.withyou`（ZIP）归档与恢复前置空间/损坏校验及回滚；可选导入端 `3840px / Q92` 重编码分支；千图 $O(1)$ 查询索引 + 后台 Isolate `jsonEncode`；现代 `AudioFocusRequest` / `VibratorManager` / `SoundPool` 就绪态保护 |
-| **V6.2 · 情感仪式与细节收口** | 首页出现「往年今日 / 里程碑」轻量胶囊卡（无匹配自动隐藏）；可为单本相册配专属本地 BGM；导出明信片长悄悄话显示更完整 | 首页「往年今日」胶囊与一键放映入口；相册音乐选择入口；明信片悄悄话放宽 `maxLines: 2`；新建相册取色仅同步点睛色 | 复用拍摄日期索引的高效月日与纪念节点查询；本地音频拷贝至 `user_audio/` 与 `MainActivity.prepareAmbient` 自定义路径支持；错误码细化与诊断事件环形日志 |
+| **V6.1 · 动态照片、离线换机与高级剧场** | **阶段 A**：支持手机实况照片与 GIF/WebP 导入、全部时光/相册内页/首页「动态瞬间」分类、看图自动播一遍且保留长按星轨、静音偏好；<br>**阶段 B**：整库打包导出恢复（含伴生视频）、省空间高清开关（自动跳过动态图）、首页进画册柔光景深感、120Hz 回忆剧场动态静音连播 | 全部时光与相册内页动态筛选、`MotionMomentsPage` 智能合集、网格/3D 叠牌静帧封面 + 角标、`PhotoViewerPage` 动态与手势解耦、`GalleryPageRoute` 柔光景深路由、`MemoryPlayerPage` 局部刷新去动态 `blurSigma` + 动态静音连播 | `MotionPhotoParser.kt` + `MotionVideoPlayerController.kt` 单实例纹理播放、`BackupArchiveController.kt` 流式 `.withyou`（含伴生 `.motion.mp4`）、可选静态 `3840px / Q92` 重编码（动态跳过）、千图 $O(1)$ 索引 + 后台 Isolate `jsonEncode`、现代 `AudioFocusRequest` / `VibratorManager` |
+| **V6.2 · 情感仪式与细节收口** | 首页出现「往年今日 / 里程碑」轻量胶囊卡（取代旧回响卡，与动态瞬间单槽位互斥不挤占大画报）；可为单本相册配专属本地 BGM；导出明信片长悄悄话完整显示且不溢出 | 首页「往年今日 / 里程碑」胶囊（按日收起持久化 + 一键看图/虚拟剧场放映）；相册与真实剧场 BGM 选择/热切；明信片 2 行悄悄话与大字体防溢出；新建相册深浅双向极性锁定 | 可信拍摄日期月日/闰年 `2/29→2/28` 与精确日历周年匹配；`AudioImportController` SAF 选曲 + `25MB/15min` 真实音轨校验 + `user_audio/` 事务回收 + `prepareAmbient` 异步单次回落 + `.withyou` 备份联动；全链路 `ErrorClassifier` 错误码与脱敏环形诊断日志；清理遗留 `album_repository.dart` |
 
 ---
 
@@ -86,7 +86,8 @@ flowchart LR
 - **升级方案**：
   1. **局部驱动状态拆分**：将 `_stageElapsedMs` 与 `_fadeElapsedMs` 改为 `ValueNotifier<int>`，仅驱动字幕 `_FocusRevealSubtitle`、切镜交叉淡入与拍立得进度；`MemoryPlayerPage` 主体仅在切张、切模式、暂停、显隐 HUD 时重建；将 `tilt` 监听下沉至舞台背景与视差层内部。
   2. **去除动态高斯模糊，改柔暖胶片曝光呼入**：去掉每张前 `400ms` 的动态 `ImageFilter.blur` 和急缩放，改为**柔暖光晕渐透（`0.18 → 0`）+ 稳健匀速慢推（`1.02 → 1.075`）**，横竖图及靠边人像构图全程清晰稳定、帧率显著提升。
-  3. **切后台恢复一致性**：切后台/锁屏自动同步暂停音频焦点与时钟进度；回到前台展示柔和「轻触继续」，确保画面、字幕与音效三端同步。
+  3. **动态照片静音连播**：宽银幕与液态梦境模式播到动态照片时同步驱动原生纹理播放实况或轻循环动图，**实况强制静音**以保持剧场环境音连贯（短于 4s 播完平稳过渡回静帧慢推）；拍立得模式仅顶层聚焦卡播放动态；`reduceMotion` 下统一降级静帧淡入淡出。
+  4. **切后台恢复一致性**：切后台/锁屏自动同步暂停音频焦点、动态纹理与时钟进度；回到前台展示柔和「轻触继续」，确保画面、字幕与音效三端同步。
 
 ---
 
@@ -125,40 +126,56 @@ flowchart LR
 
 ---
 
-### V6.1 · 第二批任务（离线换机 + 省空间可选开关 + 千图性能与剧场重构）
+### V6.1 · 第二批任务（阶段 A 动态照片与分类 + 阶段 B 离线换机、千图性能与剧场重构）
 
-1. **100% 离线整库备份导出与预览后恢复**：
+> 详细实施设计与分阶段验收清单见桌面 `与你同框-V6.1-离线换机与高级剧场方案.md`，V6.1 拆为阶段 A 与阶段 B 两个可独立验收里程碑：
+
+#### 阶段 A：动态照片全链路与多维分类
+1. **Android 原生实况与动图解析 + 单实例纹理播放**：
+   - 新增 `MotionPhotoParser.kt` 与 `MotionVideoPlayerController.kt`，基于系统相册选图自动探测 `motion_photo`（XMP V1/V2 + 尾部 MP4 签名提取伴生 `.motion.mp4`）、多帧 `animated_gif` 与 `animated_webp`；提取失败优雅降级 `still`，`deletePhotoFile` 与 `pending()` 同步安全清理伴生 `.motion.mp4` 与 `.motion.part`；
+   - 原生 `MediaPlayer` + `SurfaceTextureEntry` 提供单活跃实例纹理通道 `couple_photo_prototype/motion_player`。
+2. **多维分类体系与网格静帧性能底线**：
+   - 「全部时光」扩展 `全部 / 动态照片 / 静态照片 / 心动精选 / 有悄悄话` 筛选；含动态图相册内页新增「仅看动态」切换；首页「相册」Tab 在存在动态图时自动展示「动态瞬间」智能聚合入口（无动态图自动隐藏）；全局搜索支持「实况 / 动态 / LIVE / GIF」；
+   - 网格与 3D 叠牌统一渲染静帧封面 + `LIVE` / `GIF` 极简角标，严禁列表并发循环解码。
+3. **全屏看图器播放与手势解耦**：
+   - 切图停稳自动播一遍实况并回落封面，点击 `LIVE` 角标可重播/暂停，原声喇叭默认静音并持久化 `motionSoundEnabled`；GIF / 动态 WebP 轻循环可点击暂停；长按继续保留「仙女棒星轨」不冲突；放大、翻面、下拉、切后台及 `reduceMotion` 立即暂停回落封面，明信片导出与飞图路由取静帧封面。
+
+#### 阶段 B：离线换机、省空间策略、千图性能与高级剧场
+1. **100% 离线整库备份导出与预览后恢复（含伴生视频）**：
    - 新增 Android `BackupArchiveController.kt` 与 Dart `BackupArchiveService`；
-   - 通过 SAF `ACTION_CREATE_DOCUMENT` 后台流式导出 `.withyou`（ZIP）归档包（不整库读入内存），包含 `manifest.json`（含 `schemaVersion`、相册数、照片数、校验摘要）、`library_state.json`、`memories_state.json` 与全部 `user_photos/*.photo`，界面明确提示“归档包含私密照片与悄悄话，请妥善保管”。
-   - 恢复前先校验包结构、剩余存储空间与每张图可读性，弹窗预览待恢复数量并二次确认；任何校验失败、空间不足、损坏或用户取消均自动回滚保留原图库。
-2. **超大原图策略（已定稿方案 A）**：
+   - 通过 SAF `ACTION_CREATE_DOCUMENT` 后台流式导出 `.withyou`（ZIP）归档包（不整库读入内存），包含 `manifest.json`（含 `schemaVersion`、相册数、照片数、`motionPhotoCount`、校验摘要）、`library_state.json`、`memories_state.json`、全部 `user_photos/*.photo` 与伴生 `user_photos/*.motion.mp4`，界面明确提示“归档包含私密照片与悄悄话，请妥善保管”。
+   - 恢复前先校验包结构、剩余存储空间与媒体/伴生视频可读性，弹窗预览待恢复数量并二次确认；任何校验失败、空间不足、损坏或用户取消均自动回滚保留原图库。
+2. **超大原图策略（已定稿方案 A + 动态无损保护）**：
    - **默认保留原图不压缩**（依赖 `ImmutableBuffer.fromFilePath` 与分级解码 `PhotoDecodeTier` 压住内存峰值）；
-   - 在轻量「画廊设置」面板中提供可选开关：**「省空间高清模式（长边上限 3840px · Q92）」**（默认关闭），开启后新导入的高像素原图（如 50MP+）在原生 `worker` 线程完成方向归正与高清限边重编码，兼顾极清画质与手机存储空间。
+   - 在轻量「画廊设置」面板中提供可选开关：**「省空间高清模式（长边上限 3840px · Q92）」**（默认关闭），开启后新导入的高像素静态原图（如 50MP+）在原生 `worker` 线程完成方向归正与高清限边重编码；**动态照片（`motion_photo` / `animated_gif` / `animated_webp`）强制跳过重编码原样无损保留**。
 3. **千图并发与原生现代 API 治理**：
-   - 为 `AlbumLibraryStore` 维护惰性 `Map<String, AlbumModel>` 与 `Set<String>` 缓存，将 `albumById` 与 `containsPhotoPath` 降至 $O(1)$；照片总数达到阈值（`>= 150` 张）时把 `jsonEncode` 移入 `Isolate.run`（带快照版本号校验）。
+   - 为 `AlbumLibraryStore` 维护惰性 `Map<String, AlbumModel>`、`Set<String>` 路径集合与动态条目缓存，将 `albumById` 与 `containsPhotoPath` 降至 $O(1)$；照片总数达到阈值（`>= 150` 张）时把 `jsonEncode` 移入 `Isolate.run`（带快照版本号校验）。
    - `MainActivity.kt` 按版本分支升级 `AudioFocusRequest.Builder`（Android 8+）与 `VibratorManager`（Android 12+），为 `SoundPool` 补齐 `OnLoadCompleteListener` 就绪态保护与音频焦点打断回调。
-4. **落地动效 3.4（`GalleryPageRoute` 柔光景深转场）与 3.5（回忆剧场局部刷新去动态模糊重构）**。
+4. **落地动效 3.4（`GalleryPageRoute` 柔光景深转场）与 3.5（回忆剧场局部刷新去动态模糊重构 + 动态照片静音连播）**。
 
 ---
 
 ### V6.2 · 第三批任务（往年今日 + 自定义剧场 BGM + 细节收口）
 
-1. **「往年今日」与相爱里程碑时光胶囊卡**：
-   - 基于可信拍摄日期（`exif` / `media_store` / `manual`，排除 `unknown`），每日匹配月日相同且年份早于今年的回忆照片（兼容 2 月 29 日策略）；
-   - 首页置顶画报上方以单张轻量胶囊入口呈现，支持一键进大图浏览或直接进回忆剧场放映；无匹配照片时彻底收起，不占首页任何版面。
-2. **相册专属本地剧场 BGM**：
-   - 支持从系统音频挑选 `.mp3` / `.m4a` / `.ogg` 拷贝至私有 `user_audio/` 并校验时长/大小，为单本相册设定专属背景音乐（默认回落内置 `seaside_ambient.ogg`）。
-3. **轻优先级视觉细节收口与错误码诊断**：
-   - `lib/widgets/postcard_export_sheet.dart`：拍立得与杂志胶片卡勾选悄悄话后放宽为 `maxLines: 2`，长句不被硬截断；
-   - `lib/widgets/create_album_sheet.dart`：深色模式下选完浅色照片后保持弹窗暗色玻璃极性，仅更新点睛色 `accent` 与按钮色；
-   - 细化导入/写盘/导出错误码（如 `disk_full`、`decode_failed`、`permission_denied`），输出友好中文提示且严格不暴露私有路径。
+> 详细实施设计、接口契约与交叉终验清单见桌面 `与你同框-V6.2-情感仪式与细节收口方案.md`。
+
+1. **「往年今日」与相爱里程碑时光胶囊卡（取代旧 `HomeMemoryEchoCard`）**：
+   - 基于可信拍摄日期（`exif` / `media_store` / `manual`，排除 `unknown`），每日匹配月日相同且年份早于今年的回忆照片（平年 `2 月 28 日` 展示闰年 `2 月 29 日` 记忆）；里程碑拆分「整天数（`100/200/520/1000/1314`）」与「精确日历周年（规避 `365/366` 差 1 天）」并支持合并展示与按自然日收起持久化；
+   - 与 V6.1「动态瞬间」遵守置顶大画报上方**最多 1 个轻槽位**规则（有胶囊时「动态瞬间」顺延至画报下方，无匹配时胶囊彻底隐藏），支持一键进大图浏览或构造虚拟合集放映回忆剧场（首页缩略图严守静帧底线）。
+2. **相册专属本地剧场 BGM（含事务清理与 `.withyou` 备份联动）**：
+   - 通过 SAF 挑选 `.mp3` / `.m4a` / `.ogg` / `.aac`，经 `MediaMetadataRetriever` 校验真实音轨、`<= 25 MB` 与 `3s–15min`（拦截损坏与 `.ncm/.qmc` 加密音乐），拷贝至私有 `user_audio/` 并保存友好曲名 `bgmTitle`；
+   - 更换/清除 BGM 或删相册统一纳入 `_pendingFileDeletions` 事务管线安全回收（含 `user_audio/` 白名单与取消建册草稿清理）；`MainActivity.prepareAmbient` 支持同步/异步解码失败单次回落内置 `seaside_ambient.ogg` 与柔和响度；剧场内仅真实相册支持实时热切配乐（虚拟合集自动隐藏），并同步纳入 `.withyou` 离线备份范围（向下兼容 V6.1 无音频备份包）。
+3. **轻优先级视觉细节收口、全链路错误码诊断与遗留清理**：
+   - `lib/widgets/postcard_export_sheet.dart`：放宽悄悄话至 `maxLines: 2`（拍立得版式单条 2 行配额防溢出），画布包裹 `MediaQuery.withClampedTextScaling(maxScaleFactor: 1.1)` 并统一静帧封面解码；
+   - `lib/widgets/create_album_sheet.dart`：选图取色按进场极性**深浅双向锁定**弹窗底色，仅同步校准后的点睛色 `accent` 与高对比度按钮色；
+   - 新增原生 `ErrorClassifier` 统一覆盖存储/导入/音频/明信片/动态播放/备份的结构化错误码（`disk_full`、`permission_denied`、`decode_failed`、`unsupported_audio`、`io_error`）与内存 80 条脱敏环形诊断日志（支持隐藏连点版本号复制），严格不暴露私有路径；迁移生产未用的 `album_repository.dart` 至测试辅助层。
 
 ---
 
 ## 5. 数据契约与兼容性底线
 
-1. **JSON 向后兼容**：所有新增字段（`takenAtMs`、`takenTimeSource`、`exifSummary`、`schemaVersion`、音频路径）全部为可选字段，V3–V5 既有本地数据升级打开 100% 零迁移报错。
-2. **Channel 名称保持稳定**：继续沿用现有 `couple_photo_prototype/{storage,media,sound,haptics,tilt,wakelock}`，新增进度与备份通道采用增量命名，不破坏既有调用方。
+1. **JSON 向后兼容**：所有新增字段（`takenAtMs`、`takenTimeSource`、`exifSummary`、`mediaType`、`motionVideoPath`、`motionDurationMs`、`hasMotionAudio`、`motionSoundEnabled`、`spaceSaverEnabled`、`schemaVersion`、`dismissedCapsuleDate`、`bgmPath`、`bgmTitle`、`customAudioCount`、`customAudioBytes`）全部为可选字段，V3–V6.1 既有本地数据升级打开 100% 零迁移报错。
+2. **Channel 名称保持稳定**：继续沿用现有 `couple_photo_prototype/{storage,media,sound,haptics,tilt,wakelock}`，新增进度、动态纹理播放（`couple_photo_prototype/motion_player`）与备份通道采用增量命名，不破坏既有调用方。
 3. **UI 框架规范**：全量 Dart UI 源码继续严格使用 `package:material_ui/material_ui.dart`（禁止引入 `package:flutter/material.dart`）。
 4. **不破坏既有视觉**：保留“雾蓝月光银”配色、`HomeFeaturedAlbumCard` / `HomeHorizontalAlbumCard`、看图全幅展示与顶/底栏渐变护幕效果，不缩水照片画面占比。
 
@@ -173,8 +190,10 @@ D:\Android\Flutter\bin\flutter.bat test
 ```
 各期新增必须覆盖的测试点：
 - **V6.0**：三级 EXIF 拍摄时间（含时区与缺省）解析、手动修正最高优先级、孤儿互动自动清除、同毫秒建册 ID 唯一性、`awaiting` 过期临时文件清理、看图放大锁手势与 `CardSwapStack` 35%+ 可打断连抽顺序测试。
-- **V6.1**：`.withyou` 流式导出/预览/原子切换/损坏回滚事务测试、省空间限边开关行为验证、千图 $O(1)$ 查询与隔离区编码耗时测试。
-- **V6.2**：「往年今日」跨年/闰年/未知日期过滤测试、明信片长悄悄话两行渲染回归测试。
+- **V6.1**：
+  - **阶段 A**：Motion Photo V1/V2 与多帧 GIF/WebP 解析及异常降级测试、伴生 `.motion.mp4` 删图联动共享保护与 `.motion.part` 过期清理、`TimelineFilter` 动态/静态筛选、相册「仅看动态」、首页「动态瞬间」显隐、看图自动播一遍/静音偏好持久化/放大锁与长按星轨无冲突测试；
+  - **阶段 B**：`.withyou` 流式导出（含伴生视频）/预览/原子切换/损坏回滚事务测试、省空间限边开关行为验证（静态压缩、动态跳过）、千图 $O(1)$ 查询与隔离区编码耗时测试、剧场动态静音连播与锁屏恢复测试。
+- **V6.2**：「往年今日」跨年/闰年 `2/29→2/28`/未知日期过滤/整天数与精确日历周年里程碑/首屏单槽位互斥测试、自定义 BGM 限额与加密音频拦截/`user_audio/` 事务回收/异步单次回落/虚拟合集隐藏配乐入口/`.withyou` 含音频备份兼容测试、明信片 2 行悄悄话大字体零溢出、`CreateAlbumSheet` 双向极性锁定及 `ErrorClassifier` 脱敏错误码回归测试。
 
 ### 6.2 实机与 MuMu Profile 对比基准
 - 使用同一设备与 MuMu Android 15（包含 `1080×2400 @ 420dpi` 真机 20:9 比例），对比 `aec4fbb` 基线与候选版：

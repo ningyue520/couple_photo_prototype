@@ -10,25 +10,30 @@ import '../theme/app_theme.dart';
 import '../utils/image_providers.dart';
 import '../widgets/album_action_sheets.dart';
 import '../widgets/create_album_sheet.dart';
+import '../widgets/gallery_page_route.dart';
+import '../widgets/gallery_settings_sheet.dart';
 import '../widgets/glass_toast.dart';
 import '../widgets/liquid_glass.dart';
 import '../widgets/memory_search_sheet.dart';
 import '../widgets/photo_zoom_route.dart';
 import '../widgets/silk_shader_canvas.dart';
+import '../widgets/spring_pressable.dart';
 import 'album_page.dart';
 import 'home/home_album_cards.dart';
 import 'home/home_floating_dock.dart';
 import 'home/home_header_bar.dart';
+import 'home/home_memories_capsule.dart';
 import 'home/home_timeline_view.dart';
 import 'home/home_types.dart';
 import 'memory_player_page.dart';
+import 'motion_moments_page.dart';
 import 'photo_viewer_page.dart';
 
 /// V5 高定画廊双态主壳首页：
 /// - 极简杂志刊头（含「相伴 X 天」纪念日、全局回忆搜索、主题氛围切换）
 /// - 分类栏目支持点击 & 左右滑动丝滑切换，伴随指示条流淌、景深视差与流光背景插值三重联动动效
 /// - 置顶全宽画报 + 横向精装 CardSwap 3D 叠牌画册宽卡
-/// - 全部时光支持「全部 / 心动精选 / 有悄悄话」筛选与 2/3/4 列切换
+/// - 全部时光支持「全部 / 动态照片 / 静态照片 / 心动精选 / 有悄悄话」筛选与 2/3/4 列切换
 class HomeShellPage extends StatefulWidget {
   const HomeShellPage({
     super.key,
@@ -257,6 +262,12 @@ class _HomeShellPageState extends State<HomeShellPage> {
     switch (_timelineFilter) {
       case TimelineFilter.all:
         return all;
+      case TimelineFilter.motion:
+        return all.where((entry) => entry.photo.isMotion).toList(growable: false);
+      case TimelineFilter.still:
+        return all
+            .where((entry) => !entry.photo.isMotion)
+            .toList(growable: false);
       case TimelineFilter.hearts:
         final liked = all.where((entry) {
           final total = entry.photo.initialHearts +
@@ -309,13 +320,49 @@ class _HomeShellPageState extends State<HomeShellPage> {
   Future<void> _openAlbum(AlbumModel album) async {
     V3HapticsBridge.trigger('light_tap');
     await Navigator.of(context).push<void>(
-      MaterialPageRoute<void>(
+      GalleryPageRoute<void>(
         builder: (_) => AlbumPage(
           albumId: album.albumId,
           libraryStore: widget.libraryStore,
           interactionStore: widget.interactionStore,
         ),
       ),
+    );
+  }
+
+  Future<void> _openMotionMoments() async {
+    V3HapticsBridge.trigger('light_tap');
+    await Navigator.of(context).push<void>(
+      GalleryPageRoute<void>(
+        builder: (_) => MotionMomentsPage(
+          libraryStore: widget.libraryStore,
+          interactionStore: widget.interactionStore,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openSettingsSheet(AdaptivePhotoTheme theme) async {
+    await showGallerySettingsSheet(
+      context,
+      libraryStore: widget.libraryStore,
+      interactionStore: widget.interactionStore,
+      theme: theme,
+      onRestored: () {
+        if (!mounted) return;
+        setState(() {
+          _isTimelineSelecting = false;
+          _selectedCompositeKeys.clear();
+          _timelineFilter = TimelineFilter.all;
+          _selectedCategory = '全部';
+        });
+        _categoryPageValue.value = 0.0;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _categoryPageCtrl.hasClients) {
+            _categoryPageCtrl.jumpToPage(0);
+          }
+        });
+      },
     );
   }
 
@@ -336,6 +383,38 @@ class _HomeShellPageState extends State<HomeShellPage> {
       MaterialPageRoute<void>(
         builder: (_) => MemoryPlayerPage(
           album: album,
+          store: widget.interactionStore,
+          libraryStore: widget.libraryStore,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _playCapsuleMemory(MemoriesCapsulePayload capsule) async {
+    if (capsule.entries.isEmpty) return;
+    final photos = capsule.entries.map((e) => e.photo).toList(growable: false);
+    final firstPhoto = photos.first;
+    final closingLine = switch (capsule.kind) {
+      MemoriesCapsuleKind.combined => '年年今日，相伴如初，每一帧都值得再看一遍',
+      MemoriesCapsuleKind.onThisDay => '往年今日的风与光线，此刻依然温柔如初',
+      MemoriesCapsuleKind.milestone => '走过的每一天，都写进了只属于你们的星河里',
+    };
+    final virtualAlbum = AlbumModel(
+      albumId: 'virtual_capsule_${capsule.dateKey}',
+      title: capsule.title,
+      date: capsule.dateKey,
+      subtitle: capsule.subtitle,
+      coupleLabel: widget.libraryStore.coupleLabel,
+      coverPhotoId: firstPhoto.id,
+      closingLine: closingLine,
+      photos: photos,
+      category: capsule.badgeLabel,
+    );
+    V3HapticsBridge.trigger('light_tap');
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => MemoryPlayerPage(
+          album: virtualAlbum,
           store: widget.interactionStore,
         ),
       ),
@@ -364,7 +443,11 @@ class _HomeShellPageState extends State<HomeShellPage> {
   }
 
   Future<void> _handleQuickImportFromTimeline(AdaptivePhotoTheme theme) async {
-    final records = await showImportPhotosSheet(context, theme: theme);
+    final records = await showImportPhotosSheet(
+      context,
+      theme: theme,
+      spaceSaver: widget.libraryStore.spaceSaverEnabled,
+    );
     if (records.isEmpty || !mounted) return;
     final targetAlbumId = await showMovePhotosSheet(
       context,
@@ -659,7 +742,11 @@ class _HomeShellPageState extends State<HomeShellPage> {
         existingAlbum: album,
       );
     } else if (action == 'add_photos') {
-      final records = await showImportPhotosSheet(context, theme: theme);
+      final records = await showImportPhotosSheet(
+        context,
+        theme: theme,
+        spaceSaver: widget.libraryStore.spaceSaverEnabled,
+      );
       if (records.isNotEmpty && mounted) {
         final store = widget.libraryStore;
         await store.addPhotosToAlbum(album.albumId, records);
@@ -724,11 +811,12 @@ class _HomeShellPageState extends State<HomeShellPage> {
 
     final thumbProviders = <String, ImageProvider>{};
     for (final entry in entries) {
-      thumbProviders[entry.photo.id] = PhotoImageProviders.forTier(
+      thumbProviders[entry.photo.id] = PhotoImageProviders.stillForTier(
         entry.photo.assetPath,
         tier: tier,
         logicalScreenWidth: screenWidth / _gridColumns,
         devicePixelRatio: dpr,
+        isAnimated: entry.photo.isAnimatedImage,
       );
     }
 
@@ -972,7 +1060,7 @@ class _HomeShellPageState extends State<HomeShellPage> {
                         return SilkShaderCanvas(
                           theme: liveBgTheme,
                           animate: false,
-                          tyndallIntensity: 0.58,
+                          tyndallIntensity: 0.36,
                         );
                       },
                     ),
@@ -1123,6 +1211,7 @@ class _HomeShellPageState extends State<HomeShellPage> {
           totalPhotoCount: totalPhotoCount,
           onSearchTap: () => _openSearchSheet(theme),
           onAtmosphereTap: _cycleAtmosphere,
+          onSettingsTap: () => _openSettingsSheet(theme),
           onCoupleProfileTap: () => showCoupleLabelDialog(
             context,
             libraryStore: store,
@@ -1219,8 +1308,46 @@ class _HomeShellPageState extends State<HomeShellPage> {
     final secondaryAlbums = filteredAlbums.length > 1
         ? filteredAlbums.sublist(1)
         : const <AlbumModel>[];
+    final today = DateTime.now();
+    final capsule = category == '全部'
+        ? store.resolveTodayCapsule(
+            now: today,
+            heartCountFor: widget.interactionStore.heartCountFor,
+            whisperCountFor: (p) =>
+                widget.interactionStore.whispersFor(p).length,
+          )
+        : null;
+    final capsuleDismissed =
+        capsule != null && store.isCapsuleDismissedOn(today);
+    final motionEntries = category == '全部' && store.motionPhotoCount > 0
+        ? store.allMotionPhotoEntries()
+        : const <LibraryPhotoEntry>[];
     final screenWidth = MediaQuery.sizeOf(context).width;
     final dpr = MediaQuery.devicePixelRatioOf(context);
+
+    Widget buildCapsuleWidget(MemoriesCapsulePayload payload) {
+      return HomeMemoriesCapsule(
+        payload: payload,
+        dismissed: capsuleDismissed,
+        theme: theme,
+        screenWidth: screenWidth,
+        dpr: dpr,
+        onTapCard: () {
+          if (payload.entries.isNotEmpty) {
+            _openPhotoEntriesViewer(payload.entries, 0, resolveRect: null);
+          }
+        },
+        onPlayTap: () => _playCapsuleMemory(payload),
+        onDismissTap: () {
+          V3HapticsBridge.trigger('light_tap');
+          store.dismissCapsuleForDate(today);
+        },
+        onExpandTap: () {
+          V3HapticsBridge.trigger('light_tap');
+          store.expandCapsule();
+        },
+      );
+    }
 
     return NotificationListener<ScrollUpdateNotification>(
       onNotification: (notification) {
@@ -1239,7 +1366,14 @@ class _HomeShellPageState extends State<HomeShellPage> {
           parent: AlwaysScrollableScrollPhysics(),
         ),
         slivers: <Widget>[
-          if (filteredAlbums.isEmpty)
+          if (filteredAlbums.isEmpty) ...<Widget>[
+            if (capsule != null)
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 6, 20, 12),
+                  child: buildCapsuleWidget(capsule),
+                ),
+              ),
             SliverFillRemaining(
               hasScrollBody: false,
               fillOverscroll: false,
@@ -1249,9 +1383,30 @@ class _HomeShellPageState extends State<HomeShellPage> {
                 safeBottom: safeBottom,
                 onCreateAlbum: () => _handleCreateAlbum(theme),
               ),
-            )
-          else ...<Widget>[
+            ),
+          ] else ...<Widget>[
             const SliverToBoxAdapter(child: SizedBox(height: 6)),
+            if (capsule != null)
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
+                  child: buildCapsuleWidget(capsule),
+                ),
+              )
+            else if (motionEntries.isNotEmpty)
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
+                  child: _HomeMotionMomentsEntryCard(
+                    key: const Key('home_motion_moments_entry'),
+                    motionEntries: motionEntries,
+                    theme: theme,
+                    screenWidth: screenWidth,
+                    dpr: dpr,
+                    onTap: _openMotionMoments,
+                  ),
+                ),
+              ),
             if (featured != null)
               SliverToBoxAdapter(
                 child: Padding(
@@ -1276,6 +1431,20 @@ class _HomeShellPageState extends State<HomeShellPage> {
                         onPlayAlbum: () => _playAlbumMemory(featured),
                       );
                     },
+                  ),
+                ),
+              ),
+            if (capsule != null && motionEntries.isNotEmpty)
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 0, 20, 14),
+                  child: _HomeMotionMomentsEntryCard(
+                    key: const Key('home_motion_moments_entry'),
+                    motionEntries: motionEntries,
+                    theme: theme,
+                    screenWidth: screenWidth,
+                    dpr: dpr,
+                    onTap: _openMotionMoments,
                   ),
                 ),
               ),
@@ -1326,6 +1495,177 @@ class _HomeShellPageState extends State<HomeShellPage> {
             SliverToBoxAdapter(child: SizedBox(height: safeBottom + 104)),
           ],
         ],
+      ),
+    );
+  }
+}
+
+/// 首页「全部」分类顶部的「动态瞬间」智能聚合轻入口卡（液态玻璃质感，仅在有动态照片时展现）。
+class _HomeMotionMomentsEntryCard extends StatelessWidget {
+  const _HomeMotionMomentsEntryCard({
+    super.key,
+    required this.motionEntries,
+    required this.theme,
+    required this.screenWidth,
+    required this.dpr,
+    required this.onTap,
+  });
+
+  final List<LibraryPhotoEntry> motionEntries;
+  final AdaptivePhotoTheme theme;
+  final double screenWidth;
+  final double dpr;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final count = motionEntries.length;
+    final previews = motionEntries.take(3).toList(growable: false);
+    const double thumbWidth = 30.0;
+    const double thumbHeight = 36.0;
+    const double overlapStep = 16.0;
+    final double stackWidth =
+        thumbWidth + (previews.length - 1) * overlapStep;
+
+    return Semantics(
+      button: true,
+      label: '动态瞬间，$count 帧会动的回忆',
+      child: SpringPressable(
+        onTap: onTap,
+        borderRadius: 20,
+        pressedScale: 0.985,
+        rippleColor: theme.accent,
+        child: LiquidGlassContainer(
+          theme: theme,
+          borderRadius: 20,
+          blurSigma: 0,
+          enableBlur: false,
+          fillColor: theme.cardSurfaceBg,
+          padding: const EdgeInsets.fromLTRB(13, 11, 12, 11),
+          child: Row(
+            children: <Widget>[
+              Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: theme.accent.withValues(
+                    alpha: theme.isLight ? 0.14 : 0.22,
+                  ),
+                  border: Border.all(
+                    color: theme.accent.withValues(alpha: 0.36),
+                    width: 0.6,
+                  ),
+                ),
+                child: Icon(
+                  Icons.motion_photos_on_rounded,
+                  size: 18,
+                  color: theme.accent,
+                ),
+              ),
+              const SizedBox(width: 11),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Text(
+                      '动态瞬间',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: AppTheme.chapterQuoteStyle.copyWith(
+                        fontSize: 15.5,
+                        height: 1.25,
+                        fontWeight: FontWeight.w500,
+                        color: theme.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '$count 帧会动的回忆 · 实况与动图聚合',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: AppTheme.secondaryMetaStyle.copyWith(
+                        fontSize: 11.5,
+                        color: theme.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              SizedBox(
+                width: stackWidth,
+                height: thumbHeight,
+                child: Stack(
+                  clipBehavior: Clip.none,
+                  children: <Widget>[
+                    for (int i = previews.length - 1; i >= 0; i--)
+                      Positioned(
+                        left: i * overlapStep,
+                        top: 0,
+                        width: thumbWidth,
+                        height: thumbHeight,
+                        child: Container(
+                          padding: const EdgeInsets.all(1.5),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(8),
+                            color: theme.paperFrameBg,
+                            border: Border.all(
+                              color: theme.cardBorderColor,
+                              width: 0.6,
+                            ),
+                            boxShadow: <BoxShadow>[
+                              BoxShadow(
+                                color: Colors.black.withValues(
+                                  alpha: theme.isLight ? 0.10 : 0.28,
+                                ),
+                                blurRadius: 4,
+                                offset: const Offset(0, 1.5),
+                              ),
+                            ],
+                          ),
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(6.5),
+                            child: Image(
+                              image: PhotoImageProviders.stillForTier(
+                                previews[i].photo.assetPath,
+                                tier: PhotoDecodeTier.microGrid,
+                                logicalScreenWidth: screenWidth * 0.2,
+                                devicePixelRatio: dpr,
+                                isAnimated: previews[i].photo.isAnimatedImage,
+                              ),
+                              fit: BoxFit.cover,
+                              gaplessPlayback: true,
+                              errorBuilder: (context, _, _) => ColoredBox(
+                                color: theme.surfaceSecondary,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 6),
+              Container(
+                width: 26,
+                height: 26,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: theme.accent.withValues(
+                    alpha: theme.isLight ? 0.10 : 0.18,
+                  ),
+                ),
+                child: Icon(
+                  Icons.chevron_right_rounded,
+                  size: 17,
+                  color: theme.accent,
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

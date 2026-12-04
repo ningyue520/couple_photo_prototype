@@ -42,9 +42,9 @@ class PhotoPaletteExtractor {
   static final Map<String, Future<ExtractedPhotoPalette>> _inFlight = {};
 
   static const ExtractedPhotoPalette _fallback = ExtractedPhotoPalette(
-    primaryHex: '#253244',
-    secondaryHex: '#2B2438',
-    highlightHex: '#B9CCE3',
+    primaryHex: '#1F1C19',
+    secondaryHex: '#26201E',
+    highlightHex: '#DDA8B3',
     isLight: false,
     isFallback: true,
   );
@@ -282,73 +282,74 @@ class PhotoPaletteExtractor {
     return diff > 180.0 ? 360.0 - diff : diff;
   }
 
-  /// 高定防发脏表面调色：浅色为清透云雾冷白，深色为暮蓝丝绒暗房，抑制发黄发泥。
+  /// 暖纸画廊 & 暖炭暗房极轻随图微染（3%–8% 彩度），衬托照片原色不抢戏。
   static Color tuneSurfaceColor(
     Color color, {
     required bool isLight,
     double offset = 0.0,
   }) {
     final hsl = HSLColor.fromColor(color);
-    final bool isYellowBand = hsl.hue >= 28.0 && hsl.hue < 76.0;
+    final bool isYellowBand = hsl.hue >= 28.0 && hsl.hue < 82.0;
     if (isLight) {
-      // 浅色态抑制暖黄并向清透云雾冷白混入 42% 基底，彻底告别发黄发灰
+      // 浅色态：极低彩度后混入 68% 暖纸基底 #FAF7F2，呈现细腻相纸微染
       final s = isYellowBand
-          ? hsl.saturation.clamp(0.05, 0.13)
-          : hsl.saturation.clamp(0.08, 0.22);
-      final l = (0.91 + (hsl.lightness - 0.5) * 0.06 + offset).clamp(0.90, 0.96);
+          ? hsl.saturation.clamp(0.03, 0.07)
+          : hsl.saturation.clamp(0.04, 0.11);
+      final l = (0.94 + (hsl.lightness - 0.5) * 0.04 + offset).clamp(0.93, 0.97);
       final soft = hsl.withSaturation(s).withLightness(l).toColor();
-      return Color.lerp(soft, const Color(0xFFF6F8FB), 0.42)!;
+      return Color.lerp(soft, const Color(0xFFFAF7F2), 0.68)!;
     }
-    // 深色态保持暮蓝丝绒暗房质感，并抑制暗泥黄
+    // 深色态：低饱和暖炭暗房，混入 55% 中性暖黑 #121110 避免发闷发浊
     final s = isYellowBand
-        ? hsl.saturation.clamp(0.16, 0.28)
-        : hsl.saturation.clamp(0.18, 0.44);
-    final l = (hsl.lightness * 0.45 + 0.12 + offset).clamp(0.14, 0.28);
-    return hsl.withSaturation(s).withLightness(l).toColor();
+        ? hsl.saturation.clamp(0.06, 0.13)
+        : hsl.saturation.clamp(0.08, 0.20);
+    final l = (hsl.lightness * 0.28 + 0.10 + offset).clamp(0.11, 0.19);
+    final dark = hsl.withSaturation(s).withLightness(l).toColor();
+    return Color.lerp(dark, const Color(0xFF121110), 0.55)!;
   }
 
-  /// 避开暖黄、暗泥黄与脏绿区间的防脏色相映射。
+  /// 避开脏黄、暗泥黄与脏绿区间的防脏色相映射。
   static double refineAccentHue(double hue, double saturation) {
     if (hue >= 34.0 && hue < 52.0) {
-      // 暖橙黄 -> 克制烟粉玫瑰
+      // 暖橙黄 -> 烟粉玫瑰
       final t = (hue - 34.0) / 18.0;
-      return 344.0 + t * 10.0;
+      return 344.0 + t * 12.0;
     }
     if (hue >= 52.0 && hue < 76.0) {
-      // 明黄/土黄 -> 清冷雾蓝月光银
+      // 明黄/土黄 -> 复古暖陶 / 玫瑰金（色相 < 34.0）
       final t = (hue - 52.0) / 24.0;
-      return 210.0 + t * 12.0;
+      return 18.0 + t * 10.0;
     }
     if (hue >= 76.0 && hue < 118.0) {
-      // 黄绿/泥绿 -> 莫兰迪鼠尾草 / 松针绿
+      // 黄绿/泥绿 -> 克制鼠尾草绿
       final t = (hue - 76.0) / 42.0;
-      return 138.0 + t * 20.0;
+      return 134.0 + t * 18.0;
     }
     return hue;
   }
 
-  /// 高定防脏强调色提纯：低饱和灰回落雾蓝月光银，规避暖黄与脏灰绿。
+  /// 高定防脏强调色提纯：低饱和灰回落干枯玫瑰，整体收敛彩度保持高级感。
   static Color tuneAccentColor(Color color, {required bool isLight}) {
     final hsl = HSLColor.fromColor(color);
     if (hsl.saturation < 0.14) {
-      return isLight ? const Color(0xFF5E7EA3) : const Color(0xFFB9CCE3);
+      return isLight ? const Color(0xFFB56576) : const Color(0xFFDDA8B3);
     }
     final safeHue = refineAccentHue(hsl.hue, hsl.saturation);
     final bool isGreenBand = safeHue >= 118.0 && safeHue <= 170.0;
     if (isLight) {
-      final double maxSat = isGreenBand ? 0.46 : 0.64;
-      final double minSat = isGreenBand ? 0.28 : 0.38;
+      final double maxSat = isGreenBand ? 0.36 : 0.48;
+      final double minSat = isGreenBand ? 0.22 : 0.28;
       return hsl
           .withHue(safeHue)
           .withSaturation(hsl.saturation.clamp(minSat, maxSat))
-          .withLightness(hsl.lightness.clamp(0.42, 0.54))
+          .withLightness(hsl.lightness.clamp(0.40, 0.52))
           .toColor();
     }
-    final double maxSat = isGreenBand ? 0.46 : 0.72;
+    final double maxSat = isGreenBand ? 0.40 : 0.54;
     return hsl
         .withHue(safeHue)
-        .withSaturation(hsl.saturation.clamp(0.42, maxSat))
-        .withLightness(hsl.lightness.clamp(0.66, 0.78))
+        .withSaturation(hsl.saturation.clamp(0.32, maxSat))
+        .withLightness(hsl.lightness.clamp(0.68, 0.78))
         .toColor();
   }
 

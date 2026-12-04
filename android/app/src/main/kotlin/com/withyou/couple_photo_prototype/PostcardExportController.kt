@@ -40,6 +40,7 @@ internal class PostcardExportController(private val activity: MainActivity) {
     }
 
     private fun fail(result: MethodChannel.Result, code: String) {
+        ErrorClassifier.DiagnosticRing.record("postcard", "save", code)
         result.success(mapOf("ok" to false, "errorCode" to code))
     }
 
@@ -111,7 +112,8 @@ internal class PostcardExportController(private val activity: MainActivity) {
                 values.put(MediaStore.Images.Media.IS_PENDING, 0)
                 published = resolver.update(uri, values, null, null) == 1
             }
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            ErrorClassifier.DiagnosticRing.record("postcard", "save_modern", ErrorClassifier.classify(error))
             published = false
         } finally {
             if (!published && uri != null) try { resolver.delete(uri, null, null) } catch (_: Exception) {}
@@ -134,7 +136,8 @@ internal class PostcardExportController(private val activity: MainActivity) {
                 if (uri == null) target.delete()
                 complete(save.result, uri != null)
             }
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            ErrorClassifier.DiagnosticRing.record("postcard", "save_legacy", ErrorClassifier.classify(error))
             file?.delete()
             complete(save.result, false)
         }
@@ -168,11 +171,15 @@ internal class PostcardExportController(private val activity: MainActivity) {
                         } catch (_: Exception) { target.delete(); false }
                         result.success(launched)
                     }
-                } catch (_: Exception) {
+                } catch (error: Exception) {
+                    ErrorClassifier.DiagnosticRing.record("postcard", "share", ErrorClassifier.classify(error))
                     file?.delete()
                     activity.runOnUiThread { result.success(false) }
                 }
             }
-        } catch (_: RejectedExecutionException) { result.success(false) }
+        } catch (_: RejectedExecutionException) {
+            ErrorClassifier.DiagnosticRing.record("postcard", "share", ErrorClassifier.CODE_BUSY)
+            result.success(false)
+        }
     }
 }

@@ -58,6 +58,8 @@ class PhotoZoomRoute extends PageRoute<void> {
   AdaptivePhotoTheme? _cachedPhotoTheme;
   String? _cachedThumbKey;
   ImageProvider? _cachedFallbackThumb;
+  String? _cachedStillFlightKey;
+  ImageProvider? _cachedStillFlightProvider;
 
   @override
   bool get opaque => false;
@@ -120,18 +122,39 @@ class PhotoZoomRoute extends PageRoute<void> {
     double screenWidth,
     double dpr,
   ) {
-    final key = '${photo.id}::${photo.assetPath}::${screenWidth.round()}::$dpr';
+    final key =
+        '${photo.id}::${photo.assetPath}::${photo.isAnimatedImage}::${screenWidth.round()}::$dpr';
     if (_cachedThumbKey == key && _cachedFallbackThumb != null) {
       return _cachedFallbackThumb!;
     }
-    final provider = PhotoImageProviders.forTier(
+    final provider = PhotoImageProviders.stillForTier(
       photo.assetPath,
       tier: PhotoDecodeTier.editorialCard,
       logicalScreenWidth: screenWidth,
       devicePixelRatio: dpr,
+      isAnimated: photo.isAnimatedImage,
     );
     _cachedThumbKey = key;
     _cachedFallbackThumb = provider;
+    return provider;
+  }
+
+  ImageProvider _resolveCachedStillFlightImage(
+    PhotoItem photo,
+    double screenWidth,
+    double dpr,
+  ) {
+    final key = '${photo.id}::${photo.assetPath}::${screenWidth.round()}::$dpr';
+    if (_cachedStillFlightKey == key && _cachedStillFlightProvider != null) {
+      return _cachedStillFlightProvider!;
+    }
+    final provider = PhotoImageProviders.stillFullScreen(
+      photo.assetPath,
+      logicalScreenWidth: screenWidth,
+      devicePixelRatio: dpr,
+    );
+    _cachedStillFlightKey = key;
+    _cachedStillFlightProvider = provider;
     return provider;
   }
 
@@ -263,7 +286,13 @@ class PhotoZoomRoute extends PageRoute<void> {
     }
 
     final photoTheme = _resolveCachedTheme(handle.activePhoto);
-    final ImageProvider activeImg = handle.activeProvider;
+    final ImageProvider activeImg = handle.activePhoto.isAnimatedImage
+        ? _resolveCachedStillFlightImage(
+            handle.activePhoto,
+            screenSize.width,
+            media.devicePixelRatio,
+          )
+        : handle.activeProvider;
     final ImageProvider fallbackThumb = _resolveCachedFallbackThumb(
       handle.activePhoto,
       screenSize.width,

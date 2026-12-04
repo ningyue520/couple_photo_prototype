@@ -27,6 +27,7 @@ class MemoryInteractionStore extends ChangeNotifier {
   Timer? _debounce;
   int _version = 0;
   int _persistedVersion = 0;
+  int _reloadEpoch = 0;
   bool _hasDiscoveredFlip = false;
   bool _loadFailed = false;
   bool _disposed = false;
@@ -44,6 +45,38 @@ class MemoryInteractionStore extends ChangeNotifier {
   }
 
   Future<void> load() => _loadFuture ??= _load();
+
+  /// 离线整库恢复后从磁盘重新加载互动数据，丢弃旧内存态与待写防抖。
+  Future<void> reloadFromDisk() async {
+    final reloadEpoch = ++_reloadEpoch;
+    _debounce?.cancel();
+    _debounce = null;
+    final inFlightWrite = _writeFuture;
+    if (inFlightWrite != null) {
+      try {
+        await inFlightWrite;
+      } catch (_) {
+        // Ignore stale write failure before reloading restored disk snapshot.
+      }
+    }
+    if (reloadEpoch != _reloadEpoch) return;
+    _hearts.clear();
+    _userWhispers.clear();
+    _hasDiscoveredFlip = false;
+    _version = 0;
+    _persistedVersion = 0;
+    _loadFailed = false;
+    _loadFuture = null;
+    for (final notifier in _heartNotifiers.values) {
+      notifier.value = 0;
+    }
+    _updateTotal();
+    await load();
+    if (reloadEpoch == _reloadEpoch && !_disposed) {
+      _updateTotal();
+      notifyListeners();
+    }
+  }
 
   Future<void> _load() async {
     try {
@@ -264,6 +297,7 @@ class MemoryInteractionStore extends ChangeNotifier {
   }
 
   Future<void> _persist({int? flushVersion}) async {
+    final reloadEpoch = _reloadEpoch;
     if (_version == _persistedVersion) return;
     if (_loadFailed) return;
     try {
@@ -272,7 +306,9 @@ class MemoryInteractionStore extends ChangeNotifier {
       // Automatic persistence must never overwrite data after a failed read.
       return;
     }
+    if (reloadEpoch != _reloadEpoch) return;
     while (_persistedVersion < _version) {
+      if (reloadEpoch != _reloadEpoch) return;
       if (_debounce != null &&
           (flushVersion == null || _persistedVersion >= flushVersion)) {
         return;
@@ -280,12 +316,14 @@ class MemoryInteractionStore extends ChangeNotifier {
       final current = _writeFuture ??= _writeSnapshot();
       final succeeded = await current;
       if (identical(_writeFuture, current)) _writeFuture = null;
+      if (reloadEpoch != _reloadEpoch) return;
       if (!succeeded) return;
     }
   }
 
   Future<bool> _writeSnapshot() async {
     final version = _version;
+    final reloadEpoch = _reloadEpoch;
     final payload = <String, dynamic>{
       'schemaVersion': currentSchemaVersion,
       'hearts': _hearts,
@@ -299,7 +337,7 @@ class MemoryInteractionStore extends ChangeNotifier {
         'write',
         <String, dynamic>{'content': jsonEncode(payload)},
       );
-      if (result != true) return false;
+      if (result != true || reloadEpoch != _reloadEpoch) return false;
       _persistedVersion = version;
       return true;
     } on MissingPluginException {

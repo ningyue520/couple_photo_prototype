@@ -4,11 +4,13 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
 import '../services/album_library_store.dart';
+import '../services/diagnostic_log_service.dart';
 import '../services/media_import_service.dart';
 import '../services/photo_palette_extractor.dart';
 import '../theme/app_theme.dart';
 import '../utils/image_providers.dart';
 import 'album_action_sheets.dart';
+import 'glass_toast.dart';
 import 'liquid_glass.dart';
 import 'spring_pressable.dart';
 
@@ -60,10 +62,15 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
   final List<PhotoItem> _pickedPhotos = <PhotoItem>[];
   final List<ImportedPhotoRecord> _pendingMedia = [];
   final Set<String> _draftPaths = {};
+  final Set<String> _stagedAudioPaths = <String>{};
   late AdaptivePhotoTheme _liveTheme;
+  String? _bgmPath;
+  String? _bgmTitle;
   String? _createdAlbumId;
   bool _importing = false;
+  bool _pickingAudio = false;
   bool _submitting = false;
+  bool _committed = false;
 
   @override
   void initState() {
@@ -80,22 +87,42 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
         (widget.libraryStore.categories.isNotEmpty
             ? widget.libraryStore.categories.first
             : '日常');
+    _bgmPath = existing?.hasCustomBgm == true ? existing!.bgmPath!.trim() : null;
+    _bgmTitle = existing?.hasCustomBgm == true ? existing!.bgmTitle : null;
     _liveTheme = widget.initialTheme;
   }
 
   @override
   void dispose() {
+    _cleanupUncommittedDraftAudios();
     _titleCtrl.dispose();
     _subtitleCtrl.dispose();
     _dateCtrl.dispose();
     super.dispose();
   }
 
+  void _cleanupUncommittedDraftAudios() {
+    if (_stagedAudioPaths.isEmpty) return;
+    final List<String> candidates = List<String>.from(_stagedAudioPaths);
+    _stagedAudioPaths.clear();
+    final String? existingBgm = widget.existingAlbum?.bgmPath?.trim();
+    for (final path in candidates) {
+      if (path.isEmpty || path == existingBgm) continue;
+      if (_committed && path == _bgmPath) continue;
+      if (widget.libraryStore.containsMediaPath(path)) continue;
+      unawaited(MediaImportService.instance.deleteLocalFile(path));
+    }
+  }
+
   Future<void> _pickInitialPhotos() async {
     if (_importing || _submitting) return;
     _importing = true;
     try {
-      final records = await showImportPhotosSheet(context, theme: _liveTheme);
+      final records = await showImportPhotosSheet(
+        context,
+        theme: _liveTheme,
+        spaceSaver: widget.libraryStore.spaceSaverEnabled,
+      );
       if (!mounted || records.isEmpty) return;
       await _prepareDraftPhotos(records);
     } finally {
@@ -135,6 +162,10 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
           takenAtMs: r.takenAtMs,
           takenTimeSource: r.takenTimeSource ?? 'unknown',
           exifSummary: r.exifSummary,
+          mediaType: r.mediaType,
+          motionVideoPath: r.motionVideoPath,
+          motionDurationMs: r.motionDurationMs,
+          hasMotionAudio: r.hasMotionAudio,
         ),
       );
     }
@@ -143,13 +174,87 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
       _pendingMedia.addAll(records);
       _pickedPhotos.addAll(newItems);
       if (_pickedPhotos.isNotEmpty) {
+        final ThemeAtmosphere lockedAtmosphere = widget.initialTheme.isLight
+            ? ThemeAtmosphere.morningLight
+            : ThemeAtmosphere.velvetDark;
         _liveTheme = AdaptivePhotoTheme.fromPhoto(
           _pickedPhotos.first,
-          atmosphere: widget.libraryStore.themeAtmosphere,
+          atmosphere: lockedAtmosphere,
         );
       }
     });
     V3HapticsBridge.trigger('glass_switch');
+  }
+
+  Future<void> _pickBgmAudio() async {
+    if (_pickingAudio || _importing || _submitting) return;
+    setState(() => _pickingAudio = true);
+    try {
+      final result = await MediaImportService.instance.pickAudio();
+      if (!mounted) {
+        final String? orphanPath = result.path?.trim();
+        if (result.status == AudioPickStatus.success &&
+            orphanPath != null &&
+            orphanPath.isNotEmpty &&
+            !widget.libraryStore.containsMediaPath(orphanPath)) {
+          unawaited(MediaImportService.instance.deleteLocalFile(orphanPath));
+        }
+        return;
+      }
+      if (result.status == AudioPickStatus.cancelled) {
+        return;
+      }
+      final String? newPath = result.path?.trim();
+      if (result.status != AudioPickStatus.success ||
+          newPath == null ||
+          newPath.isEmpty) {
+        GlassToast.show(
+          context,
+          DiagnosticLogService.describeStructuredError(result.errorCode),
+          theme: _liveTheme,
+          icon: Icons.music_off_rounded,
+        );
+        return;
+      }
+      final String newTitle =
+          (result.title != null && result.title!.trim().isNotEmpty)
+              ? result.title!.trim()
+              : '自定义配乐';
+      final String? previousPath = _bgmPath;
+      if (previousPath != null &&
+          previousPath != newPath &&
+          _stagedAudioPaths.remove(previousPath) &&
+          !widget.libraryStore.containsMediaPath(previousPath)) {
+        unawaited(MediaImportService.instance.deleteLocalFile(previousPath));
+      }
+      if (newPath != widget.existingAlbum?.bgmPath?.trim()) {
+        _stagedAudioPaths.add(newPath);
+      }
+      V3HapticsBridge.trigger('glass_switch');
+      setState(() {
+        _bgmPath = newPath;
+        _bgmTitle = newTitle;
+      });
+    } finally {
+      if (mounted) {
+        setState(() => _pickingAudio = false);
+      }
+    }
+  }
+
+  void _clearBgmAudio() {
+    if (_pickingAudio || _submitting) return;
+    V3HapticsBridge.trigger('light_tap');
+    final String? previousPath = _bgmPath;
+    if (previousPath != null &&
+        _stagedAudioPaths.remove(previousPath) &&
+        !widget.libraryStore.containsMediaPath(previousPath)) {
+      unawaited(MediaImportService.instance.deleteLocalFile(previousPath));
+    }
+    setState(() {
+      _bgmPath = null;
+      _bgmTitle = null;
+    });
   }
 
   Future<void> _addInlineCategory() async {
@@ -166,7 +271,7 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
   }
 
   Future<void> _submit() async {
-    if (_submitting || _importing) return;
+    if (_submitting || _importing || _pickingAudio) return;
     _submitting = true;
     try {
       final store = widget.libraryStore;
@@ -175,6 +280,15 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
       final newPhotos = _pickedPhotos
           .where((photo) => !store.containsPhotoPath(photo.assetPath))
           .toList(growable: false);
+      final String? normalizedBgmPath =
+          (_bgmPath != null && _bgmPath!.trim().isNotEmpty)
+              ? _bgmPath!.trim()
+              : null;
+      final String? normalizedBgmTitle = normalizedBgmPath != null
+          ? ((_bgmTitle != null && _bgmTitle!.trim().isNotEmpty)
+                ? _bgmTitle!.trim()
+                : '自定义配乐')
+          : null;
       final String albumId;
       if (existingId != null) {
         albumId = existingId;
@@ -184,6 +298,9 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
           subtitle: _subtitleCtrl.text.trim(),
           date: _dateCtrl.text.trim(),
           category: _selectedCategory,
+          bgmPath: normalizedBgmPath,
+          bgmTitle: normalizedBgmTitle,
+          clearBgm: normalizedBgmPath == null,
         );
         store.addPhotoItemsToAlbum(albumId, newPhotos);
       } else {
@@ -193,10 +310,16 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
           date: _dateCtrl.text.trim(),
           category: _selectedCategory,
           initialPhotos: newPhotos,
+          bgmPath: normalizedBgmPath,
+          bgmTitle: normalizedBgmTitle,
         );
         albumId = created.albumId;
         _createdAlbumId = albumId;
       }
+      if (normalizedBgmPath != null) {
+        _stagedAudioPaths.remove(normalizedBgmPath);
+      }
+      _committed = true;
       if (_pendingMedia.isNotEmpty &&
           !await saveImportedPhotos(context, store, _pendingMedia)) {
         return;
@@ -463,13 +586,17 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
                                 color: _liveTheme.accent,
                               ),
                               const SizedBox(width: 8),
-                              Text(
-                                _pickedPhotos.isEmpty
-                                    ? (isEdit ? '追加照片' : '从手机挑照片并自动取色')
-                                    : '已挑 ${_pickedPhotos.length} 张（可继续追加）',
-                                style: TextStyle(
-                                  fontSize: 13,
-                                  color: _liveTheme.textPrimary,
+                              Flexible(
+                                child: Text(
+                                  _pickedPhotos.isEmpty
+                                      ? (isEdit ? '追加照片' : '从手机挑照片并自动取色')
+                                      : '已挑 ${_pickedPhotos.length} 张（可继续追加）',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 13,
+                                    color: _liveTheme.textPrimary,
+                                  ),
                                 ),
                               ),
                             ],
@@ -495,11 +622,12 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
                             width: 60,
                             height: 60,
                             child: Image(
-                              image: PhotoImageProviders.forTier(
+                              image: PhotoImageProviders.stillForTier(
                                 p.assetPath,
                                 tier: PhotoDecodeTier.microGrid,
                                 logicalScreenWidth: 360,
                                 devicePixelRatio: 2,
+                                isAnimated: p.isAnimatedImage,
                               ),
                               fit: BoxFit.cover,
                             ),
@@ -509,6 +637,8 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
                     ),
                   ),
                 ],
+                const SizedBox(height: 14),
+                _buildBgmSelectorTile(),
                       ],
                     ),
                   ),
@@ -549,6 +679,131 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
             ),
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildBgmSelectorTile() {
+    final bool hasBgm = _bgmPath != null && _bgmPath!.trim().isNotEmpty;
+    final String displayTitle = hasBgm
+        ? ((_bgmTitle != null && _bgmTitle!.trim().isNotEmpty)
+              ? _bgmTitle!.trim()
+              : '自定义配乐')
+        : '默认 · 海浪轻语';
+
+    return Container(
+      key: const Key('create_album_bgm_tile'),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(16),
+        color: _liveTheme.cardSurfaceBg,
+        border: Border.all(color: _liveTheme.cardBorderColor),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Icon(
+                hasBgm ? Icons.music_note_rounded : Icons.music_note_outlined,
+                size: 18,
+                color: _liveTheme.accent,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      '剧场配乐',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: AppTheme.secondaryMetaStyle.copyWith(
+                        fontSize: 11.5,
+                        color: _liveTheme.textSecondary,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      displayTitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w500,
+                        color: _liveTheme.textPrimary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: <Widget>[
+              SpringPressable(
+                key: const Key('create_album_pick_bgm_btn'),
+                onTap: _pickingAudio ? null : _pickBgmAudio,
+                borderRadius: 999,
+                rippleColor: _liveTheme.accent,
+                hapticCue: 'light_tap',
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 7,
+                  ),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(999),
+                    color: _liveTheme.accentSoft,
+                    border: Border.all(
+                      color: _liveTheme.accent.withValues(alpha: 0.36),
+                    ),
+                  ),
+                  child: Text(
+                    _pickingAudio ? '挑选音乐中…' : '选择本地音乐',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
+                      color: _liveTheme.textPrimary,
+                    ),
+                  ),
+                ),
+              ),
+              if (hasBgm)
+                SpringPressable(
+                  key: const Key('create_album_clear_bgm_btn'),
+                  onTap: _pickingAudio ? null : _clearBgmAudio,
+                  borderRadius: 999,
+                  rippleColor: _liveTheme.accent,
+                  hapticCue: 'light_tap',
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 7,
+                    ),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(color: _liveTheme.dividerColor),
+                    ),
+                    child: Text(
+                      '恢复默认',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: _liveTheme.textSecondary,
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ],
       ),
     );
   }

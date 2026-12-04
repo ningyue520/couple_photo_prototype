@@ -18,6 +18,7 @@ class HomeMagazineHeader extends StatelessWidget {
     required this.onSearchTap,
     required this.onAtmosphereTap,
     required this.onCoupleProfileTap,
+    this.onSettingsTap,
   });
 
   final AdaptivePhotoTheme theme;
@@ -29,6 +30,7 @@ class HomeMagazineHeader extends StatelessWidget {
   final VoidCallback onSearchTap;
   final VoidCallback onAtmosphereTap;
   final VoidCallback onCoupleProfileTap;
+  final VoidCallback? onSettingsTap;
 
   @override
   Widget build(BuildContext context) {
@@ -83,7 +85,7 @@ class HomeMagazineHeader extends StatelessWidget {
                     ),
                   ),
                 ),
-                const SizedBox(width: 8),
+                const SizedBox(width: 6),
                 Semantics(
                   button: true,
                   label: '切换主题氛围',
@@ -106,6 +108,32 @@ class HomeMagazineHeader extends StatelessWidget {
                     ),
                   ),
                 ),
+                if (onSettingsTap != null) ...<Widget>[
+                  const SizedBox(width: 6),
+                  Semantics(
+                    button: true,
+                    label: '画廊设置与备份',
+                    child: SpringPressable(
+                      key: const Key('home_settings_btn'),
+                      onTap: onSettingsTap!,
+                      borderRadius: 999,
+                      rippleColor: theme.accent,
+                      child: LiquidGlassContainer(
+                        theme: theme,
+                        borderRadius: 999,
+                        blurSigma: 0,
+                        enableBlur: false,
+                        fillColor: theme.glassFillElevated,
+                        padding: const EdgeInsets.all(8.5),
+                        child: Icon(
+                          Icons.tune_rounded,
+                          size: 18,
+                          color: theme.textPrimary,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
               ],
             ),
             const SizedBox(height: 4),
@@ -115,12 +143,18 @@ class HomeMagazineHeader extends StatelessWidget {
                 Flexible(
                   child: SpringPressable(
                     onTap: onCoupleProfileTap,
-                    borderRadius: 8,
+                    borderRadius: 999,
                     rippleColor: theme.accent,
-                    child: Padding(
+                    child: Container(
                       padding: const EdgeInsets.symmetric(
-                        vertical: 2,
-                        horizontal: 1,
+                        vertical: 2.5,
+                        horizontal: 8,
+                      ),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(999),
+                        color: theme.accent.withValues(
+                          alpha: theme.isLight ? 0.09 : 0.16,
+                        ),
                       ),
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
@@ -330,7 +364,7 @@ class _CategoryTabItem extends StatelessWidget {
                   height: 2.5,
                   decoration: BoxDecoration(
                     borderRadius: BorderRadius.circular(99),
-                    color: theme.controlActiveBg.withValues(
+                    color: theme.accent.withValues(
                       alpha: proximity.clamp(0.0, 1.0),
                     ),
                   ),

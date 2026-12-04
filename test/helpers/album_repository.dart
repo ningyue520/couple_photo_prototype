@@ -1,10 +1,9 @@
 import 'dart:convert';
 
+import 'package:couple_photo_prototype/models/album_model.dart';
 import 'package:flutter/services.dart';
 
-import '../models/album_model.dart';
-
-/// 从本地资源清单加载示例影集。
+/// 从本地资源清单加载示例影集（仅供单元测试使用）。
 class AlbumRepository {
   const AlbumRepository({
     this.manifestAssetPath = 'assets/data/album_seaside.json',

@@ -257,19 +257,19 @@ class _AnniversaryDatePickerDialogState
     final isLight = theme.isLight;
     final viewInsets = MediaQuery.viewInsetsOf(context);
     final Color surfaceBg =
-        isLight ? const Color(0xFFFFFFFF) : const Color(0xFF181C26);
+        isLight ? const Color(0xFFFFFCF8) : const Color(0xFF1C1A18);
     final Color primaryInk =
-        isLight ? const Color(0xFF171A21) : const Color(0xFFF6F8FB);
+        isLight ? const Color(0xFF1F1C19) : const Color(0xFFF5EFE8);
     final Color mutedInk =
-        isLight ? const Color(0xFF6B7280) : const Color(0xFF9EA8B8);
+        isLight ? const Color(0xFF6B635C) : const Color(0xFFABA298);
     final Color borderSubtle =
-        isLight ? const Color(0xFFF1F4F9) : Colors.white.withValues(alpha: 0.10);
+        isLight ? const Color(0xFFEFE8DF) : Colors.white.withValues(alpha: 0.10);
     final Color primaryBtnBg =
-        isLight ? const Color(0xFF171B24) : const Color(0xFFF6F8FB);
+        isLight ? const Color(0xFF221E1B) : const Color(0xFFF5EFE8);
     final Color primaryBtnFg =
-        isLight ? Colors.white : const Color(0xFF151922);
+        isLight ? const Color(0xFFFAF7F2) : const Color(0xFF161412);
     final Color pillHoverBg =
-        isLight ? const Color(0xFFF1F5F9) : Colors.white.withValues(alpha: 0.08);
+        isLight ? const Color(0xFFF3ECE2) : Colors.white.withValues(alpha: 0.08);
 
     return SafeArea(
       child: AnimatedPadding(
@@ -447,9 +447,11 @@ class _AnniversaryDatePickerDialogState
                               const SizedBox(height: 6),
                               Text(
                                 _inputError!,
-                                style: const TextStyle(
+                                style: TextStyle(
                                   fontSize: 12,
-                                  color: Color(0xFFE11D48),
+                                  color: isLight
+                                      ? const Color(0xFFB56576)
+                                      : const Color(0xFFDDA8B3),
                                 ),
                               ),
                             ],
@@ -725,26 +727,27 @@ class _AnniversaryDatePickerState extends State<AnniversaryDatePicker> {
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
 
     final Color primaryInk =
-        isLight ? const Color(0xFF171A21) : const Color(0xFFF6F8FB);
+        isLight ? const Color(0xFF1F1C19) : const Color(0xFFF5EFE8);
     final Color secondaryInk =
-        isLight ? const Color(0xFF4B5563) : const Color(0xFFB8C0CE);
+        isLight ? const Color(0xFF564F49) : const Color(0xFFABA298);
     final Color mutedInk =
-        isLight ? const Color(0xFF9CA3AF) : const Color(0xFF818B9C);
+        isLight ? const Color(0xFF8C8278) : const Color(0xFF847B72);
     final Color chipBg =
-        isLight ? const Color(0xFFF1F5F9) : Colors.white.withValues(alpha: 0.08);
+        isLight ? const Color(0xFFF3ECE2) : Colors.white.withValues(alpha: 0.08);
     final Color softCellBg =
-        isLight ? const Color(0xFFF8FAFC) : Colors.white.withValues(alpha: 0.05);
+        isLight ? const Color(0xFFF8F4EE) : Colors.white.withValues(alpha: 0.05);
     final Color activeBg =
-        isLight ? const Color(0xFF171B24) : const Color(0xFFF6F8FB);
-    final Color activeFg = isLight ? Colors.white : const Color(0xFF151922);
+        isLight ? const Color(0xFF221E1B) : const Color(0xFFF5EFE8);
+    final Color activeFg =
+        isLight ? const Color(0xFFFAF7F2) : const Color(0xFF161412);
     final Color weekendRose =
-        isLight ? const Color(0xFFFB7185) : const Color(0xFFDF8FA3);
+        isLight ? const Color(0xFFC97B8A) : const Color(0xFFDDA8B3);
     final Color todayFg =
-        isLight ? const Color(0xFFE11D48) : const Color(0xFFF4A5B8);
+        isLight ? const Color(0xFFB56576) : const Color(0xFFDDA8B3);
     final Color todayBg =
-        isLight ? const Color(0xFFFFF1F2) : const Color(0x28DF8FA3);
+        isLight ? const Color(0xFFF7ECEE) : const Color(0x28DDA8B3);
     final Color disabledInk =
-        isLight ? const Color(0xFFD6D3D1) : Colors.white.withValues(alpha: 0.22);
+        isLight ? const Color(0xFFD8D0C6) : Colors.white.withValues(alpha: 0.22);
 
     return Column(
       mainAxisSize: MainAxisSize.min,

@@ -12,6 +12,7 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.SoundPool
@@ -20,6 +21,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.Settings
 import android.system.Os
 import android.view.HapticFeedbackConstants
@@ -32,6 +34,7 @@ import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import org.json.JSONObject
 import java.io.File
+import java.util.Collections
 import java.util.concurrent.Executors
 import kotlin.math.abs
 
@@ -42,10 +45,14 @@ class MainActivity : FlutterActivity() {
     }
 
     private val mediaImport by lazy { MediaImportController(this) }
+    private val audioImport by lazy { AudioImportController(this) }
     private val postcardExport by lazy { PostcardExportController(this) }
+    private val backupArchive by lazy { BackupArchiveController(this, storageExecutor) }
+    private var motionPlayer: MotionVideoPlayerController? = null
 
     private var tiltEvents: EventChannel.EventSink? = null
     private var tiltListener: SensorEventListener? = null
+    private var soundEvents: EventChannel.EventSink? = null
     private var resumed = false
     private var player: MediaPlayer? = null
     private var prepared = false
@@ -54,24 +61,37 @@ class MainActivity : FlutterActivity() {
     private var muted = false
     private var hasFocus = false
     private var focusInterrupted = false
+    private var audioFocusRequest: Any? = null
+    private var ambientTargetVolume = 0.45f
+    private var ambientGeneration = 0
+    @Volatile
+    private var lastStorageError: String? = null
     private var volume = 0f
     private var fade: ValueAnimator? = null
     private var fadeInMs = 600L
     private var soundPool: SoundPool? = null
     private val sfxIds = mutableMapOf<String, Int>()
+    private val loadedSfxIds = Collections.synchronizedSet(mutableSetOf<Int>())
     private val audioManager by lazy { getSystemService(Context.AUDIO_SERVICE) as AudioManager }
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
-        when (change) {
-            AudioManager.AUDIOFOCUS_GAIN -> {
-                focusInterrupted = false
-                hasFocus = true
-                updatePlayback()
-            }
-            AudioManager.AUDIOFOCUS_LOSS -> interruptPlayback()
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                hasFocus = false
-                focusInterrupted = true
-                interruptPlayback(abandonFocus = false)
+        runOnUiThread {
+            when (change) {
+                AudioManager.AUDIOFOCUS_GAIN -> {
+                    focusInterrupted = false
+                    hasFocus = true
+                    updatePlayback()
+                    soundEvents?.success(mapOf("type" to "audio_focus_gained"))
+                }
+                AudioManager.AUDIOFOCUS_LOSS -> {
+                    interruptPlayback()
+                    soundEvents?.success(mapOf("type" to "audio_focus_lost"))
+                }
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                    hasFocus = false
+                    focusInterrupted = true
+                    interruptPlayback(abandonFocus = false)
+                    soundEvents?.success(mapOf("type" to "audio_focus_lost"))
+                }
             }
         }
     }
@@ -123,16 +143,35 @@ class MainActivity : FlutterActivity() {
             override fun onCancel(arguments: Any?) { tiltEvents = null; unregisterTilt() }
         })
         initSoundPool()
+        EventChannel(messenger, "couple_photo_prototype/sound_events").setStreamHandler(object : EventChannel.StreamHandler {
+            override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                soundEvents = events
+            }
+            override fun onCancel(arguments: Any?) {
+                soundEvents = null
+            }
+        })
         MethodChannel(messenger, "couple_photo_prototype/sound").setMethodCallHandler { call, result ->
             when (call.method) {
                 "startAmbient" -> {
-                    fadeInMs = duration(call.argument<Number>("fadeInMs"), 600)
+                    val customAudioPath = call.argument<String>("customAudioPath")?.trim()?.takeIf { it.isNotEmpty() }
+                    val defaultFadeIn = if (customAudioPath != null) 900L else 600L
+                    fadeInMs = duration(call.argument<Number>("fadeInMs"), defaultFadeIn)
+                    ambientGeneration++
                     wantsAmbient = true
                     releasePlayer()
-                    prepareAmbient()
+                    prepareAmbient(customAudioPath, allowFallback = true)
+                    result.success(null)
+                }
+                "switchAmbient" -> {
+                    val customAudioPath = call.argument<String>("customAudioPath")?.trim()?.takeIf { it.isNotEmpty() }
+                    val fadeOutMs = duration(call.argument<Number>("fadeOutMs"), 280L)
+                    val nextFadeInMs = duration(call.argument<Number>("fadeInMs"), if (customAudioPath != null) 900L else 600L)
+                    switchAmbient(customAudioPath, fadeOutMs, nextFadeInMs)
                     result.success(null)
                 }
                 "pauseAmbient" -> {
+                    ambientGeneration++
                     wantsAmbient = false
                     fadeOut(duration(call.argument<Number>("fadeOutMs"), 320))
                     result.success(null)
@@ -146,6 +185,7 @@ class MainActivity : FlutterActivity() {
                     result.success(null)
                 }
                 "stopAmbient" -> {
+                    ambientGeneration++
                     wantsAmbient = false
                     stoppingAmbient = true
                     fadeOut(duration(call.argument<Number>("fadeOutMs"), 320))
@@ -158,9 +198,11 @@ class MainActivity : FlutterActivity() {
                 }
                 "playSfx" -> {
                     val name = call.argument<String>("name")
-                    if (!muted && resumed && name != null) sfxIds[name]?.let {
-                        val level = if (name == "glass_tap") 0.35f else 0.52f
-                        soundPool?.play(it, level, level, 1, 0, 1f)
+                    if (!muted && resumed && name != null) sfxIds[name]?.let { sampleId ->
+                        if (loadedSfxIds.contains(sampleId)) {
+                            val level = if (name == "glass_tap") 0.35f else 0.52f
+                            soundPool?.play(sampleId, level, level, 1, 0, 1f)
+                        }
                     }
                     result.success(null)
                 }
@@ -182,7 +224,10 @@ class MainActivity : FlutterActivity() {
                                 result.success(outcome.content)
                             }
                         }
-                    } catch (_: Exception) {
+                    } catch (error: Exception) {
+                        val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
+                        lastStorageError = code
+                        ErrorClassifier.DiagnosticRing.record("storage", "read", code)
                         runOnUiThread {
                             result.error("READ_FAILED", "Could not read the saved state.", null)
                         }
@@ -219,8 +264,12 @@ class MainActivity : FlutterActivity() {
                                 stream.fd.sync()
                             }
                             Os.rename(temporary.absolutePath, file.absolutePath)
+                            lastStorageError = null
                             true
-                        } catch (_: Exception) {
+                        } catch (error: Exception) {
+                            val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
+                            lastStorageError = code
+                            ErrorClassifier.DiagnosticRing.record("storage", "write", code)
                             temporary.delete()
                             backupTemp.delete()
                             false
@@ -241,13 +290,21 @@ class MainActivity : FlutterActivity() {
         })
         MethodChannel(messenger, "couple_photo_prototype/media").setMethodCallHandler { call, result ->
             when (call.method) {
-                "pickPhotos" -> mediaImport.pick(result, false)
+                "pickPhotos" -> {
+                    val spaceSaver = call.argument<Boolean>("spaceSaver") ?: false
+                    mediaImport.pick(result, false, spaceSaver)
+                }
                 "capturePhoto" -> mediaImport.capture(result, false)
-                "pickPhotosDetailed" -> mediaImport.pick(result, true)
+                "pickPhotosDetailed" -> {
+                    val spaceSaver = call.argument<Boolean>("spaceSaver") ?: false
+                    mediaImport.pick(result, true, spaceSaver)
+                }
                 "capturePhotoDetailed" -> mediaImport.capture(result, true)
                 "listPendingImports" -> mediaImport.pending(result)
                 "acknowledgeImport" -> mediaImport.acknowledge(call.argument<String>("operationId"), result)
                 "deletePhotoFile" -> mediaImport.delete(call.argument<String>("path"), result)
+                "pickAudio" -> audioImport.pick(result)
+                "exportDiagnostics" -> result.success(ErrorClassifier.DiagnosticRing.snapshot())
                 "saveImageToGallery" -> postcardExport.save(
                     call.argument<ByteArray>("bytes"), call.argument<String>("fileName"), result
                 )
@@ -262,6 +319,31 @@ class MainActivity : FlutterActivity() {
             if (call.method == "play") { playHaptic(call.argument<String>("cue")); result.success(null) }
             else result.notImplemented()
         }
+        MethodChannel(messenger, BackupArchiveController.METHOD_CHANNEL).setMethodCallHandler { call, result ->
+            backupArchive.onMethodCall(call, result)
+        }
+        EventChannel(messenger, BackupArchiveController.EVENT_CHANNEL).setStreamHandler(object : EventChannel.StreamHandler {
+            override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                backupArchive.setProgressSink(events)
+            }
+            override fun onCancel(arguments: Any?) {
+                backupArchive.setProgressSink(null)
+            }
+        })
+        motionPlayer?.disposeAll()
+        val motionController = MotionVideoPlayerController(this, flutterEngine.renderer)
+        motionPlayer = motionController
+        MethodChannel(messenger, MotionVideoPlayerController.METHOD_CHANNEL).setMethodCallHandler { call, result ->
+            motionController.onMethodCall(call, result)
+        }
+        EventChannel(messenger, MotionVideoPlayerController.EVENT_CHANNEL).setStreamHandler(object : EventChannel.StreamHandler {
+            override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                motionController.setEventSink(events)
+            }
+            override fun onCancel(arguments: Any?) {
+                motionController.setEventSink(null)
+            }
+        })
     }
 
     private data class ReadOutcome(val content: String?, val hasError: Boolean)
@@ -334,7 +416,11 @@ class MainActivity : FlutterActivity() {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        mediaImport.onActivityResult(requestCode, resultCode, data)
+        if (!mediaImport.onActivityResult(requestCode, resultCode, data) &&
+            !backupArchive.onActivityResult(requestCode, resultCode, data)
+        ) {
+            audioImport.onActivityResult(requestCode, resultCode, data)
+        }
     }
 
     private fun duration(value: Number?, default: Long): Long = (value?.toLong() ?: default).coerceIn(0, 10000)
@@ -378,44 +464,187 @@ class MainActivity : FlutterActivity() {
     private fun assetKey(path: String) = FlutterInjector.instance().flutterLoader().getLookupKeyForAsset(path)
 
     private fun initSoundPool() {
+        soundPool?.release()
+        sfxIds.clear()
+        loadedSfxIds.clear()
         val pool = SoundPool.Builder().setMaxStreams(4).setAudioAttributes(
             AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
         ).build()
+        pool.setOnLoadCompleteListener { _, sampleId, status ->
+            if (status == 0) {
+                loadedSfxIds.add(sampleId)
+            }
+        }
         soundPool = pool
         for ((name, path) in mapOf("shutter" to "assets/audio/sfx_shutter.ogg", "sparkle" to "assets/audio/sfx_sparkle.ogg", "glass_tap" to "assets/audio/sfx_glass_tap.ogg")) {
             try { assets.openFd(assetKey(path)).use { sfxIds[name] = pool.load(it, 1) } } catch (_: Exception) {}
         }
     }
 
-    private fun prepareAmbient() {
+    private fun resolveValidCustomAudioFile(rawPath: String?): File? {
+        if (rawPath.isNullOrBlank()) return null
+        return try {
+            val audioDir = File(filesDir, "user_audio").canonicalFile
+            val target = File(rawPath).canonicalFile
+            if (target.parentFile == audioDir && target.isFile && target.canRead() && target.length() > 0L) {
+                target
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun switchAmbient(customPath: String?, fadeOutMs: Long, nextFadeInMs: Long) {
+        val gen = ++ambientGeneration
+        val current = player
+        val canSmoothFade = current != null &&
+            prepared &&
+            !muted &&
+            resumed &&
+            fadeOutMs > 0L &&
+            try { current.isPlaying } catch (_: IllegalStateException) { false }
+
+        stoppingAmbient = false
+        wantsAmbient = true
+
+        if (canSmoothFade) {
+            animateVolume(current, 0f, fadeOutMs) {
+                if (gen != ambientGeneration || !wantsAmbient || stoppingAmbient) return@animateVolume
+                releasePlayer()
+                fadeInMs = nextFadeInMs
+                prepareAmbient(customPath, allowFallback = true)
+            }
+        } else {
+            releasePlayer()
+            fadeInMs = nextFadeInMs
+            prepareAmbient(customPath, allowFallback = true)
+        }
+    }
+
+    private fun triggerCustomBgmFallback(reasonCode: String) {
+        ErrorClassifier.DiagnosticRing.record("sound", "custom_bgm_fallback", reasonCode)
+        runOnUiThread {
+            soundEvents?.success(mapOf("type" to "custom_bgm_fallback"))
+        }
+        releasePlayer()
+        fadeInMs = 600L
+        prepareAmbient(customPath = null, allowFallback = false)
+    }
+
+    private fun prepareAmbient(customPath: String? = null, allowFallback: Boolean = true) {
+        val customFile = if (customPath != null) {
+            val validated = resolveValidCustomAudioFile(customPath)
+            if (validated == null) {
+                if (allowFallback) {
+                    triggerCustomBgmFallback(ErrorClassifier.CODE_DECODE_FAILED)
+                }
+                return
+            }
+            validated
+        } else {
+            null
+        }
+
         val next = MediaPlayer()
         player = next
         prepared = false
+        ambientTargetVolume = if (customFile != null) 0.32f else 0.45f
         try {
-            next.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
-            assets.openFd(assetKey("assets/audio/seaside_ambient.ogg")).use { next.setDataSource(it.fileDescriptor, it.startOffset, it.length) }
+            next.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build(),
+            )
+            if (customFile != null) {
+                next.setDataSource(customFile.absolutePath)
+            } else {
+                assets.openFd(assetKey("assets/audio/seaside_ambient.ogg")).use {
+                    next.setDataSource(it.fileDescriptor, it.startOffset, it.length)
+                }
+            }
             next.isLooping = true
             next.setOnPreparedListener {
-                if (player === next) { prepared = true; updatePlayback() }
+                if (player === next) {
+                    prepared = true
+                    updatePlayback()
+                }
             }
             next.setOnErrorListener { _, _, _ ->
-                if (player === next) releasePlayer()
+                if (player === next) {
+                    if (customFile != null && allowFallback) {
+                        triggerCustomBgmFallback(ErrorClassifier.CODE_DECODE_FAILED)
+                    } else {
+                        ErrorClassifier.DiagnosticRing.record("sound", "ambient_error", ErrorClassifier.CODE_DECODE_FAILED)
+                        releasePlayer()
+                    }
+                }
                 true
             }
             next.prepareAsync()
-        } catch (_: Exception) { if (player === next) releasePlayer() }
+        } catch (error: Exception) {
+            if (player === next) {
+                if (customFile != null && allowFallback) {
+                    triggerCustomBgmFallback(ErrorClassifier.CODE_DECODE_FAILED)
+                } else {
+                    ErrorClassifier.DiagnosticRing.record(
+                        "sound",
+                        "ambient_prepare",
+                        ErrorClassifier.classify(error, ErrorClassifier.CODE_DECODE_FAILED),
+                    )
+                    releasePlayer()
+                }
+            }
+        }
     }
 
-    @Suppress("DEPRECATION")
+    private fun requestAmbientAudioFocus(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val request = (audioFocusRequest as? AudioFocusRequest)
+                ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build(),
+                    )
+                    .setOnAudioFocusChangeListener(focusListener)
+                    .build()
+                    .also { audioFocusRequest = it }
+            audioManager.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.requestAudioFocus(
+                focusListener,
+                AudioManager.STREAM_MUSIC,
+                AudioManager.AUDIOFOCUS_GAIN,
+            ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        }
+    }
+
+    private fun abandonAmbientAudioFocus() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            (audioFocusRequest as? AudioFocusRequest)?.let {
+                audioManager.abandonAudioFocusRequest(it)
+            }
+            audioFocusRequest = null
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.abandonAudioFocus(focusListener)
+        }
+    }
+
     private fun updatePlayback() {
         val current = player ?: return
         if (!prepared || !wantsAmbient || muted || !resumed || focusInterrupted) return
-        if (!hasFocus) hasFocus = audioManager.requestAudioFocus(focusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        if (!hasFocus) hasFocus = requestAmbientAudioFocus()
         if (!hasFocus) return
         try {
             fade?.cancel()
             if (!current.isPlaying) { volume = 0f; current.setVolume(0f, 0f); current.start() }
-            animateVolume(current, 0.45f, fadeInMs) {}
+            animateVolume(current, ambientTargetVolume, fadeInMs) {}
         } catch (_: IllegalStateException) { releasePlayer() }
     }
 
@@ -456,13 +685,12 @@ class MainActivity : FlutterActivity() {
         if (stoppingAmbient) releasePlayer() else pauseImmediately(abandonFocus)
     }
 
-    @Suppress("DEPRECATION")
     private fun pauseImmediately(abandonFocus: Boolean = true) {
         fade?.cancel(); fade = null
         try { if (prepared && player?.isPlaying == true) player?.pause() } catch (_: IllegalStateException) {}
         volume = 0f
         if (abandonFocus) {
-            if (hasFocus || focusInterrupted) audioManager.abandonAudioFocus(focusListener)
+            if (hasFocus || focusInterrupted) abandonAmbientAudioFocus()
             hasFocus = false
             focusInterrupted = false
         }
@@ -476,10 +704,19 @@ class MainActivity : FlutterActivity() {
         prepared = false
     }
 
+    private fun resolveVibrator(): Vibrator? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            (getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+        } else {
+            @Suppress("DEPRECATION")
+            getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+        }
+
     private fun playHaptic(cue: String?) {
         if (cue !in setOf("light_tap", "glass_switch", "magnetic_snap", "sparkle_charge", "polaroid_drop")) return
+        @Suppress("DEPRECATION")
         if (Settings.System.getInt(contentResolver, Settings.System.HAPTIC_FEEDBACK_ENABLED, 1) == 0) return
-        val vibrator = getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+        val vibrator = resolveVibrator()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && vibrator?.hasVibrator() == true && checkSelfPermission(Manifest.permission.VIBRATE) == PackageManager.PERMISSION_GRANTED) {
             try {
                 val effect = when (cue) {
@@ -501,17 +738,24 @@ class MainActivity : FlutterActivity() {
         resumed = false
         unregisterTilt()
         interruptPlayback()
+        motionPlayer?.pauseActive()
         super.onPause()
     }
     override fun onDestroy() {
         mediaImport.setProgressSink(null)
+        audioImport.dispose()
         postcardExport.dispose()
+        backupArchive.dispose()
+        motionPlayer?.disposeAll()
+        motionPlayer = null
+        soundEvents = null
         tiltEvents = null
         unregisterTilt()
         releasePlayer()
         soundPool?.release()
         soundPool = null
         sfxIds.clear()
+        loadedSfxIds.clear()
         super.onDestroy()
     }
 }

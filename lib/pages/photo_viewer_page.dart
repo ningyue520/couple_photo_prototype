@@ -6,12 +6,14 @@ import 'package:extended_image/extended_image.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/physics.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
 import '../services/album_library_store.dart';
 import '../services/memory_interaction_store.dart';
+import '../services/motion_player_service.dart';
 import '../services/sound_service.dart';
 import '../services/tilt_sensor_service.dart';
 import '../theme/app_motion.dart';
@@ -81,8 +83,79 @@ class _PullTransformState {
   int get hashCode => Object.hash(offset, scale);
 }
 
+class _MotionPlaybackState {
+  const _MotionPlaybackState({
+    this.textureId,
+    this.photoId,
+    this.videoAspectRatio,
+    this.isLivePlaying = false,
+    this.hasFirstFrame = false,
+    this.mountTexture = false,
+    this.isAnimatedImagePaused = false,
+  });
+
+  static const idle = _MotionPlaybackState();
+
+  final int? textureId;
+  final String? photoId;
+  final double? videoAspectRatio;
+  final bool isLivePlaying;
+  final bool hasFirstFrame;
+  final bool mountTexture;
+  final bool isAnimatedImagePaused;
+
+  _MotionPlaybackState copyWith({
+    int? textureId,
+    bool clearTexture = false,
+    String? photoId,
+    bool clearPhotoId = false,
+    double? videoAspectRatio,
+    bool clearAspectRatio = false,
+    bool? isLivePlaying,
+    bool? hasFirstFrame,
+    bool? mountTexture,
+    bool? isAnimatedImagePaused,
+  }) {
+    return _MotionPlaybackState(
+      textureId: clearTexture ? null : (textureId ?? this.textureId),
+      photoId: clearPhotoId ? null : (photoId ?? this.photoId),
+      videoAspectRatio: clearAspectRatio
+          ? null
+          : (videoAspectRatio ?? this.videoAspectRatio),
+      isLivePlaying: isLivePlaying ?? this.isLivePlaying,
+      hasFirstFrame: hasFirstFrame ?? this.hasFirstFrame,
+      mountTexture: mountTexture ?? this.mountTexture,
+      isAnimatedImagePaused:
+          isAnimatedImagePaused ?? this.isAnimatedImagePaused,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is _MotionPlaybackState &&
+          other.textureId == textureId &&
+          other.photoId == photoId &&
+          other.videoAspectRatio == videoAspectRatio &&
+          other.isLivePlaying == isLivePlaying &&
+          other.hasFirstFrame == hasFirstFrame &&
+          other.mountTexture == mountTexture &&
+          other.isAnimatedImagePaused == isAnimatedImagePaused;
+
+  @override
+  int get hashCode => Object.hash(
+    textureId,
+    photoId,
+    videoAspectRatio,
+    isLivePlaying,
+    hasFirstFrame,
+    mountTexture,
+    isAnimatedImagePaused,
+  );
+}
+
 class _PhotoViewerPageState extends State<PhotoViewerPage>
-    with TickerProviderStateMixin {
+    with TickerProviderStateMixin, WidgetsBindingObserver {
   static final ValueNotifier<bool> _neverHideFallback = ValueNotifier<bool>(false);
   late final ExtendedPageController _pageController;
   final Map<int, GlobalKey<ExtendedImageGestureState>> _gestureKeys =
@@ -95,6 +168,17 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   final ValueNotifier<_PullTransformState> _pullState =
       ValueNotifier<_PullTransformState>(_PullTransformState.zero);
   final ValueNotifier<bool> _isPullingDownNotifier = ValueNotifier<bool>(false);
+  final ValueNotifier<_MotionPlaybackState> _motionState =
+      ValueNotifier<_MotionPlaybackState>(_MotionPlaybackState.idle);
+  final ValueNotifier<bool> _isZoomedNotifier = ValueNotifier<bool>(false);
+  final ValueNotifier<bool> _isAppResumedNotifier = ValueNotifier<bool>(true);
+  late final ValueNotifier<bool> _isRouteHidingNotifier;
+  late final Listenable _motionControlListenable;
+  StreamSubscription<MotionPlayerEvent>? _motionEventSub;
+  Timer? _motionAutoPlayTimer;
+  Timer? _motionFadeDisposeTimer;
+  int _motionSessionGen = 0;
+  String? _autoPlayedLivePhotoId;
   _PullTransformState _pullResetStart = _PullTransformState.zero;
   bool _isPullResetting = false;
   int _pullResetGeneration = 0;
@@ -174,6 +258,23 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       value: 0.0,
     )..addListener(_onPullResetTick);
 
+    _isRouteHidingNotifier = ValueNotifier<bool>(
+      widget.hideViewerPhotoNotifier?.value ?? false,
+    );
+    _motionControlListenable = Listenable.merge(<Listenable>[
+      _isPullingDownNotifier,
+      _motionState,
+      _isZoomedNotifier,
+      _isRouteHidingNotifier,
+      _isAppResumedNotifier,
+    ]);
+    widget.hideViewerPhotoNotifier?.addListener(_onHideViewerPhotoChanged);
+    WidgetsBinding.instance.addObserver(this);
+    _motionEventSub = MotionPlayerService.instance.events.listen(
+      _onMotionPlayerEvent,
+      onError: (_) {},
+    );
+
     TiltSensorService.instance.attach();
     _enterImmersiveMode();
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -181,12 +282,59 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       _syncZoomHandle(_currentIndex);
       _precacheNeighbors(_currentIndex);
       _scheduleFlipPeekIfNeeded();
+      _maybeAutoPlayCurrentLivePhoto();
     });
+  }
+
+  @override
+  void didUpdateWidget(covariant PhotoViewerPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.hideViewerPhotoNotifier != widget.hideViewerPhotoNotifier) {
+      oldWidget.hideViewerPhotoNotifier?.removeListener(
+        _onHideViewerPhotoChanged,
+      );
+      widget.hideViewerPhotoNotifier?.addListener(_onHideViewerPhotoChanged);
+      final bool hiding = widget.hideViewerPhotoNotifier?.value ?? false;
+      if (_isRouteHidingNotifier.value != hiding) {
+        _isRouteHidingNotifier.value = hiding;
+        if (hiding) {
+          _stopLivePhotoPlayback();
+        } else {
+          _maybeAutoPlayCurrentLivePhoto();
+        }
+      }
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (AppMotion.reduceMotionOf(context)) {
+      _stopLivePhotoPlayback();
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final bool resumed = state == AppLifecycleState.resumed;
+    if (_isAppResumedNotifier.value == resumed) return;
+    _isAppResumedNotifier.value = resumed;
+    if (!resumed) {
+      _stopLivePhotoPlayback();
+    }
   }
 
   @override
   void dispose() {
     _flipPeekTimer?.cancel();
+    _motionAutoPlayTimer?.cancel();
+    _motionFadeDisposeTimer?.cancel();
+    _motionSessionGen += 1;
+    unawaited(_motionEventSub?.cancel());
+    _motionEventSub = null;
+    widget.hideViewerPhotoNotifier?.removeListener(_onHideViewerPhotoChanged);
+    WidgetsBinding.instance.removeObserver(this);
+    unawaited(MotionPlayerService.instance.disposeTexture());
     _precacheQueue.clear();
     TiltSensorService.instance.detach();
     _restoreSystemUi();
@@ -195,6 +343,10 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     _pullResetController.dispose();
     _pullState.dispose();
     _isPullingDownNotifier.dispose();
+    _motionState.dispose();
+    _isZoomedNotifier.dispose();
+    _isAppResumedNotifier.dispose();
+    _isRouteHidingNotifier.dispose();
     _whisperScrollController.dispose();
     _sparkleController.dispose();
     _whisperController.dispose();
@@ -267,11 +419,17 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     if (entries.isEmpty || index < 0 || index >= entries.length) return;
     final photo = entries[index].photo;
     final media = MediaQuery.of(context);
-    final provider = PhotoImageProviders.fullScreen(
-      photo.assetPath,
-      logicalScreenWidth: media.size.width,
-      devicePixelRatio: media.devicePixelRatio,
-    );
+    final provider = photo.isAnimatedImage
+        ? PhotoImageProviders.stillFullScreen(
+            photo.assetPath,
+            logicalScreenWidth: media.size.width,
+            devicePixelRatio: media.devicePixelRatio,
+          )
+        : PhotoImageProviders.fullScreen(
+            photo.assetPath,
+            logicalScreenWidth: media.size.width,
+            devicePixelRatio: media.devicePixelRatio,
+          );
     if (widget.zoomHandle != null) {
       widget.zoomHandle!.activePhoto = photo;
       widget.zoomHandle!.activeProvider = provider;
@@ -325,11 +483,17 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
         continue;
       }
       final photo = entries[neighborIndex].photo;
-      final provider = PhotoImageProviders.fullScreen(
-        photo.assetPath,
-        logicalScreenWidth: media.size.width,
-        devicePixelRatio: media.devicePixelRatio,
-      );
+      final provider = photo.isAnimatedImage
+          ? PhotoImageProviders.stillFullScreen(
+              photo.assetPath,
+              logicalScreenWidth: media.size.width,
+              devicePixelRatio: media.devicePixelRatio,
+            )
+          : PhotoImageProviders.fullScreen(
+              photo.assetPath,
+              logicalScreenWidth: media.size.width,
+              devicePixelRatio: media.devicePixelRatio,
+            );
       _precacheQueue.add((epoch: _precacheEpoch, provider: provider));
     }
     _pumpPrecacheQueue();
@@ -359,6 +523,390 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   double _currentImageScale() {
     final state = _gestureKeys[_currentIndex]?.currentState;
     return state?.gestureDetails?.totalScale ?? 1.0;
+  }
+
+  PhotoItem? _currentPhotoOrNull() {
+    final entries = _liveEntries;
+    if (entries.isEmpty) return null;
+    final safeIdx = _currentIndex.clamp(0, entries.length - 1);
+    return entries[safeIdx].photo;
+  }
+
+  bool _isPageSettled() {
+    if (!_pageController.hasClients ||
+        !_pageController.position.haveDimensions) {
+      return true;
+    }
+    final double? page = _pageController.page;
+    if (page == null) return true;
+    return (page - _currentIndex).abs() <= 0.02;
+  }
+
+  bool _canPlayLivePhotoNow(
+    PhotoItem photo, {
+    required bool ignoreReduceMotion,
+  }) {
+    if (!mounted || !photo.isLivePhoto || !photo.hasLocalMotionVideo) {
+      return false;
+    }
+    if (!ignoreReduceMotion && AppMotion.reduceMotionOf(context)) {
+      return false;
+    }
+    if (_isRouteHidingNotifier.value || !_isAppResumedNotifier.value) {
+      return false;
+    }
+    if (_isPopping ||
+        _isFlipped ||
+        _isDraggingFlipUp ||
+        _isDraggingFlipDown ||
+        _isPullingDown ||
+        _isPullResetting ||
+        !_pullState.value.isZero) {
+      return false;
+    }
+    if (_currentImageScale() > 1.04 || _isZoomedNotifier.value) {
+      return false;
+    }
+    if (!_isPageSettled()) {
+      return false;
+    }
+    return true;
+  }
+
+  bool _shouldPlayAnimatedImage(
+    PhotoItem photo, {
+    required int index,
+    required int activeIndex,
+    required bool isPulling,
+    required bool isZoomed,
+    required bool isRouteHiding,
+    required bool isAppResumed,
+    required bool isPausedByUser,
+    required bool reduceMotion,
+  }) {
+    if (!photo.isAnimatedImage) return false;
+    if (index != activeIndex) return false;
+    if (reduceMotion ||
+        isPausedByUser ||
+        isRouteHiding ||
+        !isAppResumed ||
+        isPulling ||
+        isZoomed ||
+        _isPopping ||
+        _isFlipped ||
+        _isDraggingFlipUp ||
+        _isDraggingFlipDown) {
+      return false;
+    }
+    return true;
+  }
+
+  void _onHideViewerPhotoChanged() {
+    if (!mounted) return;
+    final bool hiding = widget.hideViewerPhotoNotifier?.value ?? false;
+    if (_isRouteHidingNotifier.value == hiding) return;
+    _isRouteHidingNotifier.value = hiding;
+    if (hiding) {
+      _stopLivePhotoPlayback();
+    } else {
+      _maybeAutoPlayCurrentLivePhoto();
+    }
+  }
+
+  void _scheduleAutoPlayCurrentLivePhoto({
+    Duration delay = const Duration(milliseconds: 60),
+  }) {
+    _motionAutoPlayTimer?.cancel();
+    if (!mounted) return;
+    _motionAutoPlayTimer = Timer(delay, () {
+      _motionAutoPlayTimer = null;
+      _maybeAutoPlayCurrentLivePhoto();
+    });
+  }
+
+  void _maybeAutoPlayCurrentLivePhoto() {
+    if (!mounted) return;
+    final photo = _currentPhotoOrNull();
+    if (photo == null || !photo.isLivePhoto || !photo.hasLocalMotionVideo) {
+      return;
+    }
+    if (_autoPlayedLivePhotoId == photo.id) return;
+    if (!_canPlayLivePhotoNow(photo, ignoreReduceMotion: false)) return;
+    unawaited(_startLivePhotoPlayback(photo, isManualReplay: false));
+  }
+
+  Future<void> _startLivePhotoPlayback(
+    PhotoItem photo, {
+    required bool isManualReplay,
+  }) async {
+    if (!mounted || !photo.isLivePhoto || !photo.hasLocalMotionVideo) return;
+    if (!_canPlayLivePhotoNow(photo, ignoreReduceMotion: isManualReplay)) {
+      return;
+    }
+
+    _motionAutoPlayTimer?.cancel();
+    _motionAutoPlayTimer = null;
+    _motionFadeDisposeTimer?.cancel();
+    _motionFadeDisposeTimer = null;
+
+    final int gen = ++_motionSessionGen;
+    _autoPlayedLivePhotoId = photo.id;
+
+    // 新播前先收起旧纹理展示，确保零残影且顶部胶囊即时进入播放态
+    _motionState.value = _MotionPlaybackState(
+      photoId: photo.id,
+      isLivePlaying: true,
+      isAnimatedImagePaused: _motionState.value.isAnimatedImagePaused,
+    );
+
+    final bool initialMuted = !widget.libraryStore.motionSoundEnabled;
+    final session = await MotionPlayerService.instance.prepare(
+      photo.motionVideoPath!,
+      muted: initialMuted,
+      looping: false,
+    );
+
+    if (!mounted ||
+        gen != _motionSessionGen ||
+        _currentPhotoOrNull()?.id != photo.id ||
+        !_canPlayLivePhotoNow(photo, ignoreReduceMotion: isManualReplay)) {
+      if (session != null) {
+        unawaited(MotionPlayerService.instance.disposeTexture(session.textureId));
+      }
+      if (mounted && gen == _motionSessionGen) {
+        _motionState.value = _motionState.value.copyWith(
+          clearTexture: true,
+          clearPhotoId: true,
+          clearAspectRatio: true,
+          isLivePlaying: false,
+          hasFirstFrame: false,
+          mountTexture: false,
+        );
+      }
+      return;
+    }
+
+    if (session == null) {
+      _motionState.value = _motionState.value.copyWith(
+        clearTexture: true,
+        clearPhotoId: true,
+        clearAspectRatio: true,
+        isLivePlaying: false,
+        hasFirstFrame: false,
+        mountTexture: false,
+      );
+      return;
+    }
+
+    // 先登记活跃 textureId，保证先于 play() 返回到达的 first_frame 事件不会丢失
+    _motionState.value = _motionState.value.copyWith(
+      textureId: session.textureId,
+      photoId: photo.id,
+      videoAspectRatio: session.aspectRatio,
+      isLivePlaying: true,
+      hasFirstFrame: false,
+      mountTexture: false,
+    );
+
+    // 若 prepare 异步期间用户切换了原声开关，补发最新静音状态后再开始播放
+    final bool latestMuted = !widget.libraryStore.motionSoundEnabled;
+    if (latestMuted != initialMuted) {
+      await MotionPlayerService.instance.setMuted(
+        session.textureId,
+        latestMuted,
+      );
+      if (!mounted || gen != _motionSessionGen) {
+        unawaited(
+          MotionPlayerService.instance.disposeTexture(session.textureId),
+        );
+        return;
+      }
+    }
+
+    final started = await MotionPlayerService.instance.play(session.textureId);
+    if (!mounted || gen != _motionSessionGen) {
+      unawaited(MotionPlayerService.instance.disposeTexture(session.textureId));
+      return;
+    }
+    if (!started) {
+      unawaited(MotionPlayerService.instance.disposeTexture(session.textureId));
+      _motionState.value = _motionState.value.copyWith(
+        clearTexture: true,
+        clearPhotoId: true,
+        clearAspectRatio: true,
+        isLivePlaying: false,
+        hasFirstFrame: false,
+        mountTexture: false,
+      );
+    }
+  }
+
+  void _onMotionPlayerEvent(MotionPlayerEvent event) {
+    if (!mounted) return;
+    final current = _motionState.value;
+    if (current.textureId == null || event.textureId != current.textureId) {
+      return;
+    }
+    switch (event.type) {
+      case MotionPlayerEventType.firstFrame:
+        if (!current.isLivePlaying) return;
+        final double? eventAspect =
+            (event.width != null &&
+                    event.height != null &&
+                    event.width! > 0 &&
+                    event.height! > 0)
+                ? event.width! / event.height!
+                : current.videoAspectRatio;
+        _motionState.value = current.copyWith(
+          videoAspectRatio: eventAspect,
+          hasFirstFrame: true,
+          mountTexture: true,
+        );
+      case MotionPlayerEventType.completed:
+        final int completedTextureId = event.textureId;
+        final int gen = _motionSessionGen;
+        _motionState.value = current.copyWith(
+          isLivePlaying: false,
+          hasFirstFrame: false,
+        );
+        _motionFadeDisposeTimer?.cancel();
+        _motionFadeDisposeTimer = Timer(const Duration(milliseconds: 160), () {
+          _motionFadeDisposeTimer = null;
+          if (!mounted || gen != _motionSessionGen) return;
+          final latest = _motionState.value;
+          if (latest.textureId == completedTextureId && !latest.isLivePlaying) {
+            _motionState.value = latest.copyWith(
+              clearTexture: true,
+              clearPhotoId: true,
+              clearAspectRatio: true,
+              hasFirstFrame: false,
+              mountTexture: false,
+            );
+          }
+          unawaited(
+            MotionPlayerService.instance.disposeTexture(completedTextureId),
+          );
+        });
+      case MotionPlayerEventType.error:
+        _stopLivePhotoPlayback();
+    }
+  }
+
+  void _stopLivePhotoPlayback({
+    bool clearAutoPlayMark = false,
+    bool pauseBeforeDispose = false,
+    bool resetAnimatedImagePause = false,
+  }) {
+    _motionAutoPlayTimer?.cancel();
+    _motionAutoPlayTimer = null;
+    _motionFadeDisposeTimer?.cancel();
+    _motionFadeDisposeTimer = null;
+    _motionSessionGen += 1;
+    if (clearAutoPlayMark) {
+      _autoPlayedLivePhotoId = null;
+    }
+    final prev = _motionState.value;
+    final int? prevTextureId = prev.textureId;
+    final bool nextAnimPaused =
+        resetAnimatedImagePause ? false : prev.isAnimatedImagePaused;
+    if (prev.textureId != null ||
+        prev.photoId != null ||
+        prev.isLivePlaying ||
+        prev.hasFirstFrame ||
+        prev.mountTexture ||
+        prev.isAnimatedImagePaused != nextAnimPaused) {
+      _motionState.value = _MotionPlaybackState(
+        isAnimatedImagePaused: nextAnimPaused,
+      );
+    }
+    if (prevTextureId != null) {
+      if (pauseBeforeDispose) {
+        unawaited(MotionPlayerService.instance.pause(prevTextureId));
+      }
+      unawaited(MotionPlayerService.instance.disposeTexture(prevTextureId));
+    }
+  }
+
+  void _handleGestureDetailsChanged(int index, GestureDetails? details) {
+    if (!mounted || index != _currentIndex) return;
+    final bool zoomed = (details?.totalScale ?? 1.0) > 1.04;
+    if (zoomed) {
+      _stopLivePhotoPlayback();
+    }
+    if (_isZoomedNotifier.value == zoomed) return;
+    final phase = SchedulerBinding.instance.schedulerPhase;
+    if (phase == SchedulerPhase.idle ||
+        phase == SchedulerPhase.postFrameCallbacks) {
+      _isZoomedNotifier.value = zoomed;
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final latestZoomed = _currentImageScale() > 1.04;
+        if (_isZoomedNotifier.value != latestZoomed) {
+          _isZoomedNotifier.value = latestZoomed;
+        }
+      });
+    }
+  }
+
+  void _handleMotionToggleTap(PhotoItem photo) {
+    if (_isFlipped || _isPopping || _isPullingDown || _isDraggingFlipUp) {
+      return;
+    }
+    V3HapticsBridge.trigger('light_tap');
+    if (photo.isLivePhoto) {
+      final current = _motionState.value;
+      final bool isPlayingThis =
+          current.isLivePlaying && current.photoId == photo.id;
+      if (isPlayingThis) {
+        _stopLivePhotoPlayback(pauseBeforeDispose: true);
+      } else {
+        if (!photo.hasLocalMotionVideo) return;
+        if (_currentImageScale() > 1.04 || _isZoomedNotifier.value) {
+          _gestureKeys[_currentIndex]?.currentState?.reset();
+          _isZoomedNotifier.value = false;
+        }
+        unawaited(_startLivePhotoPlayback(photo, isManualReplay: true));
+      }
+      return;
+    }
+    if (photo.isAnimatedImage) {
+      final reduceMotion = AppMotion.reduceMotionOf(context);
+      if (reduceMotion) return;
+      final bool isCurrentlyPlaying = _shouldPlayAnimatedImage(
+        photo,
+        index: _currentIndex,
+        activeIndex: _currentIndex,
+        isPulling: _isPullingDownNotifier.value,
+        isZoomed: _isZoomedNotifier.value,
+        isRouteHiding: _isRouteHidingNotifier.value,
+        isAppResumed: _isAppResumedNotifier.value,
+        isPausedByUser: _motionState.value.isAnimatedImagePaused,
+        reduceMotion: reduceMotion,
+      );
+      if (isCurrentlyPlaying) {
+        _motionState.value = _motionState.value.copyWith(
+          isAnimatedImagePaused: true,
+        );
+      } else {
+        if (_currentImageScale() > 1.04 || _isZoomedNotifier.value) {
+          _gestureKeys[_currentIndex]?.currentState?.reset();
+          _isZoomedNotifier.value = false;
+        }
+        _motionState.value = _motionState.value.copyWith(
+          isAnimatedImagePaused: false,
+        );
+      }
+    }
+  }
+
+  void _handleMotionSoundTap() {
+    V3HapticsBridge.trigger('light_tap');
+    final bool enabled = widget.libraryStore.toggleMotionSound();
+    final int? tid = _motionState.value.textureId;
+    if (tid != null) {
+      unawaited(MotionPlayerService.instance.setMuted(tid, !enabled));
+    }
   }
 
   Rect _currentDisplayImageRect(PhotoItem photo) {
@@ -397,6 +945,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
 
   void _snapFlipTo(bool flipToBack, {double velocityY = 0.0}) {
     if (flipToBack) {
+      _stopLivePhotoPlayback();
       widget.interactionStore.markFlipDiscovered();
     }
     V3HapticsBridge.trigger(flipToBack ? 'magnetic_snap' : 'glass_switch');
@@ -574,6 +1123,12 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
 
     if (_activePointers >= 2 && _pinchStartedUnzoomed && !_isPopping) {
       final scaleNow = _currentImageScale();
+      if (scaleNow > 1.04) {
+        _stopLivePhotoPlayback();
+        if (!_isZoomedNotifier.value) {
+          _isZoomedNotifier.value = true;
+        }
+      }
       if (scaleNow < _pinchMinScaleReached) {
         _pinchMinScaleReached = scaleNow;
       }
@@ -626,9 +1181,11 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
           widget.hiddenSourcePhotoIdNotifier?.value =
               entries[_currentIndex].photo.id;
         }
+        _stopLivePhotoPlayback();
         _isPullingDown = true;
         _isPullingDownNotifier.value = true;
       } else {
+        _stopLivePhotoPlayback();
         setState(() {
           _isDraggingFlipUp = true;
         });
@@ -765,6 +1322,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       return;
     }
     if (_isPopping) return;
+    _stopLivePhotoPlayback();
     _cancelPullReset();
 
     final entries = _liveEntries;
@@ -940,6 +1498,10 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                     isDestructive: true,
                     onTap: () async {
                       Navigator.of(sheetContext).pop();
+                      _stopLivePhotoPlayback(
+                        clearAutoPlayMark: true,
+                        resetAnimatedImagePause: true,
+                      );
                       final remainingCount = _liveEntries.length - 1;
                       final removed = await performAlbumDeletion(
                         context,
@@ -953,11 +1515,13 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                       if (remainingCount <= 0) {
                         Navigator.of(context).pop();
                       } else {
+                        _isZoomedNotifier.value = false;
                         setState(() {
                           _currentIndex =
                               _currentIndex.clamp(0, remainingCount - 1);
                         });
                         _syncZoomHandle(_currentIndex);
+                        _scheduleAutoPlayCurrentLivePhoto();
                       }
                     },
                   ),
@@ -995,6 +1559,20 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
           final safeIdx = _currentIndex.clamp(0, entries.length - 1);
           final currentEntry = entries[safeIdx];
           final currentPhoto = currentEntry.photo;
+          final activeMotionPhotoId = _motionState.value.photoId;
+          if (activeMotionPhotoId != null &&
+              activeMotionPhotoId != currentPhoto.id) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted) return;
+              if (_motionState.value.photoId != null &&
+                  _motionState.value.photoId != _currentPhotoOrNull()?.id) {
+                _stopLivePhotoPlayback(
+                  clearAutoPlayMark: true,
+                  resetAnimatedImagePause: true,
+                );
+              }
+            });
+          }
           final whispers = widget.interactionStore.whispersFor(currentPhoto);
           final bool baseOverlayVisible =
               (_showOverlay &&
@@ -1225,19 +1803,53 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                         ),
                       ),
 
-                      // 顶部极简透明返回、页码与更多管理菜单
+                      // 顶部极简透明返回、动态控制胶囊、页码与更多管理菜单
                       Positioned(
                         top: 0,
                         left: 0,
                         right: 0,
-                        child: ValueListenableBuilder<bool>(
-                          valueListenable: _isPullingDownNotifier,
-                          builder: (context, isPulling, _) {
+                        child: ListenableBuilder(
+                          listenable: _motionControlListenable,
+                          builder: (context, _) {
+                            final isPulling = _isPullingDownNotifier.value;
+                            final motion = _motionState.value;
+                            final bool isMotionPlaying = currentPhoto.isLivePhoto
+                                ? (motion.isLivePlaying &&
+                                      motion.photoId == currentPhoto.id)
+                                : _shouldPlayAnimatedImage(
+                                    currentPhoto,
+                                    index: safeIdx,
+                                    activeIndex: safeIdx,
+                                    isPulling: isPulling,
+                                    isZoomed: _isZoomedNotifier.value,
+                                    isRouteHiding: _isRouteHidingNotifier.value,
+                                    isAppResumed: _isAppResumedNotifier.value,
+                                    isPausedByUser:
+                                        motion.isAnimatedImagePaused,
+                                    reduceMotion: reduceMotion,
+                                  );
                             return ViewerTopOverlayBar(
                               visible: baseOverlayVisible && !isPulling,
                               isFlipped: _isFlipped,
                               indexText: indexText,
                               theme: theme,
+                              motionBadgeLabel: currentPhoto.isMotion
+                                  ? currentPhoto.motionBadgeLabel
+                                  : null,
+                              isMotionPlaying: isMotionPlaying,
+                              showMotionSoundToggle:
+                                  currentPhoto.isLivePhoto &&
+                                  currentPhoto.hasMotionAudio != false,
+                              motionSoundEnabled:
+                                  widget.libraryStore.motionSoundEnabled,
+                              onMotionToggleTap: currentPhoto.isMotion
+                                  ? () => _handleMotionToggleTap(currentPhoto)
+                                  : null,
+                              onMotionSoundTap:
+                                  currentPhoto.isLivePhoto &&
+                                      currentPhoto.hasMotionAudio != false
+                                  ? _handleMotionSoundTap
+                                  : null,
                               onBackTap: _exitViewerWithCurrentRect,
                               onMoreTap: () =>
                                   _openMoreActions(currentEntry, theme),
@@ -1307,121 +1919,289 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       onLongPressMoveUpdate: _handleWandMove,
       onLongPressEnd: (_) => _handleWandEnd(),
       onLongPressCancel: _handleWandEnd,
-      child: ExtendedImageGesturePageView.builder(
-        controller: _pageController,
-        itemCount: entries.length,
-        scrollDirection: Axis.horizontal,
-        onPageChanged: (index) {
-          final delta = index - _currentIndex;
-          if (delta != 0) {
-            _lastPageDirection = delta > 0 ? 1 : -1;
+      child: NotificationListener<ScrollEndNotification>(
+        onNotification: (notification) {
+          if (notification.metrics.axis == Axis.horizontal) {
+            _maybeAutoPlayCurrentLivePhoto();
           }
-          setState(() {
-            _currentIndex = index;
-          });
-          _syncZoomHandle(index);
-          _precacheNeighbors(index);
+          return false;
         },
-        itemBuilder: (context, index) {
-          final photo = entries[index].photo;
-          final fullProvider = PhotoImageProviders.fullScreen(
-            photo.assetPath,
-            logicalScreenWidth: media.size.width,
-            devicePixelRatio: media.devicePixelRatio,
-          );
-          final thumbProvider = widget.thumbnailProviders[photo.id];
-          final gestureKey = _gestureKeys.putIfAbsent(
-            index,
-            () => GlobalKey<ExtendedImageGestureState>(),
-          );
+        child: ExtendedImageGesturePageView.builder(
+          controller: _pageController,
+          itemCount: entries.length,
+          scrollDirection: Axis.horizontal,
+          onPageChanged: (index) {
+            final delta = index - _currentIndex;
+            if (delta != 0) {
+              _lastPageDirection = delta > 0 ? 1 : -1;
+            }
+            _stopLivePhotoPlayback(
+              clearAutoPlayMark: true,
+              resetAnimatedImagePause: true,
+            );
+            _isZoomedNotifier.value = false;
+            setState(() {
+              _currentIndex = index;
+            });
+            _syncZoomHandle(index);
+            _precacheNeighbors(index);
+            _scheduleAutoPlayCurrentLivePhoto();
+          },
+          itemBuilder: (context, index) {
+            final photo = entries[index].photo;
+            final thumbProvider = widget.thumbnailProviders[photo.id];
+            final gestureKey = _gestureKeys.putIfAbsent(
+              index,
+              () => GlobalKey<ExtendedImageGestureState>(),
+            );
 
-          final imageWidget = ExtendedImage(
-            extendedImageGestureKey: gestureKey,
-            image: fullProvider,
-            fit: BoxFit.contain,
-            mode: ExtendedImageMode.gesture,
-            enableSlideOutPage: false,
-            gaplessPlayback: true,
-            clearMemoryCacheWhenDispose: false,
-            filterQuality: FilterQuality.medium,
-            semanticLabel: '${photo.timeLabel}，${photo.caption}',
-            initGestureConfigHandler: (state) {
-              return GestureConfig(
-                minScale: 0.78,
-                maxScale: 3.0,
-                initialScale: 1.0,
-                speed: 1.0,
-                inertialSpeed: 100.0,
-                inPageView: true,
-                initialAlignment: InitialAlignment.center,
-              );
-            },
-            loadStateChanged: (state) {
-              switch (state.extendedImageLoadState) {
-                case LoadState.loading:
-                  if (thumbProvider != null) {
-                    return Image(
-                      image: thumbProvider,
-                      fit: BoxFit.contain,
-                      gaplessPlayback: true,
-                      excludeFromSemantics: true,
-                    );
+            Widget buildExtendedImage(ImageProvider imageProvider) {
+              return ExtendedImage(
+                extendedImageGestureKey: gestureKey,
+                image: imageProvider,
+                fit: BoxFit.contain,
+                mode: ExtendedImageMode.gesture,
+                enableSlideOutPage: false,
+                gaplessPlayback: true,
+                clearMemoryCacheWhenDispose: false,
+                filterQuality: FilterQuality.medium,
+                semanticLabel: '${photo.timeLabel}，${photo.caption}',
+                initGestureConfigHandler: (state) {
+                  return GestureConfig(
+                    minScale: 0.78,
+                    maxScale: 3.0,
+                    initialScale: 1.0,
+                    speed: 1.0,
+                    inertialSpeed: 100.0,
+                    inPageView: true,
+                    initialAlignment: InitialAlignment.center,
+                    gestureDetailsIsChanged: (details) =>
+                        _handleGestureDetailsChanged(index, details),
+                  );
+                },
+                loadStateChanged: (state) {
+                  switch (state.extendedImageLoadState) {
+                    case LoadState.loading:
+                      if (thumbProvider != null) {
+                        return Image(
+                          image: thumbProvider,
+                          fit: BoxFit.contain,
+                          gaplessPlayback: true,
+                          excludeFromSemantics: true,
+                        );
+                      }
+                      return Center(
+                        child: SizedBox(
+                          width: 24,
+                          height: 24,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: theme.accent,
+                          ),
+                        ),
+                      );
+                    case LoadState.completed:
+                      return null;
+                    case LoadState.failed:
+                      return Center(
+                        child: Text(
+                          '照片暂时无法显示',
+                          style: AppTheme.captionLightStyle.copyWith(
+                            color: theme.textPrimary,
+                          ),
+                        ),
+                      );
                   }
-                  return Center(
-                    child: SizedBox(
-                      width: 24,
-                      height: 24,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: theme.accent,
-                      ),
-                    ),
-                  );
-                case LoadState.completed:
-                  return null;
-                case LoadState.failed:
-                  return Center(
-                    child: Text(
-                      '照片暂时无法显示',
-                      style: AppTheme.captionLightStyle.copyWith(
-                        color: theme.textPrimary,
-                      ),
-                    ),
-                  );
-              }
-            },
-          );
+                },
+              );
+            }
 
-          if (reduceMotion) {
-            return imageWidget;
-          }
-
-          return ClipRect(
-            child: AnimatedBuilder(
-              animation: _pageController,
-              builder: (context, child) {
-                final double page = (_pageController.hasClients &&
-                        _pageController.position.haveDimensions)
-                    ? (_pageController.page ?? _currentIndex.toDouble())
-                    : _currentIndex.toDouble();
-                final double delta = index - page;
-                if (delta >= 0.0 || delta <= -1.0) {
-                  return child!;
-                }
-                final double lagDx = -delta * media.size.width * 0.40;
-                final double scale = (1.0 + delta * 0.06).clamp(0.92, 1.0);
-                return Transform.translate(
-                  offset: Offset(lagDx, 0),
-                  child: Transform.scale(
-                    scale: scale,
-                    child: child,
-                  ),
+            final Widget imageWidget;
+            if (photo.isAnimatedImage) {
+              imageWidget = ListenableBuilder(
+                listenable: _motionControlListenable,
+                builder: (context, _) {
+                  final activeIdx = _currentIndex.clamp(0, entries.length - 1);
+                  final bool shouldAnimate = _shouldPlayAnimatedImage(
+                    photo,
+                    index: index,
+                    activeIndex: activeIdx,
+                    isPulling: _isPullingDownNotifier.value,
+                    isZoomed: _isZoomedNotifier.value,
+                    isRouteHiding: _isRouteHidingNotifier.value,
+                    isAppResumed: _isAppResumedNotifier.value,
+                    isPausedByUser: _motionState.value.isAnimatedImagePaused,
+                    reduceMotion: reduceMotion,
+                  );
+                  final provider = shouldAnimate
+                      ? PhotoImageProviders.fullScreen(
+                          photo.assetPath,
+                          logicalScreenWidth: media.size.width,
+                          devicePixelRatio: media.devicePixelRatio,
+                        )
+                      : PhotoImageProviders.stillFullScreen(
+                          photo.assetPath,
+                          logicalScreenWidth: media.size.width,
+                          devicePixelRatio: media.devicePixelRatio,
+                        );
+                  return buildExtendedImage(provider);
+                },
+              );
+            } else {
+              final fullProvider = PhotoImageProviders.fullScreen(
+                photo.assetPath,
+                logicalScreenWidth: media.size.width,
+                devicePixelRatio: media.devicePixelRatio,
+              );
+              final baseImage = buildExtendedImage(fullProvider);
+              if (photo.isLivePhoto && photo.hasLocalMotionVideo) {
+                imageWidget = Stack(
+                  fit: StackFit.expand,
+                  children: <Widget>[
+                    baseImage,
+                    ValueListenableBuilder<_MotionPlaybackState>(
+                      valueListenable: _motionState,
+                      builder: (context, motion, _) {
+                        if (!motion.mountTexture ||
+                            motion.textureId == null ||
+                            motion.photoId != photo.id ||
+                            index != _currentIndex) {
+                          return const SizedBox.shrink();
+                        }
+                        final double aspect =
+                            motion.videoAspectRatio ??
+                            _resolvedAspects[photo.id] ??
+                            PhotoZoomRoute.resolvePhotoAspect(photo);
+                        return Positioned.fill(
+                          child: _MotionTextureFadeOverlay(
+                            key: ValueKey<int>(motion.textureId!),
+                            textureId: motion.textureId!,
+                            aspectRatio: aspect,
+                            visible:
+                                motion.isLivePlaying && motion.hasFirstFrame,
+                            reduceMotion: reduceMotion,
+                          ),
+                        );
+                      },
+                    ),
+                  ],
                 );
-              },
-              child: imageWidget,
+              } else {
+                imageWidget = baseImage;
+              }
+            }
+
+            if (reduceMotion) {
+              return imageWidget;
+            }
+
+            return ClipRect(
+              child: AnimatedBuilder(
+                animation: _pageController,
+                builder: (context, child) {
+                  final double page = (_pageController.hasClients &&
+                          _pageController.position.haveDimensions)
+                      ? (_pageController.page ?? _currentIndex.toDouble())
+                      : _currentIndex.toDouble();
+                  final double delta = index - page;
+                  if (delta >= 0.0 || delta <= -1.0) {
+                    return child!;
+                  }
+                  final double lagDx = -delta * media.size.width * 0.40;
+                  final double scale = (1.0 + delta * 0.06).clamp(0.92, 1.0);
+                  return Transform.translate(
+                    offset: Offset(lagDx, 0),
+                    child: Transform.scale(
+                      scale: scale,
+                      child: child,
+                    ),
+                  );
+                },
+                child: imageWidget,
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+}
+
+/// 实况视频首帧淡入与播完淡出纹理覆层：
+/// 仅在收到原生 `first_frame` 事件后挂载，彻底杜绝首帧黑闪，
+/// 并通过 120ms `AnimatedOpacity` 与底层高清静帧自然衔接。
+class _MotionTextureFadeOverlay extends StatefulWidget {
+  const _MotionTextureFadeOverlay({
+    super.key,
+    required this.textureId,
+    required this.aspectRatio,
+    required this.visible,
+    required this.reduceMotion,
+  });
+
+  final int textureId;
+  final double aspectRatio;
+  final bool visible;
+  final bool reduceMotion;
+
+  @override
+  State<_MotionTextureFadeOverlay> createState() =>
+      _MotionTextureFadeOverlayState();
+}
+
+class _MotionTextureFadeOverlayState extends State<_MotionTextureFadeOverlay> {
+  late double _opacity;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.reduceMotion) {
+      _opacity = widget.visible ? 1.0 : 0.0;
+    } else {
+      _opacity = 0.0;
+      if (widget.visible) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && widget.visible && _opacity != 1.0) {
+            setState(() => _opacity = 1.0);
+          }
+        });
+      }
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _MotionTextureFadeOverlay oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.visible != oldWidget.visible ||
+        widget.reduceMotion != oldWidget.reduceMotion) {
+      final double target = widget.visible ? 1.0 : 0.0;
+      if (_opacity != target) {
+        _opacity = target;
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final double safeAspect = widget.aspectRatio.isFinite
+        ? widget.aspectRatio.clamp(0.15, 6.0)
+        : 1.0;
+    return IgnorePointer(
+      child: AnimatedOpacity(
+        opacity: _opacity,
+        duration: widget.reduceMotion
+            ? Duration.zero
+            : const Duration(milliseconds: 120),
+        curve: Curves.easeOut,
+        child: Center(
+          child: AspectRatio(
+            aspectRatio: safeAspect,
+            child: Texture(
+              textureId: widget.textureId,
+              filterQuality: FilterQuality.medium,
             ),
-          );
-        },
+          ),
+        ),
       ),
     );
   }

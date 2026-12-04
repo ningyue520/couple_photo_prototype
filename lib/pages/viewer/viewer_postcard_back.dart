@@ -43,105 +43,129 @@ class FloatingCrystalPostcard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final media = MediaQuery.of(context);
+    final bool compactViewport =
+        media.size.height < 640 || media.size.width <= 340;
     final String nextAuthor = authorOptions.length >= 2
         ? (activeAuthor == authorOptions[0]
               ? authorOptions[1]
               : authorOptions[0])
         : (activeAuthor == '我' ? '你' : '我');
 
-    return SafeArea(
-      child: Center(
-        child: Padding(
-          padding: EdgeInsets.fromLTRB(
-            20,
-            48,
-            20,
-            math.max(16, media.viewInsets.bottom > 0 ? 12 : 24),
-          ),
-          child: LiquidGlassContainer(
-            borderRadius: 24,
-            blurSigma: 12,
-            theme: theme,
-            tilt: tilt,
-            fillColor: theme.glassFillElevated,
-            padding: const EdgeInsets.fromLTRB(22, 12, 22, 18),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                Center(
-                  child: Semantics(
-                    button: true,
-                    excludeSemantics: true,
-                    label: '下拉翻回正面',
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: onFlipBack,
-                      child: Padding(
-                        padding: const EdgeInsets.only(bottom: 10),
+    return MediaQuery.withClampedTextScaling(
+      maxScaleFactor: compactViewport ? 1.15 : 1.25,
+      child: SafeArea(
+        child: Center(
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(
+              compactViewport ? 14 : 20,
+              compactViewport ? 36 : 48,
+              compactViewport ? 14 : 20,
+              math.max(
+                compactViewport ? 12 : 16,
+                media.viewInsets.bottom > 0
+                    ? 10
+                    : (compactViewport ? 14 : 24),
+              ),
+            ),
+            child: LiquidGlassContainer(
+              borderRadius: 24,
+              blurSigma: 12,
+              theme: theme,
+              tilt: tilt,
+              fillColor: theme.glassFillElevated,
+              padding: EdgeInsets.fromLTRB(
+                compactViewport ? 16 : 22,
+                compactViewport ? 10 : 12,
+                compactViewport ? 16 : 22,
+                compactViewport ? 12 : 18,
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  Center(
+                    child: Semantics(
+                      button: true,
+                      excludeSemantics: true,
+                      label: '下拉翻回正面',
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: onFlipBack,
+                        child: Padding(
+                          padding: EdgeInsets.only(
+                            bottom: compactViewport ? 6 : 10,
+                          ),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              Container(
+                                width: 34,
+                                height: 3,
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(99),
+                                  color: theme.accent.withValues(alpha: 0.45),
+                                ),
+                              ),
+                              const SizedBox(height: 5),
+                              Text(
+                                '下拉翻回正面',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: AppTheme.secondaryMetaStyle.copyWith(
+                                  fontSize: 10.5,
+                                  letterSpacing: 1.0,
+                                  color: theme.textSecondary.withValues(
+                                    alpha: 0.72,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Expanded(
                         child: Column(
-                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: <Widget>[
-                            Container(
-                              width: 34,
-                              height: 3,
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(99),
-                                color: theme.accent.withValues(alpha: 0.45),
+                            Text(
+                              '${photo.dateLabel} · ${photo.timeLabel} · ${photo.weatherTag}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: AppTheme.eyebrowStyle.copyWith(
+                                fontSize: 11,
+                                letterSpacing: 1.5,
+                                color: theme.accent,
                               ),
                             ),
-                            const SizedBox(height: 5),
+                            SizedBox(height: compactViewport ? 4 : 6),
                             Text(
-                              '下拉翻回正面',
+                              photo.location,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: AppTheme.albumTitleStyle.copyWith(
+                                fontSize: compactViewport ? 19 : 22,
+                                letterSpacing: 1.2,
+                                color: theme.textPrimary,
+                              ),
+                            ),
+                            SizedBox(height: compactViewport ? 3 : 4),
+                            Text(
+                              FilmExifHelper.tagFor(photo),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
                               style: AppTheme.secondaryMetaStyle.copyWith(
-                                fontSize: 10.5,
-                                letterSpacing: 1.0,
-                                color: theme.textSecondary.withValues(
-                                  alpha: 0.72,
-                                ),
+                                fontSize: 11,
+                                letterSpacing: 0.8,
+                                color: theme.accent.withValues(alpha: 0.80),
                               ),
                             ),
                           ],
                         ),
                       ),
-                    ),
-                  ),
-                ),
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: <Widget>[
-                          Text(
-                            '${photo.dateLabel} · ${photo.timeLabel} · ${photo.weatherTag}',
-                            style: AppTheme.eyebrowStyle.copyWith(
-                              fontSize: 11,
-                              letterSpacing: 1.5,
-                              color: theme.accent,
-                            ),
-                          ),
-                          const SizedBox(height: 6),
-                          Text(
-                            photo.location,
-                            style: AppTheme.albumTitleStyle.copyWith(
-                              fontSize: 22,
-                              letterSpacing: 1.2,
-                              color: theme.textPrimary,
-                            ),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            FilmExifHelper.tagFor(photo),
-                            style: AppTheme.secondaryMetaStyle.copyWith(
-                              fontSize: 11,
-                              letterSpacing: 0.8,
-                              color: theme.accent.withValues(alpha: 0.80),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
                     const SizedBox(width: 8),
                     Semantics(
                       button: true,
@@ -170,9 +194,9 @@ class FloatingCrystalPostcard extends StatelessWidget {
                     ),
                   ],
                 ),
-                const SizedBox(height: 16),
+                SizedBox(height: compactViewport ? 10 : 16),
                 Container(height: 0.75, color: theme.dividerColor),
-                const SizedBox(height: 14),
+                SizedBox(height: compactViewport ? 10 : 14),
                 Expanded(
                   child: whispers.isEmpty
                       ? Center(
@@ -244,7 +268,7 @@ class FloatingCrystalPostcard extends StatelessWidget {
                           },
                         ),
                 ),
-                const SizedBox(height: 12),
+                SizedBox(height: compactViewport ? 8 : 12),
                 Container(
                   padding: const EdgeInsets.only(bottom: 4),
                   decoration: BoxDecoration(
@@ -260,17 +284,22 @@ class FloatingCrystalPostcard extends StatelessWidget {
                       GestureDetector(
                         behavior: HitTestBehavior.opaque,
                         onTap: () => onAuthorChanged(nextAuthor),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 6,
-                          ),
-                          child: Text(
-                            activeAuthor,
-                            style: AppTheme.eyebrowStyle.copyWith(
-                              fontSize: 12,
-                              letterSpacing: 1.0,
-                              color: theme.accent,
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 72),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 6,
+                            ),
+                            child: Text(
+                              activeAuthor,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: AppTheme.eyebrowStyle.copyWith(
+                                fontSize: 12,
+                                letterSpacing: 1.0,
+                                color: theme.accent,
+                              ),
                             ),
                           ),
                         ),
@@ -309,6 +338,7 @@ class FloatingCrystalPostcard extends StatelessWidget {
                           ),
                           child: Text(
                             '记下',
+                            maxLines: 1,
                             style: TextStyle(
                               fontSize: 13,
                               fontWeight: FontWeight.w500,
@@ -326,6 +356,7 @@ class FloatingCrystalPostcard extends StatelessWidget {
           ),
         ),
       ),
+    ),
     );
   }
 }

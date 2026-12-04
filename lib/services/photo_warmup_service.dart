@@ -23,6 +23,7 @@ class PhotoWarmupService {
     PhotoDecodeTier.editorialCard,
     0,
     maxCount.clamp(0, album.photos.length),
+    stillForAnimated: true,
   );
 
   static Future<void> warmupPolaroidTheater(
@@ -32,6 +33,7 @@ class PhotoWarmupService {
     int count = 2,
     PhotoDecodeTier tier = PhotoDecodeTier.polaroidStage,
     bool Function()? isCurrent,
+    bool stillForAnimated = false,
   }) => _warmup(
     context,
     album,
@@ -39,6 +41,7 @@ class PhotoWarmupService {
     startingIndex.clamp(0, album.photos.length),
     count.clamp(0, album.photos.length),
     isCurrent: isCurrent,
+    stillForAnimated: stillForAnimated,
   );
 
   static Future<void> _warmup(
@@ -48,6 +51,7 @@ class PhotoWarmupService {
     int startingIndex,
     int count, {
     bool Function()? isCurrent,
+    bool stillForAnimated = false,
   }) async {
     if (!context.mounted || count == 0) return;
     final media = MediaQuery.maybeOf(context);
@@ -57,12 +61,21 @@ class PhotoWarmupService {
     final end = (startingIndex + count).clamp(0, album.photos.length);
     for (var index = startingIndex; index < end; index++) {
       if (!context.mounted || !(isCurrent?.call() ?? true)) return;
-      final provider = PhotoImageProviders.forTier(
-        album.photos[index].assetPath,
-        tier: tier,
-        logicalScreenWidth: width,
-        devicePixelRatio: ratio,
-      );
+      final photo = album.photos[index];
+      final provider = stillForAnimated
+          ? PhotoImageProviders.stillForTier(
+              photo.assetPath,
+              tier: tier,
+              logicalScreenWidth: width,
+              devicePixelRatio: ratio,
+              isAnimated: photo.isAnimatedImage,
+            )
+          : PhotoImageProviders.forTier(
+              photo.assetPath,
+              tier: tier,
+              logicalScreenWidth: width,
+              devicePixelRatio: ratio,
+            );
       Future<void> cacheOne() async {
         if (!context.mounted || !(isCurrent?.call() ?? true)) return;
         await precacheImage(

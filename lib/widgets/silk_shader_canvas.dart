@@ -200,8 +200,8 @@ class _SilkShaderCanvasState extends State<SilkShaderCanvas>
   Widget build(BuildContext context) {
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
     final anchorBase = Color.lerp(
-      const Color(0xFF11131A),
-      const Color(0xFFF6F8FB),
+      const Color(0xFF121110),
+      const Color(0xFFFAF7F2),
       _toLightFactor,
     )!;
 
@@ -358,7 +358,7 @@ class _SilkFallbackPainter extends CustomPainter {
 
     final c1 = Offset(size.width * 0.28 + shiftX, size.height * 0.18 + shiftY);
     final r1 = size.width * 0.95;
-    final primaryAlpha = lightMode >= 0.5 ? 0.38 : 0.92;
+    final primaryAlpha = lightMode >= 0.5 ? 0.22 : 0.48;
     canvas.drawCircle(
       c1,
       r1,
@@ -373,7 +373,7 @@ class _SilkFallbackPainter extends CustomPainter {
 
     final c2 = Offset(size.width * 0.78 - shiftX, size.height * 0.65 - shiftY);
     final r2 = size.width * 0.90;
-    final secondaryAlpha = lightMode >= 0.5 ? 0.30 : 0.88;
+    final secondaryAlpha = lightMode >= 0.5 ? 0.16 : 0.38;
     canvas.drawCircle(
       c2,
       r2,

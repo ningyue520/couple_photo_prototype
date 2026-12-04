@@ -80,7 +80,7 @@ class _AuraPainter extends CustomPainter {
       Paint()
         ..shader = RadialGradient(
           colors: <Color>[
-            primary.withValues(alpha: 0.72),
+            primary.withValues(alpha: 0.42),
             primary.withValues(alpha: 0.0),
           ],
         ).createShader(Rect.fromCircle(center: topCenter, radius: topRadius)),
@@ -95,7 +95,7 @@ class _AuraPainter extends CustomPainter {
       Paint()
         ..shader = RadialGradient(
           colors: <Color>[
-            AppTheme.accentRoseSoft.withValues(alpha: 0.68),
+            AppTheme.accentRoseSoft.withValues(alpha: 0.32),
             AppTheme.accentRoseSoft.withValues(alpha: 0.0),
           ],
         ).createShader(Rect.fromCircle(center: midCenter, radius: midRadius)),
@@ -110,7 +110,7 @@ class _AuraPainter extends CustomPainter {
       Paint()
         ..shader = RadialGradient(
           colors: <Color>[
-            secondary.withValues(alpha: 0.56),
+            secondary.withValues(alpha: 0.34),
             secondary.withValues(alpha: 0.0),
           ],
         ).createShader(Rect.fromCircle(center: bottomCenter, radius: bottomRadius)),

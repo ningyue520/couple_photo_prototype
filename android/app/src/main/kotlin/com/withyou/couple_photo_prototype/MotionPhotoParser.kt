@@ -1,0 +1,987 @@
+package com.withyou.couple_photo_prototype
+
+import android.media.MediaMetadataRetriever
+import java.io.BufferedInputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.RandomAccessFile
+import java.nio.charset.StandardCharsets
+
+/**
+ * 动态媒体探测与伴生视频提取器。
+ *
+ * 支持：
+ * 1. Android Motion Photo V2 (XMP Container:Directory / GCamera:MotionPhoto)
+ * 2. Android Motion Photo V1 (XMP GCamera:MicroVideo + MicroVideoOffset 及常见 OEM 变体)
+ * 3. MP4 `ftyp` 签名尾部扫描二级兜底（兼容三星/华为/小米/OPPO/vivo 非标准封装）
+ * 4. 多帧 GIF (`animated_gif`) 与多帧 WebP (`animated_webp`) 精确识别
+ */
+object MotionPhotoParser {
+    const val MEDIA_TYPE_STILL = "still"
+    const val MEDIA_TYPE_MOTION_PHOTO = "motion_photo"
+    const val MEDIA_TYPE_ANIMATED_GIF = "animated_gif"
+    const val MEDIA_TYPE_ANIMATED_WEBP = "animated_webp"
+
+    const val SOURCE_XMP_V2 = "xmp_v2"
+    const val SOURCE_XMP_V1 = "xmp_v1"
+    const val SOURCE_MP4_FTYP_SCAN = "mp4_ftyp_scan"
+
+    private const val MAX_MOTION_SCAN_FILE_BYTES = 100L * 1024L * 1024L
+    private const val MAX_XMP_PREFIX_SCAN_BYTES = 512 * 1024
+    private const val MAX_JPEG_SEGMENTS = 256
+    private const val MAX_WEBP_CHUNKS = 10_000
+    private const val MAX_MP4_TOP_LEVEL_BOXES = 256
+    private const val MIN_EMBEDDED_MP4_OFFSET = 16L
+    private const val MIN_EMBEDDED_MP4_LENGTH = 32L
+    private const val COPY_BUFFER_SIZE = 32 * 1024
+    private const val SCAN_BUFFER_SIZE = 64 * 1024
+
+    private val XMP_STD_HEADER = "http://ns.adobe.com/xap/1.0/\u0000".toByteArray(StandardCharsets.ISO_8859_1)
+    private val XMP_EXT_HEADER = "http://ns.adobe.com/xmp/extension/\u0000".toByteArray(StandardCharsets.ISO_8859_1)
+    private val SAMSUNG_MARKER = "MotionPhoto_Data".toByteArray(StandardCharsets.US_ASCII)
+
+    private val KNOWN_VIDEO_BRANDS = setOf(
+        "isom", "iso2", "iso3", "iso4", "iso5", "iso6",
+        "mp41", "mp42", "mp71", "avc1", "m4v ", "M4V ",
+        "qt  ", "3gp4", "3gp5", "3gp6", "3g2a", "f4v ",
+        "mmp4", "dash", "msnv", "nvr1", "ndmp",
+    )
+
+    private val PURE_STILL_IMAGE_BRANDS = setOf(
+        "heic", "heix", "hevc", "hevx", "heim", "heis",
+        "mif1", "msf1", "avif", "avis", "miaf",
+    )
+
+    private val KNOWN_MP4_TOP_BOXES = setOf(
+        "ftyp", "moov", "mdat", "free", "skip", "wide",
+        "meta", "udta", "uuid", "moof", "mfra", "pdin",
+        "styp", "sidx", "emsg", "prft", "edts",
+    )
+
+    private val MOTION_PHOTO_FLAG_REGEX = Regex(
+        """(?i)(?:[A-Za-z0-9_-]+:)?MotionPhoto\s*=\s*["']1["']|<[A-Za-z0-9_-]*:?MotionPhoto>\s*1\s*</[A-Za-z0-9_-]*:?MotionPhoto>""",
+    )
+    private val MICRO_VIDEO_FLAG_REGEX = Regex(
+        """(?i)(?:[A-Za-z0-9_-]+:)?MicroVideo\s*=\s*["']1["']|<[A-Za-z0-9_-]*:?MicroVideo>\s*1\s*</[A-Za-z0-9_-]*:?MicroVideo>""",
+    )
+    private val MICRO_VIDEO_OFFSET_REGEX = Regex(
+        """(?i)(?:[A-Za-z0-9_-]+:)?MicroVideoOffset\s*=\s*["'](\d+)["']|<[A-Za-z0-9_-]*:?MicroVideoOffset>\s*(\d+)\s*</[A-Za-z0-9_-]*:?MicroVideoOffset>""",
+    )
+    private val DIRECTORY_BLOCK_REGEX = Regex(
+        """(?is)<(?:[A-Za-z0-9_-]+:)?Directory\b[^>]*>.*?</(?:[A-Za-z0-9_-]+:)?Directory>""",
+    )
+    private val RDF_LI_REGEX = Regex(
+        """(?is)<rdf:li\b[^>]*/>|<rdf:li\b[^>]*>.*?</rdf:li>""",
+    )
+    private val CONTAINER_ITEM_REGEX = Regex(
+        """(?is)<(?:[A-Za-z0-9_-]+:)?Item\b[^>]*/>|<(?:[A-Za-z0-9_-]+:)?Item\b[^>]*>.*?</(?:[A-Za-z0-9_-]+:)?Item>""",
+    )
+
+    data class MotionVideoInfo(
+        val durationMs: Int,
+        val hasAudio: Boolean,
+    )
+
+    data class EmbeddedVideoRange(
+        val offset: Long,
+        val length: Long,
+        val source: String,
+    )
+
+    data class MotionMediaMetadata(
+        val mediaType: String,
+        val motionVideoPath: String? = null,
+        val motionDurationMs: Int? = null,
+        val hasMotionAudio: Boolean? = null,
+    )
+
+    private data class DirectoryItem(
+        val mime: String?,
+        val semantic: String?,
+        val length: Long,
+        val padding: Long,
+    )
+
+    private data class CandidateHint(
+        val offset: Long,
+        val length: Long,
+        val source: String,
+    )
+
+    fun companionBaseName(photoFile: File): String = photoFile.name.removeSuffix(".photo")
+
+    fun companionVideoFile(photoFile: File): File =
+        File(photoFile.parentFile, "${companionBaseName(photoFile)}.motion.mp4")
+
+    fun companionTempFile(photoFile: File): File =
+        File(photoFile.parentFile, "${companionBaseName(photoFile)}.motion.part")
+
+    /**
+     * 对已落盘的原图执行三级动态媒体探测，并在识别为实况照片时原子提取伴生 `.motion.mp4`。
+     * 任何提取或校验失败均安全清理临时/无效文件并优雅降级为 `"still"`，绝不修改原图。
+     */
+    fun inspectAndExtract(
+        photoFile: File,
+        targetVideoFile: File = companionVideoFile(photoFile),
+        tempVideoFile: File = companionTempFile(photoFile),
+        videoProbe: (File) -> MotionVideoInfo? = ::probeWithAndroidMediaMetadataRetriever,
+    ): MotionMediaMetadata {
+        if (!photoFile.isFile || photoFile.length() < 12L) {
+            return MotionMediaMetadata(MEDIA_TYPE_STILL)
+        }
+        return try {
+            // 断点恢复幂等复用：若伴生视频已存在且可正常解码，直接复用元数据。
+            if (targetVideoFile.isFile && targetVideoFile.length() > 0L) {
+                val existingInfo = safeProbe(targetVideoFile, videoProbe)
+                if (existingInfo != null) {
+                    return MotionMediaMetadata(
+                        mediaType = MEDIA_TYPE_MOTION_PHOTO,
+                        motionVideoPath = targetVideoFile.absolutePath,
+                        motionDurationMs = existingInfo.durationMs,
+                        hasMotionAudio = existingInfo.hasAudio,
+                    )
+                }
+                targetVideoFile.delete()
+            }
+
+            val header = readHeaderBytes(photoFile, 12) ?: return MotionMediaMetadata(MEDIA_TYPE_STILL)
+
+            if (isGifHeader(header)) {
+                val animated = isAnimatedGif(photoFile)
+                return MotionMediaMetadata(if (animated) MEDIA_TYPE_ANIMATED_GIF else MEDIA_TYPE_STILL)
+            }
+
+            if (isWebpHeader(header)) {
+                val animated = isAnimatedWebp(photoFile)
+                return MotionMediaMetadata(if (animated) MEDIA_TYPE_ANIMATED_WEBP else MEDIA_TYPE_STILL)
+            }
+
+            val candidates = findEmbeddedVideoCandidates(photoFile)
+            for (candidate in candidates) {
+                val extracted = extractAndVerifyCandidate(
+                    photoFile = photoFile,
+                    range = candidate,
+                    targetVideoFile = targetVideoFile,
+                    tempVideoFile = tempVideoFile,
+                    videoProbe = videoProbe,
+                )
+                if (extracted != null) {
+                    return extracted
+                }
+            }
+
+            MotionMediaMetadata(MEDIA_TYPE_STILL)
+        } catch (_: Exception) {
+            tempVideoFile.delete()
+            MotionMediaMetadata(MEDIA_TYPE_STILL)
+        }
+    }
+
+    /**
+     * 仅执行多帧 GIF 判定（单帧 GIF 返回 false，归为 `"still"`）。
+     */
+    fun isAnimatedGif(file: File): Boolean {
+        if (!file.isFile || file.length() < 14L) return false
+        return try {
+            BufferedInputStream(FileInputStream(file), 8192).use { input ->
+                val header = ByteArray(6)
+                if (!readFully(input, header) || !isGifHeader(header)) return false
+                val lsd = ByteArray(7)
+                if (!readFully(input, lsd)) return false
+                val packed = lsd[4].toInt() and 0xFF
+                if ((packed and 0x80) != 0) {
+                    val gctSize = 3L * (1L shl ((packed and 0x07) + 1))
+                    if (!skipFully(input, gctSize)) return false
+                }
+
+                var frameCount = 0
+                while (true) {
+                    val blockId = input.read()
+                    if (blockId == -1 || blockId == 0x3B) break
+                    when (blockId) {
+                        0x00 -> continue
+                        0x2C -> {
+                            frameCount++
+                            if (frameCount > 1) return true
+                            val descriptor = ByteArray(9)
+                            if (!readFully(input, descriptor)) break
+                            val imgPacked = descriptor[8].toInt() and 0xFF
+                            if ((imgPacked and 0x80) != 0) {
+                                val lctSize = 3L * (1L shl ((imgPacked and 0x07) + 1))
+                                if (!skipFully(input, lctSize)) break
+                            }
+                            if (input.read() == -1) break // LZW minimum code size
+                            if (!skipGifSubBlocks(input)) break
+                        }
+                        0x21 -> {
+                            if (input.read() == -1) break // Extension label
+                            if (!skipGifSubBlocks(input)) break
+                        }
+                        else -> break
+                    }
+                }
+                frameCount > 1
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * 仅执行多帧 WebP 判定（需满足 VP8X Animation flag (0x02) 或 ANIM 块，且至少 2 个 ANMF 块）。
+     */
+    fun isAnimatedWebp(file: File): Boolean {
+        if (!file.isFile || file.length() < 20L) return false
+        return try {
+            RandomAccessFile(file, "r").use { raf ->
+                val fileSize = raf.length()
+                val header = ByteArray(12)
+                raf.readFully(header)
+                if (!isWebpHeader(header)) return false
+
+                val riffSize = readUInt32LE(header, 4)
+                val endPos = if (riffSize > 0L) minOf(fileSize, 8L + riffSize) else fileSize
+                var pos = 12L
+                var hasVp8xAnimationFlag = false
+                var hasAnimChunk = false
+                var anmfCount = 0
+                var chunksRead = 0
+                val chunkHeader = ByteArray(8)
+
+                while (pos + 8L <= endPos && chunksRead < MAX_WEBP_CHUNKS) {
+                    chunksRead++
+                    raf.seek(pos)
+                    raf.readFully(chunkHeader)
+                    val fourCC = String(chunkHeader, 0, 4, StandardCharsets.US_ASCII)
+                    val chunkSize = readUInt32LE(chunkHeader, 4)
+                    val dataStart = pos + 8L
+                    if (chunkSize < 0L || dataStart + chunkSize > fileSize) break
+
+                    when (fourCC) {
+                        "VP8X" -> {
+                            if (chunkSize >= 10L) {
+                                val flags = raf.read()
+                                if (flags >= 0 && (flags and 0x02) != 0) {
+                                    hasVp8xAnimationFlag = true
+                                }
+                            }
+                        }
+                        "ANIM" -> {
+                            hasAnimChunk = true
+                        }
+                        "ANMF" -> {
+                            anmfCount++
+                            if ((hasVp8xAnimationFlag || hasAnimChunk) && anmfCount >= 2) {
+                                return true
+                            }
+                        }
+                    }
+
+                    val paddedSize = chunkSize + (chunkSize and 1L)
+                    val nextPos = dataStart + paddedSize
+                    if (nextPos <= pos) break
+                    pos = nextPos
+                }
+                (hasVp8xAnimationFlag || hasAnimChunk) && anmfCount >= 2
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * 查找图片中所有通过 MP4 容器结构校验的候选伴生视频区间，按置信优先级排序：
+     * 1. XMP V2 (`Container:Directory` / `GCamera:MotionPhoto`)
+     * 2. XMP V1 (`GCamera:MicroVideo` + `MicroVideoOffset`)
+     * 3. 尾部 MP4 `ftyp` 签名扫描二级兜底
+     */
+    fun findEmbeddedVideoCandidates(photoFile: File): List<EmbeddedVideoRange> {
+        if (!photoFile.isFile) return emptyList()
+        val fileSize = photoFile.length()
+        if (fileSize < MIN_EMBEDDED_MP4_OFFSET + MIN_EMBEDDED_MP4_LENGTH || fileSize > MAX_MOTION_SCAN_FILE_BYTES) {
+            return emptyList()
+        }
+        return try {
+            RandomAccessFile(photoFile, "r").use { raf ->
+                val validated = mutableListOf<EmbeddedVideoRange>()
+                val seenOffsets = mutableSetOf<Long>()
+
+                fun tryAddHint(hint: CandidateHint) {
+                    if (hint.offset < MIN_EMBEDDED_MP4_OFFSET || hint.offset >= fileSize) return
+                    val refined = validateAndRefineMp4Range(
+                        raf = raf,
+                        fileSize = fileSize,
+                        startOffset = hint.offset,
+                        hintLength = hint.length,
+                        source = hint.source,
+                    )
+                    if (refined != null && seenOffsets.add(refined.offset)) {
+                        validated.add(refined)
+                    }
+                }
+
+                // 第一级：解析 XMP V2 与 V1
+                val xmpBlocks = extractXmpBlocks(raf, fileSize)
+                for (xmp in xmpBlocks) {
+                    parseMotionPhotoV2Hints(xmp, fileSize).forEach(::tryAddHint)
+                }
+                for (xmp in xmpBlocks) {
+                    parseMotionPhotoV1Hints(xmp, fileSize).forEach(::tryAddHint)
+                }
+
+                // 第二级兜底：当 XMP 无结果或偏移失效时，尾部扫描 MP4 `ftyp` 签名
+                if (validated.isEmpty()) {
+                    val scanned = scanMp4FtypCandidates(raf, fileSize)
+                    for (range in scanned) {
+                        if (seenOffsets.add(range.offset)) {
+                            validated.add(range)
+                        }
+                    }
+                }
+
+                validated
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun extractAndVerifyCandidate(
+        photoFile: File,
+        range: EmbeddedVideoRange,
+        targetVideoFile: File,
+        tempVideoFile: File,
+        videoProbe: (File) -> MotionVideoInfo?,
+    ): MotionMediaMetadata? {
+        tempVideoFile.delete()
+        var committed = false
+        try {
+            val copied = copyRangeToTempFile(photoFile, range.offset, range.length, tempVideoFile)
+            if (!copied) {
+                tempVideoFile.delete()
+                return null
+            }
+            if (targetVideoFile.exists()) {
+                targetVideoFile.delete()
+            }
+            if (!tempVideoFile.renameTo(targetVideoFile)) {
+                tempVideoFile.delete()
+                return null
+            }
+            committed = true
+
+            val info = safeProbe(targetVideoFile, videoProbe)
+            if (info == null || info.durationMs <= 0) {
+                targetVideoFile.delete()
+                return null
+            }
+            return MotionMediaMetadata(
+                mediaType = MEDIA_TYPE_MOTION_PHOTO,
+                motionVideoPath = targetVideoFile.absolutePath,
+                motionDurationMs = info.durationMs,
+                hasMotionAudio = info.hasAudio,
+            )
+        } catch (_: Exception) {
+            if (committed) {
+                targetVideoFile.delete()
+            }
+            tempVideoFile.delete()
+            return null
+        } finally {
+            if (!committed) {
+                tempVideoFile.delete()
+            }
+        }
+    }
+
+    private fun copyRangeToTempFile(
+        sourceFile: File,
+        offset: Long,
+        length: Long,
+        tempFile: File,
+    ): Boolean {
+        if (offset < MIN_EMBEDDED_MP4_OFFSET || length < MIN_EMBEDDED_MP4_LENGTH) return false
+        if (offset + length > sourceFile.length()) return false
+        tempFile.parentFile?.mkdirs()
+        var totalWritten = 0L
+        RandomAccessFile(sourceFile, "r").use { raf ->
+            raf.seek(offset)
+            FileOutputStream(tempFile).use { out ->
+                val buffer = ByteArray(COPY_BUFFER_SIZE)
+                var remaining = length
+                while (remaining > 0L) {
+                    val toRead = minOf(remaining, buffer.size.toLong()).toInt()
+                    val read = raf.read(buffer, 0, toRead)
+                    if (read <= 0) return false
+                    out.write(buffer, 0, read)
+                    remaining -= read.toLong()
+                    totalWritten += read.toLong()
+                }
+                out.flush()
+                try {
+                    out.fd.sync()
+                } catch (_: Exception) {
+                }
+            }
+        }
+        return totalWritten == length && tempFile.length() == length
+    }
+
+    private fun extractXmpBlocks(raf: RandomAccessFile, fileSize: Long): List<String> {
+        val blocks = mutableListOf<String>()
+        val firstTwo = ByteArray(2)
+        raf.seek(0L)
+        if (raf.read(firstTwo) == 2 &&
+            (firstTwo[0].toInt() and 0xFF) == 0xFF &&
+            (firstTwo[1].toInt() and 0xFF) == 0xD8
+        ) {
+            extractJpegApp1Xmp(raf, fileSize, blocks)
+        }
+        if (blocks.isEmpty() || blocks.none { looksLikeMotionXmp(it) }) {
+            extractGenericPrefixXmp(raf, fileSize, blocks)
+        }
+        return blocks
+    }
+
+    private fun extractJpegApp1Xmp(raf: RandomAccessFile, fileSize: Long, out: MutableList<String>) {
+        var pos = 2L
+        var segments = 0
+        val extParts = LinkedHashMap<String, MutableList<Pair<Int, ByteArray>>>()
+        while (pos + 4L <= fileSize && segments < MAX_JPEG_SEGMENTS) {
+            segments++
+            raf.seek(pos)
+            var b = raf.read()
+            if (b != 0xFF) break
+            while (b == 0xFF) {
+                b = raf.read()
+            }
+            if (b == -1 || b == 0xD9 || b == 0xDA) break // EOI or SOS
+            if (b == 0x01 || b in 0xD0..0xD7) {
+                pos = raf.filePointer
+                continue
+            }
+            val lenHi = raf.read()
+            val lenLo = raf.read()
+            if (lenHi < 0 || lenLo < 0) break
+            val segLen = (lenHi shl 8) or lenLo
+            if (segLen < 2) break
+            val payloadStart = raf.filePointer
+            val payloadLen = segLen - 2
+            val nextPos = payloadStart + payloadLen
+            if (nextPos > fileSize) break
+
+            if (b == 0xE1 && payloadLen > XMP_STD_HEADER.size) {
+                val payload = ByteArray(payloadLen)
+                raf.readFully(payload)
+                if (startsWithBytes(payload, XMP_STD_HEADER)) {
+                    val xml = String(
+                        payload,
+                        XMP_STD_HEADER.size,
+                        payload.size - XMP_STD_HEADER.size,
+                        StandardCharsets.UTF_8,
+                    )
+                    out.add(xml)
+                } else if (payload.size > XMP_EXT_HEADER.size + 40 && startsWithBytes(payload, XMP_EXT_HEADER)) {
+                    val guidStart = XMP_EXT_HEADER.size
+                    val guid = String(payload, guidStart, 32, StandardCharsets.US_ASCII)
+                    val chunkOffset = readUInt32BE(payload, guidStart + 36).toInt()
+                    val chunkData = payload.copyOfRange(guidStart + 40, payload.size)
+                    extParts.getOrPut(guid) { mutableListOf() }.add(chunkOffset to chunkData)
+                }
+            }
+            pos = nextPos
+        }
+
+        for ((_, parts) in extParts) {
+            parts.sortBy { it.first }
+            val joined = StringBuilder()
+            for ((_, bytes) in parts) {
+                joined.append(String(bytes, StandardCharsets.UTF_8))
+            }
+            if (joined.isNotEmpty()) {
+                out.add(joined.toString())
+            }
+        }
+    }
+
+    private fun extractGenericPrefixXmp(raf: RandomAccessFile, fileSize: Long, out: MutableList<String>) {
+        val readLen = minOf(fileSize, MAX_XMP_PREFIX_SCAN_BYTES.toLong()).toInt()
+        if (readLen <= 0) return
+        val bytes = ByteArray(readLen)
+        raf.seek(0L)
+        raf.readFully(bytes)
+        val latin = String(bytes, StandardCharsets.ISO_8859_1)
+
+        var foundAny = false
+        var searchIndex = 0
+        while (searchIndex < latin.length) {
+            val start = latin.indexOf("<x:xmpmeta", searchIndex)
+            if (start < 0) break
+            val endTag = latin.indexOf("</x:xmpmeta>", start)
+            if (endTag < 0) break
+            val end = endTag + "</x:xmpmeta>".length
+            val snippet = String(bytes, start, end - start, StandardCharsets.UTF_8)
+            if (out.none { it == snippet }) {
+                out.add(snippet)
+            }
+            foundAny = true
+            searchIndex = end
+        }
+
+        if (!foundAny) {
+            searchIndex = 0
+            while (searchIndex < latin.length) {
+                val start = latin.indexOf("<rdf:RDF", searchIndex)
+                if (start < 0) break
+                val endTag = latin.indexOf("</rdf:RDF>", start)
+                if (endTag < 0) break
+                val end = endTag + "</rdf:RDF>".length
+                val snippet = String(bytes, start, end - start, StandardCharsets.UTF_8)
+                if (out.none { it == snippet }) {
+                    out.add(snippet)
+                }
+                searchIndex = end
+            }
+        }
+    }
+
+    private fun looksLikeMotionXmp(xml: String): Boolean =
+        xml.contains("MotionPhoto", ignoreCase = true) ||
+            xml.contains("MicroVideo", ignoreCase = true) ||
+            xml.contains("Directory", ignoreCase = true)
+
+    private fun parseMotionPhotoV2Hints(xmp: String, fileSize: Long): List<CandidateHint> {
+        val hasMotionFlag = MOTION_PHOTO_FLAG_REGEX.containsMatchIn(xmp)
+        val directoryBlocks = DIRECTORY_BLOCK_REGEX.findAll(xmp).map { it.value }.toList()
+        val containers = if (directoryBlocks.isNotEmpty()) directoryBlocks else listOf(xmp)
+        val hints = mutableListOf<CandidateHint>()
+
+        for (block in containers) {
+            val rawItems = RDF_LI_REGEX.findAll(block).map { it.value }.toList().ifEmpty {
+                CONTAINER_ITEM_REGEX.findAll(block).map { it.value }.toList()
+            }
+            if (rawItems.isEmpty()) continue
+
+            val items = rawItems.map { itemXml ->
+                DirectoryItem(
+                    mime = extractXmlField(itemXml, "Mime"),
+                    semantic = extractXmlField(itemXml, "Semantic"),
+                    length = extractXmlField(itemXml, "Length")?.toLongOrNull() ?: 0L,
+                    padding = extractXmlField(itemXml, "Padding")?.toLongOrNull() ?: 0L,
+                )
+            }
+
+            for (i in items.indices) {
+                val item = items[i]
+                if (item.length <= 0L) continue
+                val isVideoSemantic = item.semantic.equals("MotionPhoto", ignoreCase = true) ||
+                    item.semantic.equals("MicroVideo", ignoreCase = true)
+                val isVideoMime = item.mime?.startsWith("video/", ignoreCase = true) == true
+                if (!isVideoSemantic && !(hasMotionFlag && isVideoMime)) continue
+
+                var trailing = item.padding.coerceAtLeast(0L)
+                for (j in (i + 1) until items.size) {
+                    trailing += items[j].length.coerceAtLeast(0L) + items[j].padding.coerceAtLeast(0L)
+                }
+
+                val exactOffset = fileSize - item.length - trailing
+                if (exactOffset >= MIN_EMBEDDED_MP4_OFFSET && exactOffset + item.length <= fileSize) {
+                    hints.add(CandidateHint(exactOffset, item.length, SOURCE_XMP_V2))
+                }
+                if (trailing > 0L) {
+                    val tailOffset = fileSize - item.length
+                    if (tailOffset >= MIN_EMBEDDED_MP4_OFFSET && tailOffset + item.length <= fileSize) {
+                        hints.add(CandidateHint(tailOffset, item.length, SOURCE_XMP_V2))
+                    }
+                }
+            }
+        }
+        return hints
+    }
+
+    private fun parseMotionPhotoV1Hints(xmp: String, fileSize: Long): List<CandidateHint> {
+        val hasMicroVideo = MICRO_VIDEO_FLAG_REGEX.containsMatchIn(xmp)
+        val matches = MICRO_VIDEO_OFFSET_REGEX.findAll(xmp).toList()
+        if (matches.isEmpty()) return emptyList()
+        if (!hasMicroVideo && !xmp.contains("MicroVideo", ignoreCase = true)) return emptyList()
+
+        val hints = mutableListOf<CandidateHint>()
+        for (match in matches) {
+            val rawOffset = match.groupValues[1].ifEmpty { match.groupValues[2] }
+            val offsetFromEnd = rawOffset.toLongOrNull() ?: continue
+            if (offsetFromEnd < MIN_EMBEDDED_MP4_LENGTH || offsetFromEnd >= fileSize) continue
+            val startOffset = fileSize - offsetFromEnd
+            if (startOffset >= MIN_EMBEDDED_MP4_OFFSET) {
+                hints.add(CandidateHint(startOffset, offsetFromEnd, SOURCE_XMP_V1))
+            }
+        }
+        return hints
+    }
+
+    private fun extractXmlField(snippet: String, fieldName: String): String? {
+        val attrRegex = Regex("""(?i)(?:[A-Za-z0-9_-]+:)?$fieldName\s*=\s*["']([^"']+)["']""")
+        attrRegex.find(snippet)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+
+        val elemRegex = Regex(
+            """(?is)<(?:[A-Za-z0-9_-]+:)?$fieldName\b[^>]*>\s*([^<]+?)\s*</(?:[A-Za-z0-9_-]+:)?$fieldName>""",
+        )
+        return elemRegex.find(snippet)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    private fun scanMp4FtypCandidates(raf: RandomAccessFile, fileSize: Long): List<EmbeddedVideoRange> {
+        val candidateOffsets = LinkedHashSet<Long>()
+        val overlap = 20
+        val buffer = ByteArray(SCAN_BUFFER_SIZE + overlap)
+        var filePos = 0L
+        var carry = 0
+
+        while (filePos < fileSize) {
+            val toRead = minOf(SCAN_BUFFER_SIZE.toLong(), fileSize - filePos).toInt()
+            raf.seek(filePos)
+            val read = raf.read(buffer, carry, toRead)
+            if (read <= 0) break
+            val total = carry + read
+            val baseOffset = filePos - carry
+
+            // 搜索三星经典标记 "MotionPhoto_Data"
+            var idx = 0
+            while (idx <= total - SAMSUNG_MARKER.size) {
+                if (matchesBytesAt(buffer, idx, SAMSUNG_MARKER)) {
+                    val afterMarker = baseOffset + idx + SAMSUNG_MARKER.size
+                    if (afterMarker >= MIN_EMBEDDED_MP4_OFFSET && afterMarker < fileSize) {
+                        candidateOffsets.add(afterMarker)
+                    }
+                    idx += SAMSUNG_MARKER.size
+                } else {
+                    idx++
+                }
+            }
+
+            // 搜索所有 ISO BMFF "ftyp" box 签名
+            idx = 4
+            while (idx <= total - 4) {
+                if (buffer[idx] == 'f'.code.toByte() &&
+                    buffer[idx + 1] == 't'.code.toByte() &&
+                    buffer[idx + 2] == 'y'.code.toByte() &&
+                    buffer[idx + 3] == 'p'.code.toByte()
+                ) {
+                    val boxStart = baseOffset + idx - 4L
+                    if (boxStart >= MIN_EMBEDDED_MP4_OFFSET) {
+                        val boxSize = readUInt32BE(buffer, idx - 4)
+                        if (boxSize in 16L..256L && boxStart + boxSize <= fileSize) {
+                            candidateOffsets.add(boxStart)
+                        }
+                    }
+                }
+                idx++
+            }
+
+            filePos += read.toLong()
+            carry = minOf(overlap, total)
+            if (carry > 0) {
+                System.arraycopy(buffer, total - carry, buffer, 0, carry)
+            }
+        }
+
+        val validRanges = mutableListOf<EmbeddedVideoRange>()
+        for (offset in candidateOffsets) {
+            val refined = validateAndRefineMp4Range(
+                raf = raf,
+                fileSize = fileSize,
+                startOffset = offset,
+                hintLength = fileSize - offset,
+                source = SOURCE_MP4_FTYP_SCAN,
+            )
+            if (refined != null) {
+                validRanges.add(refined)
+            }
+        }
+
+        // 优先选择尾部余量最小且数据完整的 MP4 区间
+        validRanges.sortWith(
+            compareBy<EmbeddedVideoRange> { fileSize - (it.offset + it.length) }
+                .thenByDescending { it.length },
+        )
+        return validRanges
+    }
+
+    private fun validateAndRefineMp4Range(
+        raf: RandomAccessFile,
+        fileSize: Long,
+        startOffset: Long,
+        hintLength: Long,
+        source: String,
+    ): EmbeddedVideoRange? {
+        if (startOffset < MIN_EMBEDDED_MP4_OFFSET || startOffset + 24L > fileSize) return null
+        val ftypHeader = ByteArray(16)
+        raf.seek(startOffset)
+        raf.readFully(ftypHeader)
+        val ftypSize = readUInt32BE(ftypHeader, 0)
+        if (ftypSize !in 16L..256L || startOffset + ftypSize > fileSize) return null
+        if (ftypHeader[4] != 'f'.code.toByte() ||
+            ftypHeader[5] != 't'.code.toByte() ||
+            ftypHeader[6] != 'y'.code.toByte() ||
+            ftypHeader[7] != 'p'.code.toByte()
+        ) {
+            return null
+        }
+
+        val ftypBytes = ByteArray(ftypSize.toInt())
+        raf.seek(startOffset)
+        raf.readFully(ftypBytes)
+        if (!hasValidVideoBrand(ftypBytes)) return null
+
+        val limitEnd = if (hintLength > 0L && startOffset + hintLength <= fileSize) {
+            startOffset + hintLength
+        } else {
+            fileSize
+        }
+
+        var pos = startOffset
+        var hasMoov = false
+        var hasMdat = false
+        var lastValidEnd = startOffset
+        var corruptBox = false
+        var boxCount = 0
+        val boxHeader = ByteArray(8)
+        val extSizeBytes = ByteArray(8)
+
+        while (pos + 8L <= fileSize && boxCount < MAX_MP4_TOP_LEVEL_BOXES) {
+            boxCount++
+            raf.seek(pos)
+            raf.readFully(boxHeader)
+            val rawSize = readUInt32BE(boxHeader, 0)
+            if (!isPrintableAscii(boxHeader, 4, 4)) {
+                break
+            }
+            val boxType = String(boxHeader, 4, 4, StandardCharsets.US_ASCII)
+            if (boxType !in KNOWN_MP4_TOP_BOXES) {
+                break
+            }
+
+            val boxSize: Long = when (rawSize) {
+                0L -> {
+                    val targetEnd = if (pos < limitEnd) limitEnd else fileSize
+                    targetEnd - pos
+                }
+                1L -> {
+                    if (pos + 16L > fileSize) {
+                        corruptBox = true
+                        break
+                    }
+                    raf.readFully(extSizeBytes)
+                    val ext = readUInt64BE(extSizeBytes, 0)
+                    if (ext < 16L) {
+                        corruptBox = true
+                        break
+                    }
+                    ext
+                }
+                else -> rawSize
+            }
+
+            if (boxSize < 8L || pos + boxSize > fileSize) {
+                corruptBox = true
+                break
+            }
+
+            if (boxType == "moov") hasMoov = true
+            if (boxType == "mdat") hasMdat = true
+            pos += boxSize
+            lastValidEnd = pos
+
+            if (pos == limitEnd && hasMoov && hasMdat) {
+                break
+            }
+        }
+
+        val totalLength = lastValidEnd - startOffset
+        if (corruptBox || !hasMoov || !hasMdat || totalLength < MIN_EMBEDDED_MP4_LENGTH) {
+            return null
+        }
+
+        return EmbeddedVideoRange(
+            offset = startOffset,
+            length = totalLength,
+            source = source,
+        )
+    }
+
+    private fun hasValidVideoBrand(ftypBytes: ByteArray): Boolean {
+        if (ftypBytes.size < 16) return false
+        if (!isPrintableAscii(ftypBytes, 8, 4)) return false
+        val majorBrand = String(ftypBytes, 8, 4, StandardCharsets.US_ASCII)
+        var hasVideoBrand = isVideoBrand(majorBrand)
+        var offset = 16
+        while (offset + 4 <= ftypBytes.size) {
+            if (isPrintableAscii(ftypBytes, offset, 4)) {
+                val brand = String(ftypBytes, offset, 4, StandardCharsets.US_ASCII)
+                if (isVideoBrand(brand)) {
+                    hasVideoBrand = true
+                }
+            }
+            offset += 4
+        }
+        if (majorBrand.lowercase() in PURE_STILL_IMAGE_BRANDS && !hasVideoBrand) {
+            return false
+        }
+        return hasVideoBrand
+    }
+
+    private fun isVideoBrand(brand: String): Boolean {
+        if (brand in KNOWN_VIDEO_BRANDS) return true
+        val lower = brand.lowercase()
+        return lower.startsWith("mp4") ||
+            lower.startsWith("iso") ||
+            lower.startsWith("3gp") ||
+            lower.startsWith("m4v") ||
+            lower == "qt  "
+    }
+
+    private fun safeProbe(file: File, videoProbe: (File) -> MotionVideoInfo?): MotionVideoInfo? = try {
+        videoProbe(file)?.takeIf { it.durationMs > 0 }
+    } catch (_: Exception) {
+        null
+    }
+
+    /**
+     * 使用 Android 原生 `MediaMetadataRetriever` 校验伴生 MP4 可解码性并读取时长与音轨状态。
+     */
+    fun probeWithAndroidMediaMetadataRetriever(videoFile: File): MotionVideoInfo? {
+        if (!videoFile.isFile || videoFile.length() < MIN_EMBEDDED_MP4_LENGTH) return null
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(videoFile.absolutePath)
+            val hasVideo = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO)
+            val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+            val height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+            val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toIntOrNull() ?: 0
+            val isVideo = hasVideo.equals("yes", ignoreCase = true) || (width > 0 && height > 0)
+            if (!isVideo || width <= 0 || height <= 0 || durationMs <= 0) {
+                return null
+            }
+            val hasAudioRaw = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO)
+            val hasAudio = hasAudioRaw.equals("yes", ignoreCase = true) ||
+                hasAudioRaw == "1" ||
+                hasAudioRaw.equals("true", ignoreCase = true)
+            MotionVideoInfo(durationMs = durationMs, hasAudio = hasAudio)
+        } catch (_: Exception) {
+            null
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun readHeaderBytes(file: File, count: Int): ByteArray? = try {
+        FileInputStream(file).use { input ->
+            val buf = ByteArray(count)
+            if (readFully(input, buf)) buf else null
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun isGifHeader(bytes: ByteArray): Boolean {
+        if (bytes.size < 6) return false
+        return bytes[0] == 'G'.code.toByte() &&
+            bytes[1] == 'I'.code.toByte() &&
+            bytes[2] == 'F'.code.toByte() &&
+            bytes[3] == '8'.code.toByte() &&
+            (bytes[4] == '7'.code.toByte() || bytes[4] == '9'.code.toByte()) &&
+            bytes[5] == 'a'.code.toByte()
+    }
+
+    private fun isWebpHeader(bytes: ByteArray): Boolean {
+        if (bytes.size < 12) return false
+        return bytes[0] == 'R'.code.toByte() &&
+            bytes[1] == 'I'.code.toByte() &&
+            bytes[2] == 'F'.code.toByte() &&
+            bytes[3] == 'F'.code.toByte() &&
+            bytes[8] == 'W'.code.toByte() &&
+            bytes[9] == 'E'.code.toByte() &&
+            bytes[10] == 'B'.code.toByte() &&
+            bytes[11] == 'P'.code.toByte()
+    }
+
+    private fun skipGifSubBlocks(input: InputStream): Boolean {
+        while (true) {
+            val blockSize = input.read()
+            if (blockSize == -1) return false
+            if (blockSize == 0) return true
+            if (!skipFully(input, blockSize.toLong())) return false
+        }
+    }
+
+    private fun readFully(input: InputStream, buffer: ByteArray): Boolean {
+        var offset = 0
+        while (offset < buffer.size) {
+            val read = input.read(buffer, offset, buffer.size - offset)
+            if (read <= 0) return false
+            offset += read
+        }
+        return true
+    }
+
+    private fun skipFully(input: InputStream, count: Long): Boolean {
+        var remaining = count
+        while (remaining > 0L) {
+            val skipped = input.skip(remaining)
+            if (skipped > 0L) {
+                remaining -= skipped
+            } else {
+                if (input.read() == -1) return false
+                remaining -= 1L
+            }
+        }
+        return true
+    }
+
+    private fun startsWithBytes(data: ByteArray, prefix: ByteArray): Boolean {
+        if (data.size < prefix.size) return false
+        for (i in prefix.indices) {
+            if (data[i] != prefix[i]) return false
+        }
+        return true
+    }
+
+    private fun matchesBytesAt(data: ByteArray, start: Int, needle: ByteArray): Boolean {
+        if (start < 0 || start + needle.size > data.size) return false
+        for (i in needle.indices) {
+            if (data[start + i] != needle[i]) return false
+        }
+        return true
+    }
+
+    private fun isPrintableAscii(data: ByteArray, offset: Int, length: Int): Boolean {
+        for (i in offset until (offset + length)) {
+            val v = data[i].toInt() and 0xFF
+            if (v < 0x20 || v > 0x7E) return false
+        }
+        return true
+    }
+
+    private fun readUInt32LE(data: ByteArray, offset: Int): Long =
+        ((data[offset].toLong() and 0xFFL)) or
+            ((data[offset + 1].toLong() and 0xFFL) shl 8) or
+            ((data[offset + 2].toLong() and 0xFFL) shl 16) or
+            ((data[offset + 3].toLong() and 0xFFL) shl 24)
+
+    private fun readUInt32BE(data: ByteArray, offset: Int): Long =
+        ((data[offset].toLong() and 0xFFL) shl 24) or
+            ((data[offset + 1].toLong() and 0xFFL) shl 16) or
+            ((data[offset + 2].toLong() and 0xFFL) shl 8) or
+            ((data[offset + 3].toLong() and 0xFFL))
+
+    private fun readUInt64BE(data: ByteArray, offset: Int): Long {
+        var value = 0L
+        for (i in 0 until 8) {
+            value = (value shl 8) or (data[offset + i].toLong() and 0xFFL)
+        }
+        return value
+    }
+}

@@ -79,14 +79,12 @@ class HomeFloatingDock extends StatelessWidget {
                       height: 38,
                       decoration: BoxDecoration(
                         shape: BoxShape.circle,
-                        color: theme.controlActiveBg.withValues(
-                          alpha: theme.isLight ? 0.08 : 0.14,
-                        ),
+                        color: theme.accent,
                       ),
                       child: Icon(
                         Icons.add_rounded,
                         size: 20,
-                        color: theme.textPrimary,
+                        color: theme.onAccent,
                       ),
                     ),
                   ),
@@ -179,117 +177,132 @@ class HomeTimelineSelectionBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return LiquidGlassContainer(
-      theme: theme,
-      borderRadius: 999,
-      blurSigma: 12,
-      fillColor: theme.glassFillElevated,
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-      child: Row(
-        children: <Widget>[
-          Text(
-            '已选 $selectedCount 帧',
-            style: AppTheme.secondaryMetaStyle.copyWith(
-              fontSize: 13,
-              fontWeight: FontWeight.w500,
-              color: theme.textPrimary,
+    final compact = MediaQuery.sizeOf(context).width <= 350;
+    final buttonHPad = compact ? 8.5 : 11.0;
+    final buttonFontSize = compact ? 11.5 : 12.5;
+    final buttonGap = compact ? 4.5 : 6.0;
+
+    return MediaQuery.withClampedTextScaling(
+      maxScaleFactor: 1.15,
+      child: LiquidGlassContainer(
+        theme: theme,
+        borderRadius: 999,
+        blurSigma: 12,
+        fillColor: theme.glassFillElevated,
+        padding: EdgeInsets.symmetric(
+          horizontal: compact ? 10 : 14,
+          vertical: 8,
+        ),
+        child: Row(
+          children: <Widget>[
+            Text(
+              '已选 $selectedCount 帧',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: AppTheme.secondaryMetaStyle.copyWith(
+                fontSize: compact ? 12 : 13,
+                fontWeight: FontWeight.w500,
+                color: theme.textPrimary,
+              ),
             ),
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Align(
-              alignment: Alignment.centerRight,
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    if (onBatchEditPressed != null) ...<Widget>[
+            SizedBox(width: compact ? 6 : 8),
+            Expanded(
+              child: Align(
+                alignment: Alignment.centerRight,
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerRight,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      if (onBatchEditPressed != null) ...<Widget>[
+                        SpringPressable(
+                          onTap:
+                              selectedCount == 0 ? () {} : onBatchEditPressed,
+                          borderRadius: 999,
+                          rippleColor: theme.accent,
+                          child: Container(
+                            padding: EdgeInsets.symmetric(
+                              horizontal: buttonHPad,
+                              vertical: 7,
+                            ),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(999),
+                              color: theme.cardSurfaceBg,
+                              border: Border.all(color: theme.cardBorderColor),
+                            ),
+                            child: Text(
+                              '整理',
+                              style: TextStyle(
+                                fontSize: buttonFontSize,
+                                color: selectedCount == 0
+                                    ? theme.textSecondary
+                                    : theme.textPrimary,
+                              ),
+                            ),
+                          ),
+                        ),
+                        SizedBox(width: buttonGap),
+                      ],
                       SpringPressable(
-                        onTap: selectedCount == 0 ? () {} : onBatchEditPressed,
+                        onTap: selectedCount == 0 ? () {} : onMovePressed,
                         borderRadius: 999,
                         rippleColor: theme.accent,
                         child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 11,
+                          padding: EdgeInsets.symmetric(
+                            horizontal: compact ? 9.5 : 12,
                             vertical: 7,
                           ),
                           decoration: BoxDecoration(
                             borderRadius: BorderRadius.circular(999),
-                            color: theme.cardSurfaceBg,
-                            border: Border.all(color: theme.cardBorderColor),
+                            color: selectedCount == 0
+                                ? theme.controlActiveBg.withValues(alpha: 0.35)
+                                : theme.controlActiveBg,
                           ),
                           child: Text(
-                            '整理',
+                            '移入相册',
                             style: TextStyle(
-                              fontSize: 12.5,
-                              color: selectedCount == 0
-                                  ? theme.textSecondary
-                                  : theme.textPrimary,
+                              fontSize: buttonFontSize,
+                              fontWeight: FontWeight.w600,
+                              color: theme.controlActiveFg,
                             ),
                           ),
                         ),
                       ),
-                      const SizedBox(width: 6),
+                      SizedBox(width: buttonGap),
+                      SpringPressable(
+                        onTap: selectedCount == 0 ? () {} : onDeletePressed,
+                        borderRadius: 999,
+                        rippleColor: const Color(0xFFFF6B7A),
+                        child: Container(
+                          padding: EdgeInsets.symmetric(
+                            horizontal: buttonHPad,
+                            vertical: 7,
+                          ),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
+                            color: const Color(0xFFFF6B7A).withValues(
+                              alpha: selectedCount == 0 ? 0.12 : 0.2,
+                            ),
+                          ),
+                          child: Text(
+                            '删除',
+                            style: TextStyle(
+                              fontSize: buttonFontSize,
+                              color: selectedCount == 0
+                                  ? theme.textSecondary
+                                  : const Color(0xFFFF6B7A),
+                            ),
+                          ),
+                        ),
+                      ),
                     ],
-                    SpringPressable(
-                      onTap: selectedCount == 0 ? () {} : onMovePressed,
-                      borderRadius: 999,
-                      rippleColor: theme.accent,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 7,
-                        ),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(999),
-                          color: selectedCount == 0
-                              ? theme.controlActiveBg.withValues(alpha: 0.35)
-                              : theme.controlActiveBg,
-                        ),
-                        child: Text(
-                          '移入相册',
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w600,
-                            color: theme.controlActiveFg,
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    SpringPressable(
-                      onTap: selectedCount == 0 ? () {} : onDeletePressed,
-                      borderRadius: 999,
-                      rippleColor: const Color(0xFFFF6B7A),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 11,
-                          vertical: 7,
-                        ),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(999),
-                          color: const Color(0xFFFF6B7A).withValues(
-                            alpha: selectedCount == 0 ? 0.12 : 0.2,
-                          ),
-                        ),
-                        child: Text(
-                          '删除',
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            color: selectedCount == 0
-                                ? theme.textSecondary
-                                : const Color(0xFFFF6B7A),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

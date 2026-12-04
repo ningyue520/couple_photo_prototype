@@ -75,11 +75,13 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
 
   Future<Uint8List?> _renderPngBytes() async {
     final media = MediaQuery.of(context);
-    final provider = PhotoImageProviders.forTier(
-      widget.entry.photo.assetPath,
+    final photo = widget.entry.photo;
+    final provider = PhotoImageProviders.stillForTier(
+      photo.assetPath,
       tier: PhotoDecodeTier.fullHero,
       logicalScreenWidth: media.size.width,
       devicePixelRatio: media.devicePixelRatio,
+      isAnimated: photo.isAnimatedImage,
     );
     _imageFailed = false;
     await precacheImage(
@@ -364,43 +366,46 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
                   child: Center(
                     child: ConstrainedBox(
                       constraints: const BoxConstraints(maxWidth: 320),
-                      child: RepaintBoundary(
-                        key: _boundaryKey,
-                        child: AspectRatio(
-                          aspectRatio: 3 / 4,
-                          child: AnimatedSwitcher(
-                            duration: const Duration(milliseconds: 240),
-                            child: _style == PostcardStyle.polaroid
-                                ? _PolaroidPostcardCanvas(
-                                    key: const ValueKey<String>(
-                                      'polaroid_card',
+                      child: MediaQuery.withClampedTextScaling(
+                        maxScaleFactor: 1.1,
+                        child: RepaintBoundary(
+                          key: _boundaryKey,
+                          child: AspectRatio(
+                            aspectRatio: 3 / 4,
+                            child: AnimatedSwitcher(
+                              duration: const Duration(milliseconds: 240),
+                              child: _style == PostcardStyle.polaroid
+                                  ? _PolaroidPostcardCanvas(
+                                      key: const ValueKey<String>(
+                                        'polaroid_card',
+                                      ),
+                                      entry: widget.entry,
+                                      whispers: _includeWhispers
+                                          ? whispers
+                                          : const <WhisperNote>[],
+                                      coupleLabel:
+                                          widget.libraryStore.coupleLabel,
+                                      togetherDays:
+                                          widget.libraryStore.togetherDays,
+                                      theme: theme,
+                                      screenWidth: media.size.width,
+                                      dpr: media.devicePixelRatio,
+                                    )
+                                  : _EditorialFilmPostcardCanvas(
+                                      key: const ValueKey<String>('film_card'),
+                                      entry: widget.entry,
+                                      whispers: _includeWhispers
+                                          ? whispers
+                                          : const <WhisperNote>[],
+                                      coupleLabel:
+                                          widget.libraryStore.coupleLabel,
+                                      togetherDays:
+                                          widget.libraryStore.togetherDays,
+                                      theme: theme,
+                                      screenWidth: media.size.width,
+                                      dpr: media.devicePixelRatio,
                                     ),
-                                    entry: widget.entry,
-                                    whispers: _includeWhispers
-                                        ? whispers
-                                        : const <WhisperNote>[],
-                                    coupleLabel:
-                                        widget.libraryStore.coupleLabel,
-                                    togetherDays:
-                                        widget.libraryStore.togetherDays,
-                                    theme: theme,
-                                    screenWidth: media.size.width,
-                                    dpr: media.devicePixelRatio,
-                                  )
-                                : _EditorialFilmPostcardCanvas(
-                                    key: const ValueKey<String>('film_card'),
-                                    entry: widget.entry,
-                                    whispers: _includeWhispers
-                                        ? whispers
-                                        : const <WhisperNote>[],
-                                    coupleLabel:
-                                        widget.libraryStore.coupleLabel,
-                                    togetherDays:
-                                        widget.libraryStore.togetherDays,
-                                    theme: theme,
-                                    screenWidth: media.size.width,
-                                    dpr: media.devicePixelRatio,
-                                  ),
+                            ),
                           ),
                         ),
                       ),
@@ -434,12 +439,16 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
                               color: theme.textPrimary,
                             ),
                             const SizedBox(width: 6),
-                            Text(
-                              _exporting ? '处理中…' : '保存到相册',
-                              style: TextStyle(
-                                fontSize: 13.5,
-                                fontWeight: FontWeight.w500,
-                                color: theme.textPrimary,
+                            Flexible(
+                              child: Text(
+                                _exporting ? '处理中…' : '保存到相册',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 13.5,
+                                  fontWeight: FontWeight.w500,
+                                  color: theme.textPrimary,
+                                ),
                               ),
                             ),
                           ],
@@ -469,12 +478,16 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
                               color: theme.controlActiveFg,
                             ),
                             const SizedBox(width: 6),
-                            Text(
-                              _exporting ? '导出中…' : '分享给 TA',
-                              style: TextStyle(
-                                fontSize: 13.5,
-                                fontWeight: FontWeight.w600,
-                                color: theme.controlActiveFg,
+                            Flexible(
+                              child: Text(
+                                _exporting ? '导出中…' : '分享给 TA',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 13.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: theme.controlActiveFg,
+                                ),
                               ),
                             ),
                           ],
@@ -515,7 +528,8 @@ class _PolaroidPostcardCanvas extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final photo = entry.photo;
-    final topWhispers = whispers.take(2).toList(growable: false);
+    final WhisperNote? featuredWhisper =
+        whispers.isNotEmpty ? whispers.first : null;
 
     return Container(
       decoration: BoxDecoration(
@@ -542,34 +556,41 @@ class _PolaroidPostcardCanvas extends StatelessWidget {
                 fit: StackFit.expand,
                 children: <Widget>[
                   Image(
-                    image: PhotoImageProviders.forTier(
+                    image: PhotoImageProviders.stillForTier(
                       photo.assetPath,
                       tier: PhotoDecodeTier.fullHero,
                       logicalScreenWidth: screenWidth,
                       devicePixelRatio: dpr,
+                      isAnimated: photo.isAnimatedImage,
                     ),
                     fit: BoxFit.cover,
                     errorBuilder: (_, _, _) => const SizedBox.expand(),
                     gaplessPlayback: true,
                   ),
                   Positioned(
+                    left: 8,
                     right: 8,
                     bottom: 8,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 4,
-                      ),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(999),
-                        color: const Color(0x991A171C),
-                      ),
-                      child: Text(
-                        '${photo.location} · ${photo.weatherTag}',
-                        style: const TextStyle(
-                          fontSize: 9.5,
-                          color: Colors.white,
-                          letterSpacing: 0.4,
+                    child: Align(
+                      alignment: Alignment.bottomRight,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(999),
+                          color: const Color(0x991A171C),
+                        ),
+                        child: Text(
+                          '${photo.location} · ${photo.weatherTag}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 9.5,
+                            color: Colors.white,
+                            letterSpacing: 0.4,
+                          ),
                         ),
                       ),
                     ),
@@ -589,22 +610,33 @@ class _PolaroidPostcardCanvas extends StatelessWidget {
               color: const Color(0xFF1A171C),
             ),
           ),
-          if (topWhispers.isNotEmpty) ...<Widget>[
+          if (featuredWhisper != null) ...<Widget>[
             const SizedBox(height: 6),
-            for (final w in topWhispers)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 2),
-                child: Text(
-                  '“${w.text}” — ${w.author}',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 10.5,
-                    color: Color(0xFF5D5560),
-                    fontStyle: FontStyle.italic,
-                  ),
+            Text(
+              '“${featuredWhisper.text}” — ${featuredWhisper.author}',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 10.5,
+                height: 1.38,
+                color: Color(0xFF5D5560),
+                fontStyle: FontStyle.italic,
+              ),
+            ),
+            if (whispers.length > 1) ...<Widget>[
+              const SizedBox(height: 2),
+              Text(
+                '等 ${whispers.length} 条悄悄话',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 9.5,
+                  height: 1.25,
+                  color: Color(0xFF8B828E),
+                  letterSpacing: 0.3,
                 ),
               ),
+            ],
           ],
           const Spacer(),
           Container(height: 0.6, color: const Color(0x181A171C)),
@@ -732,11 +764,12 @@ class _EditorialFilmPostcardCanvas extends StatelessWidget {
                     child: ClipRRect(
                       borderRadius: BorderRadius.circular(9),
                       child: Image(
-                        image: PhotoImageProviders.forTier(
+                        image: PhotoImageProviders.stillForTier(
                           photo.assetPath,
                           tier: PhotoDecodeTier.fullHero,
                           logicalScreenWidth: screenWidth,
                           devicePixelRatio: dpr,
+                          isAnimated: photo.isAnimatedImage,
                         ),
                         fit: BoxFit.cover,
                         errorBuilder: (_, _, _) => const SizedBox.expand(),
@@ -750,7 +783,7 @@ class _EditorialFilmPostcardCanvas extends StatelessWidget {
               ],
             ),
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 10),
           Text(
             photo.caption,
             maxLines: 2,
@@ -758,6 +791,7 @@ class _EditorialFilmPostcardCanvas extends StatelessWidget {
             textAlign: TextAlign.center,
             style: AppTheme.captionLightStyle.copyWith(
               fontSize: 14,
+              height: 1.38,
               color: const Color(0xFFFAF5F2),
             ),
           ),
@@ -771,11 +805,12 @@ class _EditorialFilmPostcardCanvas extends StatelessWidget {
               ),
               child: Text(
                 '${firstWhisper.author}：${firstWhisper.text}',
-                maxLines: 1,
+                maxLines: 2,
                 overflow: TextOverflow.ellipsis,
                 textAlign: TextAlign.center,
                 style: const TextStyle(
                   fontSize: 10.5,
+                  height: 1.38,
                   color: Color(0xFFD5CBD1),
                 ),
               ),

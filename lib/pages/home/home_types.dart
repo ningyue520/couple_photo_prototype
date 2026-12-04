@@ -2,6 +2,8 @@ enum HomeTab { albums, timeline }
 
 enum TimelineFilter {
   all('全部'),
+  motion('动态照片'),
+  still('静态照片'),
   hearts('心动精选'),
   whispers('有悄悄话');
 

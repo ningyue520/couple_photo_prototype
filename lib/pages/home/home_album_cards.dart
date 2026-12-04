@@ -83,7 +83,7 @@ class HomeEmptyCategoryState extends StatelessWidget {
   }
 }
 
-/// 置顶全宽大画报相册卡。
+/// 置顶全宽精装实体相纸装裱画报卡。
 class HomeFeaturedAlbumCard extends StatelessWidget {
   const HomeFeaturedAlbumCard({
     super.key,
@@ -122,6 +122,8 @@ class HomeFeaturedAlbumCard extends StatelessWidget {
         child: Container(
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(24),
+            color: albumTheme.paperFrameBg,
+            border: Border.all(color: albumTheme.cardBorderColor),
             boxShadow: <BoxShadow>[
               BoxShadow(
                 color: albumTheme.subtleShadowColor,
@@ -136,154 +138,157 @@ class HomeFeaturedAlbumCard extends StatelessWidget {
               ),
             ],
           ),
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(24),
-            child: AspectRatio(
-              aspectRatio: 1.46,
-              child: Stack(
-                fit: StackFit.expand,
-                children: <Widget>[
-                  if (cover != null)
-                    Image(
-                      image: PhotoImageProviders.forTier(
-                        cover.assetPath,
-                        tier: PhotoDecodeTier.fullHero,
-                        logicalScreenWidth: screenWidth,
-                        devicePixelRatio: dpr,
-                      ),
-                      fit: BoxFit.cover,
-                      gaplessPlayback: true,
-                    )
-                  else
-                    HomeEmptyCoverPlaceholder(
-                      album: album,
-                      albumTheme: albumTheme,
-                      showSubtitle: true,
-                    ),
-                  Positioned.fill(
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          begin: Alignment.topCenter,
-                          end: Alignment.bottomCenter,
-                          colors: <Color>[
-                            Colors.transparent,
-                            Colors.black.withValues(alpha: 0.12),
-                            Colors.black.withValues(alpha: 0.66),
-                          ],
-                          stops: const <double>[0.42, 0.70, 1.0],
-                        ),
-                      ),
-                    ),
-                  ),
-                  Positioned.fill(
-                    child: IgnorePointer(
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(24),
-                          border: Border.all(
-                            color: Colors.white.withValues(alpha: 0.24),
-                            width: 0.7,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Padding(
+                padding: const EdgeInsets.fromLTRB(10, 10, 10, 0),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(16),
+                  child: AspectRatio(
+                    aspectRatio: 1.62,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: <Widget>[
+                        if (cover != null)
+                          Image(
+                            image: PhotoImageProviders.stillForTier(
+                              cover.assetPath,
+                              tier: PhotoDecodeTier.fullHero,
+                              logicalScreenWidth: screenWidth,
+                              devicePixelRatio: dpr,
+                              isAnimated: cover.isAnimatedImage,
+                            ),
+                            fit: BoxFit.cover,
+                            gaplessPlayback: true,
+                          )
+                        else
+                          HomeEmptyCoverPlaceholder(
+                            album: album,
+                            albumTheme: albumTheme,
+                            showSubtitle: true,
+                          ),
+                        Positioned.fill(
+                          child: IgnorePointer(
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                gradient: LinearGradient(
+                                  begin: Alignment.topCenter,
+                                  end: Alignment.bottomCenter,
+                                  colors: <Color>[
+                                    Colors.transparent,
+                                    Colors.black.withValues(alpha: 0.08),
+                                  ],
+                                  stops: const <double>[0.72, 1.0],
+                                ),
+                              ),
+                            ),
                           ),
                         ),
-                      ),
+                        Positioned.fill(
+                          child: IgnorePointer(
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(16),
+                                border: Border.all(
+                                  color: Colors.white.withValues(
+                                    alpha: albumTheme.isLight ? 0.42 : 0.14,
+                                  ),
+                                  width: 0.6,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        Positioned(
+                          top: 10,
+                          left: 10,
+                          child: LiquidGlassContainer(
+                            borderRadius: 999,
+                            blurSigma: 0,
+                            enableBlur: false,
+                            isDark: true,
+                            fillColor: const Color(0x96181513),
+                            accentOverride: albumTheme.accent,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 5,
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                if (album.isPinned) ...<Widget>[
+                                  Icon(
+                                    Icons.push_pin_rounded,
+                                    size: 11,
+                                    color: albumTheme.accent,
+                                  ),
+                                  const SizedBox(width: 4),
+                                ],
+                                Text(
+                                  album.category,
+                                  style: const TextStyle(
+                                    fontSize: 11.5,
+                                    color: Colors.white,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                   ),
-                  Positioned(
-                    top: 13,
-                    left: 13,
-                    child: LiquidGlassContainer(
-                      borderRadius: 999,
-                      blurSigma: 0,
-                      enableBlur: false,
-                      isDark: true,
-                      fillColor: const Color(0x9611131A),
-                      accentOverride: albumTheme.accent,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 5,
-                      ),
-                      child: Row(
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 11, 12, 13),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: <Widget>[
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         mainAxisSize: MainAxisSize.min,
                         children: <Widget>[
-                          if (album.isPinned) ...<Widget>[
-                            Icon(
-                              Icons.push_pin_rounded,
-                              size: 11,
-                              color: albumTheme.accent,
-                            ),
-                            const SizedBox(width: 4),
-                          ],
                           Text(
-                            album.category,
-                            style: const TextStyle(
+                            album.title,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: AppTheme.albumTitleStyle.copyWith(
+                              fontSize: 20.5,
+                              height: 1.22,
+                              color: albumTheme.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 3),
+                          Text(
+                            '${album.date} · ${album.photos.length} 帧记忆',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: AppTheme.secondaryMetaStyle.copyWith(
                               fontSize: 11.5,
-                              color: Colors.white,
-                              fontWeight: FontWeight.w500,
+                              color: albumTheme.textSecondary,
                             ),
                           ),
                         ],
                       ),
                     ),
-                  ),
-                  Positioned(
-                    left: 16,
-                    right: 16,
-                    bottom: 14,
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.end,
-                      children: <Widget>[
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            mainAxisSize: MainAxisSize.min,
-                            children: <Widget>[
-                              Text(
-                                album.title,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: AppTheme.albumTitleStyle.copyWith(
-                                  fontSize: 22,
-                                  height: 1.2,
-                                  color: Colors.white,
-                                  shadows: <Shadow>[
-                                    Shadow(
-                                      color: Colors.black.withValues(
-                                        alpha: 0.45,
-                                      ),
-                                      blurRadius: 10,
-                                    ),
-                                  ],
-                                ),
-                              ),
-                              const SizedBox(height: 3),
-                              Text(
-                                '${album.date} · ${album.photos.length} 帧记忆',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: AppTheme.secondaryMetaStyle.copyWith(
-                                  fontSize: 12,
-                                  color: Colors.white.withValues(alpha: 0.88),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(width: 12),
-                        JewelPlayButton(
-                          size: 46,
-                          tilt: tilt,
-                          theme: albumTheme,
-                          accentColor: albumTheme.accent,
-                          semanticLabel: '放映回忆',
-                          onPressed: onPlayAlbum,
-                        ),
-                      ],
+                    const SizedBox(width: 12),
+                    JewelPlayButton(
+                      size: 44,
+                      tilt: tilt,
+                      theme: albumTheme,
+                      accentColor: albumTheme.accent,
+                      semanticLabel: '放映回忆',
+                      onPressed: onPlayAlbum,
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
-            ),
+            ],
           ),
         ),
       ),

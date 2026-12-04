@@ -1,4 +1,7 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+
+import 'diagnostic_log_service.dart';
 
 /// 从系统相册导入或系统相机拍摄并持久化到应用私有目录的照片元数据。
 class ImportedPhotoRecord {
@@ -13,6 +16,10 @@ class ImportedPhotoRecord {
     this.takenAtMs,
     this.takenTimeSource,
     this.exifSummary,
+    this.mediaType,
+    this.motionVideoPath,
+    this.motionDurationMs,
+    this.hasMotionAudio,
     this.operationId,
     this.itemIndex,
   });
@@ -27,6 +34,10 @@ class ImportedPhotoRecord {
   final int? takenAtMs;
   final String? takenTimeSource;
   final String? exifSummary;
+  final String? mediaType;
+  final String? motionVideoPath;
+  final int? motionDurationMs;
+  final bool? hasMotionAudio;
   final String? operationId;
   final int? itemIndex;
 
@@ -39,6 +50,10 @@ class ImportedPhotoRecord {
     String? operationId,
     int? itemIndex,
   }) {
+    final rawMediaType = map['mediaType'];
+    final rawMotionVideoPath = map['motionVideoPath'];
+    final rawMotionDurationMs = map['motionDurationMs'];
+    final rawHasMotionAudio = map['hasMotionAudio'];
     return ImportedPhotoRecord(
       path: (map['path'] as String?) ?? '',
       width: (map['width'] as num?)?.toInt() ?? 1080,
@@ -52,6 +67,18 @@ class ImportedPhotoRecord {
       takenAtMs: (map['takenAtMs'] as num?)?.toInt(),
       takenTimeSource: map['takenTimeSource'] as String?,
       exifSummary: map['exifSummary'] as String?,
+      mediaType: rawMediaType is String && rawMediaType.trim().isNotEmpty
+          ? rawMediaType.trim()
+          : null,
+      motionVideoPath:
+          rawMotionVideoPath is String && rawMotionVideoPath.isNotEmpty
+          ? rawMotionVideoPath
+          : null,
+      motionDurationMs:
+          rawMotionDurationMs is num && rawMotionDurationMs > 0
+          ? rawMotionDurationMs.toInt()
+          : null,
+      hasMotionAudio: rawHasMotionAudio is bool ? rawHasMotionAudio : null,
       operationId: operationId,
       itemIndex: itemIndex,
     );
@@ -104,6 +131,71 @@ class MediaImportProgress {
 
 enum MediaImportStatus { cancelled, success, partial, failure }
 
+/// 本地音频（相册专属剧场配乐）选择与校验状态。
+enum AudioPickStatus { success, cancelled, failure }
+
+/// 本地音频安全导入结果。
+@immutable
+class AudioPickResult {
+  const AudioPickResult({
+    required this.status,
+    this.path,
+    this.title,
+    this.durationMs,
+    this.errorCode,
+  });
+
+  final AudioPickStatus status;
+  final String? path;
+  final String? title;
+  final int? durationMs;
+  final String? errorCode;
+
+  static AudioPickResult fromRaw(Object? raw) {
+    if (raw is! Map) {
+      return const AudioPickResult(
+        status: AudioPickStatus.failure,
+        errorCode: 'io_error',
+      );
+    }
+    final statusRaw = raw['status'];
+    if (statusRaw == 'cancelled') {
+      return const AudioPickResult(status: AudioPickStatus.cancelled);
+    }
+    if (statusRaw == 'success') {
+      final path = raw['path'];
+      if (path is! String || path.trim().isEmpty) {
+        return const AudioPickResult(
+          status: AudioPickStatus.failure,
+          errorCode: 'decode_failed',
+        );
+      }
+      final rawTitle = raw['title'];
+      final rawDuration = raw['durationMs'];
+      final title = rawTitle is String && rawTitle.trim().isNotEmpty
+          ? rawTitle.trim()
+          : '自定义配乐';
+      final durationMs = rawDuration is num && rawDuration.isFinite && rawDuration > 0
+          ? rawDuration.toInt()
+          : null;
+      return AudioPickResult(
+        status: AudioPickStatus.success,
+        path: path,
+        title: title,
+        durationMs: durationMs,
+      );
+    }
+    final rawCode = raw['errorCode'];
+    final code = rawCode is String && rawCode.trim().isNotEmpty
+        ? DiagnosticLogService.sanitizeToken(rawCode, fallback: 'io_error')
+        : 'io_error';
+    return AudioPickResult(
+      status: AudioPickStatus.failure,
+      errorCode: code,
+    );
+  }
+}
+
 class MediaImportResult {
   const MediaImportResult({
     required this.operationId,
@@ -153,15 +245,26 @@ class MediaImportService {
     failureCount: 0,
   );
 
-  Future<MediaImportResult> pickPhotosDetailed() =>
-      _importDetailed('pickPhotosDetailed');
+  Future<MediaImportResult> pickPhotosDetailed({bool spaceSaver = false}) =>
+      _importDetailed(
+        'pickPhotosDetailed',
+        arguments: spaceSaver
+            ? const <String, dynamic>{'spaceSaver': true}
+            : null,
+      );
 
   Future<MediaImportResult> capturePhotoDetailed() =>
       _importDetailed('capturePhotoDetailed');
 
-  Future<MediaImportResult> _importDetailed(String method) async {
+  Future<MediaImportResult> _importDetailed(
+    String method, {
+    Map<String, dynamic>? arguments,
+  }) async {
     try {
-      return _decodeResult(await _channel.invokeMethod<Object?>(method));
+      final raw = arguments == null
+          ? await _channel.invokeMethod<Object?>(method)
+          : await _channel.invokeMethod<Object?>(method, arguments);
+      return _decodeResult(raw);
     } on PlatformException {
       return _failedResult;
     } on MissingPluginException {
@@ -272,9 +375,14 @@ class MediaImportService {
   }
 
   /// 调起系统相册多选，返回拷贝后的私有目录照片列表。
-  Future<List<ImportedPhotoRecord>> pickPhotos() async {
+  Future<List<ImportedPhotoRecord>> pickPhotos({bool spaceSaver = false}) async {
     try {
-      final raw = await _channel.invokeMethod<List<Object?>>('pickPhotos');
+      final raw = spaceSaver
+          ? await _channel.invokeMethod<List<Object?>>(
+              'pickPhotos',
+              const <String, dynamic>{'spaceSaver': true},
+            )
+          : await _channel.invokeMethod<List<Object?>>('pickPhotos');
       if (raw == null) return const <ImportedPhotoRecord>[];
       return raw
           .whereType<Map<Object?, Object?>>()
@@ -304,7 +412,81 @@ class MediaImportService {
     }
   }
 
-  /// 安全删除应用私有照片文件（仅限 user_photos 目录）。
+  /// 调起系统 SAF 选择本地音频并校验解码后落盘至私有 `user_audio/` 目录。
+  Future<AudioPickResult> pickAudio() async {
+    try {
+      final raw = await _channel.invokeMethod<Object?>('pickAudio');
+      final result = AudioPickResult.fromRaw(raw);
+      if (result.status == AudioPickStatus.failure) {
+        DiagnosticLogService.instance.record(
+          module: 'media',
+          action: 'pick_audio',
+          code: result.errorCode ?? 'io_error',
+        );
+      }
+      return result;
+    } on MissingPluginException {
+      DiagnosticLogService.instance.record(
+        module: 'media',
+        action: 'pick_audio',
+        code: 'unsupported',
+      );
+      return const AudioPickResult(
+        status: AudioPickStatus.failure,
+        errorCode: 'unsupported',
+      );
+    } on PlatformException catch (error) {
+      final code = DiagnosticLogService.sanitizeToken(
+        error.code,
+        fallback: 'io_error',
+      );
+      DiagnosticLogService.instance.record(
+        module: 'media',
+        action: 'pick_audio',
+        code: code,
+      );
+      return AudioPickResult(
+        status: AudioPickStatus.failure,
+        errorCode: code,
+      );
+    } on TypeError {
+      DiagnosticLogService.instance.record(
+        module: 'media',
+        action: 'pick_audio',
+        code: 'io_error',
+      );
+      return const AudioPickResult(
+        status: AudioPickStatus.failure,
+        errorCode: 'io_error',
+      );
+    }
+  }
+
+  /// 读取原生侧最近脱敏诊断日志环快照。
+  Future<List<Map<String, Object?>>> fetchNativeDiagnostics() async {
+    try {
+      final raw = await _channel.invokeMethod<List<Object?>>(
+        'exportDiagnostics',
+      );
+      if (raw == null) return const <Map<String, Object?>>[];
+      return raw
+          .whereType<Map<Object?, Object?>>()
+          .map(
+            (entry) => entry.map(
+              (key, value) => MapEntry(key.toString(), value),
+            ),
+          )
+          .toList(growable: false);
+    } on MissingPluginException {
+      return const <Map<String, Object?>>[];
+    } on PlatformException {
+      return const <Map<String, Object?>>[];
+    } on TypeError {
+      return const <Map<String, Object?>>[];
+    }
+  }
+
+  /// 安全删除应用私有媒体文件（原生白名单校验 `user_photos/` 与 `user_audio/` 目录）。
   Future<bool> deleteLocalFile(String path) async {
     if (path.startsWith('assets/') || path.isEmpty) return false;
     try {

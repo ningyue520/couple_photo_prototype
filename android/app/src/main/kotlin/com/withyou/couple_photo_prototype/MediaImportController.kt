@@ -2,7 +2,9 @@ package com.withyou.couple_photo_prototype
 
 import android.app.Activity
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
@@ -32,7 +34,11 @@ class MediaImportController(private val activity: Activity) {
         const val PICK_REQUEST = 4101
         const val CAPTURE_REQUEST = 4102
         private const val MAX_IMPORT_PHOTOS = 30
+        private const val SPACE_SAVER_TRIGGER_EDGE = 4096
+        private const val SPACE_SAVER_TARGET_EDGE = 3840
+        private const val SPACE_SAVER_JPEG_QUALITY = 92
         private const val AWAITING_EXPIRE_MS = 24L * 60L * 60L * 1000L
+        private const val AUDIO_PART_EXPIRE_MS = 60L * 60L * 1000L
         private const val STATE_OPERATION = "media_operation_id"
         private const val EXIF_TAG_DATETIME_DIGITIZED = "DateTimeDigitized"
         private const val EXIF_TAG_OFFSET_TIME_ORIGINAL = "OffsetTimeOriginal"
@@ -57,6 +63,7 @@ class MediaImportController(private val activity: Activity) {
 
     private val filesDir = activity.filesDir
     private val photosDir = File(filesDir, "user_photos").apply { mkdirs() }
+    private val audioDir = File(filesDir, "user_audio").apply { mkdirs() }
     private val journalDir = File(filesDir, "media_imports").apply { mkdirs() }
     @Volatile
     private var activeId: String? = null
@@ -93,10 +100,17 @@ class MediaImportController(private val activity: Activity) {
         activeId?.let { outState.putString(STATE_OPERATION, it) }
     }
 
-    fun pick(result: MethodChannel.Result, detailed: Boolean) = launch(result, detailed, false)
-    fun capture(result: MethodChannel.Result, detailed: Boolean) = launch(result, detailed, true)
+    fun pick(result: MethodChannel.Result, detailed: Boolean, spaceSaver: Boolean = false) =
+        launch(result, detailed, capture = false, spaceSaver = spaceSaver)
+    fun capture(result: MethodChannel.Result, detailed: Boolean) =
+        launch(result, detailed, capture = true, spaceSaver = false)
 
-    private fun launch(result: MethodChannel.Result, detailed: Boolean, capture: Boolean) {
+    private fun launch(
+        result: MethodChannel.Result,
+        detailed: Boolean,
+        capture: Boolean,
+        spaceSaver: Boolean,
+    ) {
         if (activeId != null) {
             if (detailed) result.success(envelope(null, "failure", listOf(itemError(0, "busy"))))
             else result.error("busy", "A media operation is already in progress.", null)
@@ -105,7 +119,8 @@ class MediaImportController(private val activity: Activity) {
         val id = UUID.randomUUID().toString()
         val file = File(photosDir, "$id.capture.part.jpg")
         val journal = JSONObject().put("operationId", id).put("state", "awaiting")
-            .put("capture", capture).put("createdAtMs", System.currentTimeMillis())
+            .put("capture", capture).put("spaceSaver", !capture && spaceSaver)
+            .put("createdAtMs", System.currentTimeMillis())
             .put("items", JSONArray())
         try {
             writeJournal(id, journal)
@@ -129,7 +144,12 @@ class MediaImportController(private val activity: Activity) {
                 @Suppress("DEPRECATION")
                 activity.startActivityForResult(documentIntent(), PICK_REQUEST)
             }
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            ErrorClassifier.DiagnosticRing.record(
+                "media_import",
+                if (capture) "launch_capture" else "launch_pick",
+                ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR),
+            )
             file.delete()
             journalFile(id).delete()
             activeId = null
@@ -163,6 +183,7 @@ class MediaImportController(private val activity: Activity) {
             else data.data?.let(uris::add)
         }
         val total = if (capture) 1 else uris.size
+        val spaceSaver = !capture && (readJournal(id)?.optBoolean("spaceSaver", false) == true)
         try {
             synchronized(lock) { running.add(id) }
             checkpoint(id, emptyList(), total)
@@ -176,7 +197,7 @@ class MediaImportController(private val activity: Activity) {
                 }
                 try {
                     if (capture) {
-                        val item = importFile(id, 0, captureFile, null)
+                        val item = importFile(id, 0, captureFile, null, spaceSaver = false)
                         items.add(item)
                         processed = 1
                         if (item.containsKey("record")) succeeded++ else failed++
@@ -187,7 +208,7 @@ class MediaImportController(private val activity: Activity) {
                     } else {
                         uris.forEachIndexed { index, uri ->
                             val item = if (index < MAX_IMPORT_PHOTOS) {
-                                importFile(id, index, null, uri).also {
+                                importFile(id, index, null, uri, spaceSaver = spaceSaver).also {
                                     items.add(it)
                                     checkpoint(id, items)
                                 }
@@ -222,8 +243,16 @@ class MediaImportController(private val activity: Activity) {
         return true
     }
 
-    private fun importFile(id: String, index: Int, capture: File?, uri: Uri?): Map<String, Any> {
+    private fun importFile(
+        id: String,
+        index: Int,
+        capture: File?,
+        uri: Uri?,
+        spaceSaver: Boolean = false,
+    ): Map<String, Any> {
+        val isCapture = capture != null
         val temporary = capture ?: File(photosDir, "$id.$index.part")
+        var candidateToCommit = temporary
         val finalFile = File(photosDir, "$id.$index.photo")
         var committed = false
         var error = "copy_failed"
@@ -240,18 +269,182 @@ class MediaImportController(private val activity: Activity) {
             val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(temporary.absolutePath, options)
             if (options.outWidth <= 0 || options.outHeight <= 0) return itemError(index, error)
+
+            if (spaceSaver && !isCapture &&
+                maxOf(options.outWidth, options.outHeight) > SPACE_SAVER_TRIGGER_EDGE &&
+                !isDynamicMediaCandidate(temporary)
+            ) {
+                candidateToCommit = transcodeHighResStillIfNeeded(
+                    id = id,
+                    index = index,
+                    sourceFile = temporary,
+                    rawWidth = options.outWidth,
+                    rawHeight = options.outHeight,
+                ) ?: temporary
+            }
+
             error = "commit_failed"
-            if (!temporary.renameTo(finalFile)) return itemError(index, error)
+            if (!candidateToCommit.renameTo(finalFile)) return itemError(index, error)
             committed = true
-            val record = recordForFile(finalFile, mediaStoreTakenMs) ?: run {
+            if (candidateToCommit !== temporary) {
+                temporary.delete()
+            }
+            val record = recordForFile(
+                file = finalFile,
+                mediaStoreTakenMs = mediaStoreTakenMs,
+                allowMotionDetection = !isCapture,
+            ) ?: run {
                 finalFile.delete()
+                MotionPhotoParser.companionTempFile(finalFile).delete()
+                MotionPhotoParser.companionVideoFile(finalFile).delete()
                 return itemError(index, "invalid_image")
             }
             return mapOf("index" to index, "record" to record)
-        } catch (_: Exception) {
+        } catch (exception: Exception) {
+            val classified = ErrorClassifier.classify(exception, error)
+            ErrorClassifier.DiagnosticRing.record("media_import", "import_file", classified)
             return itemError(index, error)
         } finally {
-            if (!committed) temporary.delete()
+            if (!committed) {
+                if (candidateToCommit !== temporary) candidateToCommit.delete()
+                temporary.delete()
+            }
+        }
+    }
+
+    private fun isDynamicMediaCandidate(file: File): Boolean =
+        MotionPhotoParser.isAnimatedGif(file) ||
+            MotionPhotoParser.isAnimatedWebp(file) ||
+            MotionPhotoParser.findEmbeddedVideoCandidates(file).isNotEmpty()
+
+    /**
+     * 省空间高清重编码：仅对非动态且长边 > 4096 的静态照片生效，
+     * 按 EXIF 方向归正并等比缩放到长边上限 3840px（JPEG Q92），保留关键 EXIF。
+     * 任意异常/OOM 时安全清理临时文件并返回 null，优雅回落原图。
+     */
+    private fun transcodeHighResStillIfNeeded(
+        id: String,
+        index: Int,
+        sourceFile: File,
+        rawWidth: Int,
+        rawHeight: Int,
+    ): File? {
+        val reencoded = File(photosDir, "$id.$index.reencode.part")
+        var decoded: Bitmap? = null
+        var outputBitmap: Bitmap? = null
+        return try {
+            val srcExif = try {
+                ExifInterface(sourceFile.absolutePath)
+            } catch (_: Exception) {
+                null
+            }
+            val orientation = srcExif?.getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL,
+            ) ?: ExifInterface.ORIENTATION_NORMAL
+
+            val preservedExif = linkedMapOf<String, String>()
+            if (srcExif != null) {
+                val keys = listOf(
+                    ExifInterface.TAG_DATETIME_ORIGINAL,
+                    EXIF_TAG_DATETIME_DIGITIZED,
+                    EXIF_TAG_OFFSET_TIME_ORIGINAL,
+                    EXIF_TAG_OFFSET_TIME,
+                    EXIF_TAG_FOCAL_LENGTH_35MM,
+                    ExifInterface.TAG_FOCAL_LENGTH,
+                    EXIF_TAG_F_NUMBER,
+                    ExifInterface.TAG_MODEL,
+                )
+                for (key in keys) {
+                    val value = srcExif.getAttribute(key)?.trim()
+                    if (!value.isNullOrEmpty()) {
+                        preservedExif[key] = value
+                    }
+                }
+            }
+
+            var sampleSize = 1
+            val rawLongEdge = maxOf(rawWidth, rawHeight)
+            while (rawLongEdge / (sampleSize * 2) >= SPACE_SAVER_TARGET_EDGE) {
+                sampleSize *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            decoded = BitmapFactory.decodeFile(sourceFile.absolutePath, decodeOpts) ?: return null
+
+            val matrix = Matrix()
+            when (orientation) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+                ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+                ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+                ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+                ExifInterface.ORIENTATION_TRANSPOSE -> {
+                    matrix.postRotate(90f)
+                    matrix.postScale(-1f, 1f)
+                }
+                ExifInterface.ORIENTATION_TRANSVERSE -> {
+                    matrix.postRotate(270f)
+                    matrix.postScale(-1f, 1f)
+                }
+            }
+            val longEdge = maxOf(decoded.width, decoded.height)
+            if (longEdge > SPACE_SAVER_TARGET_EDGE) {
+                val scale = SPACE_SAVER_TARGET_EDGE.toFloat() / longEdge.toFloat()
+                matrix.postScale(scale, scale)
+            }
+
+            outputBitmap = if (matrix.isIdentity) {
+                decoded
+            } else {
+                Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+            }
+            if (outputBitmap !== decoded) {
+                decoded.recycle()
+                decoded = null
+            }
+
+            reencoded.outputStream().use { out ->
+                val ok = outputBitmap.compress(Bitmap.CompressFormat.JPEG, SPACE_SAVER_JPEG_QUALITY, out)
+                if (!ok) {
+                    reencoded.delete()
+                    return null
+                }
+                out.flush()
+                try {
+                    out.fd.sync()
+                } catch (_: Exception) {
+                }
+            }
+
+            try {
+                val dstExif = ExifInterface(reencoded.absolutePath)
+                for ((k, v) in preservedExif) {
+                    dstExif.setAttribute(k, v)
+                }
+                dstExif.setAttribute(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL.toString(),
+                )
+                dstExif.saveAttributes()
+            } catch (_: Exception) {
+            }
+
+            val verifyOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(reencoded.absolutePath, verifyOpts)
+            if (verifyOpts.outWidth <= 0 || verifyOpts.outHeight <= 0 || reencoded.length() <= 0L) {
+                reencoded.delete()
+                return null
+            }
+            reencoded
+        } catch (_: Throwable) {
+            reencoded.delete()
+            null
+        } finally {
+            try { outputBitmap?.recycle() } catch (_: Exception) {}
+            try { decoded?.recycle() } catch (_: Exception) {}
         }
     }
 
@@ -275,7 +468,11 @@ class MediaImportController(private val activity: Activity) {
         }
     }
 
-    private fun recordForFile(file: File, mediaStoreTakenMs: Long? = null): Map<String, Any>? {
+    private fun recordForFile(
+        file: File,
+        mediaStoreTakenMs: Long? = null,
+        allowMotionDetection: Boolean = true,
+    ): Map<String, Any>? {
         val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, options)
         if (options.outWidth <= 0 || options.outHeight <= 0) return null
@@ -306,6 +503,20 @@ class MediaImportController(private val activity: Activity) {
         val createdAtMs = file.lastModified().takeIf { it > 0 } ?: System.currentTimeMillis()
         val taken = resolveTakenTime(exif, mediaStoreTakenMs, createdAtMs)
         val exifSummary = buildExifSummary(exif)
+        val motionMeta = if (allowMotionDetection) {
+            MotionPhotoParser.inspectAndExtract(file)
+        } else {
+            MotionPhotoParser.MotionMediaMetadata(MotionPhotoParser.MEDIA_TYPE_STILL)
+        }
+        val validMotionVideoPath = motionMeta.motionVideoPath
+            ?.takeIf { motionMeta.mediaType == MotionPhotoParser.MEDIA_TYPE_MOTION_PHOTO && File(it).isFile }
+        val resolvedMediaType = if (
+            motionMeta.mediaType == MotionPhotoParser.MEDIA_TYPE_MOTION_PHOTO && validMotionVideoPath == null
+        ) {
+            MotionPhotoParser.MEDIA_TYPE_STILL
+        } else {
+            motionMeta.mediaType
+        }
         val record = mutableMapOf<String, Any>(
             "path" to file.absolutePath,
             "width" to width,
@@ -315,12 +526,21 @@ class MediaImportController(private val activity: Activity) {
             "timeLabel" to taken.timeLabel,
             "createdAtMs" to createdAtMs,
             "takenTimeSource" to taken.source,
+            "mediaType" to resolvedMediaType,
         )
         if (taken.takenAtMs != null) {
             record["takenAtMs"] = taken.takenAtMs
         }
         if (exifSummary != null) {
             record["exifSummary"] = exifSummary
+        }
+        if (resolvedMediaType == MotionPhotoParser.MEDIA_TYPE_MOTION_PHOTO && validMotionVideoPath != null) {
+            record["motionVideoPath"] = validMotionVideoPath
+            val durationMs = motionMeta.motionDurationMs
+            if (durationMs != null && durationMs > 0) {
+                record["motionDurationMs"] = durationMs
+            }
+            record["hasMotionAudio"] = motionMeta.hasMotionAudio ?: false
         }
         return record
     }
@@ -517,15 +737,15 @@ class MediaImportController(private val activity: Activity) {
                     if (state == "working" && !running.contains(id)) {
                         val saved = json.optJSONArray("items") ?: JSONArray()
                         val known = (0 until saved.length()).mapNotNull { saved.optJSONObject(it)?.optInt("index") }.toMutableSet()
+                        val isCapture = json.optBoolean("capture")
                         val prefix = "$id."
                         photosDir.listFiles()?.filter { it.name.startsWith(prefix) && it.name.endsWith(".photo") }?.forEach { photo ->
                             val index = photo.name.removePrefix(prefix).removeSuffix(".photo").toIntOrNull()
                             if (index != null && index !in known) {
-                                val record = recordForFile(photo)
+                                val record = recordForFile(photo, allowMotionDetection = !isCapture)
                                 if (record != null) { saved.put(JSONObject(mapOf("index" to index, "record" to record))); known.add(index) }
                             }
                         }
-                        val isCapture = json.optBoolean("capture")
                         val capture = File(photosDir, "$id.capture.part.jpg")
                         if (isCapture && 0 !in known && capture.isFile) {
                             val item = importFile(id, 0, capture, null)
@@ -556,9 +776,9 @@ class MediaImportController(private val activity: Activity) {
                     recoverableEnvelope(json)
                 } ?: emptyList()
 
-                // 仅清理非活跃操作遗留的 .part / .part.jpg 孤儿临时文件，绝不触碰已提交 .photo 文件。
+                // 仅清理非活跃操作遗留的 .part / .part.jpg / .motion.part 孤儿临时文件，绝不触碰已提交 .photo 与 .motion.mp4 文件。
                 photosDir.listFiles()?.filter {
-                    it.isFile && (it.name.endsWith(".part") || it.name.endsWith(".part.jpg"))
+                    it.isFile && isTempMediaFile(it.name)
                 }?.forEach { orphanTmp ->
                     val prefixId = orphanTmp.name.substringBefore('.', "")
                     if (prefixId !in liveIds) {
@@ -569,15 +789,25 @@ class MediaImportController(private val activity: Activity) {
                         }
                     }
                 }
+                // 同步清理 user_audio/ 下超过宽限期且非活跃的 *.audio.part 临时文件，绝不触碰已提交音频。
+                cleanupOrphanAudioParts(
+                    audioDir = audioDir,
+                    activeTempName = AudioImportController.activeTempFileName,
+                    nowMs = nowMs,
+                    expireMs = AUDIO_PART_EXPIRE_MS,
+                )
                 recoveredList
             }
         }
     }
 
+    private fun isTempMediaFile(name: String): Boolean =
+        name.endsWith(".part") || name.endsWith(".part.jpg") || name.endsWith(".motion.part")
+
     private fun deleteTempFilesForOperation(id: String) {
         val prefix = "$id."
         photosDir.listFiles()?.filter {
-            it.name.startsWith(prefix) && (it.name.endsWith(".part") || it.name.endsWith(".part.jpg"))
+            it.name.startsWith(prefix) && isTempMediaFile(it.name)
         }?.forEach { it.delete() }
     }
 
@@ -586,8 +816,30 @@ class MediaImportController(private val activity: Activity) {
         val available = (0 until items.length()).mapNotNull { index ->
             val item = items.optJSONObject(index) ?: return@mapNotNull null
             val record = item.optJSONObject("record")
-            if (record == null || File(record.optString("path")).isFile) {
+            if (record == null) {
                 jsonToMap(item)
+            } else if (File(record.optString("path")).isFile) {
+                val mappedItem = jsonToMap(item).toMutableMap()
+                val mappedRecord = (mappedItem["record"] as? Map<*, *>)
+                    ?.entries
+                    ?.associate { (k, v) -> k.toString() to v }
+                    ?.toMutableMap()
+                if (mappedRecord != null) {
+                    val mediaType = mappedRecord["mediaType"] as? String
+                    val motionVideoPath = mappedRecord["motionVideoPath"] as? String
+                    if (mediaType == MotionPhotoParser.MEDIA_TYPE_MOTION_PHOTO &&
+                        (motionVideoPath.isNullOrBlank() || !File(motionVideoPath).isFile)
+                    ) {
+                        mappedRecord["mediaType"] = MotionPhotoParser.MEDIA_TYPE_STILL
+                        mappedRecord.remove("motionVideoPath")
+                        mappedRecord.remove("motionDurationMs")
+                        mappedRecord.remove("hasMotionAudio")
+                    } else if (mediaType.isNullOrBlank()) {
+                        mappedRecord["mediaType"] = MotionPhotoParser.MEDIA_TYPE_STILL
+                    }
+                    mappedItem["record"] = mappedRecord
+                }
+                mappedItem
             } else {
                 itemError(item.optInt("index"), "missing_file")
             }
@@ -613,8 +865,17 @@ class MediaImportController(private val activity: Activity) {
 
     fun delete(path: String?, result: MethodChannel.Result) {
         submit(result) {
-            try { val file = File(path ?: "").canonicalFile; file.parentFile == photosDir.canonicalFile && (!file.exists() || (file.isFile && file.delete())) }
-            catch (_: Exception) { false }
+            try {
+                if (!isDeletablePrivateMediaPath(path, photosDir, audioDir)) {
+                    ErrorClassifier.DiagnosticRing.record("media_import", "delete", ErrorClassifier.CODE_PERMISSION_DENIED)
+                    return@submit false
+                }
+                val file = File(path!!.trim()).canonicalFile
+                !file.exists() || (file.isFile && file.delete())
+            } catch (error: Exception) {
+                ErrorClassifier.DiagnosticRing.record("media_import", "delete", ErrorClassifier.classify(error))
+                false
+            }
         }
     }
 
@@ -622,9 +883,15 @@ class MediaImportController(private val activity: Activity) {
         try {
             worker.execute {
                 try { val value = operation(); main.post { result.success(value) } }
-                catch (_: Exception) { main.post { result.error("media_error", "Media operation failed", null) } }
+                catch (error: Exception) {
+                    ErrorClassifier.DiagnosticRing.record("media_import", "worker", ErrorClassifier.classify(error))
+                    main.post { result.error("media_error", "Media operation failed", null) }
+                }
             }
-        } catch (_: RejectedExecutionException) { result.error("busy", "Media worker is busy", null) }
+        } catch (_: RejectedExecutionException) {
+            ErrorClassifier.DiagnosticRing.record("media_import", "worker", ErrorClassifier.CODE_BUSY)
+            result.error("busy", "Media worker is busy", null)
+        }
     }
 
     private fun validId(id: String) = try { UUID.fromString(id).toString() == id } catch (_: Exception) { false }
@@ -650,3 +917,41 @@ internal fun interruptedImportIndices(total: Int?, known: Set<Int>, capture: Boo
     if (total != null) (0 until total).filter { it !in known }
     else if (capture) emptyList()
     else listOf((known.maxOrNull() ?: -1) + 1)
+
+/**
+ * 校验路径是否严格位于应用私有 `user_photos` 或 `user_audio` 单层目录内（防路径穿越）。
+ */
+internal fun isDeletablePrivateMediaPath(path: String?, photosDir: File, audioDir: File): Boolean {
+    val trimmed = path?.trim()
+    if (trimmed.isNullOrEmpty()) return false
+    return try {
+        val canonical = File(trimmed).canonicalFile
+        val parent = canonical.parentFile ?: return false
+        parent == photosDir.canonicalFile || parent == audioDir.canonicalFile
+    } catch (_: Exception) {
+        false
+    }
+}
+
+/**
+ * 清理 `user_audio/` 下非活跃且已超过宽限期的 `*.audio.part` 孤儿临时文件，绝不触碰已提交音频。
+ */
+internal fun cleanupOrphanAudioParts(
+    audioDir: File,
+    activeTempName: String?,
+    nowMs: Long,
+    expireMs: Long = 60L * 60L * 1000L,
+): Int {
+    if (!audioDir.isDirectory) return 0
+    var removed = 0
+    audioDir.listFiles()?.forEach { file ->
+        if (!file.isFile || !file.name.endsWith(".audio.part")) return@forEach
+        if (activeTempName != null && file.name == activeTempName) return@forEach
+        val modified = file.lastModified()
+        val expired = modified <= 0L || (nowMs - modified >= expireMs)
+        if (expired && file.delete()) {
+            removed++
+        }
+    }
+    return removed
+}

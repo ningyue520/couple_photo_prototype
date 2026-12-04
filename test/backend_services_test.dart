@@ -4,7 +4,6 @@ import 'dart:io';
 
 import 'package:couple_photo_prototype/models/album_model.dart';
 import 'package:couple_photo_prototype/services/album_library_store.dart';
-import 'package:couple_photo_prototype/services/album_repository.dart';
 import 'package:couple_photo_prototype/services/haptics_service.dart';
 import 'package:couple_photo_prototype/services/memory_interaction_store.dart';
 import 'package:couple_photo_prototype/services/photo_palette_extractor.dart';
@@ -17,6 +16,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'helpers/album_repository.dart';
 import 'helpers/test_fixtures.dart';
 
 const _storage = MethodChannel('couple_photo_prototype/storage');
@@ -502,6 +502,10 @@ void main() {
         lightTheme.textPrimary.computeLuminance(),
         lessThan(0.25),
       );
+      expect(
+        HSVColor.fromColor(lightTheme.surfacePrimary).saturation,
+        lessThanOrEqualTo(0.10),
+      );
 
       // 构造 8x8 深海夜蓝像素块
       final darkRgba = Uint8List(8 * 8 * 4);
@@ -535,6 +539,10 @@ void main() {
       expect(
         darkTheme.textPrimary.computeLuminance(),
         greaterThan(0.70),
+      );
+      expect(
+        HSLColor.fromColor(darkTheme.surfacePrimary).saturation,
+        lessThanOrEqualTo(0.24),
       );
     },
   );
@@ -650,7 +658,7 @@ void main() {
       final yellowHue = HSLColor.fromColor(yellowAccent).hue;
       expect(yellowHue < 34.0 || yellowHue >= 72.0, isTrue);
 
-      // 2. 构造无彩中灰像素块 -> 回退品牌雾蓝月光银（浅底 #5E7EA3）
+      // 2. 构造无彩中灰像素块 -> 回退干枯玫瑰默认强调色（浅底 #B56576）
       final grayRgba = Uint8List(8 * 8 * 4);
       for (var i = 0; i < 8 * 8; i++) {
         grayRgba[i * 4] = 180;
@@ -663,7 +671,7 @@ void main() {
         width: 8,
         height: 8,
       );
-      expect(grayExtracted.highlightHex, '#5E7EA3');
+      expect(grayExtracted.highlightHex, '#B56576');
 
       // 3. 强制浅色晨光 / 深色暗房模式
       const samplePhoto = PhotoItem(
@@ -766,6 +774,78 @@ void main() {
       expect(store2.anniversaryDate, formatted);
       expect(store2.coupleSignature, '一起去看下一场日落');
       expect(store2.togetherDays, 10);
+    },
+  );
+
+  test(
+    'AlbumLibraryStore.resolveTodayCapsule 过滤未知拍摄时间并精确聚合往年今日与里程碑',
+    () async {
+      final emptyStore = AlbumLibraryStore();
+      addTearDown(emptyStore.dispose);
+      await emptyStore.load();
+      expect(
+        emptyStore.resolveTodayCapsule(now: DateTime(2026, 12, 4)),
+        isNull,
+      );
+
+      final seed = buildTestSeasideAlbum();
+      final store = AlbumLibraryStore();
+      addTearDown(store.dispose);
+      await store.load(initialSeedAlbum: seed);
+
+      // 无可信往年今日且未设置纪念日时返回 null
+      expect(store.resolveTodayCapsule(now: DateTime(2026, 12, 4)), isNull);
+
+      // takenTimeSource 为 unknown 或 null 时必须排除
+      final unknownPhoto = PhotoItem(
+        id: 'unknown_source_photo',
+        assetPath: seed.photos.first.assetPath,
+        timeLabel: '14:00',
+        caption: '未知时间照片',
+        aspectHint: 'portrait',
+        dateLabel: '2024.12.04',
+        takenTimeSource: 'unknown',
+      );
+      store.createAlbum(
+        title: '未知时间',
+        category: '日常',
+        initialPhotos: <PhotoItem>[unknownPhoto],
+      );
+      expect(store.resolveTodayCapsule(now: DateTime(2026, 12, 4)), isNull);
+
+      // 可信 EXIF 往年今日照片精确命中
+      final pastPhoto = PhotoItem(
+        id: 'on_this_day_photo',
+        assetPath: seed.photos.first.assetPath,
+        timeLabel: '15:20',
+        caption: '初雪落在了围巾上',
+        aspectHint: 'portrait',
+        dateLabel: '2024.12.04',
+        takenTimeSource: 'exif',
+      );
+      store.createAlbum(
+        title: '初雪那日',
+        category: '纪念日',
+        initialPhotos: <PhotoItem>[pastPhoto],
+      );
+
+      final onThisDay = store.resolveTodayCapsule(now: DateTime(2026, 12, 4));
+      expect(onThisDay, isNotNull);
+      expect(onThisDay!.kind, MemoriesCapsuleKind.onThisDay);
+      expect(onThisDay.badgeLabel, '往年今日');
+      expect(onThisDay.yearsSpanned, <int>[2024]);
+      expect(onThisDay.entries.map((e) => e.photo.id), <String>[
+        'on_this_day_photo',
+      ]);
+      expect(onThisDay.subtitle, contains('2 年前的今天'));
+
+      // 同日命中日历周年时合并为 combined 胶囊
+      store.updateCoupleProfile(anniversaryDate: '2025.12.04');
+      final combined = store.resolveTodayCapsule(now: DateTime(2026, 12, 4));
+      expect(combined, isNotNull);
+      expect(combined!.kind, MemoriesCapsuleKind.combined);
+      expect(combined.anniversaryYears, 1);
+      expect(combined.badgeLabel, '相爱 1 周年 · 往年今日');
     },
   );
 }

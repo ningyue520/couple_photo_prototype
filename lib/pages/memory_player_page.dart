@@ -1,20 +1,27 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:ui';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
+import '../services/album_library_store.dart';
+import '../services/diagnostic_log_service.dart';
+import '../services/media_import_service.dart';
 import '../services/memory_interaction_store.dart';
+import '../services/motion_player_service.dart';
 import '../services/photo_warmup_service.dart';
 import '../services/sound_service.dart';
 import '../services/tilt_sensor_service.dart';
 import '../services/wakelock_service.dart';
+import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../utils/image_providers.dart';
+import '../widgets/glass_toast.dart';
 import '../widgets/liquid_glass.dart';
+import '../widgets/photo_zoom_route.dart';
 import '../widgets/silk_shader_canvas.dart';
 import '../widgets/spring_pressable.dart';
 
@@ -29,19 +36,94 @@ enum MemoryStylePreset {
   final String label;
 }
 
-/// 放映模式 · V3 双模式电影剧场：
-/// - 宽银幕电影（Speed-Ramp 变速运镜 + 2.35:1 遮幅黑边 + 逐字柔焦显影字幕）
-/// - 复古拍立得桌面剧场（弧线飞入落桌堆叠 + 第 9 张播完展开 3×3 拍立得回忆墙）
+class _TheaterMotionState {
+  const _TheaterMotionState({
+    this.textureId,
+    this.photoId,
+    this.photoIndex,
+    this.videoAspectRatio,
+    this.isPlaying = false,
+    this.hasFirstFrame = false,
+    this.mountTexture = false,
+  });
+
+  static const idle = _TheaterMotionState();
+
+  final int? textureId;
+  final String? photoId;
+  final int? photoIndex;
+  final double? videoAspectRatio;
+  final bool isPlaying;
+  final bool hasFirstFrame;
+  final bool mountTexture;
+
+  _TheaterMotionState copyWith({
+    int? textureId,
+    bool clearTexture = false,
+    String? photoId,
+    bool clearPhotoId = false,
+    int? photoIndex,
+    bool clearPhotoIndex = false,
+    double? videoAspectRatio,
+    bool clearAspectRatio = false,
+    bool? isPlaying,
+    bool? hasFirstFrame,
+    bool? mountTexture,
+  }) {
+    return _TheaterMotionState(
+      textureId: clearTexture ? null : (textureId ?? this.textureId),
+      photoId: clearPhotoId ? null : (photoId ?? this.photoId),
+      photoIndex: clearPhotoIndex ? null : (photoIndex ?? this.photoIndex),
+      videoAspectRatio: clearAspectRatio
+          ? null
+          : (videoAspectRatio ?? this.videoAspectRatio),
+      isPlaying: isPlaying ?? this.isPlaying,
+      hasFirstFrame: hasFirstFrame ?? this.hasFirstFrame,
+      mountTexture: mountTexture ?? this.mountTexture,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is _TheaterMotionState &&
+          other.textureId == textureId &&
+          other.photoId == photoId &&
+          other.photoIndex == photoIndex &&
+          other.videoAspectRatio == videoAspectRatio &&
+          other.isPlaying == isPlaying &&
+          other.hasFirstFrame == hasFirstFrame &&
+          other.mountTexture == mountTexture;
+
+  @override
+  int get hashCode => Object.hash(
+    textureId,
+    photoId,
+    photoIndex,
+    videoAspectRatio,
+    isPlaying,
+    hasFirstFrame,
+    mountTexture,
+  );
+}
+
+/// 放映模式 · V6.1 120Hz 高级双模式电影剧场：
+/// - 逐帧时钟与切镜进度由局部 `ValueNotifier` 驱动，常规帧零整页 `setState()`；
+/// - 宽银幕电影（柔暖胶片曝光呼入 + 稳定匀速慢推 + 2.35:1 遮幅黑边 + 逐字柔焦显影字幕）；
+/// - 复古拍立得桌面剧场（弧线飞入落桌堆叠 + 仅顶层聚焦卡播放动态 + 底层历史卡静帧 + 3×3 拼墙收尾）；
+/// - 全模式支持实况照片强制静音连播、动图循环与后台/音频焦点一致性恢复。
 class MemoryPlayerPage extends StatefulWidget {
   const MemoryPlayerPage({
     super.key,
     required this.album,
     required this.store,
+    this.libraryStore,
     this.originOffset,
   });
 
   final AlbumModel album;
   final MemoryInteractionStore store;
+  final AlbumLibraryStore? libraryStore;
   final Offset? originOffset;
 
   @override
@@ -56,32 +138,77 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
 
   late final Ticker _ticker;
   late final AnimationController _revealController;
-  Duration? _lastTickElapsed;
+  final ValueNotifier<int> _stageElapsedMs = ValueNotifier<int>(0);
+  final ValueNotifier<int> _fadeElapsedMs = ValueNotifier<int>(_crossFadeMs);
+  final ValueNotifier<_TheaterMotionState> _motionState =
+      ValueNotifier<_TheaterMotionState>(_TheaterMotionState.idle);
+
+  StreamSubscription<MotionPlayerEvent>? _motionEventSub;
+  Timer? _motionFadeDisposeTimer;
   Timer? _hudHideTimer;
+  Duration? _lastTickElapsed;
 
   _PlaybackStage _stage = _PlaybackStage.intro;
   MemoryStylePreset _stylePreset = MemoryStylePreset.warmFilm;
-  int _stageElapsedMs = 0;
   int _currentIndex = 0;
   int? _outgoingIndex;
-  int _fadeElapsedMs = _crossFadeMs;
   int _replayEpoch = 0;
   int _warmupEpoch = 0;
+  int _motionSessionGen = 0;
+  int _lastHandledBgmFallbackTick = 0;
+  String? _playedLiveSlotKey;
 
   bool _userPaused = false;
   bool _holdPaused = false;
   bool _backgroundPaused = false;
   bool _hudVisible = true;
+  bool _pendingBgmSwitch = false;
 
   bool get _isPaused => _userPaused || _holdPaused || _backgroundPaused;
+
+  AlbumModel? get _persistedAlbum =>
+      widget.libraryStore?.albumById(widget.album.albumId);
+
+  bool get _canManageBgm => _persistedAlbum != null;
+
+  String? get _effectiveBgmPath {
+    final persisted = _persistedAlbum;
+    if (persisted != null) {
+      return persisted.hasCustomBgm ? persisted.bgmPath!.trim() : null;
+    }
+    return widget.album.hasCustomBgm ? widget.album.bgmPath!.trim() : null;
+  }
+
+  String get _effectiveBgmTitle {
+    final source = _persistedAlbum ?? widget.album;
+    if (source.hasCustomBgm) {
+      final title = source.bgmTitle?.trim();
+      return (title != null && title.isNotEmpty) ? title : '自定义配乐';
+    }
+    return '默认 · 海浪轻语';
+  }
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    SoundService.instance.audioFocusLostNotifier.addListener(
+      _onAudioFocusLostChanged,
+    );
+    _lastHandledBgmFallbackTick =
+        SoundService.instance.customBgmFallbackTickNotifier.value;
+    SoundService.instance.customBgmFallbackTickNotifier.addListener(
+      _onCustomBgmFallback,
+    );
+    _motionEventSub = MotionPlayerService.instance.events.listen(
+      _onMotionPlayerEvent,
+      onError: (_) {},
+    );
     TiltSensorService.instance.attach();
     unawaited(WakelockService.enable());
-    unawaited(SoundService.instance.startAmbient());
+    unawaited(
+      SoundService.instance.startAmbient(customAudioPath: _effectiveBgmPath),
+    );
     _enterImmersiveMode();
 
     _revealController = AnimationController(
@@ -94,7 +221,7 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
       if (!mounted) {
         return;
       }
-      if (MediaQuery.disableAnimationsOf(context)) {
+      if (AppMotion.reduceMotionOf(context)) {
         _revealController.value = 1.0;
       } else {
         _revealController.forward();
@@ -104,12 +231,35 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (AppMotion.reduceMotionOf(context)) {
+      _stopLivePhotoPlayback();
+    }
+  }
+
+  @override
   void dispose() {
     _hudHideTimer?.cancel();
+    _motionFadeDisposeTimer?.cancel();
+    _motionSessionGen += 1;
+    unawaited(_motionEventSub?.cancel());
+    _motionEventSub = null;
+    SoundService.instance.audioFocusLostNotifier.removeListener(
+      _onAudioFocusLostChanged,
+    );
+    SoundService.instance.customBgmFallbackTickNotifier.removeListener(
+      _onCustomBgmFallback,
+    );
     WidgetsBinding.instance.removeObserver(this);
+    unawaited(MotionPlayerService.instance.disposeTexture());
     TiltSensorService.instance.detach();
     _ticker.dispose();
     _revealController.dispose();
+    _stageElapsedMs.dispose();
+    _fadeElapsedMs.dispose();
+    _motionState.dispose();
+    GlassToast.dismiss();
     unawaited(SoundService.instance.stopAmbient());
     unawaited(WakelockService.disable());
     _restoreSystemUi();
@@ -120,26 +270,466 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.inactive ||
-        state == AppLifecycleState.hidden) {
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
       unawaited(SoundService.instance.pauseAmbient());
-      if (!_backgroundPaused && _stage != _PlaybackStage.ending) {
+      _stopLivePhotoPlayback(pauseBeforeDispose: true);
+      if (_stage != _PlaybackStage.ending &&
+          (!_backgroundPaused || !_userPaused || _holdPaused)) {
         _hudHideTimer?.cancel();
         setState(() {
           _backgroundPaused = true;
           _userPaused = true;
+          _holdPaused = false;
           _hudVisible = true;
           _lastTickElapsed = null;
         });
       }
     } else if (state == AppLifecycleState.resumed) {
-      if (!_isPaused) {
-        unawaited(SoundService.instance.resumeAmbient());
+      // 回到前台时若由后台暂停，保持暂停态并展示舞台中央「轻触继续」胶囊，等待用户轻触恢复
+      if (_backgroundPaused && _stage != _PlaybackStage.ending) {
+        _lastTickElapsed = null;
       }
-      if (_backgroundPaused) {
-        setState(() {
-          _backgroundPaused = false;
-        });
-      }
+    }
+  }
+
+  void _onAudioFocusLostChanged() {
+    if (!mounted) return;
+    if (!SoundService.instance.audioFocusLostNotifier.value) return;
+    SoundService.instance.acknowledgeAudioFocusLost();
+    final bool wasAudible = !SoundService.instance.isMuted.value;
+    if (wasAudible) {
+      unawaited(SoundService.instance.setMuted(true));
+    }
+    _wakeHud();
+    if (wasAudible) {
+      final photos = widget.album.photos;
+      final theme = photos.isNotEmpty
+          ? AdaptivePhotoTheme.fromPhoto(
+              photos[_currentIndex.clamp(0, photos.length - 1)],
+            )
+          : AdaptivePhotoTheme.fallbackDark;
+      GlassToast.show(
+        context,
+        '声音已被其他应用占用，已切换为静音',
+        theme: theme,
+        icon: Icons.music_off_rounded,
+      );
+    }
+  }
+
+  void _onCustomBgmFallback() {
+    if (!mounted) return;
+    final int tick = SoundService.instance.customBgmFallbackTickNotifier.value;
+    if (tick == _lastHandledBgmFallbackTick) return;
+    _lastHandledBgmFallbackTick = tick;
+    final photos = widget.album.photos;
+    final theme = photos.isNotEmpty
+        ? AdaptivePhotoTheme.fromPhoto(
+            photos[_currentIndex.clamp(0, photos.length - 1)],
+          )
+        : AdaptivePhotoTheme.fallbackDark;
+    GlassToast.show(
+      context,
+      '自定义配乐不可用，已切换为海浪氛围音',
+      theme: theme,
+      icon: Icons.music_off_rounded,
+    );
+  }
+
+  Future<void> _openBgmSheet(AdaptivePhotoTheme theme) async {
+    final store = widget.libraryStore;
+    if (store == null || !_canManageBgm) return;
+    V3HapticsBridge.trigger('light_tap');
+    _hudHideTimer?.cancel();
+    bool picking = false;
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (sheetCtx) {
+        return StatefulBuilder(
+          builder: (sheetCtx, setSheetState) {
+            return ListenableBuilder(
+              listenable: store,
+              builder: (sheetCtx, _) {
+                final latest = store.albumById(widget.album.albumId);
+                final bool hasCustom = latest?.hasCustomBgm == true;
+                final String currentTitle = hasCustom
+                    ? ((latest!.bgmTitle != null &&
+                              latest.bgmTitle!.trim().isNotEmpty)
+                          ? latest.bgmTitle!.trim()
+                          : '自定义配乐')
+                    : '默认 · 海浪轻语';
+                final media = MediaQuery.of(sheetCtx);
+                final double maxH = (media.size.height * 0.65).clamp(
+                  240.0,
+                  520.0,
+                );
+
+                return Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    14,
+                    0,
+                    14,
+                    media.padding.bottom + 14,
+                  ),
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(maxHeight: maxH),
+                    child: LiquidGlassContainer(
+                      key: const Key('theater_bgm_sheet'),
+                      theme: theme,
+                      isDark: true,
+                      fillColor: const Color(0xF21A171C),
+                      borderRadius: 26,
+                      blurSigma: 0,
+                      enableBlur: false,
+                      padding: const EdgeInsets.fromLTRB(20, 14, 20, 18),
+                      child: SingleChildScrollView(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: <Widget>[
+                            Center(
+                              child: Container(
+                                width: 34,
+                                height: 3.5,
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(99),
+                                  color: Colors.white.withValues(alpha: 0.28),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(height: 12),
+                            Row(
+                              children: <Widget>[
+                                Icon(
+                                  Icons.music_note_rounded,
+                                  size: 20,
+                                  color: theme.accent,
+                                ),
+                                const SizedBox(width: 8),
+                                const Expanded(
+                                  child: Text(
+                                    '剧场配乐',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 17,
+                                      fontWeight: FontWeight.w500,
+                                      color: AppTheme.textPrimary,
+                                      letterSpacing: 0.6,
+                                    ),
+                                  ),
+                                ),
+                                IconButton(
+                                  onPressed: () =>
+                                      Navigator.of(sheetCtx).pop(),
+                                  icon: const Icon(
+                                    Icons.close_rounded,
+                                    size: 20,
+                                    color: AppTheme.textSecondary,
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 12,
+                              ),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(16),
+                                color: Colors.white.withValues(alpha: 0.06),
+                                border: Border.all(
+                                  color: Colors.white.withValues(alpha: 0.10),
+                                ),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: <Widget>[
+                                  const Text(
+                                    '当前正在使用',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      color: AppTheme.textSecondary,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 3),
+                                  Text(
+                                    currentTitle,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 14.5,
+                                      fontWeight: FontWeight.w500,
+                                      color: AppTheme.textPrimary,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    hasCustom
+                                        ? '相册专属本地音乐 · 柔和 0.32x 平衡响度'
+                                        : '内置轻柔海浪白噪音 · 不打断回忆叙事',
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 11.5,
+                                      color: AppTheme.textSecondary,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(height: 14),
+                            SpringPressable(
+                              key: const Key('theater_bgm_pick_btn'),
+                              onTap: picking
+                                  ? null
+                                  : () async {
+                                      final bool wasManualPausedBeforePick =
+                                          _userPaused && !_backgroundPaused;
+                                      setSheetState(() => picking = true);
+                                      try {
+                                        final res = await MediaImportService
+                                            .instance
+                                            .pickAudio();
+                                        final String? newPath =
+                                            res.path?.trim();
+                                        if (!mounted) {
+                                          if (res.status ==
+                                                  AudioPickStatus.success &&
+                                              newPath != null &&
+                                              newPath.isNotEmpty &&
+                                              !store.containsMediaPath(
+                                                newPath,
+                                              )) {
+                                            unawaited(
+                                              MediaImportService.instance
+                                                  .deleteLocalFile(newPath),
+                                            );
+                                          }
+                                          return;
+                                        }
+                                        if (res.status ==
+                                            AudioPickStatus.cancelled) {
+                                          return;
+                                        }
+                                        if (res.status !=
+                                                AudioPickStatus.success ||
+                                            newPath == null ||
+                                            newPath.isEmpty) {
+                                          GlassToast.show(
+                                            context,
+                                            DiagnosticLogService
+                                                .describeStructuredError(
+                                              res.errorCode,
+                                            ),
+                                            theme: theme,
+                                            icon: Icons.music_off_rounded,
+                                          );
+                                          return;
+                                        }
+                                        if (store.albumById(
+                                              widget.album.albumId,
+                                            ) ==
+                                            null) {
+                                          if (!store.containsMediaPath(
+                                            newPath,
+                                          )) {
+                                            unawaited(
+                                              MediaImportService.instance
+                                                  .deleteLocalFile(newPath),
+                                            );
+                                          }
+                                          if (sheetCtx.mounted) {
+                                            Navigator.of(sheetCtx).pop();
+                                          }
+                                          return;
+                                        }
+                                        final String newTitle =
+                                            (res.title != null &&
+                                                    res.title!
+                                                        .trim()
+                                                        .isNotEmpty)
+                                                ? res.title!.trim()
+                                                : '自定义配乐';
+                                        store.updateAlbum(
+                                          albumId: widget.album.albumId,
+                                          bgmPath: newPath,
+                                          bgmTitle: newTitle,
+                                        );
+                                        if (!wasManualPausedBeforePick &&
+                                            _backgroundPaused &&
+                                            _stage != _PlaybackStage.ending) {
+                                          setState(() {
+                                            _backgroundPaused = false;
+                                            _userPaused = false;
+                                            _holdPaused = false;
+                                            _lastTickElapsed = null;
+                                          });
+                                          _syncActiveMotionForCurrentPhoto(
+                                            allowRestartSamePhoto: true,
+                                          );
+                                        }
+                                        if (!_isPaused &&
+                                            _stage != _PlaybackStage.ending) {
+                                          _pendingBgmSwitch = false;
+                                          unawaited(
+                                            SoundService.instance.switchAmbient(
+                                              customAudioPath: newPath,
+                                            ),
+                                          );
+                                        } else {
+                                          _pendingBgmSwitch = true;
+                                        }
+                                        V3HapticsBridge.trigger('glass_switch');
+                                        if (sheetCtx.mounted) {
+                                          Navigator.of(sheetCtx).pop();
+                                        }
+                                        if (mounted) {
+                                          GlassToast.show(
+                                            context,
+                                            '已切换剧场配乐：$newTitle',
+                                            theme: theme,
+                                            icon: Icons.music_note_rounded,
+                                          );
+                                        }
+                                      } finally {
+                                        if (sheetCtx.mounted) {
+                                          setSheetState(() => picking = false);
+                                        }
+                                      }
+                                    },
+                              borderRadius: 999,
+                              rippleColor: theme.accent,
+                              hapticCue: 'light_tap',
+                              child: Container(
+                                height: 46,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 16,
+                                ),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(999),
+                                  color: const Color(0xFFF5EFE8),
+                                ),
+                                alignment: Alignment.center,
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    const Icon(
+                                      Icons.library_music_outlined,
+                                      size: 17,
+                                      color: Color(0xFF161412),
+                                    ),
+                                    const SizedBox(width: 7),
+                                    Flexible(
+                                      child: Text(
+                                        picking ? '挑选音乐中…' : '选择本地音乐',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 13.5,
+                                          fontWeight: FontWeight.w600,
+                                          color: Color(0xFF161412),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                            if (hasCustom) ...<Widget>[
+                              const SizedBox(height: 10),
+                              SpringPressable(
+                                key: const Key('theater_bgm_reset_btn'),
+                                onTap: picking
+                                    ? null
+                                    : () {
+                                        if (store.albumById(
+                                              widget.album.albumId,
+                                            ) ==
+                                            null) {
+                                          if (sheetCtx.mounted) {
+                                            Navigator.of(sheetCtx).pop();
+                                          }
+                                          return;
+                                        }
+                                        store.updateAlbum(
+                                          albumId: widget.album.albumId,
+                                          clearBgm: true,
+                                        );
+                                        if (!_isPaused &&
+                                            _stage != _PlaybackStage.ending) {
+                                          _pendingBgmSwitch = false;
+                                          unawaited(
+                                            SoundService.instance.switchAmbient(
+                                              customAudioPath: null,
+                                            ),
+                                          );
+                                        } else {
+                                          _pendingBgmSwitch = true;
+                                        }
+                                        V3HapticsBridge.trigger('light_tap');
+                                        if (sheetCtx.mounted) {
+                                          Navigator.of(sheetCtx).pop();
+                                        }
+                                        if (mounted) {
+                                          GlassToast.show(
+                                            context,
+                                            '已恢复默认海浪氛围音',
+                                            theme: theme,
+                                            icon: Icons.waves_rounded,
+                                          );
+                                        }
+                                      },
+                                borderRadius: 999,
+                                rippleColor: theme.accent,
+                                hapticCue: 'light_tap',
+                                child: Container(
+                                  height: 44,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 16,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    borderRadius: BorderRadius.circular(999),
+                                    color: Colors.white.withValues(alpha: 0.08),
+                                    border: Border.all(
+                                      color: Colors.white.withValues(
+                                        alpha: 0.14,
+                                      ),
+                                    ),
+                                  ),
+                                  alignment: Alignment.center,
+                                  child: const Text(
+                                    '恢复默认海浪音',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 13.5,
+                                      color: AppTheme.textPrimary,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            );
+          },
+        );
+      },
+    );
+
+    if (mounted) {
+      _scheduleHudAutoHide(delayMs: 2500);
     }
   }
 
@@ -161,15 +751,17 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
 
   void _warmupPhotos() {
     final epoch = ++_warmupEpoch;
-    unawaited(PhotoWarmupService.warmupPolaroidTheater(
-      context,
-      widget.album,
-      startingIndex: _currentIndex,
-      tier: _stylePreset == MemoryStylePreset.polaroid
-          ? PhotoDecodeTier.polaroidStage
-          : PhotoDecodeTier.fullHero,
-      isCurrent: () => mounted && epoch == _warmupEpoch,
-    ));
+    unawaited(
+      PhotoWarmupService.warmupPolaroidTheater(
+        context,
+        widget.album,
+        startingIndex: _currentIndex,
+        tier: _stylePreset == MemoryStylePreset.polaroid
+            ? PhotoDecodeTier.polaroidStage
+            : PhotoDecodeTier.fullHero,
+        isCurrent: () => mounted && epoch == _warmupEpoch,
+      ),
+    );
   }
 
   void _scheduleHudAutoHide({int delayMs = 2000}) {
@@ -189,6 +781,179 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
       setState(() => _hudVisible = true);
     }
     _scheduleHudAutoHide(delayMs: 3000);
+  }
+
+  PhotoItem? _currentPhotoOrNull() {
+    final photos = widget.album.photos;
+    if (photos.isEmpty) return null;
+    return photos[_currentIndex.clamp(0, photos.length - 1)];
+  }
+
+  String _liveSlotKey(PhotoItem photo, int index) =>
+      '${_replayEpoch}_${index}_${photo.id}';
+
+  void _syncActiveMotionForCurrentPhoto({bool allowRestartSamePhoto = false}) {
+    if (!mounted) return;
+    if (_stage != _PlaybackStage.playing ||
+        _isPaused ||
+        AppMotion.reduceMotionOf(context)) {
+      _stopLivePhotoPlayback();
+      return;
+    }
+    final photo = _currentPhotoOrNull();
+    if (photo == null || !photo.isLivePhoto || !photo.hasLocalMotionVideo) {
+      _stopLivePhotoPlayback();
+      return;
+    }
+    final slotKey = _liveSlotKey(photo, _currentIndex);
+    if (!allowRestartSamePhoto && _playedLiveSlotKey == slotKey) {
+      return;
+    }
+    unawaited(_startLivePhotoPlayback(photo, _currentIndex, slotKey));
+  }
+
+  Future<void> _startLivePhotoPlayback(
+    PhotoItem photo,
+    int photoIndex,
+    String slotKey,
+  ) async {
+    if (!mounted ||
+        _stage != _PlaybackStage.playing ||
+        _isPaused ||
+        AppMotion.reduceMotionOf(context) ||
+        !photo.isLivePhoto ||
+        !photo.hasLocalMotionVideo) {
+      return;
+    }
+
+    _motionFadeDisposeTimer?.cancel();
+    _motionFadeDisposeTimer = null;
+    final int gen = ++_motionSessionGen;
+    _playedLiveSlotKey = slotKey;
+
+    _motionState.value = _TheaterMotionState(
+      photoId: photo.id,
+      photoIndex: photoIndex,
+      isPlaying: true,
+    );
+
+    // 剧场实况连播强制静音，确保背景氛围音连贯不冲突
+    final session = await MotionPlayerService.instance.prepare(
+      photo.motionVideoPath!,
+      muted: true,
+      looping: false,
+    );
+
+    if (!mounted ||
+        gen != _motionSessionGen ||
+        _stage != _PlaybackStage.playing ||
+        _isPaused ||
+        _currentIndex != photoIndex ||
+        _currentPhotoOrNull()?.id != photo.id ||
+        AppMotion.reduceMotionOf(context)) {
+      if (session != null) {
+        unawaited(
+          MotionPlayerService.instance.disposeTexture(session.textureId),
+        );
+      }
+      if (mounted && gen == _motionSessionGen) {
+        _motionState.value = _TheaterMotionState.idle;
+      }
+      return;
+    }
+
+    if (session == null) {
+      _motionState.value = _TheaterMotionState.idle;
+      return;
+    }
+
+    _motionState.value = _motionState.value.copyWith(
+      textureId: session.textureId,
+      photoId: photo.id,
+      photoIndex: photoIndex,
+      videoAspectRatio: session.aspectRatio,
+      isPlaying: true,
+      hasFirstFrame: false,
+      mountTexture: false,
+    );
+
+    final started = await MotionPlayerService.instance.play(session.textureId);
+    if (!mounted || gen != _motionSessionGen) {
+      unawaited(MotionPlayerService.instance.disposeTexture(session.textureId));
+      return;
+    }
+    if (!started) {
+      unawaited(MotionPlayerService.instance.disposeTexture(session.textureId));
+      _motionState.value = _TheaterMotionState.idle;
+    }
+  }
+
+  void _onMotionPlayerEvent(MotionPlayerEvent event) {
+    if (!mounted) return;
+    final current = _motionState.value;
+    if (current.textureId == null || event.textureId != current.textureId) {
+      return;
+    }
+    switch (event.type) {
+      case MotionPlayerEventType.firstFrame:
+        if (!current.isPlaying) return;
+        final double? eventAspect =
+            (event.width != null &&
+                    event.height != null &&
+                    event.width! > 0 &&
+                    event.height! > 0)
+                ? event.width! / event.height!
+                : current.videoAspectRatio;
+        _motionState.value = current.copyWith(
+          videoAspectRatio: eventAspect,
+          hasFirstFrame: true,
+          mountTexture: true,
+        );
+      case MotionPlayerEventType.completed:
+        final int completedTextureId = event.textureId;
+        final int gen = _motionSessionGen;
+        _motionState.value = current.copyWith(
+          isPlaying: false,
+          hasFirstFrame: false,
+        );
+        _motionFadeDisposeTimer?.cancel();
+        _motionFadeDisposeTimer = Timer(const Duration(milliseconds: 160), () {
+          _motionFadeDisposeTimer = null;
+          if (!mounted || gen != _motionSessionGen) return;
+          final latest = _motionState.value;
+          if (latest.textureId == completedTextureId && !latest.isPlaying) {
+            _motionState.value = _TheaterMotionState.idle;
+          }
+          unawaited(
+            MotionPlayerService.instance.disposeTexture(completedTextureId),
+          );
+        });
+      case MotionPlayerEventType.error:
+        _stopLivePhotoPlayback();
+    }
+  }
+
+  void _stopLivePhotoPlayback({
+    bool pauseBeforeDispose = false,
+    bool clearSlotMark = false,
+  }) {
+    _motionFadeDisposeTimer?.cancel();
+    _motionFadeDisposeTimer = null;
+    _motionSessionGen += 1;
+    if (clearSlotMark) {
+      _playedLiveSlotKey = null;
+    }
+    final prev = _motionState.value;
+    final int? prevTextureId = prev.textureId;
+    if (prev != _TheaterMotionState.idle) {
+      _motionState.value = _TheaterMotionState.idle;
+    }
+    if (prevTextureId != null) {
+      if (pauseBeforeDispose) {
+        unawaited(MotionPlayerService.instance.pause(prevTextureId));
+      }
+      unawaited(MotionPlayerService.instance.disposeTexture(prevTextureId));
+    }
   }
 
   void _onTick(Duration elapsed) {
@@ -211,50 +976,68 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
       return;
     }
 
-    setState(() {
-      _stageElapsedMs += deltaMs;
+    final int nextStageMs = _stageElapsedMs.value + deltaMs;
 
-      if (_stage == _PlaybackStage.intro) {
-        if (_stageElapsedMs >= _introDurationMs) {
+    if (_stage == _PlaybackStage.intro) {
+      if (nextStageMs >= _introDurationMs) {
+        _stageElapsedMs.value = 0;
+        _fadeElapsedMs.value = _crossFadeMs;
+        setState(() {
           _stage = _PlaybackStage.playing;
-          _stageElapsedMs = 0;
           _currentIndex = 0;
           _outgoingIndex = null;
-          _fadeElapsedMs = _crossFadeMs;
-          _playTransitionCue();
-          _warmupPhotos();
-          _scheduleHudAutoHide(delayMs: 2000);
-        }
+        });
+        _playTransitionCue();
+        _warmupPhotos();
+        _scheduleHudAutoHide(delayMs: 2000);
+        _syncActiveMotionForCurrentPhoto(allowRestartSamePhoto: true);
+      } else {
+        _stageElapsedMs.value = nextStageMs;
+      }
+      return;
+    }
+
+    if (_stage == _PlaybackStage.playing && nextStageMs >= _photoDurationMs) {
+      _stopLivePhotoPlayback(clearSlotMark: true);
+      if (_currentIndex + 1 < widget.album.photos.length) {
+        final int nextIndex = _currentIndex + 1;
+        _stageElapsedMs.value = 0;
+        _fadeElapsedMs.value = 0;
+        setState(() {
+          _outgoingIndex = _currentIndex;
+          _currentIndex = nextIndex;
+        });
+        _playTransitionCue();
+        _warmupPhotos();
+        _syncActiveMotionForCurrentPhoto(allowRestartSamePhoto: true);
+      } else {
+        _hudHideTimer?.cancel();
+        _stageElapsedMs.value = 0;
+        _fadeElapsedMs.value = _crossFadeMs;
+        setState(() {
+          _outgoingIndex = null;
+          _stage = _PlaybackStage.ending;
+          _hudVisible = true;
+        });
+      }
+      return;
+    }
+
+    if (_outgoingIndex != null) {
+      final int nextFadeMs = _fadeElapsedMs.value + deltaMs;
+      if (nextFadeMs >= _crossFadeMs) {
+        _fadeElapsedMs.value = _crossFadeMs;
+        _stageElapsedMs.value = nextStageMs;
+        setState(() {
+          _outgoingIndex = null;
+        });
         return;
       }
+      _fadeElapsedMs.value = nextFadeMs;
+    }
 
-      if (_outgoingIndex != null) {
-        _fadeElapsedMs += deltaMs;
-        if (_fadeElapsedMs >= _crossFadeMs) {
-          _outgoingIndex = null;
-          _fadeElapsedMs = _crossFadeMs;
-        }
-      }
-
-      if (_stage == _PlaybackStage.playing &&
-          _stageElapsedMs >= _photoDurationMs) {
-        if (_currentIndex + 1 < widget.album.photos.length) {
-          _outgoingIndex = _currentIndex;
-          _currentIndex += 1;
-          _stageElapsedMs = 0;
-          _fadeElapsedMs = 0;
-          _playTransitionCue();
-          _warmupPhotos();
-        } else {
-          _outgoingIndex = null;
-          _fadeElapsedMs = _crossFadeMs;
-          _stage = _PlaybackStage.ending;
-          _stageElapsedMs = 0;
-          _hudHideTimer?.cancel();
-          _hudVisible = true;
-        }
-      }
-    });
+    // 常规帧仅推进局部 ValueNotifier，零整页 setState()
+    _stageElapsedMs.value = nextStageMs;
   }
 
   void _playTransitionCue() {
@@ -264,22 +1047,53 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
     }
   }
 
-  void _toggleUserPause() {
+  void _resumeFromPause() {
+    if (_stage == _PlaybackStage.ending) return;
+    V3HapticsBridge.trigger('light_tap');
     setState(() {
-      _userPaused = !_userPaused;
+      _userPaused = false;
+      _backgroundPaused = false;
+      _holdPaused = false;
       _lastTickElapsed = null;
-      if (_userPaused) {
-        _hudVisible = true;
-        _hudHideTimer?.cancel();
-      } else {
-        _scheduleHudAutoHide(delayMs: 2200);
-      }
     });
-    if (_isPaused) {
-      unawaited(SoundService.instance.pauseAmbient());
-    } else {
-      unawaited(SoundService.instance.resumeAmbient());
+    _scheduleHudAutoHide(delayMs: 2200);
+    if (!SoundService.instance.isMuted.value) {
+      if (_pendingBgmSwitch) {
+        _pendingBgmSwitch = false;
+        unawaited(
+          SoundService.instance.switchAmbient(
+            customAudioPath: _effectiveBgmPath,
+          ),
+        );
+      } else {
+        unawaited(SoundService.instance.resumeAmbient());
+      }
     }
+    _syncActiveMotionForCurrentPhoto(allowRestartSamePhoto: true);
+  }
+
+  void _toggleUserPause() {
+    if (_isPaused) {
+      _resumeFromPause();
+      return;
+    }
+    _stopLivePhotoPlayback(pauseBeforeDispose: true);
+    _hudHideTimer?.cancel();
+    setState(() {
+      _userPaused = true;
+      _backgroundPaused = false;
+      _hudVisible = true;
+      _lastTickElapsed = null;
+    });
+    unawaited(SoundService.instance.pauseAmbient());
+  }
+
+  void _handleStageTap() {
+    if (_backgroundPaused && _stage != _PlaybackStage.ending) {
+      _resumeFromPause();
+      return;
+    }
+    _wakeHud();
   }
 
   void _switchStyle(MemoryStylePreset preset) {
@@ -297,6 +1111,10 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
   }
 
   void _jumpRelative(int delta) {
+    if (_backgroundPaused && _stage != _PlaybackStage.ending) {
+      _resumeFromPause();
+      return;
+    }
     if (_stage != _PlaybackStage.playing) {
       return;
     }
@@ -305,26 +1123,29 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
       return;
     }
     V3HapticsBridge.trigger('light_tap');
+    _stopLivePhotoPlayback(clearSlotMark: true);
+    _stageElapsedMs.value = 0;
+    _fadeElapsedMs.value = 0;
     setState(() {
       _outgoingIndex = _currentIndex;
       _currentIndex = nextIndex;
-      _stageElapsedMs = 0;
-      _fadeElapsedMs = 0;
       _lastTickElapsed = null;
     });
     _playTransitionCue();
     _warmupPhotos();
+    _syncActiveMotionForCurrentPhoto(allowRestartSamePhoto: true);
   }
 
   void _replay() {
     V3HapticsBridge.trigger('glass_switch');
     _hudHideTimer?.cancel();
+    _stopLivePhotoPlayback(clearSlotMark: true);
+    _stageElapsedMs.value = 0;
+    _fadeElapsedMs.value = _crossFadeMs;
     setState(() {
       _stage = _PlaybackStage.intro;
-      _stageElapsedMs = 0;
       _currentIndex = 0;
       _outgoingIndex = null;
-      _fadeElapsedMs = _crossFadeMs;
       _userPaused = false;
       _holdPaused = false;
       _backgroundPaused = false;
@@ -333,17 +1154,29 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
       _lastTickElapsed = null;
     });
     _warmupPhotos();
-    unawaited(SoundService.instance.resumeAmbient());
+    if (!SoundService.instance.isMuted.value) {
+      if (_pendingBgmSwitch) {
+        _pendingBgmSwitch = false;
+        unawaited(
+          SoundService.instance.switchAmbient(
+            customAudioPath: _effectiveBgmPath,
+          ),
+        );
+      } else {
+        unawaited(SoundService.instance.resumeAmbient());
+      }
+    }
   }
 
   void _closePlayer() {
+    _stopLivePhotoPlayback();
     Navigator.of(context).pop();
   }
 
   @override
   Widget build(BuildContext context) {
     final media = MediaQuery.of(context);
-    final reduceMotion = media.disableAnimations;
+    final reduceMotion = AppMotion.reduceMotionOf(context);
     final photos = widget.album.photos;
     if (photos.isEmpty) {
       return Scaffold(
@@ -375,10 +1208,6 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
             ? photos[_outgoingIndex!]
             : null;
 
-    final double fadeProgress = _outgoingIndex == null
-        ? 1.0
-        : (_fadeElapsedMs / _crossFadeMs).clamp(0.0, 1.0);
-
     final PhotoItem ambientPhoto = _stage == _PlaybackStage.intro
         ? (widget.album.coverPhotoOrNull ?? currentPhoto)
         : currentPhoto;
@@ -387,6 +1216,8 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
         _stage == _PlaybackStage.ending ||
         _isPaused ||
         _hudVisible;
+    final bool showResumePrompt =
+        _backgroundPaused && _isPaused && _stage != _PlaybackStage.ending;
 
     return PopScope(
       canPop: true,
@@ -411,322 +1242,408 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
         },
         child: Scaffold(
           backgroundColor: AppTheme.obsidianDeep,
-          body: ValueListenableBuilder<Offset>(
-            valueListenable: TiltSensorService.instance.tilt,
-            builder: (context, tilt, _) {
-              return GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: _wakeHud,
-                onLongPressStart: (_) {
-                  if (_stage != _PlaybackStage.ending) {
-                    _hudHideTimer?.cancel();
-                    setState(() {
-                      _holdPaused = true;
-                      _hudVisible = true;
-                      _lastTickElapsed = null;
-                    });
-                  }
-                },
-                onLongPressEnd: (_) {
-                  if (_holdPaused) {
-                    setState(() {
-                      _holdPaused = false;
-                      _lastTickElapsed = null;
-                    });
-                    _scheduleHudAutoHide(delayMs: 2000);
-                  }
-                },
-                onLongPressCancel: () {
-                  if (_holdPaused) {
-                    setState(() {
-                      _holdPaused = false;
-                      _lastTickElapsed = null;
-                    });
-                    _scheduleHudAutoHide(delayMs: 2000);
-                  }
-                },
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: <Widget>[
-                    // 1. V4 随图自适应 GPU 流光丝绸底布
-                    SilkShaderCanvas(
-                      theme: theme,
-                      animate: true,
-                      tiltListenable: TiltSensorService.instance.tilt,
-                      tyndallIntensity:
-                          _stylePreset == MemoryStylePreset.warmFilm
-                              ? 0.72
-                              : 0.45,
-                    ),
+          body: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: _handleStageTap,
+            onLongPressStart: (_) {
+              if (_stage != _PlaybackStage.ending && !_backgroundPaused) {
+                _hudHideTimer?.cancel();
+                _stopLivePhotoPlayback(pauseBeforeDispose: true);
+                setState(() {
+                  _holdPaused = true;
+                  _hudVisible = true;
+                  _lastTickElapsed = null;
+                });
+              }
+            },
+            onLongPressEnd: (_) {
+              if (_holdPaused) {
+                setState(() {
+                  _holdPaused = false;
+                  _lastTickElapsed = null;
+                });
+                _scheduleHudAutoHide(delayMs: 2000);
+                _syncActiveMotionForCurrentPhoto(allowRestartSamePhoto: true);
+              }
+            },
+            onLongPressCancel: () {
+              if (_holdPaused) {
+                setState(() {
+                  _holdPaused = false;
+                  _lastTickElapsed = null;
+                });
+                _scheduleHudAutoHide(delayMs: 2000);
+                _syncActiveMotionForCurrentPhoto(allowRestartSamePhoto: true);
+              }
+            },
+            child: Stack(
+              fit: StackFit.expand,
+              children: <Widget>[
+                // 1. 随图自适应 GPU 流光丝绸底布（内部自监听陀螺仪，零整页重建）
+                SilkShaderCanvas(
+                  theme: theme,
+                  animate: !reduceMotion,
+                  tiltListenable:
+                      reduceMotion ? null : TiltSensorService.instance.tilt,
+                  tyndallIntensity:
+                      _stylePreset == MemoryStylePreset.warmFilm ? 0.72 : 0.45,
+                ),
 
-                    // 2. 暖光/液态梦境浮动光斑氛围
-                    if (!reduceMotion &&
-                        _stylePreset != MemoryStylePreset.polaroid)
-                      Positioned.fill(
-                        child: IgnorePointer(
-                          child: _BokehParticlesLayer(
-                            paused:
-                                _isPaused || _stage == _PlaybackStage.ending,
-                            tintColor: theme.accent,
-                          ),
-                        ),
+                // 2. 暖光/液态梦境浮动光斑氛围
+                if (!reduceMotion &&
+                    _stylePreset != MemoryStylePreset.polaroid)
+                  Positioned.fill(
+                    child: IgnorePointer(
+                      child: _BokehParticlesLayer(
+                        paused: _isPaused || _stage == _PlaybackStage.ending,
+                        tintColor: theme.accent,
                       ),
+                    ),
+                  ),
 
-                    // 3. 主剧场舞台：片头 / 宽银幕剧场 / 拍立得剧场与 3×3 拼墙收尾
-                    if (_stage == _PlaybackStage.intro)
-                      _IntroOverlay(
-                        album: widget.album,
-                        elapsedMs: _stageElapsedMs,
-                        totalMs: _introDurationMs,
-                        reduceMotion: reduceMotion,
-                      )
-                    else if (_stylePreset == MemoryStylePreset.polaroid)
-                      Positioned.fill(
-                        child: _PolaroidTheaterStage(
-                          photos: photos,
-                          currentIndex: _currentIndex,
-                          stageElapsedMs: _stageElapsedMs,
-                          isEnding: _stage == _PlaybackStage.ending,
+                // 3. 主剧场舞台：片头 / 宽银幕剧场 / 拍立得剧场与 3×3 拼墙收尾
+                if (_stage == _PlaybackStage.intro)
+                  _IntroOverlay(
+                    album: widget.album,
+                    elapsedMsListenable: _stageElapsedMs,
+                    totalMs: _introDurationMs,
+                    reduceMotion: reduceMotion,
+                  )
+                else if (_stylePreset == MemoryStylePreset.polaroid)
+                  Positioned.fill(
+                    child: _PolaroidTheaterStage(
+                      photos: photos,
+                      currentIndex: _currentIndex,
+                      stageElapsedMsListenable: _stageElapsedMs,
+                      motionStateListenable: _motionState,
+                      isEnding: _stage == _PlaybackStage.ending,
+                      paused: _isPaused,
+                      reduceMotion: reduceMotion,
+                      logicalWidth: media.size.width,
+                      devicePixelRatio: media.devicePixelRatio,
+                      replayEpoch: _replayEpoch,
+                    ),
+                  )
+                else
+                  ..._buildWidescreenLayers(
+                    media: media,
+                    currentPhoto: currentPhoto,
+                    outgoingPhoto: outgoingPhoto,
+                    reduceMotion: reduceMotion,
+                  ),
+
+                // 2.35:1 电影上下遮幅黑边（仅宽银幕模式）
+                if (_stage != _PlaybackStage.intro &&
+                    _stylePreset != MemoryStylePreset.polaroid) ...<Widget>[
+                  _LetterboxBar(
+                    alignment: Alignment.topCenter,
+                    height: _stage == _PlaybackStage.ending
+                        ? media.size.height * 0.08
+                        : media.size.height * 0.11,
+                    reduceMotion: reduceMotion,
+                  ),
+                  _LetterboxBar(
+                    alignment: Alignment.bottomCenter,
+                    height: _stage == _PlaybackStage.ending
+                        ? media.size.height * 0.08
+                        : media.size.height * 0.11,
+                    reduceMotion: reduceMotion,
+                  ),
+                ],
+
+                // 左右边缘轻点切换上一张/下一张
+                if (_stage == _PlaybackStage.playing) ...<Widget>[
+                  Positioned(
+                    left: 0,
+                    top: 110,
+                    bottom: 120,
+                    width: 60,
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.translucent,
+                      onTap: () => _jumpRelative(-1),
+                    ),
+                  ),
+                  Positioned(
+                    right: 0,
+                    top: 110,
+                    bottom: 120,
+                    width: 60,
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.translucent,
+                      onTap: () => _jumpRelative(1),
+                    ),
+                  ),
+                ],
+
+                // 4. 宽银幕逐字柔焦显影字幕（局部监听 _stageElapsedMs，零整页 rebuild）
+                if (_stage == _PlaybackStage.playing &&
+                    _stylePreset != MemoryStylePreset.polaroid)
+                  Positioned(
+                    left: 24,
+                    right: 24,
+                    bottom: media.size.height * 0.12 + 12,
+                    child: IgnorePointer(
+                      child: Center(
+                        child: _FocusRevealSubtitle(
+                          key: ValueKey<String>(
+                            'sub_${currentPhoto.id}_$_replayEpoch',
+                          ),
+                          text:
+                              '${currentPhoto.timeLabel} · ${currentPhoto.caption}',
+                          elapsedMsListenable: _stageElapsedMs,
                           reduceMotion: reduceMotion,
-                          logicalWidth: media.size.width,
-                          devicePixelRatio: media.devicePixelRatio,
-                          replayEpoch: _replayEpoch,
-                        ),
-                      )
-                    else
-                      ..._buildWidescreenLayers(
-                        media: media,
-                        currentPhoto: currentPhoto,
-                        outgoingPhoto: outgoingPhoto,
-                        fadeProgress: fadeProgress,
-                        reduceMotion: reduceMotion,
-                        tilt: tilt,
-                      ),
-
-                    // 2.35:1 电影上下遮幅黑边（仅宽银幕模式）
-                    if (_stage != _PlaybackStage.intro &&
-                        _stylePreset != MemoryStylePreset.polaroid) ...<Widget>[
-                      _LetterboxBar(
-                        alignment: Alignment.topCenter,
-                        height: _stage == _PlaybackStage.ending
-                            ? media.size.height * 0.08
-                            : media.size.height * 0.11,
-                        reduceMotion: reduceMotion,
-                      ),
-                      _LetterboxBar(
-                        alignment: Alignment.bottomCenter,
-                        height: _stage == _PlaybackStage.ending
-                            ? media.size.height * 0.08
-                            : media.size.height * 0.11,
-                        reduceMotion: reduceMotion,
-                      ),
-                    ],
-
-                    // 左右边缘轻点切换上一张/下一张
-                    if (_stage == _PlaybackStage.playing) ...<Widget>[
-                      Positioned(
-                        left: 0,
-                        top: 110,
-                        bottom: 120,
-                        width: 60,
-                        child: GestureDetector(
-                          behavior: HitTestBehavior.translucent,
-                          onTap: () => _jumpRelative(-1),
-                        ),
-                      ),
-                      Positioned(
-                        right: 0,
-                        top: 110,
-                        bottom: 120,
-                        width: 60,
-                        child: GestureDetector(
-                          behavior: HitTestBehavior.translucent,
-                          onTap: () => _jumpRelative(1),
-                        ),
-                      ),
-                    ],
-
-                    // 4. 宽银幕逐字柔焦显影字幕
-                    if (_stage == _PlaybackStage.playing &&
-                        _stylePreset != MemoryStylePreset.polaroid)
-                      Positioned(
-                        left: 24,
-                        right: 24,
-                        bottom: media.size.height * 0.12 + 12,
-                        child: IgnorePointer(
-                          child: Center(
-                            child: _FocusRevealSubtitle(
-                              key: ValueKey<String>(
-                                'sub_${currentPhoto.id}_$_replayEpoch',
-                              ),
-                              text:
-                                  '${currentPhoto.timeLabel} · ${currentPhoto.caption}',
-                              elapsedMs: _stageElapsedMs,
-                              reduceMotion: reduceMotion,
-                            ),
-                          ),
-                        ),
-                      ),
-
-                    // 5. 收尾遮罩、总诗句与晶莹圆形重播按钮
-                    if (_stage == _PlaybackStage.ending)
-                      _EndingOverlay(
-                        album: widget.album,
-                        totalHearts: widget.store.totalHearts(widget.album),
-                        onReplay: _replay,
-                        onClose: _closePlayer,
-                        reduceMotion: reduceMotion,
-                      ),
-
-                    // 6. 顶部 2 秒自动隐栏控制条
-                    Positioned(
-                      top: 0,
-                      left: 0,
-                      right: 0,
-                      child: IgnorePointer(
-                        ignoring: !showHud,
-                        child: AnimatedOpacity(
-                          opacity: showHud ? 1.0 : 0.0,
-                          duration: Duration(milliseconds: reduceMotion ? 80 : 280),
-                          child: SafeArea(
-                            bottom: false,
-                            child: Padding(
-                              padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
-                              child: Row(
-                                children: <Widget>[
-                                  Expanded(
-                                    child: SingleChildScrollView(
-                                      scrollDirection: Axis.horizontal,
-                                      child: LiquidGlassContainer(
-                                        borderRadius: 999,
-                                        isDark: true,
-                                        blurSigma: 14,
-                                        tilt: tilt,
-                                        padding: const EdgeInsets.all(4),
-                                        child: Row(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: MemoryStylePreset.values
-                                              .map((preset) {
-                                            final selected =
-                                                _stylePreset == preset;
-                                            return GestureDetector(
-                                              onTap: () =>
-                                                  _switchStyle(preset),
-                                              child: AnimatedContainer(
-                                                duration: const Duration(
-                                                  milliseconds: 200,
-                                                ),
-                                                padding:
-                                                    const EdgeInsets.symmetric(
-                                                  horizontal: 9,
-                                                  vertical: 5,
-                                                ),
-                                                decoration: BoxDecoration(
-                                                  borderRadius:
-                                                      BorderRadius.circular(
-                                                    999,
-                                                  ),
-                                                  gradient: selected
-                                                      ? LinearGradient(
-                                                          colors: <Color>[
-                                                            theme.accent
-                                                                .withValues(
-                                                              alpha: 0.78,
-                                                            ),
-                                                            theme.accentSoft
-                                                                .withValues(
-                                                              alpha: 0.45,
-                                                            ),
-                                                          ],
-                                                        )
-                                                      : null,
-                                                ),
-                                                child: Text(
-                                                  preset.label,
-                                                  style: TextStyle(
-                                                    fontSize: 11.5,
-                                                    color: selected
-                                                        ? AppTheme.textPrimary
-                                                        : AppTheme.textSecondary,
-                                                  ),
-                                                ),
-                                              ),
-                                            );
-                                          }).toList(growable: false),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 6),
-                                  ValueListenableBuilder<bool>(
-                                    valueListenable:
-                                        SoundService.instance.isMuted,
-                                    builder: (context, muted, _) {
-                                      return _HudIconButton(
-                                        tooltip: muted ? '取消静音' : '静音',
-                                        icon: muted
-                                            ? Icons.volume_off_rounded
-                                            : Icons.volume_up_rounded,
-                                        onPressed: () {
-                                          SoundService.instance.toggleMute();
-                                          _wakeHud();
-                                        },
-                                      );
-                                    },
-                                  ),
-                                  const SizedBox(width: 4),
-                                  if (_stage == _PlaybackStage.playing) ...<Widget>[
-                                    _HudIconButton(
-                                      tooltip: _userPaused ? '继续' : '暂停',
-                                      icon: _userPaused
-                                          ? Icons.play_arrow_rounded
-                                          : Icons.pause_rounded,
-                                      onPressed: _toggleUserPause,
-                                    ),
-                                    const SizedBox(width: 4),
-                                  ],
-                                  _HudIconButton(
-                                    tooltip: '关闭回忆放映',
-                                    icon: Icons.close_rounded,
-                                    onPressed: _closePlayer,
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
                         ),
                       ),
                     ),
+                  ),
 
-                    if (_isPaused && _stage == _PlaybackStage.playing)
-                      Positioned(
-                        top: media.padding.top + 64,
-                        left: 0,
-                        right: 0,
-                        child: Center(
+                // 5. 收尾遮罩、总诗句与晶莹圆形重播按钮
+                if (_stage == _PlaybackStage.ending)
+                  _EndingOverlay(
+                    album: widget.album,
+                    totalHearts: widget.store.totalHearts(widget.album),
+                    onReplay: _replay,
+                    onClose: _closePlayer,
+                    reduceMotion: reduceMotion,
+                  ),
+
+                // 6. 后台/锁屏返回前台时的克制「轻触继续」液态玻璃胶囊
+                if (showResumePrompt)
+                  Positioned.fill(
+                    child: Center(
+                      child: Semantics(
+                        button: true,
+                        label: '轻触继续放映',
+                        child: SpringPressable(
+                          key: const Key('theater_resume_prompt'),
+                          onTap: _resumeFromPause,
+                          borderRadius: 999,
+                          rippleColor: theme.accent,
+                          hapticCue: 'light_tap',
                           child: LiquidGlassContainer(
                             borderRadius: 999,
                             isDark: true,
-                            blurSigma: 12,
+                            blurSigma: 0,
+                            enableBlur: false,
+                            fillColor: const Color(0xDC18151A),
                             padding: const EdgeInsets.symmetric(
-                              horizontal: 14,
-                              vertical: 6,
+                              horizontal: 22,
+                              vertical: 12,
                             ),
-                            child: const Text(
-                              '已暂停',
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: AppTheme.viewerFg,
-                                letterSpacing: 1.5,
-                              ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                Icon(
+                                  Icons.play_arrow_rounded,
+                                  size: 20,
+                                  color: theme.accent,
+                                ),
+                                const SizedBox(width: 8),
+                                const Text(
+                                  '轻触继续',
+                                  style: TextStyle(
+                                    fontSize: 14.5,
+                                    fontWeight: FontWeight.w500,
+                                    letterSpacing: 1.4,
+                                    color: AppTheme.viewerFg,
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
                         ),
                       ),
-                  ],
+                    ),
+                  ),
+
+                // 7. 顶部 2 秒自动隐栏控制条（脱离陀螺仪高频监听，保护 BackdropFilter 稳定帧率）
+                Positioned(
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  child: IgnorePointer(
+                    ignoring: !showHud,
+                    child: AnimatedOpacity(
+                      opacity: showHud ? 1.0 : 0.0,
+                      duration: Duration(milliseconds: reduceMotion ? 80 : 280),
+                      child: SafeArea(
+                        bottom: false,
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+                          child: Row(
+                            children: <Widget>[
+                              Expanded(
+                                child: SingleChildScrollView(
+                                  scrollDirection: Axis.horizontal,
+                                  child: LiquidGlassContainer(
+                                    borderRadius: 999,
+                                    isDark: true,
+                                    blurSigma: 0,
+                                    enableBlur: false,
+                                    fillColor: const Color(0xCC18151A),
+                                    padding: const EdgeInsets.all(4),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: MemoryStylePreset.values
+                                          .map((preset) {
+                                        final selected = _stylePreset == preset;
+                                        return GestureDetector(
+                                          onTap: () => _switchStyle(preset),
+                                          child: AnimatedContainer(
+                                            duration: const Duration(
+                                              milliseconds: 200,
+                                            ),
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 9,
+                                              vertical: 5,
+                                            ),
+                                            decoration: BoxDecoration(
+                                              borderRadius:
+                                                  BorderRadius.circular(999),
+                                              gradient: selected
+                                                  ? LinearGradient(
+                                                      colors: <Color>[
+                                                        theme.accent.withValues(
+                                                          alpha: 0.78,
+                                                        ),
+                                                        theme.accentSoft
+                                                            .withValues(
+                                                          alpha: 0.45,
+                                                        ),
+                                                      ],
+                                                    )
+                                                  : null,
+                                            ),
+                                            child: Text(
+                                              preset.label,
+                                              textScaler: MediaQuery.textScalerOf(
+                                                context,
+                                              ).clamp(maxScaleFactor: 1.25),
+                                              style: TextStyle(
+                                                fontSize: 11.5,
+                                                color: selected
+                                                    ? AppTheme.textPrimary
+                                                    : AppTheme.textSecondary,
+                                              ),
+                                            ),
+                                          ),
+                                        );
+                                      }).toList(growable: false),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              if (_canManageBgm) ...<Widget>[
+                                ListenableBuilder(
+                                  listenable: widget.libraryStore!,
+                                  builder: (context, _) {
+                                    final bool hasCustom =
+                                        _effectiveBgmPath != null;
+                                    return _HudIconButton(
+                                      key: const Key('theater_bgm_btn'),
+                                      tooltip: '剧场配乐：$_effectiveBgmTitle',
+                                      icon: hasCustom
+                                          ? Icons.music_note_rounded
+                                          : Icons.music_note_outlined,
+                                      onPressed: () => _openBgmSheet(theme),
+                                    );
+                                  },
+                                ),
+                                const SizedBox(width: 4),
+                              ],
+                              ValueListenableBuilder<bool>(
+                                valueListenable: SoundService.instance.isMuted,
+                                builder: (context, muted, _) {
+                                  return _HudIconButton(
+                                    tooltip: muted ? '取消静音' : '静音',
+                                    icon: muted
+                                        ? Icons.volume_off_rounded
+                                        : Icons.volume_up_rounded,
+                                    onPressed: () {
+                                      final bool willUnmute =
+                                          SoundService.instance.isMuted.value;
+                                      unawaited(
+                                        SoundService.instance.toggleMute(),
+                                      );
+                                      if (willUnmute &&
+                                          !_isPaused &&
+                                          _stage != _PlaybackStage.ending) {
+                                        if (_pendingBgmSwitch) {
+                                          _pendingBgmSwitch = false;
+                                          unawaited(
+                                            SoundService.instance.switchAmbient(
+                                              customAudioPath:
+                                                  _effectiveBgmPath,
+                                            ),
+                                          );
+                                        } else {
+                                          unawaited(
+                                            SoundService.instance
+                                                .resumeAmbient(),
+                                          );
+                                        }
+                                      }
+                                      _wakeHud();
+                                    },
+                                  );
+                                },
+                              ),
+                              const SizedBox(width: 4),
+                              if (_stage == _PlaybackStage.playing) ...<Widget>[
+                                _HudIconButton(
+                                  tooltip: _isPaused ? '继续' : '暂停',
+                                  icon: _isPaused
+                                      ? Icons.play_arrow_rounded
+                                      : Icons.pause_rounded,
+                                  onPressed: _toggleUserPause,
+                                ),
+                                const SizedBox(width: 4),
+                              ],
+                              _HudIconButton(
+                                tooltip: '关闭回忆放映',
+                                icon: Icons.close_rounded,
+                                onPressed: _closePlayer,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
                 ),
-              );
-            },
+
+                if (_isPaused &&
+                    !showResumePrompt &&
+                    _stage == _PlaybackStage.playing)
+                  Positioned(
+                    top: media.padding.top + 64,
+                    left: 0,
+                    right: 0,
+                    child: Center(
+                      child: LiquidGlassContainer(
+                        borderRadius: 999,
+                        isDark: true,
+                        blurSigma: 0,
+                        enableBlur: false,
+                        fillColor: const Color(0xCC18151A),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 6,
+                        ),
+                        child: const Text(
+                          '已暂停',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: AppTheme.viewerFg,
+                            letterSpacing: 1.5,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
           ),
         ),
       ),
@@ -737,60 +1654,80 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
     required MediaQueryData media,
     required PhotoItem currentPhoto,
     required PhotoItem? outgoingPhoto,
-    required double fadeProgress,
     required bool reduceMotion,
-    required Offset tilt,
   }) {
-    final fadeCurve = Curves.easeInOut.transform(fadeProgress);
     final List<Widget> layers = <Widget>[];
 
     if (outgoingPhoto != null) {
+      final outgoingLayer = _CinemaMotionLayer(
+        key: ValueKey<String>('cinema_${outgoingPhoto.id}_$_replayEpoch'),
+        photo: outgoingPhoto,
+        index: _outgoingIndex!,
+        stylePreset: _stylePreset,
+        isCurrentActive: false,
+        paused: _isPaused,
+        reduceMotion: reduceMotion,
+        logicalWidth: media.size.width,
+        devicePixelRatio: media.devicePixelRatio,
+        motionStateListenable: _motionState,
+      );
       layers.add(
         Positioned.fill(
-          key: ValueKey<String>(
-            'out_${outgoingPhoto.id}_$_replayEpoch',
-          ),
-          child: Opacity(
-            opacity: (1.0 - fadeCurve).clamp(0.0, 1.0),
-            child: _SpeedRampCinemaLayer(
-              key: ValueKey<String>(
-                'cinema_${outgoingPhoto.id}_$_replayEpoch',
-              ),
-              photo: outgoingPhoto,
-              index: _outgoingIndex!,
-              stylePreset: _stylePreset,
-              paused: _isPaused,
-              reduceMotion: reduceMotion,
-              tilt: tilt,
-              logicalWidth: media.size.width,
-              devicePixelRatio: media.devicePixelRatio,
-            ),
+          key: ValueKey<String>('out_${outgoingPhoto.id}_$_replayEpoch'),
+          child: ValueListenableBuilder<int>(
+            valueListenable: _fadeElapsedMs,
+            child: outgoingLayer,
+            builder: (context, fadeMs, child) {
+              final double fadeProgress = (fadeMs / _crossFadeMs).clamp(
+                0.0,
+                1.0,
+              );
+              final double fadeCurve = Curves.easeInOut.transform(fadeProgress);
+              return Opacity(
+                opacity: (1.0 - fadeCurve).clamp(0.0, 1.0),
+                child: child,
+              );
+            },
           ),
         ),
       );
     }
 
+    final currentLayer = _CinemaMotionLayer(
+      key: ValueKey<String>('cinema_${currentPhoto.id}_$_replayEpoch'),
+      photo: currentPhoto,
+      index: _currentIndex,
+      stylePreset: _stylePreset,
+      isCurrentActive: _stage == _PlaybackStage.playing,
+      paused: _isPaused,
+      reduceMotion: reduceMotion,
+      logicalWidth: media.size.width,
+      devicePixelRatio: media.devicePixelRatio,
+      motionStateListenable: _motionState,
+    );
+
     layers.add(
       Positioned.fill(
-        key: ValueKey<String>(
-          'in_${currentPhoto.id}_$_replayEpoch',
-        ),
-        child: Opacity(
-          opacity: outgoingPhoto != null ? fadeCurve : 1.0,
-          child: _SpeedRampCinemaLayer(
-            key: ValueKey<String>(
-              'cinema_${currentPhoto.id}_$_replayEpoch',
-            ),
-            photo: currentPhoto,
-            index: _currentIndex,
-            stylePreset: _stylePreset,
-            paused: _isPaused,
-            reduceMotion: reduceMotion,
-            tilt: tilt,
-            logicalWidth: media.size.width,
-            devicePixelRatio: media.devicePixelRatio,
-          ),
-        ),
+        key: ValueKey<String>('in_${currentPhoto.id}_$_replayEpoch'),
+        child: outgoingPhoto != null
+            ? ValueListenableBuilder<int>(
+                valueListenable: _fadeElapsedMs,
+                child: currentLayer,
+                builder: (context, fadeMs, child) {
+                  final double fadeProgress = (fadeMs / _crossFadeMs).clamp(
+                    0.0,
+                    1.0,
+                  );
+                  final double fadeCurve = Curves.easeInOut.transform(
+                    fadeProgress,
+                  );
+                  return Opacity(
+                    opacity: fadeCurve.clamp(0.0, 1.0),
+                    child: child,
+                  );
+                },
+              )
+            : currentLayer,
       ),
     );
 
@@ -800,7 +1737,8 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
           child: IgnorePointer(
             child: _WarmLightLeakTransition(
               stylePreset: _stylePreset,
-              fadeProgress: fadeProgress,
+              fadeElapsedMsListenable: _fadeElapsedMs,
+              crossFadeMs: _crossFadeMs,
             ),
           ),
         ),
@@ -812,10 +1750,7 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
 }
 
 class _CircularRevealClipper extends CustomClipper<Path> {
-  const _CircularRevealClipper({
-    required this.center,
-    required this.progress,
-  });
+  const _CircularRevealClipper({required this.center, required this.progress});
 
   final Offset center;
   final double progress;
@@ -865,6 +1800,7 @@ class _LetterboxBar extends StatelessWidget {
 
 class _HudIconButton extends StatelessWidget {
   const _HudIconButton({
+    super.key,
     required this.tooltip,
     required this.icon,
     required this.onPressed,
@@ -892,45 +1828,158 @@ class _HudIconButton extends StatelessWidget {
   }
 }
 
-/// 宽银幕 Speed-Ramp 电影变速运镜层：
-/// 保留独立 AnimationController，淡出退场时持续稳定运行绝不回弹。
-class _SpeedRampCinemaLayer extends StatefulWidget {
-  const _SpeedRampCinemaLayer({
+/// 剧场实况静音纹理平滑淡入/淡出覆层：
+/// 仅在原生发出 `first_frame` 后挂载，零首帧黑闪，并以 120ms `AnimatedOpacity` 过渡。
+class _TheaterTextureFadeOverlay extends StatefulWidget {
+  const _TheaterTextureFadeOverlay({
+    super.key,
+    required this.textureId,
+    required this.aspectRatio,
+    required this.fit,
+    required this.visible,
+    required this.reduceMotion,
+  });
+
+  final int textureId;
+  final double aspectRatio;
+  final BoxFit fit;
+  final bool visible;
+  final bool reduceMotion;
+
+  @override
+  State<_TheaterTextureFadeOverlay> createState() =>
+      _TheaterTextureFadeOverlayState();
+}
+
+class _TheaterTextureFadeOverlayState
+    extends State<_TheaterTextureFadeOverlay> {
+  late double _opacity;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.reduceMotion) {
+      _opacity = widget.visible ? 1.0 : 0.0;
+    } else {
+      _opacity = 0.0;
+      if (widget.visible) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && widget.visible && _opacity != 1.0) {
+            setState(() => _opacity = 1.0);
+          }
+        });
+      }
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _TheaterTextureFadeOverlay oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.visible != oldWidget.visible ||
+        widget.reduceMotion != oldWidget.reduceMotion) {
+      final double target = widget.visible ? 1.0 : 0.0;
+      if (_opacity != target) {
+        _opacity = target;
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final double safeAspect = widget.aspectRatio.isFinite
+        ? widget.aspectRatio.clamp(0.15, 6.0)
+        : 1.0;
+
+    final Widget textureWidget;
+    if (widget.fit == BoxFit.cover) {
+      textureWidget = FittedBox(
+        fit: BoxFit.cover,
+        clipBehavior: Clip.hardEdge,
+        child: SizedBox(
+          width: safeAspect * 1000.0,
+          height: 1000.0,
+          child: Texture(
+            textureId: widget.textureId,
+            filterQuality: FilterQuality.medium,
+          ),
+        ),
+      );
+    } else {
+      textureWidget = Center(
+        child: AspectRatio(
+          aspectRatio: safeAspect,
+          child: Texture(
+            textureId: widget.textureId,
+            filterQuality: FilterQuality.medium,
+          ),
+        ),
+      );
+    }
+
+    return IgnorePointer(
+      child: AnimatedOpacity(
+        opacity: _opacity,
+        duration: widget.reduceMotion
+            ? Duration.zero
+            : const Duration(milliseconds: 120),
+        curve: Curves.easeOut,
+        child: textureWidget,
+      ),
+    );
+  }
+}
+
+/// 宽银幕影院运镜层（V6.1 提纯版）：
+/// - 移除每帧全屏高斯模糊与开局急缩，改用前 420ms 柔暖胶片曝光呼入（alpha 0.18 → 0）
+///   + 全程稳定匀速慢推（1.02 → 1.075）；
+/// - 内部局部监听陀螺仪微视差与实况静音纹理，彻底隔离整页刷新。
+class _CinemaMotionLayer extends StatefulWidget {
+  const _CinemaMotionLayer({
     super.key,
     required this.photo,
     required this.index,
     required this.stylePreset,
+    required this.isCurrentActive,
     required this.paused,
     required this.reduceMotion,
-    required this.tilt,
     required this.logicalWidth,
     required this.devicePixelRatio,
+    required this.motionStateListenable,
   });
 
   final PhotoItem photo;
   final int index;
   final MemoryStylePreset stylePreset;
+  final bool isCurrentActive;
   final bool paused;
   final bool reduceMotion;
-  final Offset tilt;
   final double logicalWidth;
   final double devicePixelRatio;
+  final ValueListenable<_TheaterMotionState> motionStateListenable;
 
   @override
-  State<_SpeedRampCinemaLayer> createState() => _SpeedRampCinemaLayerState();
+  State<_CinemaMotionLayer> createState() => _CinemaMotionLayerState();
 }
 
-class _SpeedRampCinemaLayerState extends State<_SpeedRampCinemaLayer>
+class _CinemaMotionLayerState extends State<_CinemaMotionLayer>
     with SingleTickerProviderStateMixin {
+  static const int _motionDurationMs = 4600;
+  static const double _exposureWindowFraction = 420.0 / _motionDurationMs;
+
   late final AnimationController _motionController;
+  late final Listenable _transformListenable;
 
   @override
   void initState() {
     super.initState();
     _motionController = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 4200),
+      duration: const Duration(milliseconds: _motionDurationMs),
     );
+    _transformListenable = Listenable.merge(<Listenable>[
+      _motionController,
+      TiltSensorService.instance.tilt,
+    ]);
     if (!widget.reduceMotion && !widget.paused) {
       _motionController.forward();
     } else if (widget.reduceMotion) {
@@ -939,7 +1988,7 @@ class _SpeedRampCinemaLayerState extends State<_SpeedRampCinemaLayer>
   }
 
   @override
-  void didUpdateWidget(covariant _SpeedRampCinemaLayer oldWidget) {
+  void didUpdateWidget(covariant _CinemaMotionLayer oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.reduceMotion) {
       _motionController.value = 1.0;
@@ -962,122 +2011,192 @@ class _SpeedRampCinemaLayerState extends State<_SpeedRampCinemaLayer>
 
   @override
   Widget build(BuildContext context) {
-    final provider = PhotoImageProviders.forTier(
-      widget.photo.assetPath,
-      tier: PhotoDecodeTier.fullHero,
-      logicalScreenWidth: widget.logicalWidth,
-      devicePixelRatio: widget.devicePixelRatio,
-    );
+    final bool allowAnimatedImage =
+        widget.photo.isAnimatedImage &&
+        widget.isCurrentActive &&
+        !widget.paused &&
+        !widget.reduceMotion;
 
-    return AnimatedBuilder(
-      animation: _motionController,
-      builder: (context, child) {
-        final double t = _motionController.value;
-        // 前 400ms (0.0..0.10): 快切对焦 (1.10 -> 1.02 + blur 8 -> 0)
-        // 随后 3.6s (0.10..1.0): 柔缓慢推 (1.02 -> 1.08 + 轻摇曳)
-        double scale = 1.02;
-        double blurSigma = 0.0;
-        double driftX = 0.0;
-        double driftY = 0.0;
-        double lightLeakAlpha = 0.0;
+    final ImageProvider provider = allowAnimatedImage
+        ? PhotoImageProviders.forTier(
+            widget.photo.assetPath,
+            tier: PhotoDecodeTier.fullHero,
+            logicalScreenWidth: widget.logicalWidth,
+            devicePixelRatio: widget.devicePixelRatio,
+          )
+        : PhotoImageProviders.stillForTier(
+            widget.photo.assetPath,
+            tier: PhotoDecodeTier.fullHero,
+            logicalScreenWidth: widget.logicalWidth,
+            devicePixelRatio: widget.devicePixelRatio,
+            isAnimated: widget.photo.isAnimatedImage,
+          );
 
-        if (!widget.reduceMotion) {
-          if (t < 0.10) {
-            final snapT = Curves.easeOutCubic.transform((t / 0.10).clamp(0.0, 1.0));
-            scale = 1.10 - 0.08 * snapT;
-            blurSigma = 7.5 * (1.0 - snapT);
-            lightLeakAlpha = (1.0 - snapT) * 0.24;
-          } else {
-            final slowT = Curves.easeInOut.transform(
-              ((t - 0.10) / 0.90).clamp(0.0, 1.0),
-            );
-            scale = 1.02 + 0.065 * slowT;
-            final dir = widget.index.isEven ? 1.0 : -1.0;
-            driftX = dir * 12.0 * slowT + widget.tilt.dx * 10.0;
-            driftY = -8.0 * slowT + widget.tilt.dy * 6.0;
-          }
-        }
+    final BoxFit imageFit =
+        widget.photo.isLandscape ? BoxFit.cover : BoxFit.contain;
 
-        Widget frame = SizedBox.expand(
+    final Widget mediaContent = Stack(
+      fit: StackFit.expand,
+      children: <Widget>[
+        SizedBox.expand(
           child: Image(
             image: provider,
-            fit: widget.photo.isLandscape ? BoxFit.cover : BoxFit.contain,
+            fit: imageFit,
             gaplessPlayback: true,
           ),
-        );
+        ),
+        if (widget.isCurrentActive &&
+            widget.photo.isLivePhoto &&
+            widget.photo.hasLocalMotionVideo &&
+            !widget.reduceMotion)
+          ValueListenableBuilder<_TheaterMotionState>(
+            valueListenable: widget.motionStateListenable,
+            builder: (context, motion, _) {
+              if (!motion.mountTexture ||
+                  motion.textureId == null ||
+                  motion.photoId != widget.photo.id ||
+                  motion.photoIndex != widget.index) {
+                return const SizedBox.shrink();
+              }
+              final double aspect =
+                  motion.videoAspectRatio ??
+                  PhotoZoomRoute.resolvePhotoAspect(widget.photo);
+              return Positioned.fill(
+                child: _TheaterTextureFadeOverlay(
+                  key: ValueKey<int>(motion.textureId!),
+                  textureId: motion.textureId!,
+                  aspectRatio: aspect,
+                  fit: imageFit,
+                  visible: motion.isPlaying && motion.hasFirstFrame,
+                  reduceMotion: widget.reduceMotion,
+                ),
+              );
+            },
+          ),
+      ],
+    );
 
-        if (blurSigma > 0.12) {
-          frame = ImageFiltered(
-            imageFilter: ImageFilter.blur(sigmaX: blurSigma, sigmaY: blurSigma),
-            child: frame,
-          );
-        }
+    final Color exposureTint = widget.stylePreset == MemoryStylePreset.warmFilm
+        ? const Color(0xFFF6DEC2)
+        : const Color(0xFFF5DDE6);
 
-        return Stack(
-          fit: StackFit.expand,
-          children: <Widget>[
-            Positioned.fill(
-              child: Transform.translate(
+    return Stack(
+      fit: StackFit.expand,
+      children: <Widget>[
+        Positioned.fill(
+          child: AnimatedBuilder(
+            animation: widget.reduceMotion
+                ? _motionController
+                : _transformListenable,
+            child: mediaContent,
+            builder: (context, child) {
+              double scale = 1.0;
+              double driftX = 0.0;
+              double driftY = 0.0;
+              if (!widget.reduceMotion) {
+                final double t = _motionController.value.clamp(0.0, 1.0);
+                final Offset tilt = TiltSensorService.instance.tilt.value;
+                // 稳定匀速慢推（1.02 → 1.075）+ 克制微移，不裁坏靠边人像
+                scale = 1.02 + 0.055 * t;
+                final double dir = widget.index.isEven ? 1.0 : -1.0;
+                driftX = dir * 6.0 * t + tilt.dx * 7.0;
+                driftY = -4.0 * t + tilt.dy * 4.5;
+              }
+              return Transform.translate(
                 offset: Offset(driftX, driftY),
-                child: Transform.scale(
-                  scale: scale,
-                  child: frame,
+                child: Transform.scale(scale: scale, child: child),
+              );
+            },
+          ),
+        ),
+        // 柔暖胶片曝光呼入（前 420ms 暖光晕 alpha 0.18 → 0，无全屏高斯卷积）
+        if (!widget.reduceMotion)
+          Positioned.fill(
+            child: IgnorePointer(
+              child: AnimatedBuilder(
+                animation: _motionController,
+                builder: (context, _) {
+                  final double t = _motionController.value;
+                  if (t >= _exposureWindowFraction) {
+                    return const SizedBox.shrink();
+                  }
+                  final double progress = (t / _exposureWindowFraction).clamp(
+                    0.0,
+                    1.0,
+                  );
+                  final double exposureAlpha =
+                      0.18 * (1.0 - Curves.easeOutCubic.transform(progress));
+                  if (exposureAlpha <= 0.002) {
+                    return const SizedBox.shrink();
+                  }
+                  return DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: RadialGradient(
+                        center: const Alignment(0.0, -0.08),
+                        radius: 1.15,
+                        colors: <Color>[
+                          exposureTint.withValues(alpha: exposureAlpha),
+                          exposureTint.withValues(alpha: exposureAlpha * 0.45),
+                          Colors.transparent,
+                        ],
+                        stops: const <double>[0.0, 0.55, 1.0],
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+        // 静态氛围暗角滤镜（恒定不变，无需随每帧重建）
+        if (widget.stylePreset == MemoryStylePreset.warmFilm)
+          Positioned.fill(
+            child: IgnorePointer(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: RadialGradient(
+                    center: const Alignment(0.0, -0.1),
+                    radius: 1.05,
+                    colors: <Color>[
+                      AppTheme.accentGold.withValues(alpha: 0.06),
+                      Colors.black.withValues(alpha: 0.34),
+                    ],
+                  ),
                 ),
               ),
             ),
-            if (widget.stylePreset == MemoryStylePreset.warmFilm)
-              Positioned.fill(
-                child: IgnorePointer(
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      gradient: RadialGradient(
-                        center: const Alignment(0.0, -0.1),
-                        radius: 1.05,
-                        colors: <Color>[
-                          AppTheme.accentGold.withValues(
-                            alpha: 0.06 + lightLeakAlpha,
-                          ),
-                          Colors.black.withValues(alpha: 0.34),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              )
-            else
-              Positioned.fill(
-                child: IgnorePointer(
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      gradient: RadialGradient(
-                        radius: 1.1,
-                        colors: <Color>[
-                          AppTheme.accentRoseGlow.withValues(alpha: 0.08),
-                          Colors.black.withValues(alpha: 0.36),
-                        ],
-                      ),
-                    ),
+          )
+        else
+          Positioned.fill(
+            child: IgnorePointer(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: RadialGradient(
+                    radius: 1.1,
+                    colors: <Color>[
+                      AppTheme.accentRoseGlow.withValues(alpha: 0.08),
+                      Colors.black.withValues(alpha: 0.36),
+                    ],
                   ),
                 ),
               ),
-          ],
-        );
-      },
+            ),
+          ),
+      ],
     );
   }
 }
 
-/// 逐字柔焦显影字幕（前 1.1s 依次从香槟虚影聚焦成雾白衬线字）。
+/// 逐字柔焦显影字幕（局部监听时钟，前 1.1s 依次从香槟虚影聚焦成雾白衬线字）。
 class _FocusRevealSubtitle extends StatelessWidget {
   const _FocusRevealSubtitle({
     super.key,
     required this.text,
-    required this.elapsedMs,
+    required this.elapsedMsListenable,
     required this.reduceMotion,
   });
 
   final String text;
-  final int elapsedMs;
+  final ValueListenable<int> elapsedMsListenable;
   final bool reduceMotion;
 
   @override
@@ -1087,58 +2206,72 @@ class _FocusRevealSubtitle extends StatelessWidget {
       letterSpacing: 1.0,
     );
 
-    if (reduceMotion || elapsedMs >= 1100) {
-      return Text(
-        text,
-        textAlign: TextAlign.center,
-        style: baseStyle,
-      );
+    if (reduceMotion) {
+      return Text(text, textAlign: TextAlign.center, style: baseStyle);
     }
 
-    final chars = text.characters.toList();
+    final chars = text.characters.toList(growable: false);
     final totalChars = math.max(1, chars.length);
-    final progress = (elapsedMs / 1100.0).clamp(0.0, 1.0);
-
-    return Text.rich(
-      TextSpan(
-        children: <InlineSpan>[
-          for (int i = 0; i < chars.length; i++)
-            () {
-              final start = (i / totalChars) * 0.72;
-              final localT = ((progress - start) / 0.28).clamp(0.0, 1.0);
-              final ease = Curves.easeOutCubic.transform(localT);
-              final blurGlow = (1.0 - ease) * 6.0;
-              return TextSpan(
-                text: chars[i],
-                style: baseStyle.copyWith(
-                  color: AppTheme.viewerFg.withValues(alpha: ease),
-                  shadows: ease > 0.05 && ease < 0.98
-                      ? <Shadow>[
-                          Shadow(
-                            color: AppTheme.accentGold.withValues(
-                              alpha: (1.0 - ease) * 0.72,
-                            ),
-                            blurRadius: blurGlow,
-                          ),
-                        ]
-                      : null,
-                ),
-              );
-            }(),
-        ],
-      ),
+    final Widget settledText = Text(
+      text,
       textAlign: TextAlign.center,
+      style: baseStyle,
+    );
+
+    return ValueListenableBuilder<int>(
+      valueListenable: elapsedMsListenable,
+      child: settledText,
+      builder: (context, elapsedMs, child) {
+        if (elapsedMs >= 1100) {
+          return child!;
+        }
+        final progress = (elapsedMs / 1100.0).clamp(0.0, 1.0);
+        return Text.rich(
+          TextSpan(
+            children: <InlineSpan>[
+              for (int i = 0; i < chars.length; i++)
+                () {
+                  final start = (i / totalChars) * 0.72;
+                  final localT = ((progress - start) / 0.28).clamp(0.0, 1.0);
+                  final ease = Curves.easeOutCubic.transform(localT);
+                  final blurGlow = (1.0 - ease) * 6.0;
+                  return TextSpan(
+                    text: chars[i],
+                    style: baseStyle.copyWith(
+                      color: AppTheme.viewerFg.withValues(alpha: ease),
+                      shadows: ease > 0.05 && ease < 0.98
+                          ? <Shadow>[
+                              Shadow(
+                                color: AppTheme.accentGold.withValues(
+                                  alpha: (1.0 - ease) * 0.72,
+                                ),
+                                blurRadius: blurGlow,
+                              ),
+                            ]
+                          : null,
+                    ),
+                  );
+                }(),
+            ],
+          ),
+          textAlign: TextAlign.center,
+        );
+      },
     );
   }
 }
 
-/// 复古拍立得桌面剧场 + 收尾 3×3 错落拍立得回忆照片墙。
+/// 复古拍立得桌面剧场 + 收尾 3×3 错落拍立得回忆照片墙：
+/// - 仅当前最顶层聚焦卡响应落桌动画并播放动态（实况静音纹理或动图）；
+/// - 所有已落桌的底层历史卡与 3×3 收尾墙严格锁定首帧静图，杜绝多路同时解码掉帧。
 class _PolaroidTheaterStage extends StatelessWidget {
   const _PolaroidTheaterStage({
     required this.photos,
     required this.currentIndex,
-    required this.stageElapsedMs,
+    required this.stageElapsedMsListenable,
+    required this.motionStateListenable,
     required this.isEnding,
+    required this.paused,
     required this.reduceMotion,
     required this.logicalWidth,
     required this.devicePixelRatio,
@@ -1147,8 +2280,10 @@ class _PolaroidTheaterStage extends StatelessWidget {
 
   final List<PhotoItem> photos;
   final int currentIndex;
-  final int stageElapsedMs;
+  final ValueListenable<int> stageElapsedMsListenable;
+  final ValueListenable<_TheaterMotionState> motionStateListenable;
   final bool isEnding;
+  final bool paused;
   final bool reduceMotion;
   final double logicalWidth;
   final double devicePixelRatio;
@@ -1225,17 +2360,11 @@ class _PolaroidTheaterStage extends StatelessWidget {
                   targetOpacity = 0.94;
                   targetAngle = baseAngle * 0.75;
                 } else if (isCurrent) {
-                  final flyT = reduceMotion
-                      ? 1.0
-                      : Curves.easeOutBack.transform(
-                          (stageElapsedMs / 520.0).clamp(0.0, 1.0),
-                        );
-                  final arcDy = (1.0 - flyT) * (h * 0.42);
                   targetW = centerCardW;
                   targetH = centerCardH;
                   targetLeft = (w - centerCardW) / 2;
-                  targetTop = (h - centerCardH) / 2 - 10 + arcDy;
-                  targetScale = 1.0 + (1.0 - flyT) * 0.08;
+                  targetTop = (h - centerCardH) / 2 - 10;
+                  targetScale = 1.0;
                   targetOpacity = 1.0;
                 } else {
                   final scatter = _scatterOffsets[i % _scatterOffsets.length];
@@ -1245,6 +2374,74 @@ class _PolaroidTheaterStage extends StatelessWidget {
                   targetTop = (h - centerCardH) / 2 - 14 + scatter.dy;
                   targetScale = 0.84;
                   targetOpacity = 0.62;
+                }
+
+                // 仅当前顶层聚焦卡在非暂停/非减少动态下播放动态；所有底层历史卡与拼墙严格静帧
+                final bool allowAnimatedImage =
+                    isCurrent &&
+                    !paused &&
+                    !reduceMotion &&
+                    photo.isAnimatedImage;
+
+                final ImageProvider provider = allowAnimatedImage
+                    ? PhotoImageProviders.forTier(
+                        photo.assetPath,
+                        tier: PhotoDecodeTier.polaroidStage,
+                        logicalScreenWidth: logicalWidth,
+                        devicePixelRatio: devicePixelRatio,
+                      )
+                    : PhotoImageProviders.stillForTier(
+                        photo.assetPath,
+                        tier: PhotoDecodeTier.polaroidStage,
+                        logicalScreenWidth: logicalWidth,
+                        devicePixelRatio: devicePixelRatio,
+                        isAnimated: photo.isAnimatedImage,
+                      );
+
+                final Widget paperCard = _PolaroidPaperCard(
+                  photo: photo,
+                  photoIndex: i,
+                  compact: isEnding,
+                  provider: provider,
+                  motionStateListenable:
+                      (isCurrent &&
+                              photo.isLivePhoto &&
+                              photo.hasLocalMotionVideo &&
+                              !reduceMotion)
+                          ? motionStateListenable
+                          : null,
+                  reduceMotion: reduceMotion,
+                );
+
+                Widget cardVisual = Transform.rotate(
+                  angle: targetAngle,
+                  child: paperCard,
+                );
+
+                if (isCurrent && !reduceMotion) {
+                  cardVisual = ValueListenableBuilder<int>(
+                    valueListenable: stageElapsedMsListenable,
+                    child: cardVisual,
+                    builder: (context, elapsedMs, child) {
+                      if (elapsedMs >= 520) {
+                        return child!;
+                      }
+                      final double flyT = Curves.easeOutBack.transform(
+                        (elapsedMs / 520.0).clamp(0.0, 1.0),
+                      );
+                      final double arcDy = (1.0 - flyT) * (h * 0.42);
+                      final double flyScale = 1.0 + (1.0 - flyT) * 0.08;
+                      return Transform.translate(
+                        offset: Offset(0.0, arcDy),
+                        child: Transform.scale(scale: flyScale, child: child),
+                      );
+                    },
+                  );
+                } else {
+                  cardVisual = Transform.scale(
+                    scale: targetScale,
+                    child: cardVisual,
+                  );
                 }
 
                 return AnimatedPositioned(
@@ -1262,22 +2459,7 @@ class _PolaroidTheaterStage extends StatelessWidget {
                   child: AnimatedOpacity(
                     duration: Duration(milliseconds: reduceMotion ? 60 : 380),
                     opacity: targetOpacity,
-                    child: Transform.scale(
-                      scale: targetScale,
-                      child: Transform.rotate(
-                        angle: targetAngle,
-                        child: _PolaroidPaperCard(
-                          photo: photo,
-                          compact: isEnding,
-                          provider: PhotoImageProviders.forTier(
-                            photo.assetPath,
-                            tier: PhotoDecodeTier.polaroidStage,
-                            logicalScreenWidth: logicalWidth,
-                            devicePixelRatio: devicePixelRatio,
-                          ),
-                        ),
-                      ),
-                    ),
+                    child: cardVisual,
                   ),
                 );
               }(),
@@ -1291,13 +2473,19 @@ class _PolaroidTheaterStage extends StatelessWidget {
 class _PolaroidPaperCard extends StatelessWidget {
   const _PolaroidPaperCard({
     required this.photo,
+    required this.photoIndex,
     required this.compact,
     required this.provider,
+    required this.reduceMotion,
+    this.motionStateListenable,
   });
 
   final PhotoItem photo;
+  final int photoIndex;
   final bool compact;
   final ImageProvider provider;
+  final bool reduceMotion;
+  final ValueListenable<_TheaterMotionState>? motionStateListenable;
 
   @override
   Widget build(BuildContext context) {
@@ -1323,39 +2511,76 @@ class _PolaroidPaperCard extends StatelessWidget {
         children: <Widget>[
           ClipRRect(
             borderRadius: BorderRadius.circular(2),
-            child: Image(
-              image: provider,
-              fit: BoxFit.cover,
-              gaplessPlayback: true,
+            child: Stack(
+              fit: StackFit.expand,
+              children: <Widget>[
+                Image(
+                  image: provider,
+                  fit: BoxFit.cover,
+                  gaplessPlayback: true,
+                ),
+                if (motionStateListenable != null)
+                  ValueListenableBuilder<_TheaterMotionState>(
+                    valueListenable: motionStateListenable!,
+                    builder: (context, motion, _) {
+                      if (!motion.mountTexture ||
+                          motion.textureId == null ||
+                          motion.photoId != photo.id ||
+                          motion.photoIndex != photoIndex) {
+                        return const SizedBox.shrink();
+                      }
+                      final double aspect =
+                          motion.videoAspectRatio ??
+                          PhotoZoomRoute.resolvePhotoAspect(photo);
+                      return Positioned.fill(
+                        child: _TheaterTextureFadeOverlay(
+                          key: ValueKey<int>(motion.textureId!),
+                          textureId: motion.textureId!,
+                          aspectRatio: aspect,
+                          fit: BoxFit.cover,
+                          visible: motion.isPlaying && motion.hasFirstFrame,
+                          reduceMotion: reduceMotion,
+                        ),
+                      );
+                    },
+                  ),
+              ],
             ),
           ),
           if (!compact)
             Positioned(
               left: 2,
               right: 2,
-              bottom: -36,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  Text(
-                    '${photo.timeLabel} · ${photo.caption}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: AppTheme.chapterQuoteStyle.copyWith(
-                      fontSize: 13.5,
-                      color: AppTheme.textInkDark,
+              bottom: -40,
+              child: MediaQuery.withClampedTextScaling(
+                maxScaleFactor: 1.15,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      '${photo.timeLabel} · ${photo.caption}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: AppTheme.chapterQuoteStyle.copyWith(
+                        fontSize: 13,
+                        height: 1.25,
+                        color: AppTheme.textInkDark,
+                      ),
                     ),
-                  ),
-                  Text(
-                    '${photo.location} · ${FilmExifHelper.tagFor(photo)}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 10.5,
-                      color: AppTheme.textInkMuted,
+                    const SizedBox(height: 1),
+                    Text(
+                      '${photo.location} · ${FilmExifHelper.tagFor(photo)}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 10.5,
+                        height: 1.2,
+                        color: AppTheme.textInkMuted,
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
         ],
@@ -1367,55 +2592,79 @@ class _PolaroidPaperCard extends StatelessWidget {
 class _IntroOverlay extends StatelessWidget {
   const _IntroOverlay({
     required this.album,
-    required this.elapsedMs,
+    required this.elapsedMsListenable,
     required this.totalMs,
     required this.reduceMotion,
   });
 
   final AlbumModel album;
-  final int elapsedMs;
+  final ValueListenable<int> elapsedMsListenable;
   final int totalMs;
   final bool reduceMotion;
 
   @override
   Widget build(BuildContext context) {
-    final t = reduceMotion ? 1.0 : (elapsedMs / totalMs).clamp(0.0, 1.0);
-    final fadeIn = Curves.easeOut.transform((t / 0.45).clamp(0.0, 1.0));
-
-    return Center(
-      child: Opacity(
-        opacity: fadeIn,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 28),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              Text(
-                album.date,
-                style: AppTheme.eyebrowStyle.copyWith(
-                  fontSize: 13,
-                  letterSpacing: 3.0,
+    final screenW = MediaQuery.sizeOf(context).width;
+    final double titleFontSize = screenW <= 340 ? 28.0 : 36.0;
+    final Widget content = SafeArea(
+      child: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
+          child: MediaQuery.withClampedTextScaling(
+            maxScaleFactor: 1.2,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Text(
+                  album.date,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.center,
+                  style: AppTheme.eyebrowStyle.copyWith(
+                    fontSize: 13,
+                    letterSpacing: 3.0,
+                  ),
                 ),
-              ),
-              const SizedBox(height: 14),
-              Text(
-                album.title,
-                textAlign: TextAlign.center,
-                style: AppTheme.albumTitleStyle.copyWith(fontSize: 36),
-              ),
-              const SizedBox(height: 10),
-              Text(
-                album.subtitle,
-                textAlign: TextAlign.center,
-                style: AppTheme.chapterQuoteStyle.copyWith(
-                  fontSize: 14.5,
-                  color: AppTheme.textSecondary,
+                const SizedBox(height: 14),
+                Text(
+                  album.title,
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.center,
+                  style: AppTheme.albumTitleStyle.copyWith(
+                    fontSize: titleFontSize,
+                  ),
                 ),
-              ),
-            ],
+                const SizedBox(height: 10),
+                Text(
+                  album.subtitle,
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.center,
+                  style: AppTheme.chapterQuoteStyle.copyWith(
+                    fontSize: 14.5,
+                    color: AppTheme.textSecondary,
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),
+    );
+
+    if (reduceMotion) {
+      return content;
+    }
+
+    return ValueListenableBuilder<int>(
+      valueListenable: elapsedMsListenable,
+      child: content,
+      builder: (context, elapsedMs, child) {
+        final t = (elapsedMs / totalMs).clamp(0.0, 1.0);
+        final fadeIn = Curves.easeOut.transform((t / 0.45).clamp(0.0, 1.0));
+        return Opacity(opacity: fadeIn, child: child);
+      },
     );
   }
 }
@@ -1453,98 +2702,110 @@ class _EndingOverlay extends StatelessWidget {
         },
         child: SafeArea(
           child: Center(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 28),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Text(
-                    '✦  ${album.coupleLabel}  ·  心动 $totalHearts',
-                    style: AppTheme.eyebrowStyle.copyWith(
-                      fontSize: 11.5,
-                      letterSpacing: 2.0,
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
+              child: MediaQuery.withClampedTextScaling(
+                maxScaleFactor: 1.2,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Text(
+                      '✦  ${album.coupleLabel}  ·  心动 $totalHearts',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.center,
+                      style: AppTheme.eyebrowStyle.copyWith(
+                        fontSize: 11.5,
+                        letterSpacing: 2.0,
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 16),
-                  Text(
-                    album.closingLine,
-                    textAlign: TextAlign.center,
-                    style: AppTheme.albumTitleStyle.copyWith(
-                      fontSize: 26,
-                      height: 1.4,
+                    const SizedBox(height: 16),
+                    Text(
+                      album.closingLine,
+                      maxLines: 3,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.center,
+                      style: AppTheme.albumTitleStyle.copyWith(
+                        fontSize: 24,
+                        height: 1.38,
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 28),
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      Semantics(
-                        button: true,
-                        label: '重播回忆',
-                        child: SpringPressable(
-                          onTap: onReplay,
+                    const SizedBox(height: 24),
+                    Wrap(
+                      alignment: WrapAlignment.center,
+                      spacing: 14,
+                      runSpacing: 10,
+                      children: <Widget>[
+                        Semantics(
+                          button: true,
+                          label: '重播回忆',
+                          child: SpringPressable(
+                            onTap: onReplay,
+                            borderRadius: 999,
+                            rippleColor: AppTheme.accentGold,
+                            hapticCue: 'glass_switch',
+                            playGlassSound: true,
+                            child: LiquidGlassContainer(
+                              borderRadius: 999,
+                              blurSigma: 0,
+                              enableBlur: false,
+                              isDark: true,
+                              fillColor: const Color(0xCCA84E68),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 24,
+                                vertical: 12,
+                              ),
+                              child: const Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  Icon(
+                                    Icons.replay_rounded,
+                                    size: 19,
+                                    color: AppTheme.onAccent,
+                                  ),
+                                  SizedBox(width: 8),
+                                  Text(
+                                    '重播',
+                                    style: TextStyle(
+                                      fontSize: 14.5,
+                                      color: AppTheme.onAccent,
+                                      letterSpacing: 1.4,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                        SpringPressable(
+                          onTap: onClose,
                           borderRadius: 999,
                           rippleColor: AppTheme.accentGold,
-                          hapticCue: 'glass_switch',
-                          playGlassSound: true,
+                          hapticCue: 'light_tap',
                           child: LiquidGlassContainer(
                             borderRadius: 999,
-                            blurSigma: 20,
+                            blurSigma: 0,
+                            enableBlur: false,
                             isDark: true,
-                            fillColor: const Color(0x66A84E68),
+                            fillColor: const Color(0xCC1C191F),
                             padding: const EdgeInsets.symmetric(
-                              horizontal: 24,
+                              horizontal: 20,
                               vertical: 12,
                             ),
-                            child: const Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: <Widget>[
-                                Icon(
-                                  Icons.replay_rounded,
-                                  size: 19,
-                                  color: AppTheme.onAccent,
-                                ),
-                                SizedBox(width: 8),
-                                Text(
-                                  '重播',
-                                  style: TextStyle(
-                                    fontSize: 14.5,
-                                    color: AppTheme.onAccent,
-                                    letterSpacing: 1.4,
-                                  ),
-                                ),
-                              ],
+                            child: const Text(
+                              '返回画册',
+                              style: TextStyle(
+                                fontSize: 14,
+                                color: AppTheme.textSecondary,
+                                letterSpacing: 1.0,
+                              ),
                             ),
                           ),
                         ),
-                      ),
-                      const SizedBox(width: 14),
-                      SpringPressable(
-                        onTap: onClose,
-                        borderRadius: 999,
-                        rippleColor: AppTheme.accentGold,
-                        hapticCue: 'light_tap',
-                        child: LiquidGlassContainer(
-                          borderRadius: 999,
-                          blurSigma: 18,
-                          isDark: true,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 20,
-                            vertical: 12,
-                          ),
-                          child: const Text(
-                            '返回画册',
-                            style: TextStyle(
-                              fontSize: 14,
-                              color: AppTheme.textSecondary,
-                              letterSpacing: 1.0,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
+                      ],
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
@@ -1557,41 +2818,47 @@ class _EndingOverlay extends StatelessWidget {
 class _WarmLightLeakTransition extends StatelessWidget {
   const _WarmLightLeakTransition({
     required this.stylePreset,
-    required this.fadeProgress,
+    required this.fadeElapsedMsListenable,
+    required this.crossFadeMs,
   });
 
   final MemoryStylePreset stylePreset;
-  final double fadeProgress;
+  final ValueListenable<int> fadeElapsedMsListenable;
+  final int crossFadeMs;
 
   @override
   Widget build(BuildContext context) {
-    final peak = math.sin(fadeProgress * math.pi).clamp(0.0, 1.0);
-    if (peak <= 0.02) {
-      return const SizedBox.shrink();
-    }
     final Color tint = stylePreset == MemoryStylePreset.warmFilm
         ? AppTheme.accentGold
         : AppTheme.accentRoseGlow;
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: const Alignment(-0.9, -0.7),
-          end: const Alignment(0.8, 0.8),
-          colors: <Color>[
-            tint.withValues(alpha: peak * 0.22),
-            Colors.transparent,
-          ],
-        ),
-      ),
+
+    return ValueListenableBuilder<int>(
+      valueListenable: fadeElapsedMsListenable,
+      builder: (context, fadeMs, _) {
+        final double fadeProgress = (fadeMs / crossFadeMs).clamp(0.0, 1.0);
+        final peak = math.sin(fadeProgress * math.pi).clamp(0.0, 1.0);
+        if (peak <= 0.02) {
+          return const SizedBox.shrink();
+        }
+        return DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: const Alignment(-0.9, -0.7),
+              end: const Alignment(0.8, 0.8),
+              colors: <Color>[
+                tint.withValues(alpha: peak * 0.22),
+                Colors.transparent,
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 }
 
 class _BokehParticlesLayer extends StatefulWidget {
-  const _BokehParticlesLayer({
-    required this.paused,
-    required this.tintColor,
-  });
+  const _BokehParticlesLayer({required this.paused, required this.tintColor});
 
   final bool paused;
   final Color tintColor;
@@ -1651,10 +2918,7 @@ class _BokehParticlesLayerState extends State<_BokehParticlesLayer>
 }
 
 class _BokehPainter extends CustomPainter {
-  _BokehPainter({
-    required this.progress,
-    required this.tint,
-  });
+  _BokehPainter({required this.progress, required this.tint});
 
   final double progress;
   final Color tint;
@@ -1667,15 +2931,13 @@ class _BokehPainter extends CustomPainter {
     final paint = Paint()..blendMode = BlendMode.plus;
     for (int i = 0; i < 8; i++) {
       final phase = (progress + i * 0.13) % 1.0;
-      final x = size.width * ((0.12 + i * 0.11 + math.sin(phase * 6.28) * 0.05));
+      final x =
+          size.width * ((0.12 + i * 0.11 + math.sin(phase * 6.28) * 0.05));
       final y = size.height * (1.05 - phase * 1.15);
       final r = 18.0 + (i % 3) * 14.0;
       final alpha = math.sin(phase * math.pi) * 0.12;
       paint.shader = RadialGradient(
-        colors: <Color>[
-          tint.withValues(alpha: alpha),
-          Colors.transparent,
-        ],
+        colors: <Color>[tint.withValues(alpha: alpha), Colors.transparent],
       ).createShader(Rect.fromCircle(center: Offset(x, y), radius: r));
       canvas.drawCircle(Offset(x, y), r, paint);
     }

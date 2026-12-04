@@ -141,6 +141,25 @@ class GalleryPhotoCard extends StatelessWidget {
                 child: overlayBottomLeft!,
               ),
             ],
+            if (photo.isMotion)
+              Positioned(
+                top: borderRadius <= 9 ? 5 : 7,
+                left: borderRadius <= 9 ? 5 : 7,
+                right: selectionMode ? 34 : (borderRadius <= 9 ? 5 : 7),
+                child: IgnorePointer(
+                  child: Align(
+                    alignment: Alignment.topLeft,
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      alignment: Alignment.centerLeft,
+                      child: _GalleryMotionBadge(
+                        photo: photo,
+                        compact: borderRadius <= 9,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
             if (badgeText != null)
               Positioned(
                 left: 8,
@@ -152,7 +171,7 @@ class GalleryPhotoCard extends StatelessWidget {
                   ),
                   decoration: BoxDecoration(
                     borderRadius: BorderRadius.circular(999),
-                    color: const Color(0x8A11131A),
+                    color: const Color(0x8A161311),
                     border: Border.all(
                       color: Colors.white.withValues(alpha: 0.20),
                       width: 0.5,
@@ -249,6 +268,62 @@ class GalleryPhotoCard extends StatelessWidget {
             child: cardBody,
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _GalleryMotionBadge extends StatelessWidget {
+  const _GalleryMotionBadge({
+    required this.photo,
+    required this.compact,
+  });
+
+  final PhotoItem photo;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final isLive = photo.isLivePhoto;
+    final label = photo.motionBadgeLabel ?? (isLive ? 'LIVE' : 'GIF');
+    return Container(
+      key: ValueKey<String>('motion_badge_${photo.id}'),
+      padding: EdgeInsets.symmetric(
+        horizontal: compact ? 4.5 : 6,
+        vertical: compact ? 2 : 2.5,
+      ),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(999),
+        color: const Color(0x7A161412),
+        border: Border.all(
+          color: Colors.white.withValues(alpha: 0.22),
+          width: 0.5,
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Icon(
+            isLive
+                ? Icons.motion_photos_on_rounded
+                : Icons.gif_box_outlined,
+            size: compact ? 9.5 : 11,
+            color: Colors.white.withValues(alpha: 0.94),
+          ),
+          SizedBox(width: compact ? 2 : 3),
+          Text(
+            label,
+            maxLines: 1,
+            textScaler: TextScaler.noScaling,
+            style: TextStyle(
+              fontSize: compact ? 8.2 : 9.2,
+              fontWeight: FontWeight.w600,
+              height: 1.05,
+              letterSpacing: 0.55,
+              color: Colors.white.withValues(alpha: 0.94),
+            ),
+          ),
+        ],
       ),
     );
   }

@@ -95,169 +95,188 @@ class HomeTimelineView extends StatelessWidget {
           child: SafeArea(
             bottom: false,
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(20, 12, 20, 8),
+              padding: const EdgeInsets.fromLTRB(0, 12, 0, 8),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.center,
-                    children: <Widget>[
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: <Widget>[
-                            Text(
-                              '全部时光',
-                              style: AppTheme.albumTitleStyle.copyWith(
-                                fontSize: 28,
-                                color: theme.textPrimary,
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 20),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: <Widget>[
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: <Widget>[
+                              Text(
+                                '全部时光',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: AppTheme.albumTitleStyle.copyWith(
+                                  fontSize: 28,
+                                  color: theme.textPrimary,
+                                ),
                               ),
-                            ),
-                            const SizedBox(height: 2),
-                            Text(
-                              '共 ${filteredEntries.length} 帧温柔瞬间',
-                              style: AppTheme.secondaryMetaStyle.copyWith(
-                                fontSize: 12,
-                                color: theme.textSecondary,
+                              const SizedBox(height: 2),
+                              Text(
+                                '共 ${filteredEntries.length} 帧温柔瞬间',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: AppTheme.secondaryMetaStyle.copyWith(
+                                  fontSize: 12,
+                                  color: theme.textSecondary,
+                                ),
                               ),
-                            ),
-                          ],
+                            ],
+                          ),
                         ),
-                      ),
-                      LiquidGlassContainer(
-                        theme: theme,
-                        borderRadius: 999,
-                        blurSigma: 0,
-                        enableBlur: false,
-                        fillColor: theme.glassFillElevated,
-                        padding: const EdgeInsets.all(3),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: <int>[2, 3, 4].map((cols) {
-                            final active = gridColumns == cols;
-                            return GestureDetector(
-                              onTap: () {
-                                if (gridColumns != cols) {
-                                  V3HapticsBridge.trigger('light_tap');
-                                  onGridColumnsChanged(cols);
-                                }
-                              },
-                              child: AnimatedContainer(
-                                duration: const Duration(milliseconds: 220),
-                                curve: Curves.easeOutCubic,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 9,
-                                  vertical: 5,
-                                ),
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(999),
-                                  color: active
-                                      ? theme.controlActiveBg
-                                      : Colors.transparent,
-                                ),
-                                child: Text(
-                                  '$cols列',
-                                  style: TextStyle(
-                                    fontSize: 11.5,
-                                    fontWeight: active
-                                        ? FontWeight.w600
-                                        : FontWeight.w400,
-                                    color: active
-                                        ? theme.controlActiveFg
-                                        : theme.textSecondary,
-                                  ),
-                                ),
-                              ),
-                            );
-                          }).toList(growable: false),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      SpringPressable(
-                        onTap: () {
-                          V3HapticsBridge.trigger('light_tap');
-                          onToggleSelecting();
-                        },
-                        borderRadius: 999,
-                        rippleColor: theme.accent,
-                        child: LiquidGlassContainer(
+                        LiquidGlassContainer(
                           theme: theme,
                           borderRadius: 999,
                           blurSigma: 0,
                           enableBlur: false,
-                          fillColor: isSelecting
-                              ? theme.controlActiveBg
-                              : theme.glassFillElevated,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 7,
+                          fillColor: theme.glassFillElevated,
+                          padding: const EdgeInsets.all(3),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <int>[2, 3, 4].map((cols) {
+                              final active = gridColumns == cols;
+                              return GestureDetector(
+                                onTap: () {
+                                  if (gridColumns != cols) {
+                                    V3HapticsBridge.trigger('light_tap');
+                                    onGridColumnsChanged(cols);
+                                  }
+                                },
+                                child: AnimatedContainer(
+                                  duration: const Duration(milliseconds: 220),
+                                  curve: Curves.easeOutCubic,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 9,
+                                    vertical: 5,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    borderRadius: BorderRadius.circular(999),
+                                    color: active
+                                        ? theme.controlActiveBg
+                                        : Colors.transparent,
+                                  ),
+                                  child: Text(
+                                    '$cols列',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: active
+                                          ? FontWeight.w600
+                                          : FontWeight.w400,
+                                      color: active
+                                          ? theme.controlActiveFg
+                                          : theme.textSecondary,
+                                    ),
+                                  ),
+                                ),
+                              );
+                            }).toList(growable: false),
                           ),
-                          child: Text(
-                            isSelecting ? '完成' : '选择',
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w500,
-                              color: isSelecting
-                                  ? theme.controlActiveFg
-                                  : theme.textPrimary,
+                        ),
+                        const SizedBox(width: 8),
+                        SpringPressable(
+                          onTap: () {
+                            V3HapticsBridge.trigger('light_tap');
+                            onToggleSelecting();
+                          },
+                          borderRadius: 999,
+                          rippleColor: theme.accent,
+                          child: LiquidGlassContainer(
+                            theme: theme,
+                            borderRadius: 999,
+                            blurSigma: 0,
+                            enableBlur: false,
+                            fillColor: isSelecting
+                                ? theme.controlActiveBg
+                                : theme.glassFillElevated,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 7,
+                            ),
+                            child: Text(
+                              isSelecting ? '完成' : '选择',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w500,
+                                color: isSelecting
+                                    ? theme.controlActiveFg
+                                    : theme.textPrimary,
+                              ),
                             ),
                           ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                   const SizedBox(height: 10),
                   SingleChildScrollView(
                     scrollDirection: Axis.horizontal,
                     physics: const BouncingScrollPhysics(),
+                    padding: const EdgeInsets.symmetric(horizontal: 20),
                     child: Row(
-                      children: TimelineFilter.values.map((filter) {
-                        final active = timelineFilter == filter;
-                        return Padding(
-                          padding: const EdgeInsets.only(right: 8),
-                          child: SpringPressable(
-                            onTap: () {
-                              if (timelineFilter != filter) {
-                                V3HapticsBridge.trigger('light_tap');
-                                onFilterChanged(filter);
-                              }
-                            },
-                            borderRadius: 999,
-                            rippleColor: theme.accent,
-                            child: AnimatedContainer(
-                              duration: const Duration(milliseconds: 220),
-                              curve: Curves.easeOutCubic,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 13,
-                                vertical: 6,
-                              ),
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(999),
-                                color: active
-                                    ? theme.controlActiveBg
-                                    : theme.cardSurfaceBg,
-                                border: Border.all(
-                                  color: active
-                                      ? theme.controlActiveBg
-                                      : theme.cardBorderColor,
-                                ),
-                              ),
-                              child: Text(
-                                filter.label,
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: active
-                                      ? FontWeight.w600
-                                      : FontWeight.w400,
-                                  color: active
-                                      ? theme.controlActiveFg
-                                      : theme.textPrimary,
-                                ),
-                              ),
+                      children: <Widget>[
+                        for (int i = 0; i < TimelineFilter.values.length; i++)
+                          Padding(
+                            padding: EdgeInsets.only(
+                              right: i == TimelineFilter.values.length - 1
+                                  ? 0
+                                  : 6,
+                            ),
+                            child: Builder(
+                              builder: (context) {
+                                final filter = TimelineFilter.values[i];
+                                final active = timelineFilter == filter;
+                                return SpringPressable(
+                                  key: Key('timeline_filter_${filter.name}'),
+                                  onTap: () {
+                                    if (timelineFilter != filter) {
+                                      V3HapticsBridge.trigger('light_tap');
+                                      onFilterChanged(filter);
+                                    }
+                                  },
+                                  borderRadius: 999,
+                                  rippleColor: theme.accent,
+                                  child: AnimatedContainer(
+                                    duration: const Duration(milliseconds: 220),
+                                    curve: Curves.easeOutCubic,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 6,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      borderRadius: BorderRadius.circular(999),
+                                      color: active
+                                          ? theme.controlActiveBg
+                                          : theme.cardSurfaceBg,
+                                      border: Border.all(
+                                        color: active
+                                            ? theme.controlActiveBg
+                                            : theme.cardBorderColor,
+                                      ),
+                                    ),
+                                    child: Text(
+                                      filter.label,
+                                      style: TextStyle(
+                                        fontSize: 11.8,
+                                        fontWeight: active
+                                            ? FontWeight.w600
+                                            : FontWeight.w400,
+                                        color: active
+                                            ? theme.controlActiveFg
+                                            : theme.textPrimary,
+                                      ),
+                                    ),
+                                  ),
+                                );
+                              },
                             ),
                           ),
-                        );
-                      }).toList(growable: false),
+                      ],
                     ),
                   ),
                 ],
@@ -275,9 +294,13 @@ class HomeTimelineView extends StatelessWidget {
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: <Widget>[
                   Icon(
-                    timelineFilter == TimelineFilter.all
-                        ? Icons.photo_outlined
-                        : Icons.auto_awesome_outlined,
+                    switch (timelineFilter) {
+                      TimelineFilter.all => Icons.photo_outlined,
+                      TimelineFilter.motion => Icons.motion_photos_on_rounded,
+                      TimelineFilter.still => Icons.photo_camera_outlined,
+                      TimelineFilter.hearts ||
+                      TimelineFilter.whispers => Icons.auto_awesome_outlined,
+                    },
                     size: 42,
                     color: theme.textSecondary.withValues(alpha: 0.6),
                   ),
@@ -286,10 +309,25 @@ class HomeTimelineView extends StatelessWidget {
                     timelineFilter == TimelineFilter.all
                         ? '还没有收入照片'
                         : '暂无符合「${timelineFilter.label}」的照片',
+                    textAlign: TextAlign.center,
                     style: AppTheme.chapterQuoteStyle.copyWith(
                       color: theme.textPrimary,
                     ),
                   ),
+                  if (timelineFilter == TimelineFilter.motion ||
+                      timelineFilter == TimelineFilter.still) ...<Widget>[
+                    const SizedBox(height: 6),
+                    Text(
+                      timelineFilter == TimelineFilter.motion
+                          ? '导入实况照片或动图后，会动的瞬间将自动归类于此'
+                          : '当前影集中尚未包含静态照片记录',
+                      textAlign: TextAlign.center,
+                      style: AppTheme.secondaryMetaStyle.copyWith(
+                        fontSize: 12.5,
+                        color: theme.textSecondary,
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 16),
                   SpringPressable(
                     onTap: onEmptyActionTap,
@@ -353,11 +391,12 @@ class HomeTimelineView extends StatelessWidget {
                     final entry = group.entries[idx];
                     final cKey = compositeKeyFor(entry);
                     final selected = selectedCompositeKeys.contains(cKey);
-                    final provider = PhotoImageProviders.forTier(
+                    final provider = PhotoImageProviders.stillForTier(
                       entry.photo.assetPath,
                       tier: decodeTier,
                       logicalScreenWidth: screenWidth / gridColumns,
                       devicePixelRatio: dpr,
+                      isAnimated: entry.photo.isAnimatedImage,
                     );
                     final totalHearts =
                         interactionStore.heartCountFor(entry.photo);

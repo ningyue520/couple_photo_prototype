@@ -1,5 +1,9 @@
 import 'dart:io';
+import 'dart:math' as math;
+import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 enum PhotoDecodeTier {
@@ -10,11 +14,137 @@ enum PhotoDecodeTier {
   fullZoomable,
 }
 
+/// 轻量化首帧静图解码器：对多帧 GIF / 动态 WebP 仅解码首帧并输出单帧流，
+/// 避免网格与 3D 叠牌触发无谓的多帧循环动画与内存暴涨。
+@immutable
+class FirstFrameImageProvider extends ImageProvider<FirstFrameImageProvider> {
+  const FirstFrameImageProvider(
+    this.assetPath, {
+    this.targetWidth,
+    this.targetHeight,
+    this.scale = 1.0,
+  });
+
+  final String assetPath;
+  final int? targetWidth;
+  final int? targetHeight;
+  final double scale;
+
+  @override
+  Future<FirstFrameImageProvider> obtainKey(ImageConfiguration configuration) {
+    return SynchronousFuture<FirstFrameImageProvider>(this);
+  }
+
+  @override
+  ImageStreamCompleter loadImage(
+    FirstFrameImageProvider key,
+    ImageDecoderCallback decode,
+  ) {
+    InformationCollector? collector;
+    assert(() {
+      collector = () => <DiagnosticsNode>[
+        DiagnosticsProperty<ImageProvider>('Image provider', this),
+        DiagnosticsProperty<FirstFrameImageProvider>('Image key', key),
+      ];
+      return true;
+    }());
+    return OneFrameImageStreamCompleter(
+      _loadFirstFrame(key),
+      informationCollector: collector,
+    );
+  }
+
+  Future<ImageInfo> _loadFirstFrame(FirstFrameImageProvider key) async {
+    ui.ImmutableBuffer? buffer;
+    ui.ImageDescriptor? descriptor;
+    ui.Codec? codec;
+    try {
+      if (key.assetPath.startsWith('assets/')) {
+        try {
+          buffer = await ui.ImmutableBuffer.fromAsset(key.assetPath);
+        } catch (_) {
+          final data = await rootBundle.load(key.assetPath);
+          final bytes = data.buffer.asUint8List(
+            data.offsetInBytes,
+            data.lengthInBytes,
+          );
+          buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+        }
+      } else {
+        final file = File(key.assetPath);
+        final lengthInBytes = await file.length();
+        if (lengthInBytes == 0) {
+          throw StateError('$file is empty and cannot be loaded as an image.');
+        }
+        buffer = await ui.ImmutableBuffer.fromFilePath(key.assetPath);
+      }
+
+      descriptor = await ui.ImageDescriptor.encoded(buffer);
+      final srcWidth = descriptor.width;
+      final srcHeight = descriptor.height;
+      int? decodeWidth;
+      int? decodeHeight;
+      if (srcWidth > 0 &&
+          srcHeight > 0 &&
+          (key.targetWidth != null || key.targetHeight != null)) {
+        var scaleFactor = 1.0;
+        if (key.targetWidth != null && key.targetWidth! > 0) {
+          scaleFactor = math.min(scaleFactor, key.targetWidth! / srcWidth);
+        }
+        if (key.targetHeight != null && key.targetHeight! > 0) {
+          scaleFactor = math.min(scaleFactor, key.targetHeight! / srcHeight);
+        }
+        if (scaleFactor < 1.0) {
+          decodeWidth = math.max(1, (srcWidth * scaleFactor).round());
+          decodeHeight = math.max(1, (srcHeight * scaleFactor).round());
+        }
+      }
+
+      codec = await descriptor.instantiateCodec(
+        targetWidth: decodeWidth,
+        targetHeight: decodeHeight,
+      );
+      final frame = await codec.getNextFrame();
+      return ImageInfo(
+        image: frame.image,
+        scale: key.scale,
+        debugLabel: 'FirstFrame(${key.assetPath})',
+      );
+    } catch (_) {
+      PaintingBinding.instance.imageCache.evict(key);
+      rethrow;
+    } finally {
+      codec?.dispose();
+      descriptor?.dispose();
+      buffer?.dispose();
+    }
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is FirstFrameImageProvider &&
+        other.assetPath == assetPath &&
+        other.targetWidth == targetWidth &&
+        other.targetHeight == targetHeight &&
+        other.scale == scale;
+  }
+
+  @override
+  int get hashCode => Object.hash(assetPath, targetWidth, targetHeight, scale);
+
+  @override
+  String toString() =>
+      '${objectRuntimeType(this, 'FirstFrameImageProvider')}('
+      '"$assetPath", targetWidth: $targetWidth, '
+      'targetHeight: $targetHeight, scale: $scale)';
+}
+
 class PhotoImageProviders {
   PhotoImageProviders._();
 
   static const int _maximumProviders = 256;
-  static final _cache = <(String, int), ImageProvider>{};
+  static final _cache = <(String, int, bool), ImageProvider>{};
 
   static ImageProvider<Object> resolveBase(String path) {
     if (path.startsWith('assets/')) {
@@ -23,19 +153,48 @@ class PhotoImageProviders {
     return FileImage(File(path));
   }
 
-  static ImageProvider _provider(String assetPath, int width) {
-    final key = (assetPath, width);
+  static int _resolveWidthForTier(
+    PhotoDecodeTier tier,
+    double logicalScreenWidth,
+    double devicePixelRatio,
+  ) {
+    final width = logicalScreenWidth.isNaN || devicePixelRatio.isNaN
+        ? 0.0
+        : logicalScreenWidth * devicePixelRatio;
+    final safeWidth = width.isNaN ? 0.0 : width;
+    final (scale, minimum, maximum) = switch (tier) {
+      PhotoDecodeTier.microGrid => (1 / 3, 240.0, 480.0),
+      PhotoDecodeTier.editorialCard => (1.0, 480.0, 1080.0),
+      PhotoDecodeTier.polaroidStage => (0.5, 520.0, 960.0),
+      PhotoDecodeTier.fullHero => (1.0, 720.0, 1440.0),
+      PhotoDecodeTier.fullZoomable => (2.2, 1080.0, 2600.0),
+    };
+    return (safeWidth * scale).clamp(minimum, maximum).round();
+  }
+
+  static ImageProvider _provider(
+    String assetPath,
+    int width, {
+    bool firstFrameOnly = false,
+  }) {
+    final key = (assetPath, width, firstFrameOnly);
     final existing = _cache.remove(key);
     if (existing != null) {
       _cache[key] = existing;
       return existing;
     }
-    final provider = ResizeImage(
-      resolveBase(assetPath),
-      width: width,
-      height: width * 2,
-      policy: ResizeImagePolicy.fit,
-    );
+    final ImageProvider provider = firstFrameOnly
+        ? FirstFrameImageProvider(
+            assetPath,
+            targetWidth: width,
+            targetHeight: width * 2,
+          )
+        : ResizeImage(
+            resolveBase(assetPath),
+            width: width,
+            height: width * 2,
+            policy: ResizeImagePolicy.fit,
+          );
     if (_cache.length >= _maximumProviders) _cache.remove(_cache.keys.first);
     _cache[key] = provider;
     return provider;
@@ -48,21 +207,32 @@ class PhotoImageProviders {
     required PhotoDecodeTier tier,
     required double logicalScreenWidth,
     required double devicePixelRatio,
+  }) => _provider(
+    assetPath,
+    _resolveWidthForTier(tier, logicalScreenWidth, devicePixelRatio),
+  );
+
+  /// 网格与叠牌封面专用：当 [isAnimated] 为 true 时强制走 [FirstFrameImageProvider]
+  /// 锁定首帧静图并纳入 LRU 缓存；静态图保持既有 [ResizeImage] 路径零回归。
+  static ImageProvider stillForTier(
+    String assetPath, {
+    required PhotoDecodeTier tier,
+    required double logicalScreenWidth,
+    required double devicePixelRatio,
+    bool isAnimated = false,
   }) {
-    final width = logicalScreenWidth.isNaN || devicePixelRatio.isNaN
-        ? 0.0
-        : logicalScreenWidth * devicePixelRatio;
-    final safeWidth = width.isNaN ? 0.0 : width;
-    final (scale, minimum, maximum) = switch (tier) {
-      PhotoDecodeTier.microGrid => (1 / 3, 240.0, 480.0),
-      PhotoDecodeTier.editorialCard => (1.0, 480.0, 1080.0),
-      PhotoDecodeTier.polaroidStage => (0.5, 520.0, 960.0),
-      PhotoDecodeTier.fullHero => (1.0, 720.0, 1440.0),
-      PhotoDecodeTier.fullZoomable => (2.2, 1080.0, 2600.0),
-    };
+    if (!isAnimated) {
+      return forTier(
+        assetPath,
+        tier: tier,
+        logicalScreenWidth: logicalScreenWidth,
+        devicePixelRatio: devicePixelRatio,
+      );
+    }
     return _provider(
       assetPath,
-      (safeWidth * scale).clamp(minimum, maximum).round(),
+      _resolveWidthForTier(tier, logicalScreenWidth, devicePixelRatio),
+      firstFrameOnly: true,
     );
   }
 
@@ -81,5 +251,20 @@ class PhotoImageProviders {
     tier: PhotoDecodeTier.fullZoomable,
     logicalScreenWidth: logicalScreenWidth,
     devicePixelRatio: devicePixelRatio,
+  );
+
+  /// 全屏暂停动图、Hero 转场或明信片导出专用首帧静图入口。
+  static ImageProvider stillFullScreen(
+    String assetPath, {
+    required double logicalScreenWidth,
+    required double devicePixelRatio,
+  }) => _provider(
+    assetPath,
+    _resolveWidthForTier(
+      PhotoDecodeTier.fullZoomable,
+      logicalScreenWidth,
+      devicePixelRatio,
+    ),
+    firstFrameOnly: true,
   );
 }

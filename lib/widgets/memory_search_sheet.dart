@@ -407,11 +407,12 @@ class _SearchAlbumRow extends StatelessWidget {
                   height: 48,
                   child: cover != null
                       ? Image(
-                          image: PhotoImageProviders.forTier(
+                          image: PhotoImageProviders.stillForTier(
                             cover.assetPath,
                             tier: PhotoDecodeTier.microGrid,
                             logicalScreenWidth: 360,
                             devicePixelRatio: dpr,
+                            isAnimated: cover.isAnimatedImage,
                           ),
                           fit: BoxFit.cover,
                         )
@@ -498,11 +499,12 @@ class _SearchPhotoRow extends StatelessWidget {
                   width: 48,
                   height: 48,
                   child: Image(
-                    image: PhotoImageProviders.forTier(
+                    image: PhotoImageProviders.stillForTier(
                       photo.assetPath,
                       tier: PhotoDecodeTier.microGrid,
                       logicalScreenWidth: 360,
                       devicePixelRatio: dpr,
+                      isAnimated: photo.isAnimatedImage,
                     ),
                     fit: BoxFit.cover,
                   ),

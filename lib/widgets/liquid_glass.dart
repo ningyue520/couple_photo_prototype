@@ -138,10 +138,10 @@ class _PrismaticRimPainter extends CustomPainter {
                 accent.withValues(alpha: 0.34),
               ]
             : <Color>[
-                Colors.white.withValues(alpha: 0.96),
-                accent.withValues(alpha: 0.18),
-                Colors.white.withValues(alpha: 0.55),
+                Colors.white.withValues(alpha: 0.78),
                 accent.withValues(alpha: 0.14),
+                Colors.white.withValues(alpha: 0.36),
+                accent.withValues(alpha: 0.10),
               ],
         stops: const <double>[0.0, 0.34, 0.68, 1.0],
       ).createShader(rect);
@@ -183,8 +183,8 @@ class JewelPlayButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final Color accent =
         accentColor ?? theme?.accent ?? AppTheme.accentRose;
-    // 通透深烟熏光学玻璃底 + 提纯强调色微光描边 + 纯白播放三角，在亮暗封面上皆高定通透
-    const Color fill = Color(0xBD16131A);
+    // 通透深暖炭光学玻璃底 + 提纯强调色微光描边 + 纯白播放三角，在亮暗封面上皆高定通透
+    const Color fill = Color(0xCC1B1816);
     const Color iconColor = Colors.white;
 
     return Semantics(

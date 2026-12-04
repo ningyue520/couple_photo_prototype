@@ -51,6 +51,7 @@ Future<bool> performAlbumDeletion(
 Future<List<ImportedPhotoRecord>> showImportPhotosSheet(
   BuildContext context, {
   required AdaptivePhotoTheme theme,
+  bool spaceSaver = false,
 }) async {
   final service = MediaImportService.instance;
   MediaImportResult? recovered;
@@ -84,11 +85,15 @@ Future<List<ImportedPhotoRecord>> showImportPhotosSheet(
                   padding: const EdgeInsets.fromLTRB(20, 8, 20, 10),
                   child: Row(
                     children: <Widget>[
-                      Text(
-                        '收录新照片',
-                        style: AppTheme.chapterQuoteStyle.copyWith(
-                          color: theme.textPrimary,
-                          fontSize: 16,
+                      Expanded(
+                        child: Text(
+                          '收录新照片',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: AppTheme.chapterQuoteStyle.copyWith(
+                            color: theme.textPrimary,
+                            fontSize: 16,
+                          ),
                         ),
                       ),
                     ],
@@ -130,7 +135,7 @@ Future<List<ImportedPhotoRecord>> showImportPhotosSheet(
       context,
       theme: theme,
       service: service,
-      action: service.pickPhotosDetailed,
+      action: () => service.pickPhotosDetailed(spaceSaver: spaceSaver),
     );
   } else if (choice == 'camera') {
     result = await _runImportWithProgress(
@@ -148,14 +153,6 @@ Future<List<ImportedPhotoRecord>> showImportPhotosSheet(
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(message),
-        action: result.status == MediaImportStatus.failure
-            ? SnackBarAction(
-                label: '重试',
-                onPressed: () {
-                  // 由调用方所在页面通过再次点选导入或继续上次导入完成。
-                },
-              )
-            : null,
       ),
     );
   }
@@ -1115,11 +1112,12 @@ Future<String?> showMovePhotosSheet(
                                     height: 44,
                                     child: cover != null
                                         ? Image(
-                                            image: PhotoImageProviders.forTier(
+                                            image: PhotoImageProviders.stillForTier(
                                               cover.assetPath,
                                               tier: PhotoDecodeTier.microGrid,
                                               logicalScreenWidth: 360,
                                               devicePixelRatio: 2,
+                                              isAnimated: cover.isAnimatedImage,
                                             ),
                                             fit: BoxFit.cover,
                                           )
@@ -1141,12 +1139,16 @@ Future<String?> showMovePhotosSheet(
                                     children: <Widget>[
                                       Text(
                                         target.title,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
                                         style: AppTheme.bodyStyle.copyWith(
                                           color: theme.textPrimary,
                                         ),
                                       ),
                                       Text(
                                         '${target.category} · ${target.photos.length} 张',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
                                         style: AppTheme.secondaryMetaStyle
                                             .copyWith(
                                               fontSize: 11.5,
@@ -1646,11 +1648,15 @@ class _SheetOptionRow extends StatelessWidget {
           children: <Widget>[
             Icon(icon, size: 21, color: theme.accent),
             const SizedBox(width: 14),
-            Text(
-              title,
-              style: AppTheme.bodyStyle.copyWith(
-                color: theme.textPrimary,
-                fontSize: 15,
+            Expanded(
+              child: Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: AppTheme.bodyStyle.copyWith(
+                  color: theme.textPrimary,
+                  fontSize: 15,
+                ),
               ),
             ),
           ],

@@ -128,21 +128,45 @@ class _CardSwapStackState extends State<CardSwapStack>
     _cachedDpr = widget.devicePixelRatio;
     _cachedCardSlabs = List<Widget>.generate(_visiblePhotos.length, (idx) {
       final photo = _visiblePhotos[idx];
+      final Widget imageWidget = Image(
+        image: PhotoImageProviders.stillForTier(
+          photo.assetPath,
+          tier: PhotoDecodeTier.editorialCard,
+          logicalScreenWidth: widget.screenWidth * 0.35,
+          devicePixelRatio: widget.devicePixelRatio,
+          isAnimated: photo.isAnimatedImage,
+        ),
+        fit: BoxFit.cover,
+        gaplessPlayback: true,
+      );
       return RepaintBoundary(
         child: _SlabFrame(
           slabBg: slabBg,
           hairlineBorder: hairlineBorder,
           isFront: true,
-          child: Image(
-            image: PhotoImageProviders.forTier(
-              photo.assetPath,
-              tier: PhotoDecodeTier.editorialCard,
-              logicalScreenWidth: widget.screenWidth * 0.35,
-              devicePixelRatio: widget.devicePixelRatio,
-            ),
-            fit: BoxFit.cover,
-            gaplessPlayback: true,
-          ),
+          child: photo.isMotion
+              ? Stack(
+                  fit: StackFit.expand,
+                  children: <Widget>[
+                    imageWidget,
+                    Positioned(
+                      top: 5,
+                      left: 5,
+                      right: 5,
+                      child: IgnorePointer(
+                        child: Align(
+                          alignment: Alignment.topLeft,
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            alignment: Alignment.centerLeft,
+                            child: _CardSwapMotionBadge(photo: photo),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                )
+              : imageWidget,
         ),
       );
     }, growable: false);
@@ -153,7 +177,9 @@ class _CardSwapStackState extends State<CardSwapStack>
     final lenB = math.min(b.length, _maxStackCards);
     if (lenA != lenB) return false;
     for (int i = 0; i < lenA; i++) {
-      if (a[i].id != b[i].id || a[i].assetPath != b[i].assetPath) {
+      if (a[i].id != b[i].id ||
+          a[i].assetPath != b[i].assetPath ||
+          a[i].mediaType != b[i].mediaType) {
         return false;
       }
     }
@@ -369,11 +395,11 @@ class _CardSwapStackState extends State<CardSwapStack>
   Widget build(BuildContext context) {
     final bool isLight = widget.theme.isLight;
     final Color slabBg = isLight
-        ? const Color(0xFFFFFFFF)
-        : const Color(0xFF23202A);
+        ? const Color(0xFFFFFCF8)
+        : const Color(0xFF221E1B);
     final Color hairlineBorder = isLight
-        ? const Color(0x1F1A171C)
-        : const Color(0x28FFFFFF);
+        ? const Color(0x1F211C18)
+        : const Color(0x24F5EFE8);
 
     if (_visiblePhotos.isEmpty) {
       return Semantics(
@@ -593,6 +619,54 @@ class _SlabFrame extends StatelessWidget {
       child: ClipRRect(
         borderRadius: BorderRadius.circular(12.5),
         child: child,
+      ),
+    );
+  }
+}
+
+class _CardSwapMotionBadge extends StatelessWidget {
+  const _CardSwapMotionBadge({required this.photo});
+
+  final PhotoItem photo;
+
+  @override
+  Widget build(BuildContext context) {
+    final isLive = photo.isLivePhoto;
+    final label = photo.motionBadgeLabel ?? (isLive ? 'LIVE' : 'GIF');
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 4.5, vertical: 1.8),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(999),
+        color: const Color(0x82161412),
+        border: Border.all(
+          color: Colors.white.withValues(alpha: 0.24),
+          width: 0.5,
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Icon(
+            isLive
+                ? Icons.motion_photos_on_rounded
+                : Icons.gif_box_outlined,
+            size: 8.5,
+            color: Colors.white.withValues(alpha: 0.94),
+          ),
+          const SizedBox(width: 2),
+          Text(
+            label,
+            maxLines: 1,
+            textScaler: TextScaler.noScaling,
+            style: TextStyle(
+              fontSize: 7.5,
+              fontWeight: FontWeight.w600,
+              height: 1.05,
+              letterSpacing: 0.45,
+              color: Colors.white.withValues(alpha: 0.94),
+            ),
+          ),
+        ],
       ),
     );
   }

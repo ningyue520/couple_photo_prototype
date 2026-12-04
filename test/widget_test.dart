@@ -596,4 +596,56 @@ void main() {
 
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('首页全部页展示往年今日时光胶囊并支持点击直达看图页', (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final now = DateTime.now();
+    final targetYear = (now.month == 2 && now.day == 29)
+        ? now.year - 4
+        : now.year - 1;
+    final lastYearDate =
+        '${targetYear.toString().padLeft(4, '0')}.${now.month.toString().padLeft(2, '0')}.${now.day.toString().padLeft(2, '0')}';
+    final lastYearTs = DateTime(
+      targetYear,
+      now.month,
+      now.day,
+      18,
+      30,
+    ).millisecondsSinceEpoch;
+    final capsuleAlbum = seasideAlbum.copyWith(
+      photos: <PhotoItem>[
+        seasideAlbum.photos.first.copyWith(
+          dateLabel: lastYearDate,
+          timeLabel: '18:30',
+          takenAtMs: lastYearTs,
+          takenTimeSource: 'exif',
+        ),
+        ...seasideAlbum.photos.skip(1),
+      ],
+    );
+    final capsuleStore = AlbumLibraryStore();
+    await capsuleStore.load(initialSeedAlbum: capsuleAlbum);
+    addTearDown(capsuleStore.dispose);
+
+    await tester.pumpWidget(
+      buildAppWithViewport(
+        size: const Size(390, 844),
+        libraryStoreOverride: capsuleStore,
+      ),
+    );
+    await pumpFrames(tester, 450);
+
+    final capsuleCard = find.byKey(const Key('home_memories_capsule'));
+    expect(capsuleCard, findsOneWidget);
+    expect(find.text('往年今日'), findsOneWidget);
+
+    await tester.tap(find.text('往年今日'));
+    await pumpFrames(tester, 550);
+    expect(find.byType(PhotoViewerPage), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 }

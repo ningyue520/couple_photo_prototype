@@ -80,6 +80,24 @@ class WhisperNote {
   };
 }
 
+/// 照片媒体类型（兼容静态照片、实况动态照片与多帧动图）。
+enum PhotoMediaType {
+  still('still'),
+  motionPhoto('motion_photo'),
+  animatedGif('animated_gif'),
+  animatedWebp('animated_webp');
+
+  const PhotoMediaType(this.storageValue);
+  final String storageValue;
+
+  static PhotoMediaType fromStorage(String? raw) => switch (raw?.trim()) {
+    'motion_photo' => PhotoMediaType.motionPhoto,
+    'animated_gif' => PhotoMediaType.animatedGif,
+    'animated_webp' => PhotoMediaType.animatedWebp,
+    _ => PhotoMediaType.still,
+  };
+}
+
 /// 单张照片条目模型（兼容内置示例资源与用户本地导入/拍摄照片）。
 class PhotoItem {
   const PhotoItem({
@@ -93,10 +111,10 @@ class PhotoItem {
     this.chapterNote = '',
     this.location = '海边',
     this.weatherTag = '微风',
-    this.ambientHex = '#E8EEF5',
-    this.primaryAuraHex = '#232F40',
-    this.secondaryAuraHex = '#282336',
-    this.highlightAuraHex = '#B9CCE3',
+    this.ambientHex = '#F4EFE8',
+    this.primaryAuraHex = '#1F1C19',
+    this.secondaryAuraHex = '#26201E',
+    this.highlightAuraHex = '#DDA8B3',
     this.exifTag = '35mm · Film',
     this.initialHearts = 1,
     this.presetWhispers = const <WhisperNote>[],
@@ -106,6 +124,10 @@ class PhotoItem {
     this.takenTimeSource,
     this.exifSummary,
     this.isLightTone,
+    this.mediaType,
+    this.motionVideoPath,
+    this.motionDurationMs,
+    this.hasMotionAudio,
   });
 
   final String id;
@@ -131,6 +153,28 @@ class PhotoItem {
   final String? takenTimeSource;
   final String? exifSummary;
   final bool? isLightTone;
+  final String? mediaType;
+  final String? motionVideoPath;
+  final int? motionDurationMs;
+  final bool? hasMotionAudio;
+
+  PhotoMediaType get resolvedMediaType => PhotoMediaType.fromStorage(mediaType);
+
+  bool get isMotion => resolvedMediaType != PhotoMediaType.still;
+
+  bool get isLivePhoto => resolvedMediaType == PhotoMediaType.motionPhoto;
+
+  bool get isAnimatedImage =>
+      resolvedMediaType == PhotoMediaType.animatedGif ||
+      resolvedMediaType == PhotoMediaType.animatedWebp;
+
+  String? get motionBadgeLabel =>
+      isLivePhoto ? 'LIVE' : (isAnimatedImage ? 'GIF' : null);
+
+  bool get hasLocalMotionVideo =>
+      motionVideoPath != null &&
+      motionVideoPath!.isNotEmpty &&
+      !motionVideoPath!.startsWith('assets/');
 
   int get effectiveTakenAtMs => takenAtMs ?? createdAtMs;
 
@@ -144,16 +188,16 @@ class PhotoItem {
 
   bool get isLocalFile => !assetPath.startsWith('assets/');
 
-  Color get ambientColor => _parseHexColor(ambientHex, const Color(0xFFE8EEF5));
+  Color get ambientColor => _parseHexColor(ambientHex, const Color(0xFFF4EFE8));
 
   Color get primaryAuraColor =>
-      _parseHexColor(primaryAuraHex, const Color(0xFF232F40));
+      _parseHexColor(primaryAuraHex, const Color(0xFF1F1C19));
 
   Color get secondaryAuraColor =>
-      _parseHexColor(secondaryAuraHex, const Color(0xFF282336));
+      _parseHexColor(secondaryAuraHex, const Color(0xFF26201E));
 
   Color get highlightAuraColor =>
-      _parseHexColor(highlightAuraHex, const Color(0xFFB9CCE3));
+      _parseHexColor(highlightAuraHex, const Color(0xFFDDA8B3));
 
   AuraPalette get velvetAura => AuraPalette.velvetSafe(
     primary: primaryAuraColor,
@@ -185,6 +229,10 @@ class PhotoItem {
     String? takenTimeSource,
     String? exifSummary,
     bool? isLightTone,
+    String? mediaType,
+    String? motionVideoPath,
+    int? motionDurationMs,
+    bool? hasMotionAudio,
   }) {
     return PhotoItem(
       id: id ?? this.id,
@@ -210,6 +258,10 @@ class PhotoItem {
       takenTimeSource: takenTimeSource ?? this.takenTimeSource,
       exifSummary: exifSummary ?? this.exifSummary,
       isLightTone: isLightTone ?? this.isLightTone,
+      mediaType: mediaType ?? this.mediaType,
+      motionVideoPath: motionVideoPath ?? this.motionVideoPath,
+      motionDurationMs: motionDurationMs ?? this.motionDurationMs,
+      hasMotionAudio: hasMotionAudio ?? this.hasMotionAudio,
     );
   }
 
@@ -237,6 +289,10 @@ class PhotoItem {
     if (takenTimeSource != null) 'takenTimeSource': takenTimeSource,
     if (exifSummary != null) 'exifSummary': exifSummary,
     if (isLightTone != null) 'isLightTone': isLightTone,
+    if (mediaType != null) 'mediaType': mediaType,
+    if (motionVideoPath != null) 'motionVideoPath': motionVideoPath,
+    if (motionDurationMs != null) 'motionDurationMs': motionDurationMs,
+    if (hasMotionAudio != null) 'hasMotionAudio': hasMotionAudio,
   };
 
   factory PhotoItem.fromJson(Map<String, dynamic> json) {
@@ -260,10 +316,10 @@ class PhotoItem {
       chapterNote: (json['chapterNote'] as String?) ?? '',
       location: (json['location'] as String?) ?? '此刻',
       weatherTag: (json['weatherTag'] as String?) ?? '微风',
-      ambientHex: (json['ambientHex'] as String?) ?? '#E8EEF5',
-      primaryAuraHex: (json['primaryAuraHex'] as String?) ?? '#232F40',
-      secondaryAuraHex: (json['secondaryAuraHex'] as String?) ?? '#282336',
-      highlightAuraHex: (json['highlightAuraHex'] as String?) ?? '#B9CCE3',
+      ambientHex: (json['ambientHex'] as String?) ?? '#F4EFE8',
+      primaryAuraHex: (json['primaryAuraHex'] as String?) ?? '#1F1C19',
+      secondaryAuraHex: (json['secondaryAuraHex'] as String?) ?? '#26201E',
+      highlightAuraHex: (json['highlightAuraHex'] as String?) ?? '#DDA8B3',
       exifTag: (json['exifTag'] as String?) ?? '35mm · Film',
       initialHearts: (json['initialHearts'] as num?)?.toInt() ?? 1,
       presetWhispers: rawWhispers == null
@@ -279,6 +335,18 @@ class PhotoItem {
       takenTimeSource: json['takenTimeSource'] as String?,
       exifSummary: json['exifSummary'] as String?,
       isLightTone: hasStoredPalette ? json['isLightTone'] as bool? : null,
+      mediaType: json['mediaType'] is String
+          ? json['mediaType'] as String
+          : null,
+      motionVideoPath: json['motionVideoPath'] is String
+          ? json['motionVideoPath'] as String
+          : null,
+      motionDurationMs: json['motionDurationMs'] is num
+          ? (json['motionDurationMs'] as num).toInt()
+          : null,
+      hasMotionAudio: json['hasMotionAudio'] is bool
+          ? json['hasMotionAudio'] as bool
+          : null,
     );
   }
 
@@ -310,6 +378,8 @@ class AlbumModel {
     this.category = '旅行',
     this.createdAtMs = 0,
     this.isPinned = false,
+    this.bgmPath,
+    this.bgmTitle,
   });
 
   final String albumId;
@@ -323,6 +393,10 @@ class AlbumModel {
   final String category;
   final int createdAtMs;
   final bool isPinned;
+  final String? bgmPath;
+  final String? bgmTitle;
+
+  bool get hasCustomBgm => bgmPath != null && bgmPath!.trim().isNotEmpty;
 
   AuraPalette auraAtProgress(double progress) => auraAtPage(
     (progress.isNaN ? 0.0 : progress.clamp(0.0, 1.0)) *
@@ -332,9 +406,9 @@ class AlbumModel {
   AuraPalette auraAtPage(double page) {
     if (photos.isEmpty) {
       return AuraPalette.velvetSafe(
-        primary: const Color(0xFF232F40),
-        secondary: const Color(0xFF282336),
-        highlight: const Color(0xFFB9CCE3),
+        primary: const Color(0xFF1F1C19),
+        secondary: const Color(0xFF26201E),
+        highlight: const Color(0xFFDDA8B3),
       );
     }
     final value = page.isNaN
@@ -379,6 +453,9 @@ class AlbumModel {
     String? category,
     int? createdAtMs,
     bool? isPinned,
+    String? bgmPath,
+    String? bgmTitle,
+    bool clearBgm = false,
   }) {
     return AlbumModel(
       albumId: albumId ?? this.albumId,
@@ -392,6 +469,8 @@ class AlbumModel {
       category: category ?? this.category,
       createdAtMs: createdAtMs ?? this.createdAtMs,
       isPinned: isPinned ?? this.isPinned,
+      bgmPath: clearBgm ? null : (bgmPath ?? this.bgmPath),
+      bgmTitle: clearBgm ? null : (bgmTitle ?? this.bgmTitle),
     );
   }
 
@@ -406,12 +485,16 @@ class AlbumModel {
     'category': category,
     'createdAtMs': createdAtMs,
     'isPinned': isPinned,
+    if (bgmPath != null && bgmPath!.trim().isNotEmpty) 'bgmPath': bgmPath,
+    if (bgmTitle != null && bgmTitle!.trim().isNotEmpty) 'bgmTitle': bgmTitle,
     'photos': photos.map((p) => p.toJson()).toList(),
   };
 
   factory AlbumModel.fromJson(Map<String, dynamic> json) {
     final rawPhotos = (json['photos'] as List<dynamic>?) ?? const <dynamic>[];
     final date = (json['date'] as String?) ?? '2026.09.19';
+    final rawBgmPath = json['bgmPath'];
+    final rawBgmTitle = json['bgmTitle'];
     return AlbumModel(
       albumId: json['albumId'] as String,
       title: (json['title'] as String?) ?? '未命名相册',
@@ -423,6 +506,12 @@ class AlbumModel {
       category: (json['category'] as String?) ?? '旅行',
       createdAtMs: (json['createdAtMs'] as num?)?.toInt() ?? 0,
       isPinned: (json['isPinned'] as bool?) ?? false,
+      bgmPath: rawBgmPath is String && rawBgmPath.trim().isNotEmpty
+          ? rawBgmPath
+          : null,
+      bgmTitle: rawBgmTitle is String && rawBgmTitle.trim().isNotEmpty
+          ? rawBgmTitle.trim()
+          : null,
       photos: rawPhotos
           .map(
             (item) => PhotoItem.fromJson(item as Map<String, dynamic>),
