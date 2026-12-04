@@ -75,16 +75,22 @@ class PhotoPaletteExtractor {
     ui.Codec? codec;
     ui.Image? image;
     try {
-      final Uint8List bytes;
       if (path.startsWith('assets/')) {
-        final data = await rootBundle.load(path);
-        bytes = data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
+        try {
+          buffer = await ui.ImmutableBuffer.fromAsset(path);
+        } catch (_) {
+          final data = await rootBundle.load(path);
+          final bytes = data.buffer.asUint8List(
+            data.offsetInBytes,
+            data.lengthInBytes,
+          );
+          buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+        }
       } else {
         final file = File(path);
         if (!await file.exists()) return _fallback;
-        bytes = await file.readAsBytes();
+        buffer = await ui.ImmutableBuffer.fromFilePath(path);
       }
-      buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
       descriptor = await ui.ImageDescriptor.encoded(buffer);
       final scale = math.min(
         1.0,

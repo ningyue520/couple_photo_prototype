@@ -10,6 +10,9 @@ class ImportedPhotoRecord {
     required this.dateLabel,
     required this.timeLabel,
     required this.createdAtMs,
+    this.takenAtMs,
+    this.takenTimeSource,
+    this.exifSummary,
     this.operationId,
     this.itemIndex,
   });
@@ -21,6 +24,9 @@ class ImportedPhotoRecord {
   final String dateLabel;
   final String timeLabel;
   final int createdAtMs;
+  final int? takenAtMs;
+  final String? takenTimeSource;
+  final String? exifSummary;
   final String? operationId;
   final int? itemIndex;
 
@@ -43,8 +49,55 @@ class ImportedPhotoRecord {
       createdAtMs:
           (map['createdAtMs'] as num?)?.toInt() ??
           DateTime.now().millisecondsSinceEpoch,
+      takenAtMs: (map['takenAtMs'] as num?)?.toInt(),
+      takenTimeSource: map['takenTimeSource'] as String?,
+      exifSummary: map['exifSummary'] as String?,
       operationId: operationId,
       itemIndex: itemIndex,
+    );
+  }
+}
+
+/// 媒体导入实时进度事件。
+class MediaImportProgress {
+  const MediaImportProgress({
+    required this.operationId,
+    required this.processed,
+    required this.total,
+    required this.succeeded,
+    required this.failed,
+  });
+
+  final String operationId;
+  final int processed;
+  final int total;
+  final int succeeded;
+  final int failed;
+
+  double get fraction =>
+      total <= 0 ? 0.0 : (processed / total).clamp(0.0, 1.0);
+
+  static MediaImportProgress? fromEvent(Object? raw) {
+    if (raw is! Map) return null;
+    final opId = raw['operationId'];
+    final processed = raw['processed'];
+    final total = raw['total'];
+    final succeeded = raw['succeeded'];
+    final failed = raw['failed'];
+    if (opId is! String ||
+        opId.isEmpty ||
+        processed is! num ||
+        total is! num ||
+        succeeded is! num ||
+        failed is! num) {
+      return null;
+    }
+    return MediaImportProgress(
+      operationId: opId,
+      processed: processed.toInt(),
+      total: total.toInt(),
+      succeeded: succeeded.toInt(),
+      failed: failed.toInt(),
     );
   }
 }
@@ -57,12 +110,14 @@ class MediaImportResult {
     required this.status,
     required this.photos,
     required this.failureCount,
+    this.failureReasons = const <String>[],
   });
 
   final String? operationId;
   final MediaImportStatus status;
   final List<ImportedPhotoRecord> photos;
   final int failureCount;
+  final List<String> failureReasons;
 }
 
 /// 媒体导入服务：通过原生通道调用系统照片选择器、系统相机并安全删除私有副本。
@@ -74,6 +129,22 @@ class MediaImportService {
   static const MethodChannel _channel = MethodChannel(
     'couple_photo_prototype/media',
   );
+  static const EventChannel _progressChannel = EventChannel(
+    'couple_photo_prototype/media_progress',
+  );
+
+  /// Watches optional progress without delaying import completion.
+  // Keep cancellation attached to the channel, which remains open after import.
+  Stream<MediaImportProgress> watchImportProgress() => _progressChannel
+      .receiveBroadcastStream()
+      .map(MediaImportProgress.fromEvent)
+      .where((progress) => progress != null)
+      .cast<MediaImportProgress>()
+      .handleError(
+        (Object _) {},
+        test: (error) =>
+            error is PlatformException || error is MissingPluginException,
+      );
 
   static const _failedResult = MediaImportResult(
     operationId: null,
@@ -143,6 +214,7 @@ class MediaImportService {
     if (statuses.isEmpty) throw const FormatException('Invalid import status');
     final status = statuses.single;
     final photos = <ImportedPhotoRecord>[];
+    final failureReasons = <String>[];
     final indices = <int>{};
     var failures = 0;
     for (final item in items) {
@@ -177,6 +249,7 @@ class MediaImportService {
         }
       } else if (record == null && error is String && error.isNotEmpty) {
         failures++;
+        failureReasons.add(error);
       } else {
         throw const FormatException('Invalid import item');
       }
@@ -194,6 +267,7 @@ class MediaImportService {
       status: status,
       photos: List<ImportedPhotoRecord>.unmodifiable(photos),
       failureCount: failures,
+      failureReasons: List<String>.unmodifiable(failureReasons),
     );
   }
 

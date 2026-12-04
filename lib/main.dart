@@ -61,6 +61,9 @@ class _CouplePhotoAppState extends State<CouplePhotoApp> {
     _interactionStore = MemoryInteractionStore();
     _ownsLibraryStore = widget.libraryStoreOverride == null;
     _libraryStore = widget.libraryStoreOverride ?? AlbumLibraryStore();
+    _libraryStore.attachDurableInteractionCleanup(
+      _interactionStore.removePhotoInteractionsDurably,
+    );
 
     _initFuture = _loadStores();
     _lifecycleListener = AppLifecycleListener(onHide: _savePendingState);

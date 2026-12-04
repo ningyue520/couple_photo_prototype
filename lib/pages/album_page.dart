@@ -61,6 +61,7 @@ class _AlbumPageState extends State<AlbumPage> {
   void initState() {
     super.initState();
     _scrollController.addListener(_onScroll);
+    widget.libraryStore.prioritizeAlbumPalette(widget.albumId);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final album = widget.libraryStore.albumById(widget.albumId);
@@ -360,6 +361,43 @@ class _AlbumPageState extends State<AlbumPage> {
       _isSelecting = false;
     });
     V3HapticsBridge.trigger('heart_bloom');
+  }
+
+  Future<void> _batchEditSelectedPhotos(
+    AlbumModel album,
+    AdaptivePhotoTheme theme,
+  ) async {
+    if (_selectedPhotoIds.isEmpty) return;
+    final firstSelected = album.photos
+        .where((p) => _selectedPhotoIds.contains(p.id))
+        .firstOrNull;
+    final result = await showBatchEditPhotosMetaDialog(
+      context,
+      theme: theme,
+      selectedCount: _selectedPhotoIds.length,
+      initialDateLabel: firstSelected?.dateLabel,
+    );
+    if (result == null || !mounted) return;
+    final updated = widget.libraryStore.batchUpdatePhotosMeta(
+      albumPhotoIds: <String, List<String>>{
+        album.albumId: _selectedPhotoIds.toList(growable: false),
+      },
+      location: result.location,
+      dateLabel: result.dateLabel,
+    );
+    setState(() {
+      _selectedPhotoIds.clear();
+      _isSelecting = false;
+    });
+    if (updated > 0) {
+      V3HapticsBridge.trigger('glass_switch');
+      GlassToast.show(
+        context,
+        '已更新 $updated 张照片信息',
+        theme: theme,
+        icon: Icons.check_circle_outline_rounded,
+      );
+    }
   }
 
   Future<void> _deleteSelectedPhotos(
@@ -1282,6 +1320,7 @@ class _AlbumPageState extends State<AlbumPage> {
               onTap: () => _playMemory(album),
               borderRadius: 999,
               rippleColor: theme.accent,
+              feedbackStyle: SpringFeedbackStyle.ritual,
               child: Container(
                 padding: const EdgeInsets.symmetric(
                   horizontal: 20,
@@ -1336,82 +1375,131 @@ class _AlbumPageState extends State<AlbumPage> {
               color: theme.textPrimary,
             ),
           ),
-          const Spacer(),
-          if (count == 1) ...<Widget>[
-            SpringPressable(
-              onTap: () {
-                widget.libraryStore.setAlbumCover(
-                  albumId: album.albumId,
-                  photoId: _selectedPhotoIds.first,
-                );
-                V3HapticsBridge.trigger('light_tap');
-                setState(() {
-                  _selectedPhotoIds.clear();
-                  _isSelecting = false;
-                });
-              },
-              borderRadius: 999,
-              rippleColor: theme.accent,
-              child: Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(999),
-                  color: theme.accent.withValues(alpha: 0.18),
-                ),
-                child: Text(
-                  '设为封面',
-                  style: TextStyle(fontSize: 12, color: theme.accent),
-                ),
-              ),
-            ),
-            const SizedBox(width: 6),
-          ],
-          SpringPressable(
-            onTap: count == 0
-                ? () {}
-                : () => _moveSelectedPhotos(album, theme),
-            borderRadius: 999,
-            rippleColor: theme.accent,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(999),
-                color: count == 0
-                    ? theme.controlActiveBg.withValues(alpha: 0.35)
-                    : theme.controlActiveBg,
-              ),
-              child: Text(
-                '移动',
-                style: TextStyle(
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w600,
-                  color: theme.controlActiveFg,
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(width: 6),
-          SpringPressable(
-            onTap: count == 0
-                ? () {}
-                : () => _deleteSelectedPhotos(album, theme),
-            borderRadius: 999,
-            rippleColor: const Color(0xFFFF6B7A),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(999),
-                color: const Color(0xFFFF6B7A)
-                    .withValues(alpha: count == 0 ? 0.12 : 0.2),
-              ),
-              child: Text(
-                '删除',
-                style: TextStyle(
-                  fontSize: 12.5,
-                  color: count == 0
-                      ? theme.textSecondary
-                      : const Color(0xFFFF6B7A),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Align(
+              alignment: Alignment.centerRight,
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    if (count == 1) ...<Widget>[
+                      SpringPressable(
+                        onTap: () {
+                          widget.libraryStore.setAlbumCover(
+                            albumId: album.albumId,
+                            photoId: _selectedPhotoIds.first,
+                          );
+                          V3HapticsBridge.trigger('light_tap');
+                          setState(() {
+                            _selectedPhotoIds.clear();
+                            _isSelecting = false;
+                          });
+                        },
+                        borderRadius: 999,
+                        rippleColor: theme.accent,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 7,
+                          ),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
+                            color: theme.accent.withValues(alpha: 0.18),
+                          ),
+                          child: Text(
+                            '设为封面',
+                            style: TextStyle(fontSize: 12, color: theme.accent),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                    ],
+                    SpringPressable(
+                      onTap: count == 0
+                          ? () {}
+                          : () => _batchEditSelectedPhotos(album, theme),
+                      borderRadius: 999,
+                      rippleColor: theme.accent,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 7,
+                        ),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(999),
+                          color: theme.cardSurfaceBg,
+                          border: Border.all(color: theme.cardBorderColor),
+                        ),
+                        child: Text(
+                          '整理',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: count == 0
+                                ? theme.textSecondary
+                                : theme.textPrimary,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    SpringPressable(
+                      onTap: count == 0
+                          ? () {}
+                          : () => _moveSelectedPhotos(album, theme),
+                      borderRadius: 999,
+                      rippleColor: theme.accent,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 11,
+                          vertical: 7,
+                        ),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(999),
+                          color: count == 0
+                              ? theme.controlActiveBg.withValues(alpha: 0.35)
+                              : theme.controlActiveBg,
+                        ),
+                        child: Text(
+                          '移动',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                            color: theme.controlActiveFg,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    SpringPressable(
+                      onTap: count == 0
+                          ? () {}
+                          : () => _deleteSelectedPhotos(album, theme),
+                      borderRadius: 999,
+                      rippleColor: const Color(0xFFFF6B7A),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 7,
+                        ),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(999),
+                          color: const Color(0xFFFF6B7A)
+                              .withValues(alpha: count == 0 ? 0.12 : 0.2),
+                        ),
+                        child: Text(
+                          '删除',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: count == 0
+                                ? theme.textSecondary
+                                : const Color(0xFFFF6B7A),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ),

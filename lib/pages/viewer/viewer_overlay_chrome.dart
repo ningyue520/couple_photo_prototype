@@ -115,6 +115,7 @@ class ViewerBottomOverlayBar extends StatelessWidget {
     required this.theme,
     required this.onHeartTap,
     required this.onFlipToBackTap,
+    this.flipHintAnimation,
   });
 
   final bool visible;
@@ -125,6 +126,7 @@ class ViewerBottomOverlayBar extends StatelessWidget {
   final AdaptivePhotoTheme theme;
   final VoidCallback onHeartTap;
   final VoidCallback onFlipToBackTap;
+  final ValueListenable<double>? flipHintAnimation;
 
   @override
   Widget build(BuildContext context) {
@@ -206,35 +208,57 @@ class ViewerBottomOverlayBar extends StatelessWidget {
                     child: GestureDetector(
                       behavior: HitTestBehavior.opaque,
                       onTap: onFlipToBackTap,
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 20,
-                          vertical: 3,
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: <Widget>[
-                            Container(
-                              width: 22,
-                              height: 2.0,
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(99),
-                                color: theme.accent.withValues(alpha: 0.72),
+                      child: AnimatedBuilder(
+                        animation: flipHintAnimation ?? const AlwaysStoppedAnimation<double>(0.0),
+                        builder: (context, _) {
+                          final double hint =
+                              (flipHintAnimation?.value ?? 0.0).clamp(0.0, 1.0);
+                          return Transform.translate(
+                            offset: Offset(0, -4.0 * hint),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 20,
+                                vertical: 3,
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  Container(
+                                    width: 22 + 4 * hint,
+                                    height: 2.0 + 0.6 * hint,
+                                    decoration: BoxDecoration(
+                                      borderRadius: BorderRadius.circular(99),
+                                      color: theme.accent.withValues(
+                                        alpha: (0.72 + 0.28 * hint).clamp(0.0, 1.0),
+                                      ),
+                                      boxShadow: hint > 0.02
+                                          ? <BoxShadow>[
+                                              BoxShadow(
+                                                color: theme.accent.withValues(
+                                                  alpha: 0.48 * hint,
+                                                ),
+                                                blurRadius: 8 * hint,
+                                              ),
+                                            ]
+                                          : null,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Text(
+                                    '上滑翻面 ($whisperCount)',
+                                    style: AppTheme.secondaryMetaStyle.copyWith(
+                                      fontSize: 11,
+                                      letterSpacing: 1.0,
+                                      color: theme.textSecondary.withValues(
+                                        alpha: (0.85 + 0.15 * hint).clamp(0.0, 1.0),
+                                      ),
+                                    ),
+                                  ),
+                                ],
                               ),
                             ),
-                            const SizedBox(width: 8),
-                            Text(
-                              '上滑翻面 ($whisperCount)',
-                              style: AppTheme.secondaryMetaStyle.copyWith(
-                                fontSize: 11,
-                                letterSpacing: 1.0,
-                                color: theme.textSecondary.withValues(
-                                  alpha: 0.85,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
+                          );
+                        },
                       ),
                     ),
                   ),
@@ -323,6 +347,7 @@ class _BreathingSparkleBadgeState extends State<BreathingSparkleBadge>
           borderRadius: 999,
           rippleColor: widget.theme.accent,
           hapticCue: 'light_tap',
+          feedbackStyle: SpringFeedbackStyle.ritual,
           child: LiquidGlassContainer(
             borderRadius: 999,
             blurSigma: 0,

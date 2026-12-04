@@ -102,6 +102,9 @@ class PhotoItem {
     this.presetWhispers = const <WhisperNote>[],
     this.dateLabel = '2026.09.19',
     this.createdAtMs = 0,
+    this.takenAtMs,
+    this.takenTimeSource,
+    this.exifSummary,
     this.isLightTone,
   });
 
@@ -124,7 +127,18 @@ class PhotoItem {
   final List<WhisperNote> presetWhispers;
   final String dateLabel;
   final int createdAtMs;
+  final int? takenAtMs;
+  final String? takenTimeSource;
+  final String? exifSummary;
   final bool? isLightTone;
+
+  int get effectiveTakenAtMs => takenAtMs ?? createdAtMs;
+
+  String get displayExifTag {
+    final summary = exifSummary?.trim();
+    if (summary != null && summary.isNotEmpty) return summary;
+    return exifTag;
+  }
 
   bool get isLandscape => aspectHint == 'landscape';
 
@@ -167,6 +181,9 @@ class PhotoItem {
     List<WhisperNote>? presetWhispers,
     String? dateLabel,
     int? createdAtMs,
+    int? takenAtMs,
+    String? takenTimeSource,
+    String? exifSummary,
     bool? isLightTone,
   }) {
     return PhotoItem(
@@ -189,6 +206,9 @@ class PhotoItem {
       presetWhispers: presetWhispers ?? this.presetWhispers,
       dateLabel: dateLabel ?? this.dateLabel,
       createdAtMs: createdAtMs ?? this.createdAtMs,
+      takenAtMs: takenAtMs ?? this.takenAtMs,
+      takenTimeSource: takenTimeSource ?? this.takenTimeSource,
+      exifSummary: exifSummary ?? this.exifSummary,
       isLightTone: isLightTone ?? this.isLightTone,
     );
   }
@@ -213,6 +233,9 @@ class PhotoItem {
     'presetWhispers': presetWhispers.map((w) => w.toJson()).toList(),
     'dateLabel': dateLabel,
     'createdAtMs': createdAtMs,
+    if (takenAtMs != null) 'takenAtMs': takenAtMs,
+    if (takenTimeSource != null) 'takenTimeSource': takenTimeSource,
+    if (exifSummary != null) 'exifSummary': exifSummary,
     if (isLightTone != null) 'isLightTone': isLightTone,
   };
 
@@ -252,6 +275,9 @@ class PhotoItem {
                 .toList(growable: false),
       dateLabel: (json['dateLabel'] as String?) ?? '2026.09.19',
       createdAtMs: (json['createdAtMs'] as num?)?.toInt() ?? 0,
+      takenAtMs: (json['takenAtMs'] as num?)?.toInt(),
+      takenTimeSource: json['takenTimeSource'] as String?,
+      exifSummary: json['exifSummary'] as String?,
       isLightTone: hasStoredPalette ? json['isLightTone'] as bool? : null,
     );
   }

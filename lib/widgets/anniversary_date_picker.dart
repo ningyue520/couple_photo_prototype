@@ -90,6 +90,7 @@ Future<DateTime?> showAnniversaryDatePickerDialog(
   required DateTime lastDate,
   required AdaptivePhotoTheme theme,
   List<DateTime> disabledDates = const <DateTime>[],
+  String headerTitle = '选择相爱纪念日',
 }) {
   final minD = _startOfDay(firstDate);
   final maxD = _startOfDay(lastDate);
@@ -115,6 +116,7 @@ Future<DateTime?> showAnniversaryDatePickerDialog(
         maxDate: maxD,
         disabledDates: disabledDates,
         theme: theme,
+        headerTitle: headerTitle,
       );
     },
     transitionBuilder: (dialogContext, animation, secondaryAnimation, child) {
@@ -150,6 +152,7 @@ class _AnniversaryDatePickerDialog extends StatefulWidget {
     required this.maxDate,
     required this.disabledDates,
     required this.theme,
+    required this.headerTitle,
   });
 
   final DateTime initialDate;
@@ -157,6 +160,7 @@ class _AnniversaryDatePickerDialog extends StatefulWidget {
   final DateTime maxDate;
   final List<DateTime> disabledDates;
   final AdaptivePhotoTheme theme;
+  final String headerTitle;
 
   @override
   State<_AnniversaryDatePickerDialog> createState() =>
@@ -317,7 +321,7 @@ class _AnniversaryDatePickerDialogState
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: <Widget>[
                             Text(
-                              '选择相爱纪念日',
+                              widget.headerTitle,
                               style: TextStyle(
                                 fontSize: 12.5,
                                 fontWeight: FontWeight.w500,

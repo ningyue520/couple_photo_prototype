@@ -122,24 +122,275 @@ Future<List<ImportedPhotoRecord>> showImportPhotosSheet(
     },
   );
 
-  final result = switch (choice) {
-    'pick' => await service.pickPhotosDetailed(),
-    'camera' => await service.capturePhotoDetailed(),
-    'recover' => previousImport,
-    _ => null,
-  };
+  if (choice == null || !context.mounted) return const [];
+
+  MediaImportResult? result;
+  if (choice == 'pick') {
+    result = await _runImportWithProgress(
+      context,
+      theme: theme,
+      service: service,
+      action: service.pickPhotosDetailed,
+    );
+  } else if (choice == 'camera') {
+    result = await _runImportWithProgress(
+      context,
+      theme: theme,
+      service: service,
+      action: service.capturePhotoDetailed,
+    );
+  } else if (choice == 'recover') {
+    result = previousImport;
+  }
   if (result == null || !context.mounted) return const [];
-  final message = switch (result.status) {
-    MediaImportStatus.failure => '照片导入失败，请重试。',
-    MediaImportStatus.partial => '已读取 ${result.photos.length} 张，${result.failureCount} 张未能导入。',
-    _ => null,
-  };
+  final message = formatImportStatusMessage(result);
   if (message != null) {
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(message)),
+      SnackBar(
+        content: Text(message),
+        action: result.status == MediaImportStatus.failure
+            ? SnackBarAction(
+                label: '重试',
+                onPressed: () {
+                  // 由调用方所在页面通过再次点选导入或继续上次导入完成。
+                },
+              )
+            : null,
+      ),
     );
   }
   return result.photos;
+}
+
+/// 格式化照片导入结果摘要文案，覆盖全部失败与部分失败/中断的中文原因明细。
+String? formatImportStatusMessage(MediaImportResult result) {
+  switch (result.status) {
+    case MediaImportStatus.failure:
+      return _formatImportFailureMessage(result);
+    case MediaImportStatus.partial:
+      final reasons = _describeImportFailureReasons(result.failureReasons);
+      if (reasons.isNotEmpty) {
+        return '已读取 ${result.photos.length} 张，${result.failureCount} 张未能导入（${reasons.join('、')}）。';
+      }
+      return '已读取 ${result.photos.length} 张，${result.failureCount} 张未能导入。';
+    case MediaImportStatus.cancelled:
+    case MediaImportStatus.success:
+      return null;
+  }
+}
+
+List<String> _describeImportFailureReasons(List<String> failureReasons) {
+  const priority = <String>[
+    'interrupted',
+    'invalid_image',
+    'open_failed',
+    'selection_limit',
+    'missing_file',
+    'copy_failed',
+    'commit_failed',
+    'busy',
+    'unavailable',
+    'missing_data',
+  ];
+  final reasonSet = failureReasons.toSet();
+  final descriptions = <String>[];
+  void addOnce(String text) {
+    if (!descriptions.contains(text)) {
+      descriptions.add(text);
+    }
+  }
+
+  for (final code in priority) {
+    if (!reasonSet.contains(code)) continue;
+    switch (code) {
+      case 'interrupted':
+        addOnce('导入中途中断');
+      case 'invalid_image':
+        addOnce('包含损坏或无法识别的图片');
+      case 'open_failed':
+        addOnce('部分照片无法读取（可能尚未下载至本机）');
+      case 'selection_limit':
+        addOnce('超出单次 30 张上限');
+      case 'missing_file':
+        addOnce('部分暂存文件缺失');
+      case 'copy_failed':
+      case 'commit_failed':
+        addOnce('写入本地副本失败');
+      case 'busy':
+      case 'unavailable':
+      case 'missing_data':
+        addOnce('系统相册或相机暂不可用');
+    }
+    if (descriptions.length >= 2) break;
+  }
+  return descriptions;
+}
+
+String _formatImportFailureMessage(MediaImportResult result) {
+  final reasons = result.failureReasons;
+  if (reasons.contains('selection_limit')) {
+    return '单次最多收录 30 张照片，部分未能导入，请分批选择。';
+  }
+  if (reasons.contains('open_failed')) {
+    return '部分照片无法读取（可能尚未下载至本机），请重试。';
+  }
+  if (reasons.contains('invalid_image')) {
+    return '所选文件包含无法识别的图片格式，请重试。';
+  }
+  if (reasons.contains('interrupted')) {
+    return '导入中途中断，请重试。';
+  }
+  if (reasons.contains('missing_file')) {
+    return '暂存照片文件已缺失，请重新选择。';
+  }
+  if (reasons.contains('copy_failed') || reasons.contains('commit_failed')) {
+    return '本地照片写入失败，请检查存储空间后重试。';
+  }
+  return '照片导入失败，请重试。';
+}
+
+Future<MediaImportResult> _runImportWithProgress(
+  BuildContext context, {
+  required AdaptivePhotoTheme theme,
+  required MediaImportService service,
+  required Future<MediaImportResult> Function() action,
+}) async {
+  final progressNotifier = ValueNotifier<MediaImportProgress?>(null);
+  var finished = false;
+  var dialogOpen = false;
+  var dialogPopped = false;
+  var notifierDisposed = false;
+  BuildContext? dialogCtx;
+  StreamSubscription<MediaImportProgress>? sub;
+
+  void disposeNotifier() {
+    if (!notifierDisposed) {
+      notifierDisposed = true;
+      progressNotifier.dispose();
+    }
+  }
+
+  sub = service.watchImportProgress().listen((progress) {
+    if (finished || !context.mounted) return;
+    progressNotifier.value = progress;
+    if (!dialogOpen) {
+      dialogOpen = true;
+      unawaited(
+        showDialog<void>(
+          context: context,
+          barrierDismissible: false,
+          builder: (ctx) {
+            if (finished) {
+              if (!dialogPopped) {
+                dialogPopped = true;
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (ctx.mounted) {
+                    Navigator.of(ctx).pop();
+                  }
+                });
+              }
+              return const SizedBox.shrink();
+            }
+            dialogCtx = ctx;
+            return _ImportProgressDialog(
+              theme: theme,
+              progressListenable: progressNotifier,
+            );
+          },
+        ).whenComplete(() {
+          dialogOpen = false;
+          dialogCtx = null;
+          if (finished) {
+            disposeNotifier();
+          }
+        }),
+      );
+    }
+  });
+
+  try {
+    return await action();
+  } finally {
+    finished = true;
+    if (dialogOpen && !dialogPopped && dialogCtx != null && dialogCtx!.mounted) {
+      dialogPopped = true;
+      Navigator.of(dialogCtx!).pop();
+    }
+    try {
+      unawaited(sub.cancel().catchError((Object _) {}));
+    } catch (_) {}
+    if (!dialogOpen) {
+      disposeNotifier();
+    }
+  }
+}
+
+class _ImportProgressDialog extends StatelessWidget {
+  const _ImportProgressDialog({
+    required this.theme,
+    required this.progressListenable,
+  });
+
+  final AdaptivePhotoTheme theme;
+  final ValueNotifier<MediaImportProgress?> progressListenable;
+
+  @override
+  Widget build(BuildContext context) {
+    return Dialog(
+      backgroundColor: Colors.transparent,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 34),
+      child: LiquidGlassContainer(
+        theme: theme,
+        fillColor: theme.glassFillElevated,
+        borderRadius: 24,
+        blurSigma: 12,
+        padding: const EdgeInsets.fromLTRB(22, 20, 22, 20),
+        child: ValueListenableBuilder<MediaImportProgress?>(
+          valueListenable: progressListenable,
+          builder: (context, progress, _) {
+            final processed = progress?.processed ?? 0;
+            final total = progress?.total ?? 0;
+            final failed = progress?.failed ?? 0;
+            final summary = total > 0
+                ? '已收录 $processed / $total'
+                : '正在读取照片…';
+            final detail = failed > 0 ? '$summary · $failed 张未能读取' : summary;
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                Text(
+                  '正在收录照片',
+                  style: AppTheme.chapterQuoteStyle.copyWith(
+                    fontSize: 16.5,
+                    color: theme.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  detail,
+                  style: AppTheme.secondaryMetaStyle.copyWith(
+                    fontSize: 12.5,
+                    color: theme.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 14),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(999),
+                  child: LinearProgressIndicator(
+                    minHeight: 5,
+                    value: total > 0 ? progress?.fraction : null,
+                    backgroundColor: theme.dividerColor,
+                    color: theme.accent,
+                  ),
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
 }
 
 Future<bool> saveImportedPhotos(
@@ -202,12 +453,18 @@ class _EditPhotoMetaDialog extends StatefulWidget {
 class _EditPhotoMetaDialogState extends State<_EditPhotoMetaDialog> {
   late final TextEditingController _captionCtrl;
   late final TextEditingController _locationCtrl;
+  late String _dateLabel;
+  late String _timeLabel;
+  late bool _dateOrTimeEdited;
 
   @override
   void initState() {
     super.initState();
     _captionCtrl = TextEditingController(text: widget.entry.photo.caption);
     _locationCtrl = TextEditingController(text: widget.entry.photo.location);
+    _dateLabel = widget.entry.photo.dateLabel;
+    _timeLabel = widget.entry.photo.timeLabel;
+    _dateOrTimeEdited = false;
   }
 
   @override
@@ -215,6 +472,380 @@ class _EditPhotoMetaDialogState extends State<_EditPhotoMetaDialog> {
     _captionCtrl.dispose();
     _locationCtrl.dispose();
     super.dispose();
+  }
+
+  DateTime _parseDateLabel(String raw) {
+    final parts = raw.trim().split(RegExp(r'[./-]'));
+    if (parts.length == 3) {
+      final y = int.tryParse(parts[0]);
+      final m = int.tryParse(parts[1]);
+      final d = int.tryParse(parts[2]);
+      if (y != null &&
+          m != null &&
+          d != null &&
+          m >= 1 &&
+          m <= 12 &&
+          d >= 1 &&
+          d <= 31) {
+        return DateTime(y, m, d);
+      }
+    }
+    return DateTime.now();
+  }
+
+  TimeOfDay _parseTimeLabel(String raw) {
+    final parts = raw.trim().split(':');
+    if (parts.length == 2) {
+      final h = int.tryParse(parts[0]);
+      final m = int.tryParse(parts[1]);
+      if (h != null && h >= 0 && h <= 23 && m != null && m >= 0 && m <= 59) {
+        return TimeOfDay(hour: h, minute: m);
+      }
+    }
+    return const TimeOfDay(hour: 12, minute: 0);
+  }
+
+  Future<void> _pickPhotoDate() async {
+    final now = DateTime.now();
+    final initial = _parseDateLabel(_dateLabel);
+    final picked = await showAnniversaryDatePickerDialog(
+      context,
+      initialDate: initial,
+      firstDate: DateTime(1970, 1, 1),
+      lastDate: DateTime(now.year + 2, 12, 31),
+      theme: widget.theme,
+      headerTitle: '选择拍摄日期',
+    );
+    if (picked != null && mounted) {
+      final formatted =
+          '${picked.year.toString().padLeft(4, '0')}.'
+          '${picked.month.toString().padLeft(2, '0')}.'
+          '${picked.day.toString().padLeft(2, '0')}';
+      setState(() {
+        _dateLabel = formatted;
+        _dateOrTimeEdited = true;
+      });
+    }
+  }
+
+  Future<void> _pickPhotoTime() async {
+    final picked = await showTimePicker(
+      context: context,
+      initialTime: _parseTimeLabel(_timeLabel),
+    );
+    if (picked != null && mounted) {
+      final hh = picked.hour.toString().padLeft(2, '0');
+      final mm = picked.minute.toString().padLeft(2, '0');
+      setState(() {
+        _timeLabel = '$hh:$mm';
+        _dateOrTimeEdited = true;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = widget.theme;
+    final isUnknownTime = widget.entry.photo.takenTimeSource == 'unknown';
+    return Dialog(
+      backgroundColor: Colors.transparent,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 22),
+      child: LiquidGlassContainer(
+        theme: theme,
+        fillColor: theme.glassFillElevated,
+        borderRadius: 24,
+        blurSigma: 12,
+        padding: const EdgeInsets.fromLTRB(22, 22, 22, 18),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Text(
+                '编辑照片故事',
+                style: AppTheme.chapterQuoteStyle.copyWith(
+                  fontSize: 17,
+                  color: theme.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 14),
+              TextField(
+                controller: _captionCtrl,
+                style: AppTheme.bodyStyle.copyWith(color: theme.textPrimary),
+                cursorColor: theme.accent,
+                decoration: InputDecoration(
+                  labelText: '心情短句',
+                  labelStyle: TextStyle(color: theme.textSecondary, fontSize: 13),
+                  enabledBorder: UnderlineInputBorder(
+                    borderSide: BorderSide(color: theme.dividerColor),
+                  ),
+                  focusedBorder: UnderlineInputBorder(
+                    borderSide: BorderSide(color: theme.accent),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _locationCtrl,
+                style: AppTheme.bodyStyle.copyWith(color: theme.textPrimary),
+                cursorColor: theme.accent,
+                decoration: InputDecoration(
+                  labelText: '地点名称',
+                  labelStyle: TextStyle(color: theme.textSecondary, fontSize: 13),
+                  enabledBorder: UnderlineInputBorder(
+                    borderSide: BorderSide(color: theme.dividerColor),
+                  ),
+                  focusedBorder: UnderlineInputBorder(
+                    borderSide: BorderSide(color: theme.accent),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+              Text(
+                '拍摄日期与时间',
+                style: TextStyle(fontSize: 12, color: theme.textSecondary),
+              ),
+              const SizedBox(height: 6),
+              Row(
+                children: <Widget>[
+                  Expanded(
+                    flex: 3,
+                    child: SpringPressable(
+                      onTap: _pickPhotoDate,
+                      borderRadius: 12,
+                      rippleColor: theme.accent,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 11,
+                          vertical: 9,
+                        ),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(12),
+                          color: theme.cardSurfaceBg,
+                          border: Border.all(color: theme.cardBorderColor),
+                        ),
+                        child: Row(
+                          children: <Widget>[
+                            Icon(
+                              Icons.calendar_today_outlined,
+                              size: 15,
+                              color: theme.accent,
+                            ),
+                            const SizedBox(width: 7),
+                            Expanded(
+                              child: Text(
+                                _dateLabel,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  color: theme.textPrimary,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    flex: 2,
+                    child: SpringPressable(
+                      onTap: _pickPhotoTime,
+                      borderRadius: 12,
+                      rippleColor: theme.accent,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 11,
+                          vertical: 9,
+                        ),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(12),
+                          color: theme.cardSurfaceBg,
+                          border: Border.all(color: theme.cardBorderColor),
+                        ),
+                        child: Row(
+                          children: <Widget>[
+                            Icon(
+                              Icons.schedule_rounded,
+                              size: 15,
+                              color: theme.accent,
+                            ),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text(
+                                _timeLabel,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  color: theme.textPrimary,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              if (isUnknownTime && !_dateOrTimeEdited) ...<Widget>[
+                const SizedBox(height: 6),
+                Text(
+                  '时间未识别，可手动修正',
+                  style: AppTheme.secondaryMetaStyle.copyWith(
+                    fontSize: 11.5,
+                    color: theme.textSecondary,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 20),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: <Widget>[
+                  TextButton(
+                    onPressed: () => Navigator.of(context).pop(),
+                    child: Text(
+                      '取消',
+                      style: TextStyle(color: theme.textSecondary),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  SpringPressable(
+                    onTap: () {
+                      widget.libraryStore.updatePhotoMeta(
+                        albumId: widget.entry.album.albumId,
+                        photoId: widget.entry.photo.id,
+                        caption: _captionCtrl.text,
+                        location: _locationCtrl.text,
+                        dateLabel: _dateOrTimeEdited ? _dateLabel : null,
+                        timeLabel: _dateOrTimeEdited ? _timeLabel : null,
+                        takenTimeSource: _dateOrTimeEdited ? 'manual' : null,
+                      );
+                      Navigator.of(context).pop();
+                    },
+                    borderRadius: 999,
+                    rippleColor: theme.accent,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 18,
+                        vertical: 9,
+                      ),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(999),
+                        color: theme.controlActiveBg,
+                      ),
+                      child: Text(
+                        '保存',
+                        style: TextStyle(
+                          color: theme.controlActiveFg,
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 批量修改选中照片的地点与拍摄日期（留空保持原值；改日期时保留每张照片原本时刻）。
+Future<({String? location, String? dateLabel})?> showBatchEditPhotosMetaDialog(
+  BuildContext context, {
+  required AdaptivePhotoTheme theme,
+  required int selectedCount,
+  String? initialDateLabel,
+}) {
+  return showDialog<({String? location, String? dateLabel})>(
+    context: context,
+    builder: (dialogCtx) => _BatchEditPhotoMetaDialog(
+      theme: theme,
+      selectedCount: selectedCount,
+      initialDateLabel: initialDateLabel,
+    ),
+  );
+}
+
+class _BatchEditPhotoMetaDialog extends StatefulWidget {
+  const _BatchEditPhotoMetaDialog({
+    required this.theme,
+    required this.selectedCount,
+    this.initialDateLabel,
+  });
+
+  final AdaptivePhotoTheme theme;
+  final int selectedCount;
+  final String? initialDateLabel;
+
+  @override
+  State<_BatchEditPhotoMetaDialog> createState() =>
+      _BatchEditPhotoMetaDialogState();
+}
+
+class _BatchEditPhotoMetaDialogState extends State<_BatchEditPhotoMetaDialog> {
+  late final TextEditingController _locationCtrl;
+  String? _selectedDateLabel;
+
+  @override
+  void initState() {
+    super.initState();
+    _locationCtrl = TextEditingController();
+  }
+
+  @override
+  void dispose() {
+    _locationCtrl.dispose();
+    super.dispose();
+  }
+
+  DateTime _seedDate() {
+    final raw = _selectedDateLabel ?? widget.initialDateLabel;
+    if (raw != null) {
+      final parts = raw.trim().split(RegExp(r'[./-]'));
+      if (parts.length == 3) {
+        final y = int.tryParse(parts[0]);
+        final m = int.tryParse(parts[1]);
+        final d = int.tryParse(parts[2]);
+        if (y != null &&
+            m != null &&
+            d != null &&
+            m >= 1 &&
+            m <= 12 &&
+            d >= 1 &&
+            d <= 31) {
+          return DateTime(y, m, d);
+        }
+      }
+    }
+    return DateTime.now();
+  }
+
+  Future<void> _pickDate() async {
+    final now = DateTime.now();
+    final picked = await showAnniversaryDatePickerDialog(
+      context,
+      initialDate: _seedDate(),
+      firstDate: DateTime(1970, 1, 1),
+      lastDate: DateTime(now.year + 2, 12, 31),
+      theme: widget.theme,
+      headerTitle: '选择统一拍摄日期',
+    );
+    if (picked != null && mounted) {
+      setState(() {
+        _selectedDateLabel =
+            '${picked.year.toString().padLeft(4, '0')}.'
+            '${picked.month.toString().padLeft(2, '0')}.'
+            '${picked.day.toString().padLeft(2, '0')}';
+      });
+    }
   }
 
   @override
@@ -234,92 +865,154 @@ class _EditPhotoMetaDialogState extends State<_EditPhotoMetaDialog> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
-            Text(
-              '编辑照片故事',
-              style: AppTheme.chapterQuoteStyle.copyWith(
-                fontSize: 17,
-                color: theme.textPrimary,
-              ),
-            ),
-            const SizedBox(height: 14),
-            TextField(
-              controller: _captionCtrl,
-              style: AppTheme.bodyStyle.copyWith(color: theme.textPrimary),
-              cursorColor: theme.accent,
-              decoration: InputDecoration(
-                labelText: '心情短句',
-                labelStyle: TextStyle(color: theme.textSecondary, fontSize: 13),
-                enabledBorder: UnderlineInputBorder(
-                  borderSide: BorderSide(color: theme.dividerColor),
-                ),
-                focusedBorder: UnderlineInputBorder(
-                  borderSide: BorderSide(color: theme.accent),
+              Text(
+                '批量整理（${widget.selectedCount} 张）',
+                style: AppTheme.chapterQuoteStyle.copyWith(
+                  fontSize: 17,
+                  color: theme.textPrimary,
                 ),
               ),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: _locationCtrl,
-              style: AppTheme.bodyStyle.copyWith(color: theme.textPrimary),
-              cursorColor: theme.accent,
-              decoration: InputDecoration(
-                labelText: '地点名称',
-                labelStyle: TextStyle(color: theme.textSecondary, fontSize: 13),
-                enabledBorder: UnderlineInputBorder(
-                  borderSide: BorderSide(color: theme.dividerColor),
-                ),
-                focusedBorder: UnderlineInputBorder(
-                  borderSide: BorderSide(color: theme.accent),
+              const SizedBox(height: 4),
+              Text(
+                '留空项保持原值；修改日期时保留每张照片原本时刻',
+                style: AppTheme.secondaryMetaStyle.copyWith(
+                  fontSize: 11.5,
+                  color: theme.textSecondary,
                 ),
               ),
-            ),
-            const SizedBox(height: 20),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: <Widget>[
-                TextButton(
-                  onPressed: () => Navigator.of(context).pop(),
-                  child: Text(
-                    '取消',
-                    style: TextStyle(color: theme.textSecondary),
+              const SizedBox(height: 14),
+              TextField(
+                controller: _locationCtrl,
+                style: AppTheme.bodyStyle.copyWith(color: theme.textPrimary),
+                cursorColor: theme.accent,
+                decoration: InputDecoration(
+                  labelText: '统一地点（如：青岛海边）',
+                  hintText: '不修改请留空',
+                  hintStyle: TextStyle(
+                    color: theme.textSecondary.withValues(alpha: 0.6),
+                    fontSize: 13,
+                  ),
+                  labelStyle: TextStyle(
+                    color: theme.textSecondary,
+                    fontSize: 13,
+                  ),
+                  enabledBorder: UnderlineInputBorder(
+                    borderSide: BorderSide(color: theme.dividerColor),
+                  ),
+                  focusedBorder: UnderlineInputBorder(
+                    borderSide: BorderSide(color: theme.accent),
                   ),
                 ),
-                const SizedBox(width: 8),
-                SpringPressable(
-                  onTap: () {
-                    widget.libraryStore.updatePhotoMeta(
-                      albumId: widget.entry.album.albumId,
-                      photoId: widget.entry.photo.id,
-                      caption: _captionCtrl.text,
-                      location: _locationCtrl.text,
-                    );
-                    Navigator.of(context).pop();
-                  },
-                  borderRadius: 999,
-                  rippleColor: theme.accent,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 18,
-                      vertical: 9,
-                    ),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(999),
-                      color: theme.controlActiveBg,
-                    ),
-                    child: Text(
-                      '保存',
-                      style: TextStyle(
-                        color: theme.controlActiveFg,
-                        fontSize: 13.5,
-                        fontWeight: FontWeight.w500,
+              ),
+              const SizedBox(height: 14),
+              Text(
+                '统一拍摄日期',
+                style: TextStyle(fontSize: 12, color: theme.textSecondary),
+              ),
+              const SizedBox(height: 6),
+              Row(
+                children: <Widget>[
+                  Expanded(
+                    child: SpringPressable(
+                      onTap: _pickDate,
+                      borderRadius: 12,
+                      rippleColor: theme.accent,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 10,
+                        ),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(12),
+                          color: theme.cardSurfaceBg,
+                          border: Border.all(color: theme.cardBorderColor),
+                        ),
+                        child: Row(
+                          children: <Widget>[
+                            Icon(
+                              Icons.calendar_today_outlined,
+                              size: 16,
+                              color: theme.accent,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                _selectedDateLabel ?? '不修改日期（点此选择）',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  color: _selectedDateLabel != null
+                                      ? theme.textPrimary
+                                      : theme.textSecondary,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ),
-                ),
-              ],
-            ),
-          ],
-        ),
+                  if (_selectedDateLabel != null) ...<Widget>[
+                    const SizedBox(width: 6),
+                    IconButton(
+                      tooltip: '清除所选日期',
+                      onPressed: () =>
+                          setState(() => _selectedDateLabel = null),
+                      icon: Icon(
+                        Icons.close_rounded,
+                        size: 18,
+                        color: theme.textSecondary,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+              const SizedBox(height: 20),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: <Widget>[
+                  TextButton(
+                    onPressed: () => Navigator.of(context).pop(),
+                    child: Text(
+                      '取消',
+                      style: TextStyle(color: theme.textSecondary),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  SpringPressable(
+                    onTap: () {
+                      final loc = _locationCtrl.text.trim();
+                      Navigator.of(context).pop((
+                        location: loc.isEmpty ? null : loc,
+                        dateLabel: _selectedDateLabel,
+                      ));
+                    },
+                    borderRadius: 999,
+                    rippleColor: theme.accent,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 18,
+                        vertical: 9,
+                      ),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(999),
+                        color: theme.controlActiveBg,
+                      ),
+                      child: Text(
+                        '应用',
+                        style: TextStyle(
+                          color: theme.controlActiveFg,
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
         ),
       ),
     );

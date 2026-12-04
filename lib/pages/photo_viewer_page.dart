@@ -4,6 +4,8 @@ import 'dart:ui' as ui;
 
 import 'package:extended_image/extended_image.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
+import 'package:flutter/physics.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -12,6 +14,7 @@ import '../services/album_library_store.dart';
 import '../services/memory_interaction_store.dart';
 import '../services/sound_service.dart';
 import '../services/tilt_sensor_service.dart';
+import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../utils/image_providers.dart';
 import '../widgets/album_action_sheets.dart' show performAlbumDeletion;
@@ -57,6 +60,27 @@ class PhotoViewerPage extends StatefulWidget {
   State<PhotoViewerPage> createState() => _PhotoViewerPageState();
 }
 
+class _PullTransformState {
+  const _PullTransformState(this.offset, this.scale);
+
+  static const zero = _PullTransformState(Offset.zero, 1.0);
+
+  final Offset offset;
+  final double scale;
+
+  bool get isZero => offset == Offset.zero && scale == 1.0;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is _PullTransformState &&
+          other.offset == offset &&
+          other.scale == scale;
+
+  @override
+  int get hashCode => Object.hash(offset, scale);
+}
+
 class _PhotoViewerPageState extends State<PhotoViewerPage>
     with TickerProviderStateMixin {
   static final ValueNotifier<bool> _neverHideFallback = ValueNotifier<bool>(false);
@@ -68,6 +92,12 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   late final AnimationController _flipController;
   late final AnimationController _peekController;
   late final AnimationController _pullResetController;
+  final ValueNotifier<_PullTransformState> _pullState =
+      ValueNotifier<_PullTransformState>(_PullTransformState.zero);
+  final ValueNotifier<bool> _isPullingDownNotifier = ValueNotifier<bool>(false);
+  _PullTransformState _pullResetStart = _PullTransformState.zero;
+  bool _isPullResetting = false;
+  int _pullResetGeneration = 0;
   final ScrollController _whisperScrollController = ScrollController();
   final SparkleBurstController _sparkleController = SparkleBurstController();
   final GlobalKey _heartButtonKey = GlobalKey();
@@ -77,6 +107,11 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   Offset? _doubleTapGlobalPos;
 
   late int _currentIndex;
+  int _lastPageDirection = 1;
+  int _precacheEpoch = 0;
+  int _activePrecacheCount = 0;
+  final List<({int epoch, ImageProvider provider})> _precacheQueue =
+      <({int epoch, ImageProvider provider})>[];
   bool _showOverlay = true;
   bool _isPopping = false;
   bool _isFlipped = false;
@@ -86,15 +121,11 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   int _activePointers = 0;
   int? _trackingPointer;
   Offset? _pointerStartPos;
-  Offset? _lastPointerPos;
-  int _lastPointerTimeMs = 0;
-  double _pointerVelocityY = 0.0;
+  VelocityTracker? _velocityTracker;
   bool _isDraggingFlipUp = false;
   bool _isDraggingFlipDown = false;
   bool _isPullingDown = false;
   bool _magneticSnapFired = false;
-  Offset _pullOffset = Offset.zero;
-  double _pullScale = 1.0;
 
   // 双指捏合退出追踪
   bool _pinchStartedUnzoomed = false;
@@ -130,18 +161,18 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     _pageController = ExtendedPageController(initialPage: _currentIndex);
     _activeAuthor = _extractFirstAuthor(widget.libraryStore.coupleLabel);
 
-    _flipController = AnimationController(
+    _flipController = AnimationController.unbounded(
       vsync: this,
-      duration: const Duration(milliseconds: 460),
+      value: 0.0,
     );
     _peekController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 480),
     );
-    _pullResetController = AnimationController(
+    _pullResetController = AnimationController.unbounded(
       vsync: this,
-      duration: const Duration(milliseconds: 220),
-    );
+      value: 0.0,
+    )..addListener(_onPullResetTick);
 
     TiltSensorService.instance.attach();
     _enterImmersiveMode();
@@ -156,11 +187,14 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   @override
   void dispose() {
     _flipPeekTimer?.cancel();
+    _precacheQueue.clear();
     TiltSensorService.instance.detach();
     _restoreSystemUi();
     _flipController.dispose();
     _peekController.dispose();
     _pullResetController.dispose();
+    _pullState.dispose();
+    _isPullingDownNotifier.dispose();
     _whisperScrollController.dispose();
     _sparkleController.dispose();
     _whisperController.dispose();
@@ -188,7 +222,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
 
   void _scheduleFlipPeekIfNeeded() {
     if (widget.interactionStore.hasDiscoveredFlip ||
-        MediaQuery.disableAnimationsOf(context)) {
+        AppMotion.reduceMotionOf(context)) {
       return;
     }
     _flipPeekTimer = Timer(const Duration(milliseconds: 900), () async {
@@ -272,9 +306,22 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   void _precacheNeighbors(int index) {
     final media = MediaQuery.of(context);
     final entries = _liveEntries;
-    for (final offset in const <int>[-1, 1]) {
-      final neighborIndex = index + offset;
-      if (neighborIndex < 0 || neighborIndex >= entries.length) {
+    if (entries.isEmpty) return;
+
+    _precacheEpoch++;
+    _precacheQueue.clear();
+    final int dir = _lastPageDirection >= 0 ? 1 : -1;
+    final List<int> candidateIndices = <int>[
+      index + dir,
+      index + 2 * dir,
+      index - dir,
+    ];
+    final Set<int> queued = <int>{};
+    for (final neighborIndex in candidateIndices) {
+      if (neighborIndex < 0 ||
+          neighborIndex >= entries.length ||
+          neighborIndex == index ||
+          !queued.add(neighborIndex)) {
         continue;
       }
       final photo = entries[neighborIndex].photo;
@@ -283,7 +330,29 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
         logicalScreenWidth: media.size.width,
         devicePixelRatio: media.devicePixelRatio,
       );
-      unawaited(precacheImage(provider, context));
+      _precacheQueue.add((epoch: _precacheEpoch, provider: provider));
+    }
+    _pumpPrecacheQueue();
+  }
+
+  void _pumpPrecacheQueue() {
+    if (!mounted) return;
+    while (_activePrecacheCount < 2 && _precacheQueue.isNotEmpty) {
+      final task = _precacheQueue.removeAt(0);
+      if (task.epoch != _precacheEpoch) continue;
+      _activePrecacheCount++;
+      unawaited(
+        precacheImage(
+          task.provider,
+          context,
+          onError: (_, _) {},
+        ).whenComplete(() {
+          _activePrecacheCount = math.max(0, _activePrecacheCount - 1);
+          if (mounted) {
+            _pumpPrecacheQueue();
+          }
+        }),
+      );
     }
   }
 
@@ -299,14 +368,15 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       photo: photo,
       aspectOverride: _resolvedAspects[photo.id],
     );
-    if (!_isPullingDown && _pullOffset == Offset.zero && _pullScale == 1.0) {
+    final pull = _pullState.value;
+    if (!_isPullingDown && pull.offset == Offset.zero && pull.scale == 1.0) {
       return baseRect;
     }
-    final center = baseRect.center + _pullOffset;
+    final center = baseRect.center + pull.offset;
     return Rect.fromCenter(
       center: center,
-      width: baseRect.width * _pullScale,
-      height: baseRect.height * _pullScale,
+      width: baseRect.width * pull.scale,
+      height: baseRect.height * pull.scale,
     );
   }
 
@@ -325,7 +395,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     );
   }
 
-  void _snapFlipTo(bool flipToBack) {
+  void _snapFlipTo(bool flipToBack, {double velocityY = 0.0}) {
     if (flipToBack) {
       widget.interactionStore.markFlipDiscovered();
     }
@@ -339,32 +409,74 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
         _showOverlay = true;
       }
     });
-    if (MediaQuery.disableAnimationsOf(context)) {
-      _flipController.value = flipToBack ? 1.0 : 0.0;
-    } else if (flipToBack) {
-      _flipController.animateTo(
-        1.0,
-        duration: const Duration(milliseconds: 340),
-        curve: Curves.easeOutBack,
-      );
-    } else {
-      _flipController.animateTo(
-        0.0,
-        duration: const Duration(milliseconds: 300),
-        curve: Curves.easeOutCubic,
-      );
+    final double target = flipToBack ? 1.0 : 0.0;
+    if (AppMotion.reduceMotionOf(context)) {
+      _flipController.value = target;
+      return;
+    }
+    final double screenH = MediaQuery.sizeOf(context).height.clamp(420.0, 1400.0);
+    // 向上为正翻面进度变化，向下为负翻回正面
+    final double normalizedVel = (-velocityY / (screenH * 0.38)).clamp(-6.0, 6.0);
+    final simulation = SpringSimulation(
+      AppMotion.flipSnapSpring,
+      _flipController.value.clamp(0.0, 1.0),
+      target,
+      normalizedVel,
+    );
+    _flipController.animateWith(simulation);
+  }
+
+  void _onPullResetTick() {
+    if (!mounted || !_isPullResetting) return;
+    final factor = _pullResetController.value;
+    _pullState.value = _PullTransformState(
+      _pullResetStart.offset * factor,
+      1.0 + (_pullResetStart.scale - 1.0) * factor,
+    );
+  }
+
+  void _cancelPullReset() {
+    _pullResetGeneration += 1;
+    _isPullResetting = false;
+    if (_pullResetController.isAnimating) {
+      _pullResetController.stop();
+    }
+  }
+
+  void _recoverInterruptedGesturesIfNeeded() {
+    if (_isPopping) return;
+    if (!_isPullingDown &&
+        !_isPullResetting &&
+        (!_pullState.value.isZero || _isPullingDownNotifier.value)) {
+      _springBackPull();
+    }
+    final double restFlip = _isFlipped ? 1.0 : 0.0;
+    if (!_isDraggingFlipUp &&
+        !_isDraggingFlipDown &&
+        !_flipController.isAnimating &&
+        (_flipController.value - restFlip).abs() > 0.001) {
+      _snapFlipTo(_isFlipped);
     }
   }
 
   void _onPointerDown(PointerDownEvent event) {
     _activePointers += 1;
     if (_activePointers == 1 && !_isFlipped && !_isPopping) {
-      _pullResetController.stop();
+      _cancelPullReset();
+      if (_currentImageScale() > 1.04) {
+        _trackingPointer = null;
+        _isDraggingFlipUp = false;
+        _isDraggingFlipDown = false;
+        _isPullingDown = false;
+        if (!_pullState.value.isZero || _isPullingDownNotifier.value) {
+          _springBackPull();
+        }
+        return;
+      }
       _trackingPointer = event.pointer;
       _pointerStartPos = event.position;
-      _lastPointerPos = event.position;
-      _lastPointerTimeMs = event.timeStamp.inMilliseconds;
-      _pointerVelocityY = 0.0;
+      _velocityTracker = VelocityTracker.withKind(event.kind)
+        ..addPosition(event.timeStamp, event.position);
       _isDraggingFlipUp = false;
       _isDraggingFlipDown = false;
       _isPullingDown = false;
@@ -374,24 +486,54 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     } else if (_activePointers == 1 && _isFlipped && !_isPopping) {
       _trackingPointer = event.pointer;
       _pointerStartPos = event.position;
-      _lastPointerPos = event.position;
-      _lastPointerTimeMs = event.timeStamp.inMilliseconds;
-      _pointerVelocityY = 0.0;
+      _velocityTracker = VelocityTracker.withKind(event.kind)
+        ..addPosition(event.timeStamp, event.position);
       _isDraggingFlipUp = false;
       _isDraggingFlipDown = false;
       _isPullingDown = false;
       _magneticSnapFired = false;
     } else if (_activePointers == 2 && !_isFlipped && !_isPopping) {
+      final bool wasPulling =
+          _isPullingDown ||
+          _isPullResetting ||
+          !_pullState.value.isZero ||
+          _isPullingDownNotifier.value;
+      final bool wasDraggingFlip = _isDraggingFlipUp || _isDraggingFlipDown;
       _trackingPointer = null;
+      _velocityTracker = null;
       _isDraggingFlipUp = false;
       _isDraggingFlipDown = false;
       _isPullingDown = false;
-      _pinchStartedUnzoomed = _currentImageScale() <= 1.04;
-      _pinchMinScaleReached = _currentImageScale();
+      if (wasPulling) {
+        _pinchStartedUnzoomed = false;
+        _pinchMinScaleReached = 1.0;
+        _springBackPull();
+      } else if (wasDraggingFlip) {
+        _pinchStartedUnzoomed = false;
+        _pinchMinScaleReached = 1.0;
+        _snapFlipTo(_isFlipped);
+      } else {
+        _pinchStartedUnzoomed = _currentImageScale() <= 1.04;
+        _pinchMinScaleReached = _currentImageScale();
+      }
     } else {
+      final bool wasPulling =
+          _isPullingDown ||
+          _isPullResetting ||
+          !_pullState.value.isZero ||
+          _isPullingDownNotifier.value;
+      final bool wasDraggingFlip = _isDraggingFlipUp || _isDraggingFlipDown;
       _trackingPointer = null;
+      _velocityTracker = null;
       _isDraggingFlipUp = false;
       _isDraggingFlipDown = false;
+      _isPullingDown = false;
+      if (wasPulling) {
+        _springBackPull();
+      }
+      if (wasDraggingFlip) {
+        _snapFlipTo(_isFlipped);
+      }
     }
   }
 
@@ -403,21 +545,14 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
           _isPopping) {
         return;
       }
-      final nowMs = event.timeStamp.inMilliseconds;
-      if (_lastPointerPos != null) {
-        final dtMs = (nowMs - _lastPointerTimeMs).clamp(1, 200);
-        _pointerVelocityY =
-            ((event.position.dy - _lastPointerPos!.dy) / dtMs) * 1000.0;
-      }
-      _lastPointerPos = event.position;
-      _lastPointerTimeMs = nowMs;
+      _velocityTracker?.addPosition(event.timeStamp, event.position);
 
       final totalDelta = event.position - _pointerStartPos!;
       if (!_isDraggingFlipDown) {
         final bool listAtTop = !_whisperScrollController.hasClients ||
             _whisperScrollController.offset <= 2.0;
         if (totalDelta.dy > 12.0 &&
-            totalDelta.dy.abs() > totalDelta.dx.abs() * 1.15 &&
+            totalDelta.dy.abs() > totalDelta.dx.abs() * 1.35 &&
             listAtTop) {
           FocusManager.instance.primaryFocus?.unfocus();
           setState(() => _isDraggingFlipDown = true);
@@ -454,26 +589,19 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       return;
     }
 
-    final nowMs = event.timeStamp.inMilliseconds;
-    if (_lastPointerPos != null) {
-      final dtMs = (nowMs - _lastPointerTimeMs).clamp(1, 200);
-      _pointerVelocityY =
-          ((event.position.dy - _lastPointerPos!.dy) / dtMs) * 1000.0;
-    }
-    _lastPointerPos = event.position;
-    _lastPointerTimeMs = nowMs;
+    _velocityTracker?.addPosition(event.timeStamp, event.position);
 
     final totalDelta = event.position - _pointerStartPos!;
 
-    // 1. 下拉跟手缩回返回判定
+    // 1. 下拉跟手缩回返回（全程由 ValueNotifier 局部刷新，零整页 rebuild）
     if (_isPullingDown) {
       final screenH = MediaQuery.sizeOf(context).height.clamp(420.0, 1400.0);
       final clampedDy = totalDelta.dy.clamp(0.0, screenH * 0.75);
       final nextScale = (1.0 - clampedDy / (screenH * 1.35)).clamp(0.66, 1.0);
-      setState(() {
-        _pullOffset = Offset(totalDelta.dx * 0.45, clampedDy);
-        _pullScale = nextScale;
-      });
+      _pullState.value = _PullTransformState(
+        Offset(totalDelta.dx * 0.45, clampedDy),
+        nextScale,
+      );
       return;
     }
 
@@ -489,18 +617,17 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       return;
     }
 
-    // 初次进入单向手势分流（低门槛竖向分流，横划依然留给左右切页）
+    // 初次进入单向手势分流（提高竖向斜率门槛至 1.35，减少左右高速切图误触）
     if (totalDelta.dy.abs() > 10.0 &&
-        totalDelta.dy.abs() > totalDelta.dx.abs() * 1.15) {
+        totalDelta.dy.abs() > totalDelta.dx.abs() * 1.35) {
       if (totalDelta.dy > 0) {
         final entries = _liveEntries;
         if (entries.isNotEmpty && _currentIndex < entries.length) {
           widget.hiddenSourcePhotoIdNotifier?.value =
               entries[_currentIndex].photo.id;
         }
-        setState(() {
-          _isPullingDown = true;
-        });
+        _isPullingDown = true;
+        _isPullingDownNotifier.value = true;
       } else {
         setState(() {
           _isDraggingFlipUp = true;
@@ -509,7 +636,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     }
   }
 
-  void _onPointerUpOrCancel(int pointerId) {
+  void _onPointerUpOrCancel(PointerEvent event) {
     _activePointers = (_activePointers - 1).clamp(0, 10);
 
     // 双指捏合缩小退出判定
@@ -518,67 +645,93 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       _pinchStartedUnzoomed = false;
       _pinchMinScaleReached = 1.0;
       if (minReached < 0.88 && !_isFlipped && !_isPopping) {
+        _velocityTracker = null;
         _exitViewerWithCurrentRect();
         return;
       }
     }
 
-    if (pointerId != _trackingPointer) {
+    if (event.pointer != _trackingPointer) {
+      if (_activePointers == 0) {
+        _recoverInterruptedGesturesIfNeeded();
+      }
       return;
     }
     _trackingPointer = null;
+    final double releaseVelocityY =
+        _velocityTracker?.getVelocity().pixelsPerSecond.dy ?? 0.0;
+    _velocityTracker = null;
 
     if (_isDraggingFlipDown) {
       final bool shouldFlipToFront =
-          _flipController.value <= 0.58 || _pointerVelocityY > 400.0;
+          _flipController.value <= 0.58 || releaseVelocityY > 400.0;
       setState(() => _isDraggingFlipDown = false);
-      _snapFlipTo(!shouldFlipToFront);
+      _snapFlipTo(!shouldFlipToFront, velocityY: releaseVelocityY);
       return;
     }
 
     if (_isPullingDown) {
+      final pull = _pullState.value;
       final bool shouldDismiss =
-          _pullOffset.dy > 58.0 || _pointerVelocityY > 360.0;
+          pull.offset.dy > 84.0 || releaseVelocityY > 460.0;
       if (shouldDismiss) {
         _exitViewerWithCurrentRect();
       } else {
-        _springBackPull();
+        _springBackPull(velocityY: releaseVelocityY);
       }
       return;
     }
 
     if (_isDraggingFlipUp) {
       final bool shouldSnapToBack =
-          _flipController.value >= 0.42 || _pointerVelocityY < -400.0;
+          _flipController.value >= 0.42 || releaseVelocityY < -400.0;
       setState(() {
         _isDraggingFlipUp = false;
       });
-      _snapFlipTo(shouldSnapToBack);
+      _snapFlipTo(shouldSnapToBack, velocityY: releaseVelocityY);
+      return;
+    }
+
+    if (_activePointers == 0) {
+      _recoverInterruptedGesturesIfNeeded();
     }
   }
 
-  void _springBackPull() {
-    final startOffset = _pullOffset;
-    final startScale = _pullScale;
-    setState(() {
-      _isPullingDown = false;
-    });
-    _pullResetController.stop();
-    _pullResetController.reset();
+  void _springBackPull({double velocityY = 0.0}) {
+    final startState = _pullState.value;
+    final screenH = MediaQuery.sizeOf(context).height.clamp(420.0, 1400.0);
+    _isPullingDown = false;
+    _isPullingDownNotifier.value = false;
+    _cancelPullReset();
 
-    void listener() {
-      final t = Curves.easeOutCubic.transform(_pullResetController.value);
-      if (!mounted) return;
-      setState(() {
-        _pullOffset = Offset.lerp(startOffset, Offset.zero, t)!;
-        _pullScale = startScale + (1.0 - startScale) * t;
-      });
+    if (startState.isZero || AppMotion.reduceMotionOf(context)) {
+      _pullState.value = _PullTransformState.zero;
+      if (mounted && !_isPopping) {
+        widget.hiddenSourcePhotoIdNotifier?.value = null;
+      }
+      return;
     }
 
-    _pullResetController.addListener(listener);
-    _pullResetController.forward().whenComplete(() {
-      _pullResetController.removeListener(listener);
-      if (mounted && !_isPopping) {
+    final double normalizedVel =
+        (velocityY / math.max(140.0, startState.offset.dy.abs() + screenH * 0.25))
+            .clamp(-4.0, 4.0);
+
+    _pullResetStart = startState;
+    _isPullResetting = true;
+    final int generation = _pullResetGeneration;
+    _pullResetController.value = 1.0;
+
+    final simulation = SpringSimulation(
+      AppMotion.pullBackSpring,
+      1.0,
+      0.0,
+      normalizedVel,
+    );
+    _pullResetController.animateWith(simulation).then<void>((_) {
+      if (!mounted || _pullResetGeneration != generation) return;
+      _isPullResetting = false;
+      _pullState.value = _PullTransformState.zero;
+      if (!_isPopping) {
         widget.hiddenSourcePhotoIdNotifier?.value = null;
       }
     });
@@ -612,6 +765,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       return;
     }
     if (_isPopping) return;
+    _cancelPullReset();
 
     final entries = _liveEntries;
     if (entries.isNotEmpty && _currentIndex < entries.length) {
@@ -628,6 +782,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       _isPopping = true;
       _isPullingDown = false;
     });
+    _isPullingDownNotifier.value = false;
     Navigator.of(context).pop();
   }
 
@@ -818,7 +973,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   @override
   Widget build(BuildContext context) {
     final media = MediaQuery.of(context);
-    final reduceMotion = media.disableAnimations;
+    final reduceMotion = AppMotion.reduceMotionOf(context);
 
     return PopScope(
       canPop: false,
@@ -841,9 +996,8 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
           final currentEntry = entries[safeIdx];
           final currentPhoto = currentEntry.photo;
           final whispers = widget.interactionStore.whispersFor(currentPhoto);
-          final bool overlayVisible =
+          final bool baseOverlayVisible =
               (_showOverlay &&
-                  !_isPullingDown &&
                   !_isPopping &&
                   !_isDraggingFlipUp &&
                   !_isDraggingFlipDown) ||
@@ -851,289 +1005,284 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
           final String indexText =
               '${(safeIdx + 1).toString().padLeft(2, '0')} / ${entries.length.toString().padLeft(2, '0')}';
 
-          final double pullFade = _isPullingDown
-              ? (1.0 - _pullOffset.dy / (media.size.height * 0.45)).clamp(
-                  0.0,
-                  1.0,
-                )
-              : 1.0;
-
           final AdaptivePhotoTheme theme = AdaptivePhotoTheme.fromPhoto(
             currentPhoto,
             atmosphere: widget.libraryStore.themeAtmosphere,
           );
 
+          Widget buildBackPostcard() {
+            return ValueListenableBuilder<Offset>(
+              valueListenable: TiltSensorService.instance.tilt,
+              builder: (context, tilt, _) {
+                return FloatingCrystalPostcard(
+                  photo: currentPhoto,
+                  whispers: whispers,
+                  activeAuthor: _activeAuthor,
+                  authorOptions: _authorOptions(),
+                  theme: theme,
+                  tilt: reduceMotion ? Offset.zero : tilt,
+                  textController: _whisperController,
+                  scrollController: _whisperScrollController,
+                  disableListScroll: _isDraggingFlipDown,
+                  onAuthorChanged: (author) {
+                    V3HapticsBridge.trigger('glass_switch');
+                    setState(() => _activeAuthor = author);
+                  },
+                  onSubmit: () => _submitWhisper(currentPhoto),
+                  onFlipBack: () => _snapFlipTo(false),
+                  onExportPostcard: () => showPostcardExportSheet(
+                    context,
+                    entry: currentEntry,
+                    libraryStore: widget.libraryStore,
+                    interactionStore: widget.interactionStore,
+                    theme: theme,
+                  ),
+                );
+              },
+            );
+          }
+
+          final Widget viewerCardLayer = reduceMotion
+              ? AnimatedSwitcher(
+                  duration: AppMotion.reducedMotionFade,
+                  child: _isFlipped
+                      ? KeyedSubtree(
+                          key: const ValueKey<String>('viewer_back_reduced'),
+                          child: buildBackPostcard(),
+                        )
+                      : KeyedSubtree(
+                          key: const ValueKey<String>('viewer_front_reduced'),
+                          child: _buildFrontPhotoPageView(
+                            media,
+                            reduceMotion,
+                            entries,
+                            currentPhoto,
+                            theme,
+                          ),
+                        ),
+                )
+              : AnimatedBuilder(
+                  animation: _flipController,
+                  builder: (context, _) {
+                    final rawV = _flipController.value;
+                    final v = rawV.clamp(0.0, 1.0);
+                    final angleX = -rawV * math.pi;
+                    final angleY = math.sin(v * math.pi) * 0.08;
+                    final scale = 1.0 - 0.10 * math.sin(math.pi * v);
+                    final showBack = rawV > 0.5;
+
+                    final matrix = Matrix4.identity()
+                      ..setEntry(3, 2, 0.0011)
+                      ..scaleByDouble(scale, scale, 1.0, 1.0)
+                      ..rotateX(angleX)
+                      ..rotateY(angleY);
+
+                    return Transform(
+                      transform: matrix,
+                      alignment: Alignment.center,
+                      child: showBack
+                          ? Transform(
+                              alignment: Alignment.center,
+                              transform: Matrix4.rotationX(math.pi),
+                              child: buildBackPostcard(),
+                            )
+                          : Stack(
+                              fit: StackFit.expand,
+                              children: <Widget>[
+                                _buildFrontPhotoPageView(
+                                  media,
+                                  reduceMotion,
+                                  entries,
+                                  currentPhoto,
+                                  theme,
+                                ),
+                                if (v > 0.01 && v < 0.5)
+                                  Positioned.fill(
+                                    child: IgnorePointer(
+                                      child: DecoratedBox(
+                                        decoration: BoxDecoration(
+                                          gradient: LinearGradient(
+                                            begin: Alignment(
+                                              -0.6,
+                                              1.2 - v * 3.8,
+                                            ),
+                                            end: Alignment(
+                                              0.6,
+                                              0.4 - v * 3.8,
+                                            ),
+                                            colors: <Color>[
+                                              Colors.transparent,
+                                              Colors.white.withValues(
+                                                alpha:
+                                                    0.24 * math.sin(v * math.pi),
+                                              ),
+                                              theme.accent.withValues(
+                                                alpha:
+                                                    0.16 * math.sin(v * math.pi),
+                                              ),
+                                              Colors.transparent,
+                                            ],
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                    );
+                  },
+                );
+
           return Stack(
             fit: StackFit.expand,
             children: <Widget>[
-              // 自适应流光背景（独立底层隔离 + 随滑图实时插值，零前景整页重建）
+              // 自适应流光背景（独立底层隔离 + 随滑图插值 + 局部下拉淡出，零前景整页重建）
               Positioned.fill(
                 child: RepaintBoundary(
-                  child: AnimatedBuilder(
-                    animation: _pageController,
-                    builder: (context, _) {
-                      final double livePage = (_pageController.hasClients &&
-                              _pageController.position.haveDimensions)
-                          ? (_pageController.page ?? safeIdx.toDouble())
-                          : safeIdx.toDouble();
-                      final int firstIdx =
-                          livePage.floor().clamp(0, entries.length - 1);
-                      final int nextIdx =
-                          livePage.ceil().clamp(0, entries.length - 1);
-                      final double frac = (livePage - firstIdx).clamp(0.0, 1.0);
-                      final AdaptivePhotoTheme liveBgTheme =
-                          AdaptivePhotoTheme.lerp(
-                            AdaptivePhotoTheme.fromPhoto(
-                              entries[firstIdx].photo,
-                              atmosphere: widget.libraryStore.themeAtmosphere,
-                            ),
-                            AdaptivePhotoTheme.fromPhoto(
-                              entries[nextIdx].photo,
-                              atmosphere: widget.libraryStore.themeAtmosphere,
-                            ),
-                            frac,
-                          );
-                      final canvas = SilkShaderCanvas(
-                        theme: liveBgTheme,
-                        animate: false,
-                        tiltListenable: TiltSensorService.instance.tilt,
-                        tyndallIntensity: _isFlipped ? 0.56 : 0.42,
-                      );
-                      if (!_isPullingDown) {
-                        return canvas;
-                      }
-                      return Opacity(opacity: pullFade, child: canvas);
+                  child: ValueListenableBuilder<_PullTransformState>(
+                    valueListenable: _pullState,
+                    builder: (context, pull, bgChild) {
+                      final double pullFade = pull.offset.dy <= 0.5
+                          ? 1.0
+                          : (1.0 - pull.offset.dy / (media.size.height * 0.45))
+                              .clamp(0.0, 1.0);
+                      return Opacity(opacity: pullFade, child: bgChild);
                     },
+                    child: AnimatedBuilder(
+                      animation: _pageController,
+                      builder: (context, _) {
+                        final double livePage = (_pageController.hasClients &&
+                                _pageController.position.haveDimensions)
+                            ? (_pageController.page ?? safeIdx.toDouble())
+                            : safeIdx.toDouble();
+                        final int firstIdx =
+                            livePage.floor().clamp(0, entries.length - 1);
+                        final int nextIdx =
+                            livePage.ceil().clamp(0, entries.length - 1);
+                        final double frac = (livePage - firstIdx).clamp(0.0, 1.0);
+                        final AdaptivePhotoTheme liveBgTheme =
+                            AdaptivePhotoTheme.lerp(
+                              AdaptivePhotoTheme.fromPhoto(
+                                entries[firstIdx].photo,
+                                atmosphere: widget.libraryStore.themeAtmosphere,
+                              ),
+                              AdaptivePhotoTheme.fromPhoto(
+                                entries[nextIdx].photo,
+                                atmosphere: widget.libraryStore.themeAtmosphere,
+                              ),
+                              frac,
+                            );
+                        return SilkShaderCanvas(
+                          theme: liveBgTheme,
+                          animate: false,
+                          tiltListenable:
+                              reduceMotion ? null : TiltSensorService.instance.tilt,
+                          tyndallIntensity: _isFlipped ? 0.56 : 0.42,
+                        );
+                      },
+                    ),
                   ),
                 ),
               ),
 
-                  Listener(
-                    onPointerDown: _onPointerDown,
-                    onPointerMove: _onPointerMove,
-                    onPointerUp: (e) => _onPointerUpOrCancel(e.pointer),
-                    onPointerCancel: (e) => _onPointerUpOrCancel(e.pointer),
-                    child: Scaffold(
-                      backgroundColor: Colors.transparent,
-                      resizeToAvoidBottomInset: true,
-                      body: Stack(
-                        fit: StackFit.expand,
-                        children: <Widget>[
-                          // 零重影转场协调：当路由正在做单图层展开/归位时隐藏内部主图
-                          ValueListenableBuilder<bool>(
-                            valueListenable:
-                                widget.hideViewerPhotoNotifier ??
-                                _neverHideFallback,
-                            builder: (context, hideMainPhoto, _) {
-                              return Visibility(
-                                visible: !hideMainPhoto,
-                                maintainState: true,
-                                maintainAnimation: true,
-                                maintainSize: true,
-                                child: Transform.translate(
-                                  offset: _pullOffset,
-                                  child: Transform.scale(
-                                    scale: _pullScale,
-                                    child: AnimatedBuilder(
-                                      animation: Listenable.merge(<Listenable>[
-                                        _flipController,
-                                        _peekController,
-                                      ]),
-                                      builder: (context, _) {
-                                        final peekV = _peekController.value * 0.045;
-                                        final v =
-                                            (_flipController.value + peekV).clamp(
-                                              0.0,
-                                              1.0,
-                                            );
-                                        final angleX = -v * math.pi;
-                                        final angleY =
-                                            math.sin(v * math.pi) * 0.08;
-                                        final scale =
-                                            1.0 - 0.10 * math.sin(math.pi * v);
-                                        final showBack = v > 0.5;
+              Listener(
+                onPointerDown: _onPointerDown,
+                onPointerMove: _onPointerMove,
+                onPointerUp: _onPointerUpOrCancel,
+                onPointerCancel: _onPointerUpOrCancel,
+                child: Scaffold(
+                  backgroundColor: Colors.transparent,
+                  resizeToAvoidBottomInset: true,
+                  body: Stack(
+                    fit: StackFit.expand,
+                    children: <Widget>[
+                      // 零重影转场协调：当路由正在做单图层展开/归位时隐藏内部主图
+                      ValueListenableBuilder<bool>(
+                        valueListenable:
+                            widget.hideViewerPhotoNotifier ??
+                            _neverHideFallback,
+                        builder: (context, hideMainPhoto, child) {
+                          return Visibility(
+                            visible: !hideMainPhoto,
+                            maintainState: true,
+                            maintainAnimation: true,
+                            maintainSize: true,
+                            child: child!,
+                          );
+                        },
+                        child: ValueListenableBuilder<_PullTransformState>(
+                          valueListenable: _pullState,
+                          builder: (context, pull, child) {
+                            return Transform.translate(
+                              offset: pull.offset,
+                              child: Transform.scale(
+                                scale: pull.scale,
+                                child: child,
+                              ),
+                            );
+                          },
+                          child: viewerCardLayer,
+                        ),
+                      ),
 
-                                        final matrix = Matrix4.identity()
-                                          ..setEntry(3, 2, 0.0011)
-                                          ..scaleByDouble(scale, scale, 1.0, 1.0)
-                                          ..rotateX(angleX)
-                                          ..rotateY(angleY);
-
-                                        return Transform(
-                                          transform: matrix,
-                                          alignment: Alignment.center,
-                                          child: showBack
-                                              ? Transform(
-                                                  alignment: Alignment.center,
-                                                  transform:
-                                                      Matrix4.rotationX(math.pi),
-                                                  child: ValueListenableBuilder<
-                                                    Offset
-                                                  >(
-                                                    valueListenable:
-                                                        TiltSensorService
-                                                            .instance
-                                                            .tilt,
-                                                    builder:
-                                                        (context, tilt, _) {
-                                                      return FloatingCrystalPostcard(
-                                                        photo: currentPhoto,
-                                                        whispers: whispers,
-                                                        activeAuthor:
-                                                            _activeAuthor,
-                                                        authorOptions:
-                                                            _authorOptions(),
-                                                        theme: theme,
-                                                        tilt: tilt,
-                                                        textController:
-                                                            _whisperController,
-                                                        scrollController:
-                                                            _whisperScrollController,
-                                                        disableListScroll:
-                                                            _isDraggingFlipDown,
-                                                        onAuthorChanged: (
-                                                          author,
-                                                        ) {
-                                                          V3HapticsBridge.trigger(
-                                                            'glass_switch',
-                                                          );
-                                                          setState(
-                                                            () =>
-                                                                _activeAuthor =
-                                                                    author,
-                                                          );
-                                                        },
-                                                        onSubmit: () =>
-                                                            _submitWhisper(
-                                                              currentPhoto,
-                                                            ),
-                                                        onFlipBack: () =>
-                                                            _snapFlipTo(false),
-                                                        onExportPostcard: () =>
-                                                            showPostcardExportSheet(
-                                                              context,
-                                                              entry:
-                                                                  currentEntry,
-                                                              libraryStore: widget
-                                                                  .libraryStore,
-                                                              interactionStore:
-                                                                  widget
-                                                                      .interactionStore,
-                                                              theme: theme,
-                                                            ),
-                                                      );
-                                                    },
-                                                  ),
-                                                )
-                                              : Stack(
-                                                  fit: StackFit.expand,
-                                                  children: <Widget>[
-                                                    _buildFrontPhotoPageView(
-                                                      media,
-                                                      reduceMotion,
-                                                      entries,
-                                                      currentPhoto,
-                                                      theme,
-                                                    ),
-                                                    if (v > 0.01 && v < 0.5)
-                                                      Positioned.fill(
-                                                        child: IgnorePointer(
-                                                          child: DecoratedBox(
-                                                            decoration: BoxDecoration(
-                                                              gradient: LinearGradient(
-                                                                begin: Alignment(
-                                                                  -0.6,
-                                                                  1.2 - v * 3.8,
-                                                                ),
-                                                                end: Alignment(
-                                                                  0.6,
-                                                                  0.4 - v * 3.8,
-                                                                ),
-                                                                colors: <Color>[
-                                                                  Colors
-                                                                      .transparent,
-                                                                  Colors.white
-                                                                      .withValues(
-                                                                        alpha:
-                                                                            0.24 *
-                                                                            math.sin(
-                                                                              v * math.pi,
-                                                                            ),
-                                                                      ),
-                                                                  theme.accent
-                                                                      .withValues(
-                                                                        alpha:
-                                                                            0.16 *
-                                                                            math.sin(
-                                                                              v * math.pi,
-                                                                            ),
-                                                                      ),
-                                                                  Colors
-                                                                      .transparent,
-                                                                ],
-                                                              ),
-                                                            ),
-                                                          ),
-                                                        ),
-                                                      ),
-                                                  ],
-                                                ),
-                                        );
-                                      },
-                                    ),
-                                  ),
-                                ),
-                              );
-                            },
-                          ),
-
-                          // 顶部极简透明返回、页码与更多管理菜单
-                          Positioned(
-                            top: 0,
-                            left: 0,
-                            right: 0,
-                            child: ViewerTopOverlayBar(
-                              visible: overlayVisible,
+                      // 顶部极简透明返回、页码与更多管理菜单
+                      Positioned(
+                        top: 0,
+                        left: 0,
+                        right: 0,
+                        child: ValueListenableBuilder<bool>(
+                          valueListenable: _isPullingDownNotifier,
+                          builder: (context, isPulling, _) {
+                            return ViewerTopOverlayBar(
+                              visible: baseOverlayVisible && !isPulling,
                               isFlipped: _isFlipped,
                               indexText: indexText,
                               theme: theme,
                               onBackTap: _exitViewerWithCurrentRect,
                               onMoreTap: () =>
                                   _openMoreActions(currentEntry, theme),
-                            ),
-                          ),
+                            );
+                          },
+                        ),
+                      ),
 
-                          // 极简正面底部：自适应背景过渡 + 短句地点 + 右下呼吸星芒 + 底端上滑提示
-                          if (!_isFlipped)
-                            Positioned(
-                              left: 0,
-                              right: 0,
-                              bottom: 0,
-                              child: ViewerBottomOverlayBar(
-                                visible: overlayVisible,
+                      // 极简正面底部：自适应背景过渡 + 短句地点 + 右下呼吸星芒 + 轻量级上滑提示
+                      if (!_isFlipped)
+                        Positioned(
+                          left: 0,
+                          right: 0,
+                          bottom: 0,
+                          child: ValueListenableBuilder<bool>(
+                            valueListenable: _isPullingDownNotifier,
+                            builder: (context, isPulling, _) {
+                              return ViewerBottomOverlayBar(
+                                visible: baseOverlayVisible && !isPulling,
                                 photo: currentPhoto,
                                 whisperCount: whispers.length,
                                 extraHeartListenable: widget.interactionStore
                                     .extraHeartListenableFor(currentPhoto.id),
                                 heartButtonKey: _heartButtonKey,
                                 theme: theme,
+                                flipHintAnimation: _peekController,
                                 onHeartTap: () =>
                                     _triggerHeartSparkle(currentPhoto),
                                 onFlipToBackTap: () => _snapFlipTo(true),
-                              ),
-                            ),
-
-                          Positioned.fill(
-                            child: SparkleBurstOverlay(
-                              controller: _sparkleController,
-                            ),
+                              );
+                            },
                           ),
-                        ],
+                        ),
+
+                      Positioned.fill(
+                        child: SparkleBurstOverlay(
+                          controller: _sparkleController,
+                        ),
                       ),
-                    ),
+                    ],
                   ),
-                ],
-              );
+                ),
+              ),
+            ],
+          );
         },
       ),
     );
@@ -1163,6 +1312,10 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
         itemCount: entries.length,
         scrollDirection: Axis.horizontal,
         onPageChanged: (index) {
+          final delta = index - _currentIndex;
+          if (delta != 0) {
+            _lastPageDirection = delta > 0 ? 1 : -1;
+          }
           setState(() {
             _currentIndex = index;
           });

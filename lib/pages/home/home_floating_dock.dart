@@ -160,18 +160,20 @@ class _DockTabButton extends StatelessWidget {
   }
 }
 
-/// 时间流多选状态下的底部批量操作栏（移入相册 / 删除）。
+/// 时间流多选状态下的底部批量操作栏（整理 / 移入相册 / 删除）。
 class HomeTimelineSelectionBar extends StatelessWidget {
   const HomeTimelineSelectionBar({
     super.key,
     required this.theme,
     required this.selectedCount,
+    this.onBatchEditPressed,
     required this.onMovePressed,
     required this.onDeletePressed,
   });
 
   final AdaptivePhotoTheme theme;
   final int selectedCount;
+  final VoidCallback? onBatchEditPressed;
   final VoidCallback onMovePressed;
   final VoidCallback onDeletePressed;
 
@@ -193,49 +195,96 @@ class HomeTimelineSelectionBar extends StatelessWidget {
               color: theme.textPrimary,
             ),
           ),
-          const Spacer(),
-          SpringPressable(
-            onTap: selectedCount == 0 ? () {} : onMovePressed,
-            borderRadius: 999,
-            rippleColor: theme.accent,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 7),
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(999),
-                color: selectedCount == 0
-                    ? theme.controlActiveBg.withValues(alpha: 0.35)
-                    : theme.controlActiveBg,
-              ),
-              child: Text(
-                '移入相册',
-                style: TextStyle(
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w600,
-                  color: theme.controlActiveFg,
-                ),
-              ),
-            ),
-          ),
           const SizedBox(width: 8),
-          SpringPressable(
-            onTap: selectedCount == 0 ? () {} : onDeletePressed,
-            borderRadius: 999,
-            rippleColor: const Color(0xFFFF6B7A),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(999),
-                color: const Color(0xFFFF6B7A).withValues(
-                  alpha: selectedCount == 0 ? 0.12 : 0.2,
-                ),
-              ),
-              child: Text(
-                '删除',
-                style: TextStyle(
-                  fontSize: 12.5,
-                  color: selectedCount == 0
-                      ? theme.textSecondary
-                      : const Color(0xFFFF6B7A),
+          Expanded(
+            child: Align(
+              alignment: Alignment.centerRight,
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    if (onBatchEditPressed != null) ...<Widget>[
+                      SpringPressable(
+                        onTap: selectedCount == 0 ? () {} : onBatchEditPressed,
+                        borderRadius: 999,
+                        rippleColor: theme.accent,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 11,
+                            vertical: 7,
+                          ),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
+                            color: theme.cardSurfaceBg,
+                            border: Border.all(color: theme.cardBorderColor),
+                          ),
+                          child: Text(
+                            '整理',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: selectedCount == 0
+                                  ? theme.textSecondary
+                                  : theme.textPrimary,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                    ],
+                    SpringPressable(
+                      onTap: selectedCount == 0 ? () {} : onMovePressed,
+                      borderRadius: 999,
+                      rippleColor: theme.accent,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 7,
+                        ),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(999),
+                          color: selectedCount == 0
+                              ? theme.controlActiveBg.withValues(alpha: 0.35)
+                              : theme.controlActiveBg,
+                        ),
+                        child: Text(
+                          '移入相册',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                            color: theme.controlActiveFg,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    SpringPressable(
+                      onTap: selectedCount == 0 ? () {} : onDeletePressed,
+                      borderRadius: 999,
+                      rippleColor: const Color(0xFFFF6B7A),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 11,
+                          vertical: 7,
+                        ),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(999),
+                          color: const Color(0xFFFF6B7A).withValues(
+                            alpha: selectedCount == 0 ? 0.12 : 0.2,
+                          ),
+                        ),
+                        child: Text(
+                          '删除',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: selectedCount == 0
+                                ? theme.textSecondary
+                                : const Color(0xFFFF6B7A),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ),

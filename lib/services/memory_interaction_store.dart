@@ -10,6 +10,8 @@ import '../models/album_model.dart';
 class MemoryInteractionStore extends ChangeNotifier {
   MemoryInteractionStore();
 
+  static const int currentSchemaVersion = 2;
+
   static const MethodChannel _channel = MethodChannel(
     'couple_photo_prototype/storage',
   );
@@ -194,6 +196,46 @@ class MemoryInteractionStore extends ChangeNotifier {
     );
   }
 
+  /// 清理已确认删除照片的孤儿心动、悄悄话与局部计数监听。
+  bool removePhotoInteractions(Iterable<String> photoIds) {
+    var changed = false;
+    for (final photoId in photoIds) {
+      if (_hearts.remove(photoId) != null) {
+        changed = true;
+      }
+      if (_userWhispers.remove(photoId) != null) {
+        changed = true;
+      }
+      final notifier = _heartNotifiers.remove(photoId);
+      if (notifier != null) {
+        notifier.value = 0;
+        // ignore: invalid_use_of_protected_member
+        if (!notifier.hasListeners) {
+          notifier.dispose();
+        }
+      }
+    }
+    if (!changed) return false;
+    _updateTotal();
+    if (!_disposed) {
+      notifyListeners();
+    }
+    _scheduleWrite();
+    return true;
+  }
+
+  /// 依据当前全库有效照片 ID 对账清理历史遗留孤儿互动数据。
+  bool purgeMissingPhotoIds(Set<String> activePhotoIds) {
+    final orphanIds = <String>{
+      for (final id in _hearts.keys)
+        if (!activePhotoIds.contains(id)) id,
+      for (final id in _userWhispers.keys)
+        if (!activePhotoIds.contains(id)) id,
+    };
+    if (orphanIds.isEmpty) return false;
+    return removePhotoInteractions(orphanIds);
+  }
+
   void _scheduleWrite() {
     _version++;
     _debounce?.cancel();
@@ -208,6 +250,17 @@ class MemoryInteractionStore extends ChangeNotifier {
     _debounce?.cancel();
     _debounce = null;
     return _persist(flushVersion: _version);
+  }
+
+  Future<void> removePhotoInteractionsDurably(Set<String> photoIds) async {
+    await load();
+    if (_disposed) throw StateError('Interaction store is closed');
+    removePhotoInteractions(photoIds);
+    final targetVersion = _version;
+    await flush();
+    if (_persistedVersion < targetVersion) {
+      throw StateError('Unable to persist interaction cleanup');
+    }
   }
 
   Future<void> _persist({int? flushVersion}) async {
@@ -234,6 +287,7 @@ class MemoryInteractionStore extends ChangeNotifier {
   Future<bool> _writeSnapshot() async {
     final version = _version;
     final payload = <String, dynamic>{
+      'schemaVersion': currentSchemaVersion,
       'hearts': _hearts,
       'whispers': _userWhispers.map(
         (key, value) => MapEntry(key, value.map((w) => w.toJson()).toList()),

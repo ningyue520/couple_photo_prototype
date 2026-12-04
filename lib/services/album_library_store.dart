@@ -32,13 +32,36 @@ class AlbumDeletionException implements Exception {
 class AlbumLibraryStore extends ChangeNotifier {
   AlbumLibraryStore({
     Future<ExtractedPhotoPalette> Function(String)? extractPalette,
+    this.onPhotosDeletedCommitted,
   }) : _extractPalette =
            extractPalette ?? PhotoPaletteExtractor.extractFromPath;
 
+  static const int currentSchemaVersion = 2;
+
   final Future<ExtractedPhotoPalette> Function(String) _extractPalette;
+  void Function(Set<String> removedPhotoIds)? onPhotosDeletedCommitted;
   final Map<String, int> _pendingFileDeletions = <String, int>{};
+  final Map<String, ({String path, bool isLocal, int version})>
+  _pendingInteractionCleanups =
+      <String, ({String path, bool isLocal, int version})>{};
   final Set<String> _deletedLocalPhotoPaths = <String>{};
   Future<void>? _cleanupFuture;
+  Future<void>? _interactionCleanupFuture;
+  Future<void> Function(Set<String>)? _durableInteractionCleanup;
+  final Set<String> _interactionCleanupIds = <String>{};
+  final Set<String> _interactionCleanupPaths = <String>{};
+
+  void attachInteractionCleanup(
+    void Function(Set<String> removedPhotoIds)? callback,
+  ) {
+    onPhotosDeletedCommitted = callback;
+  }
+
+  void attachDurableInteractionCleanup(
+    Future<void> Function(Set<String>) callback,
+  ) {
+    _durableInteractionCleanup = callback;
+  }
 
   static const MethodChannel _channel = MethodChannel(
     'couple_photo_prototype/storage',
@@ -81,6 +104,10 @@ class AlbumLibraryStore extends ChangeNotifier {
   Timer? _debounce;
   int _version = 0;
   int _persistedVersion = 0;
+  int _idSeq = 0;
+  bool _hydratingPalettes = false;
+  bool _pendingHydration = false;
+  String? _priorityAlbumId;
 
   bool get isLoaded => _loaded;
   String get coupleLabel => _coupleLabel;
@@ -208,10 +235,21 @@ class AlbumLibraryStore extends ChangeNotifier {
       final rawAlbums = decoded['albums'];
       final rawCats = decoded['categories'];
       final pending = decoded['pendingFileDeletions'];
+      final pendingInteractions = decoded['pendingInteractionCleanups'];
       if (rawAlbums is! List ||
           (pending != null &&
               (pending is! List ||
                   pending.any((p) => p is! String || p.isEmpty))) ||
+          (pendingInteractions != null &&
+              (pendingInteractions is! List ||
+                  pendingInteractions.any(
+                    (item) =>
+                        item is! Map ||
+                        item['id'] is! String ||
+                        (item['id'] as String).isEmpty ||
+                        item['path'] is! String ||
+                        item['isLocal'] is! bool,
+                  ))) ||
           (rawCats != null &&
               (rawCats is! List || rawCats.any((value) => value is! String))) ||
           (decoded['coupleLabel'] != null &&
@@ -277,6 +315,15 @@ class AlbumLibraryStore extends ChangeNotifier {
           _pendingFileDeletions[path] = 0;
         }
       }
+      if (pendingInteractions is List) {
+        for (final item in pendingInteractions) {
+          _pendingInteractionCleanups[item['id'] as String] = (
+            path: item['path'] as String,
+            isLocal: item['isLocal'] as bool,
+            version: 0,
+          );
+        }
+      }
       if (savedCouple != null && savedCouple.trim().isNotEmpty) {
         final trimmed = savedCouple.trim();
         if (cleanedLegacyDemo &&
@@ -323,7 +370,8 @@ class AlbumLibraryStore extends ChangeNotifier {
     if (!_disposed) {
       notifyListeners();
       unawaited(_hydratePalettes());
-      if (_pendingFileDeletions.isNotEmpty) {
+      if (_pendingFileDeletions.isNotEmpty ||
+          _pendingInteractionCleanups.isNotEmpty) {
         unawaited(
           Future<void>(() async {
             try {
@@ -337,14 +385,75 @@ class AlbumLibraryStore extends ChangeNotifier {
     }
   }
 
+  /// 将当前浏览相册排入取色队列最高优先级。
+  void prioritizeAlbumPalette(String albumId) {
+    _priorityAlbumId = albumId;
+    if (_loaded && !_disposed) {
+      unawaited(_hydratePalettes());
+    }
+  }
+
   Future<void> _hydratePalettes() async {
-    final targets = <({String albumId, PhotoItem photo})>[
-      for (final album in _albums)
-        for (final photo in album.photos)
-          if (photo.isLightTone == null) (albumId: album.albumId, photo: photo),
-    ];
-    var changed = false;
+    if (_disposed) return;
+    if (_hydratingPalettes) {
+      _pendingHydration = true;
+      return;
+    }
+    _hydratingPalettes = true;
+    try {
+      do {
+        _pendingHydration = false;
+        await _runPaletteHydrationPass();
+      } while (_pendingHydration && !_disposed);
+    } finally {
+      _hydratingPalettes = false;
+    }
+  }
+
+  List<({String albumId, PhotoItem photo})> _collectPaletteTargets() {
+    final seen = <String>{};
+    final result = <({String albumId, PhotoItem photo})>[];
+
+    void addTarget(AlbumModel album, PhotoItem photo) {
+      if (photo.isLightTone != null) return;
+      final key = '${album.albumId}::${photo.id}::${photo.assetPath}';
+      if (seen.add(key)) {
+        result.add((albumId: album.albumId, photo: photo));
+      }
+    }
+
+    final priorityId = _priorityAlbumId;
+    if (priorityId != null) {
+      final priorityAlbum = albumById(priorityId);
+      if (priorityAlbum != null) {
+        final cover = priorityAlbum.coverPhotoOrNull;
+        if (cover != null) addTarget(priorityAlbum, cover);
+        for (final photo in priorityAlbum.photos) {
+          addTarget(priorityAlbum, photo);
+        }
+      }
+    }
+
+    for (final album in _albums) {
+      final cover = album.coverPhotoOrNull;
+      if (cover != null) addTarget(album, cover);
+    }
+
+    for (final album in _albums) {
+      for (final photo in album.photos) {
+        addTarget(album, photo);
+      }
+    }
+
+    return result;
+  }
+
+  Future<void> _runPaletteHydrationPass() async {
+    const int batchSize = 6;
+    final targets = _collectPaletteTargets();
+    var pendingBatch = 0;
     for (final target in targets) {
+      if (_disposed) return;
       final photo = target.photo;
       final extracted = await _extractPalette(photo.assetPath);
       if (_disposed) return;
@@ -367,9 +476,16 @@ class AlbumLibraryStore extends ChangeNotifier {
       );
       _albums[ai] = album.copyWith(photos: photos);
       _invalidateQueryCaches();
-      changed = true;
+      pendingBatch++;
+      if (pendingBatch >= batchSize) {
+        pendingBatch = 0;
+        if (!_disposed) {
+          notifyListeners();
+          _scheduleWrite();
+        }
+      }
     }
-    if (changed && !_disposed) {
+    if (pendingBatch > 0 && !_disposed) {
       notifyListeners();
       _scheduleWrite();
     }
@@ -387,9 +503,11 @@ class AlbumLibraryStore extends ChangeNotifier {
   );
 
   bool _canAttachPhoto(PhotoItem photo) =>
-      !photo.isLocalFile ||
-      (!_pendingFileDeletions.containsKey(photo.assetPath) &&
-          !_deletedLocalPhotoPaths.contains(photo.assetPath));
+      !_interactionCleanupIds.contains(photo.id) &&
+      !_interactionCleanupPaths.contains(photo.assetPath) &&
+      (!photo.isLocalFile ||
+          (!_pendingFileDeletions.containsKey(photo.assetPath) &&
+              !_deletedLocalPhotoPaths.contains(photo.assetPath)));
 
   List<AlbumModel> albumsForCategory(String? category) {
     if (category == null || category == '全部') {
@@ -409,6 +527,30 @@ class AlbumLibraryStore extends ChangeNotifier {
   List<LibraryPhotoEntry> get orderedPhotoEntries =>
       _orderedPhotoEntries ??= _buildOrderedPhotoEntries();
 
+  /// 将 `yyyy.MM.dd` 与 `HH:mm` 合成毫秒级本地拍摄时间戳；日期无效时返回 null。
+  static int? composeTakenAtMs(String dateLabel, String timeLabel) {
+    final date = _parseDate(dateLabel);
+    if (date == null) return null;
+    var hour = 0;
+    var minute = 0;
+    final parts = timeLabel.trim().split(':');
+    if (parts.length == 2) {
+      final h = int.tryParse(parts[0]);
+      final m = int.tryParse(parts[1]);
+      if (h != null && h >= 0 && h <= 23 && m != null && m >= 0 && m <= 59) {
+        hour = h;
+        minute = m;
+      }
+    }
+    return DateTime(date.year, date.month, date.day, hour, minute)
+        .millisecondsSinceEpoch;
+  }
+
+  int _sortTimestampFor(PhotoItem photo) {
+    if (photo.effectiveTakenAtMs > 0) return photo.effectiveTakenAtMs;
+    return composeTakenAtMs(photo.dateLabel, photo.timeLabel) ?? 0;
+  }
+
   List<LibraryPhotoEntry> _buildOrderedPhotoEntries() {
     final list = <LibraryPhotoEntry>[];
     for (final album in albums) {
@@ -417,10 +559,10 @@ class AlbumLibraryStore extends ChangeNotifier {
       }
     }
     list.sort((a, b) {
+      final tsCmp = _sortTimestampFor(b.photo).compareTo(_sortTimestampFor(a.photo));
+      if (tsCmp != 0) return tsCmp;
       final dateCmp = b.photo.dateLabel.compareTo(a.photo.dateLabel);
       if (dateCmp != 0) return dateCmp;
-      final tsCmp = b.photo.createdAtMs.compareTo(a.photo.createdAtMs);
-      if (tsCmp != 0) return tsCmp;
       return b.photo.timeLabel.compareTo(a.photo.timeLabel);
     });
     return List<LibraryPhotoEntry>.unmodifiable(list);
@@ -635,7 +777,7 @@ class AlbumLibraryStore extends ChangeNotifier {
     final cleanDate = (date == null || date.trim().isEmpty)
         ? _formatDate(now)
         : date.trim();
-    final id = 'album_$nowMs';
+    final id = 'album_${nowMs}_${_idSeq++}';
     final photos = List<PhotoItem>.unmodifiable(
       initialPhotos.where(_canAttachPhoto),
     );
@@ -702,11 +844,14 @@ class AlbumLibraryStore extends ChangeNotifier {
     if (idx < 0) return;
     final removed = _albums.removeAt(idx);
     _scheduleWrite();
-    if (deleteLocalFiles) {
-      for (final photo in removed.photos) {
-        if (photo.isLocalFile) {
-          _pendingFileDeletions[photo.pathIfLocal] = _version;
-        }
+    for (final photo in removed.photos) {
+      _pendingInteractionCleanups[photo.id] = (
+        path: photo.assetPath,
+        isLocal: photo.isLocalFile,
+        version: _version,
+      );
+      if (deleteLocalFiles && photo.isLocalFile) {
+        _pendingFileDeletions[photo.pathIfLocal] = _version;
       }
     }
     notifyListeners();
@@ -742,6 +887,9 @@ class AlbumLibraryStore extends ChangeNotifier {
           exifTag: '${r.width}×${r.height} · Digital',
           initialHearts: 1,
           createdAtMs: r.createdAtMs,
+          takenAtMs: r.takenAtMs,
+          takenTimeSource: r.takenTimeSource ?? 'unknown',
+          exifSummary: r.exifSummary,
         ),
       );
     }
@@ -789,6 +937,8 @@ class AlbumLibraryStore extends ChangeNotifier {
     String? location,
     String? dateLabel,
     String? timeLabel,
+    int? takenAtMs,
+    String? takenTimeSource,
   }) {
     final ai = _albums.indexWhere((a) => a.albumId == albumId);
     if (ai < 0) return;
@@ -796,15 +946,78 @@ class AlbumLibraryStore extends ChangeNotifier {
     final photos = List<PhotoItem>.from(album.photos);
     final pi = photos.indexWhere((p) => p.id == photoId);
     if (pi < 0) return;
-    photos[pi] = photos[pi].copyWith(
+    final current = photos[pi];
+    final nextDate = dateLabel?.trim();
+    final nextTime = timeLabel?.trim();
+    final dateChanged = nextDate != null && nextDate.isNotEmpty;
+    final timeChanged = nextTime != null && nextTime.isNotEmpty;
+    final resolvedDate = dateChanged ? nextDate : current.dateLabel;
+    final resolvedTime = timeChanged ? nextTime : current.timeLabel;
+    final int? nextTakenAtMs = takenAtMs ??
+        ((dateChanged || timeChanged)
+            ? composeTakenAtMs(resolvedDate, resolvedTime)
+            : null);
+    final String? nextSource = takenTimeSource ??
+        ((dateChanged || timeChanged) ? 'manual' : null);
+    photos[pi] = current.copyWith(
       caption: caption?.trim(),
       location: location?.trim(),
-      dateLabel: dateLabel?.trim(),
-      timeLabel: timeLabel?.trim(),
+      dateLabel: nextDate,
+      timeLabel: nextTime,
+      takenAtMs: nextTakenAtMs,
+      takenTimeSource: nextSource,
     );
     _albums[ai] = album.copyWith(photos: photos);
     notifyListeners();
     _scheduleWrite();
+  }
+
+  /// 批量更新多张照片的地点与/或拍摄日期（留空字段不覆盖原值；修改日期时保留各自时刻并记为 manual）。
+  int batchUpdatePhotosMeta({
+    required Map<String, List<String>> albumPhotoIds,
+    String? location,
+    String? dateLabel,
+  }) {
+    final cleanLocation = location?.trim();
+    final cleanDate = dateLabel?.trim();
+    final hasLocation = cleanLocation != null && cleanLocation.isNotEmpty;
+    final hasDate = cleanDate != null && cleanDate.isNotEmpty;
+    if ((!hasLocation && !hasDate) || albumPhotoIds.isEmpty) {
+      return 0;
+    }
+    var updatedCount = 0;
+    for (final entry in albumPhotoIds.entries) {
+      if (entry.value.isEmpty) continue;
+      final ai = _albums.indexWhere((a) => a.albumId == entry.key);
+      if (ai < 0) continue;
+      final album = _albums[ai];
+      final idSet = entry.value.toSet();
+      final photos = List<PhotoItem>.from(album.photos);
+      var albumChanged = false;
+      for (var i = 0; i < photos.length; i++) {
+        final photo = photos[i];
+        if (!idSet.contains(photo.id)) continue;
+        final nextTakenAt = hasDate
+            ? (composeTakenAtMs(cleanDate, photo.timeLabel) ?? photo.takenAtMs)
+            : null;
+        photos[i] = photo.copyWith(
+          location: hasLocation ? cleanLocation : null,
+          dateLabel: hasDate ? cleanDate : null,
+          takenAtMs: nextTakenAt,
+          takenTimeSource: hasDate ? 'manual' : null,
+        );
+        albumChanged = true;
+        updatedCount++;
+      }
+      if (albumChanged) {
+        _albums[ai] = album.copyWith(photos: photos);
+      }
+    }
+    if (updatedCount > 0) {
+      notifyListeners();
+      _scheduleWrite();
+    }
+    return updatedCount;
   }
 
   void movePhotos({
@@ -879,6 +1092,7 @@ class AlbumLibraryStore extends ChangeNotifier {
   ) async {
     final updates = <int, AlbumModel>{};
     final paths = <String>{};
+    final removedPhotos = <PhotoItem>[];
     for (final group in groups.entries) {
       if (group.value.isEmpty) continue;
       final index = _albums.indexWhere((a) => a.albumId == group.key);
@@ -888,6 +1102,8 @@ class AlbumLibraryStore extends ChangeNotifier {
       if (!album.photos.map((p) => p.id).toSet().containsAll(ids)) {
         throw ArgumentError('Unknown photo');
       }
+      final removed = album.photos.where((p) => ids.contains(p.id));
+      removedPhotos.addAll(removed);
       final remaining = album.photos.where((p) => !ids.contains(p.id)).toList();
       if (deleteLocalFiles) {
         paths.addAll(
@@ -909,6 +1125,13 @@ class AlbumLibraryStore extends ChangeNotifier {
       _albums[update.key] = update.value;
     }
     _scheduleWrite();
+    for (final photo in removedPhotos) {
+      _pendingInteractionCleanups[photo.id] = (
+        path: photo.assetPath,
+        isLocal: photo.isLocalFile,
+        version: _version,
+      );
+    }
     for (final path in paths) {
       _pendingFileDeletions[path] = _version;
     }
@@ -922,12 +1145,98 @@ class AlbumLibraryStore extends ChangeNotifier {
   Future<void> _finishDeletion() async {
     final deletionVersion = _version;
     try {
-      await flush();
+      await flushChanges();
+      await _flushCommittedInteractionCleanups();
+      await _cleanupFiles();
     } catch (error) {
       throw AlbumDeletionException(
         committed: _persistedVersion >= deletionVersion,
         cause: error,
       );
+    }
+  }
+
+  Future<void> _flushCommittedInteractionCleanups() async {
+    final existing = _interactionCleanupFuture;
+    if (existing != null) {
+      await existing;
+      return _flushCommittedInteractionCleanups();
+    }
+    final future = _runInteractionCleanup();
+    _interactionCleanupFuture = future;
+    try {
+      await future;
+    } finally {
+      if (identical(_interactionCleanupFuture, future)) {
+        _interactionCleanupFuture = null;
+      }
+    }
+  }
+
+  Future<void> _runInteractionCleanup() async {
+    final durable = _durableInteractionCleanup;
+    final legacy = onPhotosDeletedCommitted;
+    if (durable == null && legacy == null) return;
+    if (_persistedVersion < _version) {
+      await flushChanges();
+    }
+    if (_pendingInteractionCleanups.isEmpty) return;
+    final committedIds = <String>[];
+    for (final entry in _pendingInteractionCleanups.entries) {
+      if (entry.value.version <= _persistedVersion) {
+        committedIds.add(entry.key);
+      }
+    }
+    if (committedIds.isEmpty) return;
+
+    final activePhotoIds = <String>{};
+    final activeLocalPaths = <String>{};
+    for (final album in _albums) {
+      for (final photo in album.photos) {
+        activePhotoIds.add(photo.id);
+        if (photo.isLocalFile) {
+          activeLocalPaths.add(photo.assetPath);
+        }
+      }
+    }
+
+    final orphanIds = <String>{};
+    for (final id in committedIds) {
+      final meta = _pendingInteractionCleanups[id];
+      if (meta == null) continue;
+      if (activePhotoIds.contains(id)) continue;
+      if (meta.isLocal && activeLocalPaths.contains(meta.path)) continue;
+      orphanIds.add(id);
+    }
+    if (orphanIds.isNotEmpty) {
+      final entries = {
+        for (final id in orphanIds) id: _pendingInteractionCleanups[id]!,
+      };
+      _interactionCleanupIds.addAll(orphanIds);
+      _interactionCleanupPaths.addAll(
+        entries.values
+            .where((entry) => entry.isLocal)
+            .map((entry) => entry.path),
+      );
+      try {
+        if (durable != null) {
+          await durable(orphanIds);
+        } else {
+          legacy!(orphanIds);
+        }
+        for (final entry in entries.entries) {
+          if (_pendingInteractionCleanups[entry.key] == entry.value) {
+            _pendingInteractionCleanups.remove(entry.key);
+          }
+        }
+        _scheduleWrite();
+        await flushChanges();
+      } finally {
+        _interactionCleanupIds.removeAll(orphanIds);
+        _interactionCleanupPaths.removeAll(
+          entries.values.map((entry) => entry.path),
+        );
+      }
     }
   }
 
@@ -995,6 +1304,7 @@ class AlbumLibraryStore extends ChangeNotifier {
 
   Future<void> flush() async {
     await flushChanges();
+    await _flushCommittedInteractionCleanups();
     await _cleanupFiles();
   }
 
@@ -1017,6 +1327,7 @@ class AlbumLibraryStore extends ChangeNotifier {
   Future<bool> _writeSnapshot() async {
     final version = _version;
     final payload = <String, dynamic>{
+      'schemaVersion': currentSchemaVersion,
       'categories': _categories,
       'coupleLabel': _coupleLabel,
       'anniversaryDate': _anniversaryDate,
@@ -1024,6 +1335,15 @@ class AlbumLibraryStore extends ChangeNotifier {
       'themeAtmosphere': _themeAtmosphere.storageValue,
       'hasSeenIntro': _hasSeenIntro,
       'pendingFileDeletions': _pendingFileDeletions.keys.toList(),
+      'pendingInteractionCleanups': _pendingInteractionCleanups.entries
+          .map(
+            (entry) => {
+              'id': entry.key,
+              'path': entry.value.path,
+              'isLocal': entry.value.isLocal,
+            },
+          )
+          .toList(),
       'albums': _albums.map((a) => a.toJson()).toList(),
     };
     try {

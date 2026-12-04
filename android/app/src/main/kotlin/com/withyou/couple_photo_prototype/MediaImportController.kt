@@ -11,6 +11,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import org.json.JSONArray
 import org.json.JSONObject
@@ -18,6 +19,7 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.RejectedExecutionException
@@ -30,7 +32,15 @@ class MediaImportController(private val activity: Activity) {
         const val PICK_REQUEST = 4101
         const val CAPTURE_REQUEST = 4102
         private const val MAX_IMPORT_PHOTOS = 30
+        private const val AWAITING_EXPIRE_MS = 24L * 60L * 60L * 1000L
         private const val STATE_OPERATION = "media_operation_id"
+        private const val EXIF_TAG_DATETIME_DIGITIZED = "DateTimeDigitized"
+        private const val EXIF_TAG_OFFSET_TIME_ORIGINAL = "OffsetTimeOriginal"
+        private const val EXIF_TAG_OFFSET_TIME = "OffsetTime"
+        private const val EXIF_TAG_FOCAL_LENGTH_35MM = "FocalLengthIn35mmFilm"
+        private const val EXIF_TAG_F_NUMBER = "FNumber"
+        private val EXIF_DATE_REGEX = Regex("""^(\d{4}):(\d{2}):(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$""")
+        private val EXIF_OFFSET_REGEX = Regex("""^(Z|[+-]\d{2}:?\d{2})$""")
         private val worker = ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, ArrayBlockingQueue(8))
         private val main = Handler(Looper.getMainLooper())
         private val callbacks = mutableMapOf<String, Triple<MethodChannel.Result, Boolean, Boolean>>()
@@ -38,10 +48,41 @@ class MediaImportController(private val activity: Activity) {
         private val lock = Any()
     }
 
+    private data class TakenTimeMeta(
+        val takenAtMs: Long?,
+        val dateLabel: String,
+        val timeLabel: String,
+        val source: String,
+    )
+
     private val filesDir = activity.filesDir
     private val photosDir = File(filesDir, "user_photos").apply { mkdirs() }
     private val journalDir = File(filesDir, "media_imports").apply { mkdirs() }
+    @Volatile
     private var activeId: String? = null
+    @Volatile
+    private var progressSink: EventChannel.EventSink? = null
+
+    fun setProgressSink(sink: EventChannel.EventSink?) {
+        progressSink = sink
+    }
+
+    private fun emitProgress(
+        operationId: String,
+        processed: Int,
+        total: Int,
+        succeeded: Int,
+        failed: Int,
+    ) {
+        val payload = mapOf(
+            "operationId" to operationId,
+            "processed" to processed,
+            "total" to total,
+            "succeeded" to succeeded,
+            "failed" to failed,
+        )
+        main.post { progressSink?.success(payload) }
+    }
 
     fun restore(savedState: Bundle?) {
         val id = savedState?.getString(STATE_OPERATION)
@@ -64,7 +105,8 @@ class MediaImportController(private val activity: Activity) {
         val id = UUID.randomUUID().toString()
         val file = File(photosDir, "$id.capture.part.jpg")
         val journal = JSONObject().put("operationId", id).put("state", "awaiting")
-            .put("capture", capture).put("items", JSONArray())
+            .put("capture", capture).put("createdAtMs", System.currentTimeMillis())
+            .put("items", JSONArray())
         try {
             writeJournal(id, journal)
             activeId = id
@@ -120,20 +162,44 @@ class MediaImportController(private val activity: Activity) {
             if (clip != null) for (i in 0 until clip.itemCount) clip.getItemAt(i).uri?.let(uris::add)
             else data.data?.let(uris::add)
         }
+        val total = if (capture) 1 else uris.size
         try {
             synchronized(lock) { running.add(id) }
-            checkpoint(id, emptyList())
+            checkpoint(id, emptyList(), total)
             worker.execute {
                 val items = mutableListOf<Map<String, Any>>()
+                var processed = 0
+                var succeeded = 0
+                var failed = 0
+                if (total > 0) {
+                    emitProgress(id, 0, total, 0, 0)
+                }
                 try {
-                    if (capture) { items.add(importFile(id, 0, captureFile, null)); checkpoint(id, items) }
-                    else if (uris.isEmpty()) items.add(itemError(0, "missing_data"))
-                    else uris.forEachIndexed { index, uri ->
-                        if (index < MAX_IMPORT_PHOTOS) {
-                            items.add(importFile(id, index, null, uri))
-                            checkpoint(id, items)
-                        } else {
-                            items.add(itemError(index, "selection_limit"))
+                    if (capture) {
+                        val item = importFile(id, 0, captureFile, null)
+                        items.add(item)
+                        processed = 1
+                        if (item.containsKey("record")) succeeded++ else failed++
+                        checkpoint(id, items)
+                        emitProgress(id, processed, total, succeeded, failed)
+                    } else if (uris.isEmpty()) {
+                        items.add(itemError(0, "missing_data"))
+                    } else {
+                        uris.forEachIndexed { index, uri ->
+                            val item = if (index < MAX_IMPORT_PHOTOS) {
+                                importFile(id, index, null, uri).also {
+                                    items.add(it)
+                                    checkpoint(id, items)
+                                }
+                            } else {
+                                itemError(index, "selection_limit").also {
+                                    items.add(it)
+                                    checkpoint(id, items)
+                                }
+                            }
+                            processed++
+                            if (item.containsKey("record")) succeeded++ else failed++
+                            emitProgress(id, processed, total, succeeded, failed)
                         }
                     }
                     val successes = items.count { it.containsKey("record") }
@@ -161,8 +227,10 @@ class MediaImportController(private val activity: Activity) {
         val finalFile = File(photosDir, "$id.$index.photo")
         var committed = false
         var error = "copy_failed"
+        var mediaStoreTakenMs: Long? = null
         try {
             if (uri != null) {
+                mediaStoreTakenMs = queryMediaStoreDateTaken(uri)
                 error = "open_failed"
                 val input = activity.contentResolver.openInputStream(uri) ?: return itemError(index, error)
                 error = "copy_failed"
@@ -175,7 +243,7 @@ class MediaImportController(private val activity: Activity) {
             error = "commit_failed"
             if (!temporary.renameTo(finalFile)) return itemError(index, error)
             committed = true
-            val record = recordForFile(finalFile) ?: run {
+            val record = recordForFile(finalFile, mediaStoreTakenMs) ?: run {
                 finalFile.delete()
                 return itemError(index, "invalid_image")
             }
@@ -187,30 +255,209 @@ class MediaImportController(private val activity: Activity) {
         }
     }
 
-    private fun recordForFile(file: File): Map<String, Any>? {
+    private fun queryMediaStoreDateTaken(uri: Uri): Long? {
+        return try {
+            @Suppress("DEPRECATION")
+            val projection = arrayOf(MediaStore.Images.Media.DATE_TAKEN)
+            activity.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+                if (!cursor.moveToFirst()) return null
+                val colIndex = cursor.getColumnIndex(MediaStore.Images.Media.DATE_TAKEN)
+                if (colIndex < 0 || cursor.isNull(colIndex)) return null
+                val raw = cursor.getLong(colIndex)
+                when {
+                    raw in 1_000_000_000L..9_999_999_999L -> raw * 1000L
+                    raw >= 100_000_000_000L -> raw
+                    else -> null
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun recordForFile(file: File, mediaStoreTakenMs: Long? = null): Map<String, Any>? {
         val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, options)
         if (options.outWidth <= 0 || options.outHeight <= 0) return null
         var width = options.outWidth
         var height = options.outHeight
-        try {
-            val orientation = ExifInterface(file.absolutePath).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
-            if (orientation in listOf(ExifInterface.ORIENTATION_ROTATE_90, ExifInterface.ORIENTATION_ROTATE_270, ExifInterface.ORIENTATION_TRANSPOSE, ExifInterface.ORIENTATION_TRANSVERSE)) {
-                val previous = width; width = height; height = previous
+        val exif = try {
+            ExifInterface(file.absolutePath)
+        } catch (_: Exception) {
+            null
+        }
+        if (exif != null) {
+            val orientation = exif.getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL,
+            )
+            if (orientation in listOf(
+                    ExifInterface.ORIENTATION_ROTATE_90,
+                    ExifInterface.ORIENTATION_ROTATE_270,
+                    ExifInterface.ORIENTATION_TRANSPOSE,
+                    ExifInterface.ORIENTATION_TRANSVERSE,
+                )
+            ) {
+                val previous = width
+                width = height
+                height = previous
             }
-        } catch (_: Exception) { }
-        val timestamp = file.lastModified().takeIf { it > 0 } ?: System.currentTimeMillis()
-        val date = Date(timestamp)
-        return mapOf("path" to file.absolutePath, "width" to width, "height" to height,
+        }
+        val createdAtMs = file.lastModified().takeIf { it > 0 } ?: System.currentTimeMillis()
+        val taken = resolveTakenTime(exif, mediaStoreTakenMs, createdAtMs)
+        val exifSummary = buildExifSummary(exif)
+        val record = mutableMapOf<String, Any>(
+            "path" to file.absolutePath,
+            "width" to width,
+            "height" to height,
             "aspectHint" to if (width >= height) "landscape" else "portrait",
-            "dateLabel" to SimpleDateFormat("yyyy.MM.dd", Locale.US).format(date),
-            "timeLabel" to SimpleDateFormat("HH:mm", Locale.US).format(date), "createdAtMs" to timestamp)
+            "dateLabel" to taken.dateLabel,
+            "timeLabel" to taken.timeLabel,
+            "createdAtMs" to createdAtMs,
+            "takenTimeSource" to taken.source,
+        )
+        if (taken.takenAtMs != null) {
+            record["takenAtMs"] = taken.takenAtMs
+        }
+        if (exifSummary != null) {
+            record["exifSummary"] = exifSummary
+        }
+        return record
     }
 
-    private fun checkpoint(id: String, items: List<Map<String, Any>>) {
+    private fun resolveTakenTime(
+        exif: ExifInterface?,
+        mediaStoreTakenMs: Long?,
+        fallbackCreatedAtMs: Long,
+    ): TakenTimeMeta {
+        if (exif != null) {
+            val rawDateTime = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: exif.getAttribute(EXIF_TAG_DATETIME_DIGITIZED)?.trim()?.takeIf { it.isNotEmpty() }
+            if (rawDateTime != null) {
+                val match = EXIF_DATE_REGEX.matchEntire(rawDateTime)
+                if (match != null) {
+                    val year = match.groupValues[1].toIntOrNull()
+                    val month = match.groupValues[2].toIntOrNull()
+                    val day = match.groupValues[3].toIntOrNull()
+                    val hour = match.groupValues[4].toIntOrNull()
+                    val minute = match.groupValues[5].toIntOrNull()
+                    val second = match.groupValues[6].ifEmpty { "00" }.toIntOrNull()
+                    if (year != null && year in 1970..2100 &&
+                        month != null && month in 1..12 &&
+                        day != null && day in 1..31 &&
+                        hour != null && hour in 0..23 &&
+                        minute != null && minute in 0..59 &&
+                        second != null && second in 0..59
+                    ) {
+                        val rawOffset = exif.getAttribute(EXIF_TAG_OFFSET_TIME_ORIGINAL)?.trim()
+                            ?.takeIf { it.isNotEmpty() }
+                            ?: exif.getAttribute(EXIF_TAG_OFFSET_TIME)?.trim()?.takeIf { it.isNotEmpty() }
+                        val zone = parseExifTimeZone(rawOffset) ?: TimeZone.getDefault()
+                        val parser = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).apply {
+                            isLenient = false
+                            timeZone = zone
+                        }
+                        val normalizedInput = "${match.groupValues[1]}:${match.groupValues[2]}:${match.groupValues[3]} ${match.groupValues[4]}:${match.groupValues[5]}:${second.toString().padStart(2, '0')}"
+                        val parsedMs = try {
+                            parser.parse(normalizedInput)?.time
+                        } catch (_: Exception) {
+                            null
+                        }
+                        if (parsedMs != null && parsedMs > 0L) {
+                            return TakenTimeMeta(
+                                takenAtMs = parsedMs,
+                                dateLabel = "${match.groupValues[1]}.${match.groupValues[2]}.${match.groupValues[3]}",
+                                timeLabel = "${match.groupValues[4]}:${match.groupValues[5]}",
+                                source = "exif",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        if (mediaStoreTakenMs != null && mediaStoreTakenMs > 0L) {
+            val date = Date(mediaStoreTakenMs)
+            return TakenTimeMeta(
+                takenAtMs = mediaStoreTakenMs,
+                dateLabel = SimpleDateFormat("yyyy.MM.dd", Locale.US).format(date),
+                timeLabel = SimpleDateFormat("HH:mm", Locale.US).format(date),
+                source = "media_store",
+            )
+        }
+        val fallbackDate = Date(fallbackCreatedAtMs)
+        return TakenTimeMeta(
+            takenAtMs = null,
+            dateLabel = SimpleDateFormat("yyyy.MM.dd", Locale.US).format(fallbackDate),
+            timeLabel = SimpleDateFormat("HH:mm", Locale.US).format(fallbackDate),
+            source = "unknown",
+        )
+    }
+
+    private fun parseExifTimeZone(rawOffset: String?): TimeZone? {
+        val trimmed = rawOffset?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (!EXIF_OFFSET_REGEX.matches(trimmed)) return null
+        val tzId = when {
+            trimmed == "Z" -> "GMT"
+            trimmed.length == 5 -> "GMT${trimmed.substring(0, 3)}:${trimmed.substring(3, 5)}"
+            else -> "GMT$trimmed"
+        }
+        return TimeZone.getTimeZone(tzId)
+    }
+
+    private fun buildExifSummary(exif: ExifInterface?): String? {
+        if (exif == null) return null
+        val focal35 = exif.getAttributeInt(EXIF_TAG_FOCAL_LENGTH_35MM, -1)
+        val focalLabel = if (focal35 > 0) {
+            "${focal35}mm"
+        } else {
+            parsePositiveRationalOrDouble(exif.getAttribute(ExifInterface.TAG_FOCAL_LENGTH))
+                ?.let { "${formatCleanNumber(it)}mm" }
+        }
+        val apertureLabel = parsePositiveRationalOrDouble(exif.getAttribute(EXIF_TAG_F_NUMBER))
+            ?.let { "f/${formatCleanNumber(it)}" }
+        val modelLabel = exif.getAttribute(ExifInterface.TAG_MODEL)?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { if (it.length > 24) it.substring(0, 24).trim() else it }
+
+        return when {
+            focalLabel != null && apertureLabel != null -> "$focalLabel · $apertureLabel"
+            modelLabel != null && focalLabel != null -> "$modelLabel · $focalLabel"
+            modelLabel != null && apertureLabel != null -> "$modelLabel · $apertureLabel"
+            focalLabel != null -> focalLabel
+            apertureLabel != null -> apertureLabel
+            modelLabel != null -> modelLabel
+            else -> null
+        }
+    }
+
+    private fun parsePositiveRationalOrDouble(raw: String?): Double? {
+        val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val value = if ('/' in trimmed) {
+            val parts = trimmed.split('/', limit = 2)
+            val num = parts[0].trim().toDoubleOrNull()
+            val den = parts.getOrNull(1)?.trim()?.toDoubleOrNull()
+            if (num == null || den == null || den == 0.0) null else num / den
+        } else {
+            trimmed.toDoubleOrNull()
+        }
+        return value?.takeIf { it.isFinite() && it > 0.0 }
+    }
+
+    private fun formatCleanNumber(value: Double): String {
+        val rounded = Math.round(value * 10.0) / 10.0
+        return if (rounded % 1.0 == 0.0) {
+            rounded.toInt().toString()
+        } else {
+            String.format(Locale.US, "%.1f", rounded)
+        }
+    }
+
+    private fun checkpoint(id: String, items: List<Map<String, Any>>, total: Int? = null) {
         synchronized(lock) {
-            val journal = readJournal(id) ?: return
+            val journal = readJournal(id) ?: throw IllegalStateException("Import journal is unavailable")
             journal.put("state", "working").put("items", JSONArray(items))
+            if (total != null) journal.put("total", total)
             writeJournal(id, journal)
         }
     }
@@ -241,12 +488,36 @@ class MediaImportController(private val activity: Activity) {
     fun pending(result: MethodChannel.Result) {
         submit(result) {
             synchronized(lock) {
-                journalDir.listFiles()?.filter { it.extension == "json" }?.mapNotNull { file ->
-                    val json = readJournal(file.nameWithoutExtension) ?: return@mapNotNull null
-                    if (json.optString("state") == "working" && !running.contains(file.nameWithoutExtension)) {
+                val nowMs = System.currentTimeMillis()
+                val currentActiveId = activeId
+                val liveIds = mutableSetOf<String>().apply {
+                    currentActiveId?.let(::add)
+                    addAll(running)
+                }
+                journalDir.listFiles()?.filter { it.extension == "tmp" }?.forEach { tmpFile ->
+                    val prefix = tmpFile.nameWithoutExtension
+                    if (prefix !in liveIds) {
+                        tmpFile.delete()
+                    }
+                }
+                val recoveredList = journalDir.listFiles()?.filter { it.extension == "json" }?.mapNotNull { file ->
+                    val id = file.nameWithoutExtension
+                    val json = readJournal(id) ?: return@mapNotNull null
+                    val state = json.optString("state")
+                    if (state == "awaiting" && id != currentActiveId && !running.contains(id)) {
+                        val createdAt = json.optLong("createdAtMs", 0L).takeIf { it > 0L } ?: file.lastModified()
+                        if (createdAt > 0L && nowMs - createdAt >= AWAITING_EXPIRE_MS) {
+                            deleteTempFilesForOperation(id)
+                            file.delete()
+                            return@mapNotNull null
+                        }
+                        liveIds.add(id)
+                        return@mapNotNull null
+                    }
+                    if (state == "working" && !running.contains(id)) {
                         val saved = json.optJSONArray("items") ?: JSONArray()
                         val known = (0 until saved.length()).mapNotNull { saved.optJSONObject(it)?.optInt("index") }.toMutableSet()
-                        val prefix = "${file.nameWithoutExtension}."
+                        val prefix = "$id."
                         photosDir.listFiles()?.filter { it.name.startsWith(prefix) && it.name.endsWith(".photo") }?.forEach { photo ->
                             val index = photo.name.removePrefix(prefix).removeSuffix(".photo").toIntOrNull()
                             if (index != null && index !in known) {
@@ -255,29 +526,59 @@ class MediaImportController(private val activity: Activity) {
                             }
                         }
                         val isCapture = json.optBoolean("capture")
-                        val capture = File(photosDir, "${file.nameWithoutExtension}.capture.part.jpg")
+                        val capture = File(photosDir, "$id.capture.part.jpg")
                         if (isCapture && 0 !in known && capture.isFile) {
-                            val item = importFile(file.nameWithoutExtension, 0, capture, null)
+                            val item = importFile(id, 0, capture, null)
                             saved.put(JSONObject(item))
                             known.add(0)
                         }
-                        photosDir.listFiles()?.filter { it.name.startsWith("${file.nameWithoutExtension}.") && (it.name.endsWith(".part") || it.name.endsWith(".part.jpg")) }?.forEach { it.delete() }
-                        if (saved.length() > 0 && (0 until saved.length()).any { saved.optJSONObject(it)?.has("record") == true }) {
-                            if (!isCapture) {
-                                saved.put(JSONObject().put("index", (known.maxOrNull() ?: -1) + 1).put("errorCode", "interrupted"))
+                        deleteTempFilesForOperation(id)
+                        val total = json.optInt("total", -1).takeIf { it >= 0 }
+                        if ((0 until saved.length()).any { saved.optJSONObject(it)?.has("record") == true }) {
+                            for (index in interruptedImportIndices(total, known, isCapture)) {
+                                saved.put(JSONObject().put("index", index).put("errorCode", "interrupted"))
                             }
-                            json.put("status", if (isCapture) "success" else "partial")
+                            val successes = (0 until saved.length()).count { saved.optJSONObject(it)?.has("record") == true }
+                            val status = if (successes == saved.length()) "success" else "partial"
+                            json.put("status", status)
                                 .put("state", "ready").put("items", saved)
-                            writeJournal(file.nameWithoutExtension, json)
+                            writeJournal(id, json)
                         } else {
                             file.delete()
+                            return@mapNotNull null
                         }
                     }
-                    if (json.optString("state") != "ready") return@mapNotNull null
+                    if (json.optString("state") != "ready") {
+                        if (file.exists()) liveIds.add(id)
+                        return@mapNotNull null
+                    }
+                    liveIds.add(id)
                     recoverableEnvelope(json)
                 } ?: emptyList()
+
+                // 仅清理非活跃操作遗留的 .part / .part.jpg 孤儿临时文件，绝不触碰已提交 .photo 文件。
+                photosDir.listFiles()?.filter {
+                    it.isFile && (it.name.endsWith(".part") || it.name.endsWith(".part.jpg"))
+                }?.forEach { orphanTmp ->
+                    val prefixId = orphanTmp.name.substringBefore('.', "")
+                    if (prefixId !in liveIds) {
+                        val hasJournal = validId(prefixId) && journalFile(prefixId).exists()
+                        val isExpired = orphanTmp.lastModified() > 0L && nowMs - orphanTmp.lastModified() >= AWAITING_EXPIRE_MS
+                        if (!hasJournal || isExpired) {
+                            orphanTmp.delete()
+                        }
+                    }
+                }
+                recoveredList
             }
         }
+    }
+
+    private fun deleteTempFilesForOperation(id: String) {
+        val prefix = "$id."
+        photosDir.listFiles()?.filter {
+            it.name.startsWith(prefix) && (it.name.endsWith(".part") || it.name.endsWith(".part.jpg"))
+        }?.forEach { it.delete() }
     }
 
     private fun recoverableEnvelope(journal: JSONObject): Map<String, Any?>? {
@@ -344,3 +645,8 @@ class MediaImportController(private val activity: Activity) {
         else -> value
     }
 }
+
+internal fun interruptedImportIndices(total: Int?, known: Set<Int>, capture: Boolean): List<Int> =
+    if (total != null) (0 until total).filter { it !in known }
+    else if (capture) emptyList()
+    else listOf((known.maxOrNull() ?: -1) + 1)

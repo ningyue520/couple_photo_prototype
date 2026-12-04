@@ -503,7 +503,7 @@ class VelvetSilkPalette {
 class FilmExifHelper {
   FilmExifHelper._();
 
-  static String tagFor(PhotoItem photo) => photo.exifTag;
+  static String tagFor(PhotoItem photo) => photo.displayExifTag;
 }
 
 /// 前端精密震动安全桥接：统一转发至后端 HapticsService。

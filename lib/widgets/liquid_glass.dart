@@ -196,6 +196,7 @@ class JewelPlayButton extends StatelessWidget {
         rippleColor: accent,
         hapticCue: 'glass_switch',
         playGlassSound: true,
+        feedbackStyle: SpringFeedbackStyle.ritual,
         child: SizedBox(
           width: size,
           height: size,

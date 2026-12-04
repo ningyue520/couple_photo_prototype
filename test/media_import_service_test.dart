@@ -11,6 +11,7 @@ import 'package:material_ui/material_ui.dart';
 
 const channel = MethodChannel('couple_photo_prototype/media');
 const storage = MethodChannel('couple_photo_prototype/storage');
+const progressChannel = EventChannel('couple_photo_prototype/media_progress');
 const record = <String, Object>{
   'path': '/private/photo.jpg',
   'width': 20,
@@ -28,7 +29,46 @@ void main() {
   tearDown(() {
     messenger.setMockMethodCallHandler(channel, null);
     messenger.setMockMethodCallHandler(storage, null);
+    messenger.setMockStreamHandler(progressChannel, null);
   });
+
+  for (final emitProgress in [false, true]) {
+    test('cancels an open progress stream with event=$emitProgress', () async {
+      final activated = Completer<MockStreamHandlerEventSink>();
+      final deactivated = Completer<void>();
+      final received = Completer<MediaImportProgress>();
+      messenger.setMockStreamHandler(
+        progressChannel,
+        MockStreamHandler.inline(
+          onListen: (_, events) => activated.complete(events),
+          onCancel: (_) => deactivated.complete(),
+        ),
+      );
+      final subscription = service.watchImportProgress().listen(
+        received.complete,
+      );
+      final events = await activated.future;
+      if (emitProgress) {
+        events.success({
+          'operationId': 'import-completed',
+          'processed': 30,
+          'total': 30,
+          'succeeded': 30,
+          'failed': 0,
+        });
+        expect((await received.future).processed, 30);
+      }
+      await Future<void>.delayed(Duration.zero);
+
+      try {
+        final cancelled = subscription.cancel();
+        await cancelled.timeout(const Duration(seconds: 1));
+        await deactivated.future.timeout(const Duration(seconds: 1));
+      } finally {
+        events.endOfStream();
+      }
+    });
+  }
 
   test(
     'a file being deleted cannot be reattached by a recovered import',

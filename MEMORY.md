@@ -11,3 +11,5 @@
 - Keep a missing anniversary unset and compute elapsed days from civil dates. Postcard export waits for a decoded image and a settled layout; private notes require opt-in. Android export uses a worker separate from the state writer.
 - V5.1 flushes dirty snapshots when Flutter hides the app. Background palette hydration invalidates query caches on each replacement and still notifies listeners once per batch. Image decode tiers cap height at twice the requested width while keeping the source aspect ratio.
 - In editorial albums, the viewer can swipe to a photo whose source card is outside the scroll cache. Preserve the zoom route's fallback when the source rectangle is unavailable.
+- Android import progress channels stay open after an operation. Preserve cancellation through stream transforms, and record the original selection count before starting file copies so recovery can distinguish interrupted items from completed failures.
+- Persist interaction cleanup with the album deletion. Acknowledge it only after saving the interaction snapshot, and defer cleanup while another photo still references the same private path.

@@ -132,6 +132,9 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
           exifTag: '${r.width}×${r.height} · Digital',
           initialHearts: 1,
           createdAtMs: r.createdAtMs,
+          takenAtMs: r.takenAtMs,
+          takenTimeSource: r.takenTimeSource ?? 'unknown',
+          exifSummary: r.exifSummary,
         ),
       );
     }
@@ -516,6 +519,7 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
                   borderRadius: 999,
                   rippleColor: _liveTheme.accent,
                   hapticCue: 'glass_switch',
+                  feedbackStyle: SpringFeedbackStyle.ritual,
                   child: Container(
                     height: 48,
                     decoration: BoxDecoration(

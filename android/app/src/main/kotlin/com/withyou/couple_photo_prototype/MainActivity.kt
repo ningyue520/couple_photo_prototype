@@ -30,8 +30,8 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
+import org.json.JSONObject
 import java.io.File
-import java.io.IOException
 import java.util.concurrent.Executors
 import kotlin.math.abs
 
@@ -172,10 +172,17 @@ class MainActivity : FlutterActivity() {
             when (call.method) {
                 "read" -> storageExecutor.execute {
                     val file = File(filesDir, fileName)
+                    val backup = File(filesDir, "$fileName.bak")
                     try {
-                        val value = if (file.exists()) file.readText(Charsets.UTF_8) else null
-                        runOnUiThread { result.success(value) }
-                    } catch (_: IOException) {
+                        val outcome = readStateWithBackup(file, backup)
+                        runOnUiThread {
+                            if (outcome.hasError) {
+                                result.error("READ_FAILED", "Could not read the saved state.", null)
+                            } else {
+                                result.success(outcome.content)
+                            }
+                        }
+                    } catch (_: Exception) {
                         runOnUiThread {
                             result.error("READ_FAILED", "Could not read the saved state.", null)
                         }
@@ -189,8 +196,24 @@ class MainActivity : FlutterActivity() {
                     }
                     storageExecutor.execute {
                         val file = File(filesDir, fileName)
+                        val backup = File(filesDir, "$fileName.bak")
                         val temporary = File(filesDir, "$fileName.tmp")
+                        val backupTemp = File(filesDir, "$fileName.bak.tmp")
                         val success = try {
+                            if (file.exists() && file.length() > 0L) {
+                                try {
+                                    val existing = file.readText(Charsets.UTF_8)
+                                    if (isValidJsonObject(existing)) {
+                                        backupTemp.outputStream().use { stream ->
+                                            stream.write(existing.toByteArray(Charsets.UTF_8))
+                                            stream.fd.sync()
+                                        }
+                                        Os.rename(backupTemp.absolutePath, backup.absolutePath)
+                                    }
+                                } catch (_: Exception) {
+                                    backupTemp.delete()
+                                }
+                            }
                             temporary.outputStream().use { stream ->
                                 stream.write(content.toByteArray(Charsets.UTF_8))
                                 stream.fd.sync()
@@ -199,6 +222,7 @@ class MainActivity : FlutterActivity() {
                             true
                         } catch (_: Exception) {
                             temporary.delete()
+                            backupTemp.delete()
                             false
                         }
                         runOnUiThread { result.success(success) }
@@ -207,6 +231,14 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+        EventChannel(messenger, "couple_photo_prototype/media_progress").setStreamHandler(object : EventChannel.StreamHandler {
+            override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                mediaImport.setProgressSink(events)
+            }
+            override fun onCancel(arguments: Any?) {
+                mediaImport.setProgressSink(null)
+            }
+        })
         MethodChannel(messenger, "couple_photo_prototype/media").setMethodCallHandler { call, result ->
             when (call.method) {
                 "pickPhotos" -> mediaImport.pick(result, false)
@@ -230,6 +262,52 @@ class MainActivity : FlutterActivity() {
             if (call.method == "play") { playHaptic(call.argument<String>("cue")); result.success(null) }
             else result.notImplemented()
         }
+    }
+
+    private data class ReadOutcome(val content: String?, val hasError: Boolean)
+
+    private fun isValidJsonObject(raw: String): Boolean {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return false
+        return try {
+            JSONObject(trimmed)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun readStateWithBackup(file: File, backup: File): ReadOutcome {
+        var primaryText: String? = null
+        var primaryReadFailed = false
+        if (file.exists()) {
+            try {
+                primaryText = file.readText(Charsets.UTF_8)
+                if (isValidJsonObject(primaryText)) {
+                    return ReadOutcome(content = primaryText, hasError = false)
+                }
+            } catch (_: Exception) {
+                primaryReadFailed = true
+            }
+        }
+        val backupExists = backup.exists()
+        if (backupExists) {
+            try {
+                val backupText = backup.readText(Charsets.UTF_8)
+                if (isValidJsonObject(backupText)) {
+                    return ReadOutcome(content = backupText, hasError = false)
+                }
+            } catch (_: Exception) {
+            }
+        }
+        if (primaryText != null) {
+            // 主备均不健康但主文件可读出文本时交由 Dart 抛 FormatException 并阻断覆盖写。
+            return ReadOutcome(content = primaryText, hasError = false)
+        }
+        if (primaryReadFailed || backupExists) {
+            return ReadOutcome(content = null, hasError = true)
+        }
+        return ReadOutcome(content = null, hasError = false)
     }
 
     private fun sanitizeStorageFileName(raw: String?): String {
@@ -426,6 +504,7 @@ class MainActivity : FlutterActivity() {
         super.onPause()
     }
     override fun onDestroy() {
+        mediaImport.setProgressSink(null)
         postcardExport.dispose()
         tiltEvents = null
         unregisterTilt()

@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
+import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../utils/image_providers.dart';
 
@@ -28,7 +29,10 @@ class PhotoZoomHandle {
   double? activeAspectRatio;
 }
 
-/// 单图层源位矩形展开/归位看图路由（数学上保证任意帧屏幕只绘制一张图，彻底消除重影）。
+/// 单图层源位动态视口裁切展开/归位看图路由：
+/// 1) 数学上保证任意帧屏幕只绘制一张图，彻底消除重影；
+/// 2) 外层裁切框与内层完整画幅分别平滑插值，消除 1:1 网格进 16:9 / 9:20 异形图结尾 1 帧比例跳变；
+/// 3) 缓存当前激活照片的主题色与兜底缩略图 Provider，零逐帧分配。
 class PhotoZoomRoute extends PageRoute<void> {
   PhotoZoomRoute({
     required this.handle,
@@ -50,6 +54,11 @@ class PhotoZoomRoute extends PageRoute<void> {
   Rect? _cachedSourceRect;
   Rect? _frozenDepartureRect;
 
+  String? _cachedThemePhotoId;
+  AdaptivePhotoTheme? _cachedPhotoTheme;
+  String? _cachedThumbKey;
+  ImageProvider? _cachedFallbackThumb;
+
   @override
   bool get opaque => false;
 
@@ -66,10 +75,10 @@ class PhotoZoomRoute extends PageRoute<void> {
   bool get maintainState => true;
 
   @override
-  Duration get transitionDuration => const Duration(milliseconds: 280);
+  Duration get transitionDuration => AppMotion.zoomForward;
 
   @override
-  Duration get reverseTransitionDuration => const Duration(milliseconds: 260);
+  Duration get reverseTransitionDuration => AppMotion.zoomReverse;
 
   @override
   TickerFuture didPush() {
@@ -94,6 +103,36 @@ class PhotoZoomRoute extends PageRoute<void> {
     }
     _hideViewerPhoto.dispose();
     super.dispose();
+  }
+
+  AdaptivePhotoTheme _resolveCachedTheme(PhotoItem photo) {
+    if (_cachedThemePhotoId == photo.id && _cachedPhotoTheme != null) {
+      return _cachedPhotoTheme!;
+    }
+    final resolved = AdaptivePhotoTheme.fromPhoto(photo);
+    _cachedThemePhotoId = photo.id;
+    _cachedPhotoTheme = resolved;
+    return resolved;
+  }
+
+  ImageProvider _resolveCachedFallbackThumb(
+    PhotoItem photo,
+    double screenWidth,
+    double dpr,
+  ) {
+    final key = '${photo.id}::${photo.assetPath}::${screenWidth.round()}::$dpr';
+    if (_cachedThumbKey == key && _cachedFallbackThumb != null) {
+      return _cachedFallbackThumb!;
+    }
+    final provider = PhotoImageProviders.forTier(
+      photo.assetPath,
+      tier: PhotoDecodeTier.editorialCard,
+      logicalScreenWidth: screenWidth,
+      devicePixelRatio: dpr,
+    );
+    _cachedThumbKey = key;
+    _cachedFallbackThumb = provider;
+    return provider;
   }
 
   void _syncVisibilityFlags(AnimationStatus status) {
@@ -139,7 +178,7 @@ class PhotoZoomRoute extends PageRoute<void> {
 
     final media = MediaQuery.of(context);
     final screenSize = media.size;
-    final reduceMotion = media.disableAnimations;
+    final reduceMotion = AppMotion.reduceMotionOf(context);
 
     if (reduceMotion) {
       if (animation.status == AnimationStatus.completed) {
@@ -155,7 +194,7 @@ class PhotoZoomRoute extends PageRoute<void> {
     final bool isReversing = animation.status == AnimationStatus.reverse ||
         animation.status == AnimationStatus.dismissed;
     final double rawT = animation.value.clamp(0.0, 1.0);
-    final double ease = Curves.easeOutCubic.transform(rawT);
+    final double ease = AppMotion.switchCurve.transform(rawT);
 
     // 实时获取源位矩形：展开时取初始位置，退场时追踪切页后的当前目标卡片位置
     final Rect? resolved = resolveSourceRect(handle.activePhoto.id);
@@ -163,11 +202,15 @@ class PhotoZoomRoute extends PageRoute<void> {
       _cachedSourceRect = resolved;
     }
     final Rect? targetSourceRect = resolved ?? _cachedSourceRect;
+    final double photoAspect = resolvePhotoAspect(
+      handle.activePhoto,
+      aspectOverride: handle.activeAspectRatio,
+    );
 
     final Rect screenTargetRect = computeContainedPhotoRect(
       screenSize: screenSize,
       photo: handle.activePhoto,
-      aspectOverride: handle.activeAspectRatio,
+      aspectOverride: photoAspect,
     );
 
     final Rect fallbackCenterRect = targetSourceRect ??
@@ -180,23 +223,30 @@ class PhotoZoomRoute extends PageRoute<void> {
     final Rect fromRect =
         isReversing ? (_frozenDepartureRect ?? screenTargetRect) : screenTargetRect;
 
-    Rect animRect;
+    Rect clipRect;
+    Rect imageRect;
     double animOpacity;
     double animRadius;
 
     if (!isReversing) {
       if (targetSourceRect != null) {
-        animRect = Rect.lerp(targetSourceRect, screenTargetRect, ease)!;
+        final coveredSource =
+            computeCoveredRectForSource(targetSourceRect, photoAspect);
+        clipRect = Rect.lerp(targetSourceRect, screenTargetRect, ease)!;
+        imageRect = Rect.lerp(coveredSource, screenTargetRect, ease)!;
         animRadius = handle.sourceRadius * (1.0 - ease);
         animOpacity = 1.0;
       } else {
-        animRect = Rect.lerp(fallbackCenterRect, screenTargetRect, ease)!;
+        clipRect = Rect.lerp(fallbackCenterRect, screenTargetRect, ease)!;
+        imageRect = clipRect;
         animRadius = handle.sourceRadius * (1.0 - ease);
         animOpacity = ease;
       }
     } else {
       if (resolved != null) {
-        animRect = Rect.lerp(resolved, fromRect, ease)!;
+        final coveredSource = computeCoveredRectForSource(resolved, photoAspect);
+        clipRect = Rect.lerp(resolved, fromRect, ease)!;
+        imageRect = Rect.lerp(coveredSource, fromRect, ease)!;
         animRadius = handle.sourceRadius * (1.0 - ease);
         animOpacity = 1.0;
       } else {
@@ -205,19 +255,19 @@ class PhotoZoomRoute extends PageRoute<void> {
           width: fromRect.width * 0.84,
           height: fromRect.height * 0.84,
         );
-        animRect = Rect.lerp(outRect, fromRect, ease)!;
+        clipRect = Rect.lerp(outRect, fromRect, ease)!;
+        imageRect = clipRect;
         animRadius = handle.sourceRadius * (1.0 - ease);
         animOpacity = ease;
       }
     }
 
-    final photoTheme = AdaptivePhotoTheme.fromPhoto(handle.activePhoto);
+    final photoTheme = _resolveCachedTheme(handle.activePhoto);
     final ImageProvider activeImg = handle.activeProvider;
-    final ImageProvider fallbackThumb = PhotoImageProviders.forTier(
-      handle.activePhoto.assetPath,
-      tier: PhotoDecodeTier.editorialCard,
-      logicalScreenWidth: screenSize.width,
-      devicePixelRatio: media.devicePixelRatio,
+    final ImageProvider fallbackThumb = _resolveCachedFallbackThumb(
+      handle.activePhoto,
+      screenSize.width,
+      media.devicePixelRatio,
     );
 
     return Stack(
@@ -228,10 +278,10 @@ class PhotoZoomRoute extends PageRoute<void> {
           opacity: ease,
           child: child,
         ),
-        // 唯一的一张飞行照片图层，确保零重影
+        // 唯一的一张动态视口裁切飞行照片图层，确保零重影且零结尾比例跳变
         if (animOpacity > 0.005)
           Positioned.fromRect(
-            rect: animRect,
+            rect: clipRect,
             child: IgnorePointer(
               child: Opacity(
                 opacity: animOpacity,
@@ -248,18 +298,29 @@ class PhotoZoomRoute extends PageRoute<void> {
                   ),
                   child: ClipRRect(
                     borderRadius: BorderRadius.circular(animRadius),
-                    child: Image(
-                      image: activeImg,
-                      fit: BoxFit.cover,
-                      gaplessPlayback: true,
-                      frameBuilder: (context, imgChild, frame, wasSync) {
-                        if (frame != null || wasSync) return imgChild;
-                        return Image(
-                          image: fallbackThumb,
-                          fit: BoxFit.cover,
-                          gaplessPlayback: true,
-                        );
-                      },
+                    child: Stack(
+                      clipBehavior: Clip.none,
+                      children: <Widget>[
+                        Positioned(
+                          left: imageRect.left - clipRect.left,
+                          top: imageRect.top - clipRect.top,
+                          width: imageRect.width,
+                          height: imageRect.height,
+                          child: Image(
+                            image: activeImg,
+                            fit: BoxFit.fill,
+                            gaplessPlayback: true,
+                            frameBuilder: (context, imgChild, frame, wasSync) {
+                              if (frame != null || wasSync) return imgChild;
+                              return Image(
+                                image: fallbackThumb,
+                                fit: BoxFit.fill,
+                                gaplessPlayback: true,
+                              );
+                            },
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ),
@@ -270,13 +331,66 @@ class PhotoZoomRoute extends PageRoute<void> {
     );
   }
 
+  static final RegExp _dimensionTagRegex = RegExp(r'^(\d+)\s*[×xX]\s*(\d+)');
+
+  /// 解析照片真实宽高比：优先使用运行时解码实测值，其次解析数值比例或像素尺寸标签。
+  static double resolvePhotoAspect(
+    PhotoItem photo, {
+    double? aspectOverride,
+  }) {
+    if (aspectOverride != null &&
+        aspectOverride.isFinite &&
+        aspectOverride > 0.1 &&
+        aspectOverride < 10.0) {
+      return aspectOverride;
+    }
+    final parsedHint = double.tryParse(photo.aspectHint);
+    if (parsedHint != null && parsedHint > 0.1 && parsedHint < 10.0) {
+      return parsedHint;
+    }
+    final match = _dimensionTagRegex.firstMatch(photo.exifTag.trim());
+    if (match != null) {
+      final w = int.tryParse(match.group(1)!);
+      final h = int.tryParse(match.group(2)!);
+      if (w != null && h != null && w > 0 && h > 0) {
+        return (w / h).clamp(0.15, 6.0);
+      }
+    }
+    if (photo.aspectHint == 'square') return 1.0;
+    return photo.isLandscape ? 1.5 : 0.75;
+  }
+
+  /// 计算照片按 `BoxFit.cover` 填满源位卡片 [sourceRect] 时对应的实际图片绘制矩形。
+  static Rect computeCoveredRectForSource(Rect sourceRect, double photoAspect) {
+    final double safeAspect = photoAspect.clamp(0.15, 6.0);
+    final double sourceAspect =
+        sourceRect.width / math.max(1.0, sourceRect.height);
+    final double w;
+    final double h;
+    if (safeAspect >= sourceAspect) {
+      h = sourceRect.height;
+      w = h * safeAspect;
+    } else {
+      w = sourceRect.width;
+      h = w / safeAspect;
+    }
+    return Rect.fromCenter(
+      center: sourceRect.center,
+      width: w,
+      height: h,
+    );
+  }
+
   /// 计算照片按 BoxFit.contain 在全屏中的标准显示矩形。
   static Rect computeContainedPhotoRect({
     required Size screenSize,
     required PhotoItem photo,
     double? aspectOverride,
   }) {
-    final double ratio = aspectOverride ?? (photo.isLandscape ? 1.5 : 0.75);
+    final double ratio = resolvePhotoAspect(
+      photo,
+      aspectOverride: aspectOverride,
+    );
     final double screenRatio =
         screenSize.width / math.max(1.0, screenSize.height);
     double w;

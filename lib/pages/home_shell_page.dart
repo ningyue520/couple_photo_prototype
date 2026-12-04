@@ -825,6 +825,50 @@ class _HomeShellPageState extends State<HomeShellPage> {
     V3HapticsBridge.trigger('heart_bloom');
   }
 
+  Future<void> _batchEditSelectedTimelinePhotos(
+    List<LibraryPhotoEntry> allEntries,
+    AdaptivePhotoTheme theme,
+  ) async {
+    if (_selectedCompositeKeys.isEmpty) return;
+    final selectedEntries = allEntries
+        .where((e) => _selectedCompositeKeys.contains(_compositeKey(e)))
+        .toList(growable: false);
+    if (selectedEntries.isEmpty) return;
+
+    final result = await showBatchEditPhotosMetaDialog(
+      context,
+      theme: theme,
+      selectedCount: selectedEntries.length,
+      initialDateLabel: selectedEntries.first.photo.dateLabel,
+    );
+    if (result == null || !mounted) return;
+
+    final groupedByAlbum = <String, List<String>>{};
+    for (final entry in selectedEntries) {
+      groupedByAlbum
+          .putIfAbsent(entry.album.albumId, () => <String>[])
+          .add(entry.photo.id);
+    }
+    final updated = widget.libraryStore.batchUpdatePhotosMeta(
+      albumPhotoIds: groupedByAlbum,
+      location: result.location,
+      dateLabel: result.dateLabel,
+    );
+    setState(() {
+      _selectedCompositeKeys.clear();
+      _isTimelineSelecting = false;
+    });
+    if (updated > 0) {
+      V3HapticsBridge.trigger('glass_switch');
+      GlassToast.show(
+        context,
+        '已更新 $updated 张照片信息',
+        theme: theme,
+        icon: Icons.check_circle_outline_rounded,
+      );
+    }
+  }
+
   Future<void> _deleteSelectedTimelinePhotos(
     List<LibraryPhotoEntry> allEntries,
     AdaptivePhotoTheme theme,
@@ -998,6 +1042,11 @@ class _HomeShellPageState extends State<HomeShellPage> {
                         ? HomeTimelineSelectionBar(
                             theme: theme,
                             selectedCount: _selectedCompositeKeys.length,
+                            onBatchEditPressed: () =>
+                                _batchEditSelectedTimelinePhotos(
+                                  allEntries,
+                                  theme,
+                                ),
                             onMovePressed: () =>
                                 _moveSelectedTimelinePhotos(allEntries, theme),
                             onDeletePressed: () =>

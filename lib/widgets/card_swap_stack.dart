@@ -4,6 +4,7 @@ import 'dart:ui';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
+import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../utils/image_providers.dart';
 
@@ -61,9 +62,11 @@ class _CardSwapStackState extends State<CardSwapStack>
   double? _cachedDpr;
 
   List<int> _order = <int>[];
-  List<int> _prevOrder = <int>[];
+  Map<int, double> _fromSlots = <int, double>{};
+  Map<int, Offset> _fromExtraOffsets = <int, Offset>{};
+  Map<int, double> _fromExtraRots = <int, double>{};
+  int? _exitingPhotoIdx;
   Offset _dragOffset = Offset.zero;
-  Offset _releaseDragOffset = Offset.zero;
   Offset _snapStartOffset = Offset.zero;
   double _dragVelocityY = 0.0;
   bool _isDragging = false;
@@ -73,16 +76,25 @@ class _CardSwapStackState extends State<CardSwapStack>
     super.initState();
     _swapCtrl = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 600),
+      duration: AppMotion.cardSwap,
       value: 1.0,
-    );
+    )..addStatusListener((status) {
+        if (status == AnimationStatus.completed && mounted) {
+          _exitingPhotoIdx = null;
+          _fromSlots = <int, double>{
+            for (int k = 0; k < _order.length; k++) _order[k]: k.toDouble(),
+          };
+          _fromExtraOffsets = <int, Offset>{};
+          _fromExtraRots = <int, double>{};
+        }
+      });
     _swapCurve = CurvedAnimation(
       parent: _swapCtrl,
-      curve: const Cubic(0.22, 1.0, 0.36, 1.0),
+      curve: AppMotion.swapCurve,
     );
     _snapCtrl = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 260),
+      duration: AppMotion.quickSwitch,
     )..addStatusListener((status) {
         if (status == AnimationStatus.completed && mounted) {
           _dragOffset = Offset.zero;
@@ -153,9 +165,14 @@ class _CardSwapStackState extends State<CardSwapStack>
     _cachedCardSlabs = const <Widget>[];
     final count = _visiblePhotos.length;
     _order = List<int>.generate(count, (i) => i);
-    _prevOrder = List<int>.from(_order);
+    _fromSlots = <int, double>{
+      for (int k = 0; k < _order.length; k++) _order[k]: k.toDouble(),
+    };
+    _fromExtraOffsets = <int, Offset>{};
+    _fromExtraRots = <int, double>{};
+    _exitingPhotoIdx = null;
     _dragOffset = Offset.zero;
-    _releaseDragOffset = Offset.zero;
+    _snapStartOffset = Offset.zero;
     _isDragging = false;
     _swapCtrl.value = 1.0;
     if (notifyReset && count > 0) {
@@ -180,33 +197,105 @@ class _CardSwapStackState extends State<CardSwapStack>
 
   double _rubberBand(double d) => 42.0 * _tanh(d / 42.0);
 
+  Offset _currentLiveDragOffset() => _snapCtrl.isAnimating
+      ? Offset.lerp(
+          _snapStartOffset,
+          Offset.zero,
+          Curves.easeOutCubic.transform(_snapCtrl.value),
+        )!
+      : _dragOffset;
+
+  ({Offset offset, double rot}) _extraTransformForCard(
+    int photoIdx,
+    double t, {
+    required bool isFrontNow,
+    required Offset liveDragOffset,
+  }) {
+    if (isFrontNow && (_isDragging || _snapCtrl.isAnimating)) {
+      return (offset: liveDragOffset, rot: liveDragOffset.dy * 0.0022);
+    }
+    if (t >= 1.0) {
+      return (offset: Offset.zero, rot: 0.0);
+    }
+    final Offset startOffset = _fromExtraOffsets[photoIdx] ?? Offset.zero;
+    final double startRot = _fromExtraRots[photoIdx] ?? 0.0;
+    final Offset baseOffset = Offset.lerp(startOffset, Offset.zero, t)!;
+    final double baseRot = lerpDouble(startRot, 0.0, t) ?? 0.0;
+    if (photoIdx == _exitingPhotoIdx) {
+      final double arc = math.sin(math.pi * t);
+      return (
+        offset: baseOffset + Offset(-14.0 * arc, 0.0),
+        rot: baseRot - 0.06 * arc,
+      );
+    }
+    return (offset: baseOffset, rot: baseRot);
+  }
+
   void _swap({Offset releaseOffset = Offset.zero}) {
     if (_visiblePhotos.length < 2) {
       widget.onSingleCardTap?.call();
       return;
     }
-    if (_swapCtrl.isAnimating) return;
+    // 动画进度 >= 0.35 时允许可打断连抽接力切换下一张。
+    if (_swapCtrl.isAnimating && _swapCtrl.value < 0.35) return;
+
+    final double curT = _swapCtrl.isAnimating ? _swapCurve.value : 1.0;
+    final Offset liveDrag = _currentLiveDragOffset();
+    final Map<int, double> nextFromSlots = <int, double>{};
+    final Map<int, Offset> nextFromExtraOffsets = <int, Offset>{};
+    final Map<int, double> nextFromExtraRots = <int, double>{};
+    for (int k = 0; k < _order.length; k++) {
+      final int photoIdx = _order[k];
+      final double startSlot = _fromSlots[photoIdx] ?? k.toDouble();
+      nextFromSlots[photoIdx] =
+          lerpDouble(startSlot, k.toDouble(), curT) ?? k.toDouble();
+      final extra = _extraTransformForCard(
+        photoIdx,
+        curT,
+        isFrontNow: k == 0,
+        liveDragOffset: liveDrag,
+      );
+      nextFromExtraOffsets[photoIdx] = extra.offset;
+      nextFromExtraRots[photoIdx] = extra.rot;
+    }
 
     _snapCtrl.stop();
     V3HapticsBridge.trigger('glass_switch');
+    final int outgoing = _order.first;
+    if (releaseOffset != Offset.zero) {
+      nextFromExtraOffsets[outgoing] = releaseOffset;
+      nextFromExtraRots[outgoing] = releaseOffset.dy * 0.0022;
+    }
     setState(() {
-      _prevOrder = List<int>.from(_order);
-      _order = <int>[..._order.sublist(1), _order.first];
-      _releaseDragOffset = releaseOffset;
+      _fromSlots = nextFromSlots;
+      _fromExtraOffsets = nextFromExtraOffsets;
+      _fromExtraRots = nextFromExtraRots;
+      _exitingPhotoIdx = outgoing;
+      _order = <int>[..._order.sublist(1), outgoing];
       _dragOffset = Offset.zero;
+      _snapStartOffset = Offset.zero;
       _isDragging = false;
     });
     widget.onFrontPhotoChanged?.call(_order.first);
 
-    if (MediaQuery.disableAnimationsOf(context)) {
+    if (AppMotion.reduceMotionOf(context)) {
       _swapCtrl.value = 1.0;
+      _exitingPhotoIdx = null;
+      _fromSlots = <int, double>{
+        for (int k = 0; k < _order.length; k++) _order[k]: k.toDouble(),
+      };
+      _fromExtraOffsets = <int, Offset>{};
+      _fromExtraRots = <int, double>{};
     } else {
       _swapCtrl.forward(from: 0.0);
     }
   }
 
   void _handleVerticalDragStart(DragStartDetails details) {
-    if (_visiblePhotos.length < 2 || _swapCtrl.isAnimating) return;
+    if (_visiblePhotos.length < 2 ||
+        (_swapCtrl.isAnimating && _swapCtrl.value < 0.35)) {
+      return;
+    }
     _snapCtrl.stop();
     setState(() {
       _isDragging = true;
@@ -224,24 +313,34 @@ class _CardSwapStackState extends State<CardSwapStack>
     });
   }
 
-  void _handleVerticalDragEnd(DragEndDetails details) {
-    if (!_isDragging) return;
-    final double vy = details.primaryVelocity ?? (_dragVelocityY * 45.0);
-    final double dist = _dragOffset.dy.abs();
-    if (dist >= 22.0 || vy.abs() >= 260.0) {
-      _swap(releaseOffset: _dragOffset);
+  void _snapBackDrag() {
+    _isDragging = false;
+    if (AppMotion.reduceMotionOf(context)) {
+      _snapCtrl.stop();
+      setState(() {
+        _dragOffset = Offset.zero;
+        _snapStartOffset = Offset.zero;
+      });
       return;
     }
-    _isDragging = false;
     _snapStartOffset = _dragOffset;
     _snapCtrl.forward(from: 0.0);
   }
 
+  void _handleVerticalDragEnd(DragEndDetails details) {
+    if (!_isDragging) return;
+    final double vy = details.primaryVelocity ?? (_dragVelocityY * 45.0);
+    final double dist = _dragOffset.dy.abs();
+    if (dist >= 30.0 || vy.abs() >= 320.0) {
+      _swap(releaseOffset: _dragOffset);
+      return;
+    }
+    _snapBackDrag();
+  }
+
   void _handleVerticalDragCancel() {
     if (!_isDragging) return;
-    _isDragging = false;
-    _snapStartOffset = _dragOffset;
-    _snapCtrl.forward(from: 0.0);
+    _snapBackDrag();
   }
 
   Matrix4 _slotTransform(
@@ -379,13 +478,7 @@ class _CardSwapStackState extends State<CardSwapStack>
               animation: _animListenable,
               builder: (context, _) {
                 final double t = _swapCurve.value;
-                final Offset liveDragOffset = _snapCtrl.isAnimating
-                    ? Offset.lerp(
-                        _snapStartOffset,
-                        Offset.zero,
-                        Curves.easeOutCubic.transform(_snapCtrl.value),
-                      )!
-                    : _dragOffset;
+                final Offset liveDragOffset = _currentLiveDragOffset();
                 // 绘制顺序由后往前（Stack 先绘制后排，再覆盖前排）
                 final List<Widget> stackChildren = <Widget>[];
 
@@ -419,26 +512,18 @@ class _CardSwapStackState extends State<CardSwapStack>
 
                 for (int k = _order.length - 1; k >= 0; k--) {
                   final int photoIdx = _order[k];
-                  final int oldSlot = _prevOrder.indexOf(photoIdx);
-                  final double fromSlot =
-                      oldSlot >= 0 ? oldSlot.toDouble() : k.toDouble();
+                  final double fromSlot = _fromSlots[photoIdx] ?? k.toDouble();
                   final double toSlot = k.toDouble();
                   final double animSlot =
                       lerpDouble(fromSlot, toSlot, t) ?? toSlot;
 
                   final bool isFrontNow = k == 0;
-                  final bool wasFront = oldSlot == 0 && toSlot > 0;
-
-                  Offset extraOffset = Offset.zero;
-                  double extraRot = 0.0;
-                  if (isFrontNow && (_isDragging || _snapCtrl.isAnimating)) {
-                    extraOffset = liveDragOffset;
-                    extraRot = liveDragOffset.dy * 0.0022;
-                  } else if (wasFront && t < 1.0) {
-                    extraOffset =
-                        Offset.lerp(_releaseDragOffset, Offset.zero, t)!;
-                    extraRot = extraOffset.dy * 0.0022 * (1.0 - t);
-                  }
+                  final extra = _extraTransformForCard(
+                    photoIdx,
+                    t,
+                    isFrontNow: isFrontNow,
+                    liveDragOffset: liveDragOffset,
+                  );
 
                   final photo = _visiblePhotos[photoIdx];
                   stackChildren.add(
@@ -452,8 +537,8 @@ class _CardSwapStackState extends State<CardSwapStack>
                         alignment: Alignment.center,
                         transform: _slotTransform(
                           animSlot,
-                          extraOffset: extraOffset,
-                          extraRotateZ: extraRot,
+                          extraOffset: extra.offset,
+                          extraRotateZ: extra.rot,
                         ),
                         child: _cachedCardSlabs[photoIdx],
                       ),
