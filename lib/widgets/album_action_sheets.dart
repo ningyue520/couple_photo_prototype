@@ -260,56 +260,40 @@ Future<MediaImportResult> _runImportWithProgress(
   required MediaImportService service,
   required Future<MediaImportResult> Function() action,
 }) async {
-  final progressNotifier = ValueNotifier<MediaImportProgress?>(null);
+  MediaImportProgress? latestProgress;
   var finished = false;
-  var dialogOpen = false;
-  var dialogPopped = false;
-  var notifierDisposed = false;
-  BuildContext? dialogCtx;
+  OverlayEntry? overlayEntry;
   StreamSubscription<MediaImportProgress>? sub;
-
-  void disposeNotifier() {
-    if (!notifierDisposed) {
-      notifierDisposed = true;
-      progressNotifier.dispose();
-    }
-  }
 
   sub = service.watchImportProgress().listen((progress) {
     if (finished || !context.mounted) return;
-    progressNotifier.value = progress;
-    if (!dialogOpen) {
-      dialogOpen = true;
-      unawaited(
-        showDialog<void>(
-          context: context,
-          barrierDismissible: false,
-          builder: (ctx) {
-            if (finished) {
-              if (!dialogPopped) {
-                dialogPopped = true;
-                WidgetsBinding.instance.addPostFrameCallback((_) {
-                  if (ctx.mounted) {
-                    Navigator.of(ctx).pop();
-                  }
-                });
-              }
-              return const SizedBox.shrink();
-            }
-            dialogCtx = ctx;
-            return _ImportProgressDialog(
-              theme: theme,
-              progressListenable: progressNotifier,
-            );
-          },
-        ).whenComplete(() {
-          dialogOpen = false;
-          dialogCtx = null;
-          if (finished) {
-            disposeNotifier();
-          }
-        }),
+    latestProgress = progress;
+    final currentEntry = overlayEntry;
+    if (currentEntry == null) {
+      final overlay = Overlay.maybeOf(context, rootOverlay: true);
+      if (overlay == null || !overlay.mounted) return;
+      final newEntry = OverlayEntry(
+        builder: (_) => Stack(
+          children: <Widget>[
+            const Positioned.fill(
+              child: ModalBarrier(dismissible: false, color: Colors.black54),
+            ),
+            Material(
+              type: MaterialType.transparency,
+              child: Center(
+                child: _ImportProgressDialog(
+                  theme: theme,
+                  progress: latestProgress,
+                ),
+              ),
+            ),
+          ],
+        ),
       );
+      overlayEntry = newEntry;
+      overlay.insert(newEntry);
+    } else if (currentEntry.mounted) {
+      currentEntry.markNeedsBuild();
     }
   });
 
@@ -317,30 +301,33 @@ Future<MediaImportResult> _runImportWithProgress(
     return await action();
   } finally {
     finished = true;
-    if (dialogOpen && !dialogPopped && dialogCtx != null && dialogCtx!.mounted) {
-      dialogPopped = true;
-      Navigator.of(dialogCtx!).pop();
+    final entry = overlayEntry;
+    overlayEntry = null;
+    if (entry != null && entry.mounted) {
+      entry.remove();
     }
     try {
       unawaited(sub.cancel().catchError((Object _) {}));
     } catch (_) {}
-    if (!dialogOpen) {
-      disposeNotifier();
-    }
   }
 }
 
 class _ImportProgressDialog extends StatelessWidget {
   const _ImportProgressDialog({
     required this.theme,
-    required this.progressListenable,
+    required this.progress,
   });
 
   final AdaptivePhotoTheme theme;
-  final ValueNotifier<MediaImportProgress?> progressListenable;
+  final MediaImportProgress? progress;
 
   @override
   Widget build(BuildContext context) {
+    final processed = progress?.processed ?? 0;
+    final total = progress?.total ?? 0;
+    final failed = progress?.failed ?? 0;
+    final summary = total > 0 ? '已收录 $processed / $total' : '正在读取照片…';
+    final detail = failed > 0 ? '$summary · $failed 张未能读取' : summary;
     return Dialog(
       backgroundColor: Colors.transparent,
       insetPadding: const EdgeInsets.symmetric(horizontal: 34),
@@ -350,48 +337,36 @@ class _ImportProgressDialog extends StatelessWidget {
         borderRadius: 24,
         blurSigma: 12,
         padding: const EdgeInsets.fromLTRB(22, 20, 22, 20),
-        child: ValueListenableBuilder<MediaImportProgress?>(
-          valueListenable: progressListenable,
-          builder: (context, progress, _) {
-            final processed = progress?.processed ?? 0;
-            final total = progress?.total ?? 0;
-            final failed = progress?.failed ?? 0;
-            final summary = total > 0
-                ? '已收录 $processed / $total'
-                : '正在读取照片…';
-            final detail = failed > 0 ? '$summary · $failed 张未能读取' : summary;
-            return Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                Text(
-                  '正在收录照片',
-                  style: AppTheme.chapterQuoteStyle.copyWith(
-                    fontSize: 16.5,
-                    color: theme.textPrimary,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  detail,
-                  style: AppTheme.secondaryMetaStyle.copyWith(
-                    fontSize: 12.5,
-                    color: theme.textSecondary,
-                  ),
-                ),
-                const SizedBox(height: 14),
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(999),
-                  child: LinearProgressIndicator(
-                    minHeight: 5,
-                    value: total > 0 ? progress?.fraction : null,
-                    backgroundColor: theme.dividerColor,
-                    color: theme.accent,
-                  ),
-                ),
-              ],
-            );
-          },
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Text(
+              '正在收录照片',
+              style: AppTheme.chapterQuoteStyle.copyWith(
+                fontSize: 16.5,
+                color: theme.textPrimary,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              detail,
+              style: AppTheme.secondaryMetaStyle.copyWith(
+                fontSize: 12.5,
+                color: theme.textSecondary,
+              ),
+            ),
+            const SizedBox(height: 14),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(999),
+              child: LinearProgressIndicator(
+                minHeight: 5,
+                value: total > 0 ? progress?.fraction : null,
+                backgroundColor: theme.dividerColor,
+                color: theme.accent,
+              ),
+            ),
+          ],
         ),
       ),
     );

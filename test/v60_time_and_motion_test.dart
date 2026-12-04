@@ -1253,6 +1253,145 @@ void main() {
     );
 
     testWidgets(
+      'showImportPhotosSheet 首帧极速导入后立即弹出 showMovePhotosSheet 不被误杀且无残留遮罩',
+      (tester) async {
+        final raceActivated = Completer<void>();
+        final raceCompleter = Completer<Map<String, Object?>>();
+        MockStreamHandlerEventSink? raceSink;
+
+        messenger.setMockMethodCallHandler(_storageChannel, (call) async {
+          return call.method == 'read' ? null : true;
+        });
+        messenger.setMockMethodCallHandler(_hapticsChannel, (_) async => null);
+        messenger.setMockStreamHandler(
+          _progressChannel,
+          MockStreamHandler.inline(
+            onListen: (_, events) {
+              raceSink = events;
+              if (!raceActivated.isCompleted) raceActivated.complete();
+            },
+          ),
+        );
+        messenger.setMockMethodCallHandler(_mediaChannel, (call) async {
+          if (call.method == 'listPendingImports') return <Object?>[];
+          if (call.method == 'pickPhotosDetailed') {
+            return raceCompleter.future;
+          }
+          return true;
+        });
+        addTearDown(() {
+          raceSink?.endOfStream();
+        });
+
+        final store = AlbumLibraryStore();
+        final targetAlbum = store.createAlbum(
+          title: '目标测试相册',
+          subtitle: '用于验证导入归类不被误关',
+          date: '2026.12.04',
+          category: '旅行',
+        );
+        addTearDown(store.dispose);
+
+        String? selectedAlbumId;
+        var homeButtonClicks = 0;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      TextButton(
+                        onPressed: () async {
+                          final records = await showImportPhotosSheet(
+                            context,
+                            theme: AdaptivePhotoTheme.fallbackDark,
+                          );
+                          if (records.isEmpty || !context.mounted) return;
+                          final pickedId = await showMovePhotosSheet(
+                            context,
+                            libraryStore: store,
+                            theme: AdaptivePhotoTheme.fallbackDark,
+                          );
+                          selectedAlbumId = pickedId;
+                          if (pickedId != null) {
+                            await store.addPhotosToAlbum(pickedId, records);
+                          }
+                        },
+                        child: const Text('导入并归类'),
+                      ),
+                      TextButton(
+                        onPressed: () => homeButtonClicks++,
+                        child: const Text('主页响应校验'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('导入并归类'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('从手机相册选择（支持多选）'));
+        for (var i = 0; i < 5 && !raceActivated.isCompleted; i++) {
+          await tester.pump(const Duration(milliseconds: 20));
+        }
+        expect(raceActivated.isCompleted, isTrue);
+
+        // 模拟原生单张小图导入：同帧内先推进度再立即完成，不推进帧即进入 showMovePhotosSheet
+        raceSink!.success(<String, Object?>{
+          'operationId': 'op-move-race',
+          'processed': 1,
+          'total': 1,
+          'succeeded': 1,
+          'failed': 0,
+        });
+        raceCompleter.complete(<String, Object?>{
+          'operationId': 'op-move-race',
+          'status': 'success',
+          'items': <Map<String, Object?>>[
+            <String, Object?>{
+              'index': 0,
+              'record': <String, Object?>{
+                'path': '/private/move_race.photo',
+                'width': 120,
+                'height': 160,
+                'aspectHint': 'portrait',
+                'dateLabel': '2026.12.04',
+                'timeLabel': '20:00',
+                'createdAtMs': 1796385600000,
+              },
+            },
+          ],
+        });
+
+        await tester.pumpAndSettle();
+
+        // 目标相册选择弹窗必须稳定留在栈顶，不得被残留的进度弹窗 pop 误杀
+        expect(find.text('目标测试相册').hitTestable(), findsOneWidget);
+        expect(find.text('正在收录照片'), findsNothing);
+
+        await tester.tap(find.text('目标测试相册'));
+        await tester.pumpAndSettle();
+
+        expect(selectedAlbumId, targetAlbum.albumId);
+        expect(store.albumById(targetAlbum.albumId)?.photos.length, 1);
+        expect(find.text('正在收录照片'), findsNothing);
+
+        // 主页不得有任何 barrierDismissible: false 残留灰遮罩，按钮必须正常可点
+        await tester.tap(find.text('主页响应校验'));
+        await tester.pump();
+        expect(homeButtonClicks, 1);
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+
+    testWidgets(
       'PhotoViewerPage 下拉中加入第二指及反复打断回弹均可干净复位',
       (tester) async {
         messenger.setMockMethodCallHandler(_storageChannel, (call) async {
