@@ -178,9 +178,9 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
           theme: theme,
           compact: false,
           animateThemeTransition: false,
+          suppressShadow: true,
           borderRadius: pack.cardRadius,
           photoRadius: pack.photoRadius,
-          frameIndexLabel: frameIndexStr,
           footer: printFooter,
           child: GalleryPhotoCard(
             photo: photo,

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:isolate';
 
@@ -407,11 +408,12 @@ class AlbumLibraryStore extends ChangeNotifier {
       }
       final parsedCategories = rawCats == null
           ? List<String>.from(defaultCategories)
-          : (rawCats as List)
-                .cast<String>()
-                .map((s) => s.trim())
-                .where((s) => s.isNotEmpty && s != '全部')
-                .toList();
+          : LinkedHashSet<String>.from(
+              (rawCats as List)
+                  .cast<String>()
+                  .map((s) => s.trim())
+                  .where((s) => s.isNotEmpty && s != '全部'),
+            ).toList();
       final savedCouple = decoded['coupleLabel'] as String?;
       _categories
         ..clear()
@@ -1371,10 +1373,13 @@ class AlbumLibraryStore extends ChangeNotifier {
     final String? nextCat = trimmedCat == null
         ? null
         : ((trimmedCat.isEmpty || trimmedCat == '全部') ? '' : trimmedCat);
-    if (nextCat != null && nextCat.isNotEmpty && !_categories.contains(nextCat)) {
+    final current = _albums[idx];
+    if (nextCat != null &&
+        nextCat.isNotEmpty &&
+        nextCat != current.category &&
+        !_categories.contains(nextCat)) {
       _categories.add(nextCat);
     }
-    final current = _albums[idx];
     final oldBgmPath = current.bgmPath;
     final shouldClearBgm =
         clearBgm || (bgmPath != null && bgmPath.trim().isEmpty);

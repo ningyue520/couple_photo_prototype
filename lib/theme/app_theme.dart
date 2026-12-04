@@ -247,8 +247,8 @@ class AdaptivePhotoTheme {
       return Colors.transparent;
     }
     final base = Color.lerp(
-      const Color(0x58000000),
-      const Color(0x1C211C18),
+      const Color(0x520E0D0C),
+      const Color(0x1C2F2A26),
       lightFactor,
     )!;
     return base.withValues(alpha: (base.a * shadowStrength).clamp(0.0, 0.72));
@@ -328,10 +328,10 @@ class AdaptivePhotoTheme {
   Color get photoShadowColor => shadowStrength <= 0.01
       ? Colors.transparent
       : (isLight
-          ? const Color(0x22211C18).withValues(
+          ? const Color(0x222F2A26).withValues(
               alpha: (0.14 * shadowStrength).clamp(0.0, 0.36),
             )
-          : Colors.black.withValues(alpha: 0.50));
+          : const Color(0xFF0E0D0C).withValues(alpha: 0.44));
 
   Color get photoAmbientGlowColor => shadowStrength <= 0.01
       ? Colors.transparent
@@ -363,7 +363,7 @@ class AdaptivePhotoTheme {
   static const AdaptivePhotoTheme fallbackLight = AdaptivePhotoTheme(
     surfacePrimary: Color(0xFFF7F5F0),
     surfaceSecondary: Color(0xFFEFECE6),
-    accent: Color(0xFF816452),
+    accent: Color(0xFF7B5F4E),
     isLight: true,
     lightFactor: 1.0,
     themePack: GalleryThemePack.warmPaper,

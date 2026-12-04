@@ -373,7 +373,9 @@ class HomeTimelineSelectionBar extends StatelessWidget {
                           decoration: BoxDecoration(
                             borderRadius: BorderRadius.circular(btnRadius),
                             color: theme.dangerColor.withValues(
-                              alpha: selectedCount == 0 ? 0.12 : 0.2,
+                              alpha: selectedCount == 0
+                                  ? 0.06
+                                  : (theme.isLight ? 0.10 : 0.12),
                             ),
                           ),
                           child: Text(

@@ -69,9 +69,45 @@ class _HomeShellPageState extends State<HomeShellPage> {
   final Set<String> _selectedCompositeKeys = <String>{};
 
   Timer? _dockRestoreTimer;
+  List<String> _syncedTabs = const <String>['全部'];
+
+  @override
+  void initState() {
+    super.initState();
+    _syncedTabs = _categoryTabs(widget.libraryStore);
+    widget.libraryStore.addListener(_onLibraryStoreChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant HomeShellPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.libraryStore != widget.libraryStore) {
+      oldWidget.libraryStore.removeListener(_onLibraryStoreChanged);
+      _syncedTabs = _categoryTabs(widget.libraryStore);
+      widget.libraryStore.addListener(_onLibraryStoreChanged);
+    }
+  }
+
+  void _onLibraryStoreChanged() {
+    if (!mounted) return;
+    final tabs = _categoryTabs(widget.libraryStore);
+    if (!listEquals(tabs, _syncedTabs)) {
+      _syncedTabs = tabs;
+      if (!tabs.contains(_selectedCategory)) {
+        _selectedCategory = '全部';
+        _categoryPageValue.value = 0.0;
+      } else {
+        final nextIdx = tabs.indexOf(_selectedCategory);
+        if (nextIdx >= 0) {
+          _categoryPageValue.value = nextIdx.toDouble();
+        }
+      }
+    }
+  }
 
   @override
   void dispose() {
+    widget.libraryStore.removeListener(_onLibraryStoreChanged);
     _dockRestoreTimer?.cancel();
     _categoryPageValue.dispose();
     _hiddenSourcePhotoId.dispose();
@@ -589,20 +625,28 @@ class _HomeShellPageState extends State<HomeShellPage> {
         theme: theme,
         title: '重命名分类',
         initialValue: category,
+        existingNames: widget.libraryStore.categories,
       );
-      if (renamed != null &&
-          widget.libraryStore.renameCategory(category, renamed)) {
-        if (_selectedCategory == category) {
-          setState(() => _selectedCategory = renamed);
+      if (renamed != null) {
+        if (widget.libraryStore.renameCategory(category, renamed)) {
+          if (_selectedCategory == category) {
+            setState(() => _selectedCategory = renamed);
+          }
+        } else if (mounted) {
+          GlassToast.show(
+            context,
+            '分类名称无效或已存在',
+            theme: theme,
+            icon: Icons.info_outline_rounded,
+          );
         }
       }
     } else if (action == 'delete') {
-      widget.libraryStore.deleteCategory(category);
       if (_selectedCategory == category) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) _selectCategoryTab('全部');
-        });
+        _selectedCategory = '全部';
+        _categoryPageValue.value = 0.0;
       }
+      widget.libraryStore.deleteCategory(category);
     }
   }
 
@@ -982,15 +1026,8 @@ class _HomeShellPageState extends State<HomeShellPage> {
       builder: (context, _) {
         final store = widget.libraryStore;
         final tabs = _categoryTabs(store);
-        if (!tabs.contains(_selectedCategory)) {
-          _selectedCategory = '全部';
-          _categoryPageValue.value = 0.0;
-        } else if (_activeTab != HomeTab.albums) {
-          final expectedIdx = tabs.indexOf(_selectedCategory);
-          if (expectedIdx >= 0) {
-            _categoryPageValue.value = expectedIdx.toDouble();
-          }
-        }
+        final String effectiveCategory =
+            tabs.contains(_selectedCategory) ? _selectedCategory : '全部';
 
         final allEntries = store.allPhotoEntries();
         final filteredTimeline = _filteredTimelineEntries(allEntries);
@@ -1014,48 +1051,40 @@ class _HomeShellPageState extends State<HomeShellPage> {
               children: <Widget>[
                 Positioned.fill(
                   child: RepaintBoundary(
-                    child: ValueListenableBuilder<double>(
-                      valueListenable: _categoryPageValue,
-                      builder: (context, pageVal, _) {
-                        final liveBgTheme = _resolveCurrentTheme(
-                          filteredTimeline,
-                          categoryPage: pageVal,
-                        );
-                        return Stack(
-                          fit: StackFit.expand,
-                          children: <Widget>[
-                            SilkShaderCanvas(
-                              theme: liveBgTheme,
-                              animate: false,
-                              tyndallIntensity:
-                                  _activeTab == HomeTab.albums ? 0.0 : 0.28,
-                            ),
-                            AnimatedSwitcher(
-                              duration: liveBgTheme.pack
-                                  .effectiveSwitchDuration(context),
-                              switchInCurve: Curves.easeOutCubic,
-                              switchOutCurve: Curves.easeInCubic,
-                              child: SurfaceTextureLayer(
-                                key: ValueKey<GalleryThemeId>(
-                                  liveBgTheme.pack.id,
-                                ),
-                                theme: liveBgTheme,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: <Widget>[
+                        SilkShaderCanvas(
+                          theme: theme,
+                          animate: false,
+                          tyndallIntensity:
+                              _activeTab == HomeTab.albums ? 0.0 : 0.28,
+                        ),
+                        if (_activeTab == HomeTab.albums)
+                          Align(
+                            alignment: Alignment.topCenter,
+                            child: FractionallySizedBox(
+                              widthFactor: 1.0,
+                              heightFactor: 0.58,
+                              child: DeskSunlightOverlay(
+                                theme: theme,
                               ),
                             ),
-                            if (_activeTab == HomeTab.albums)
-                              Align(
-                                alignment: Alignment.topCenter,
-                                child: FractionallySizedBox(
-                                  widthFactor: 1.0,
-                                  heightFactor: 0.58,
-                                  child: DeskSunlightOverlay(
-                                    theme: liveBgTheme,
-                                  ),
-                                ),
+                          )
+                        else
+                          AnimatedSwitcher(
+                            duration: theme.pack
+                                .effectiveSwitchDuration(context),
+                            switchInCurve: Curves.easeOutCubic,
+                            switchOutCurve: Curves.easeInCubic,
+                            child: SurfaceTextureLayer(
+                              key: ValueKey<GalleryThemeId>(
+                                theme.pack.id,
                               ),
-                          ],
-                        );
-                      },
+                              theme: theme,
+                            ),
+                          ),
+                      ],
                     ),
                   ),
                 ),
@@ -1072,7 +1101,7 @@ class _HomeShellPageState extends State<HomeShellPage> {
                     child: _activeTab == HomeTab.albums
                         ? _HomeAlbumsTabView(
                             tabs: tabs,
-                            selectedCategory: _selectedCategory,
+                            selectedCategory: effectiveCategory,
                             categoryPageValue: _categoryPageValue,
                             theme: theme,
                             atmosphere: store.themeAtmosphere,
@@ -1418,11 +1447,6 @@ class _HomeAlbumsTabViewState extends State<_HomeAlbumsTabView> {
       final currentPage = _pageCtrl.position.haveDimensions
           ? (_pageCtrl.page ?? expectedIdx.toDouble()).round()
           : -1;
-      if (currentPage == expectedIdx) {
-        _programmaticTargetPage = null;
-        _programmaticEpoch += 1;
-        return;
-      }
 
       if (tabsChanged || AppMotion.reduceMotionOf(context)) {
         _programmaticTargetPage = null;
@@ -1433,6 +1457,10 @@ class _HomeAlbumsTabViewState extends State<_HomeAlbumsTabView> {
         if ((currentPos - expectedIdx).abs() > 0.01) {
           _pageCtrl.jumpToPage(expectedIdx);
         }
+        widget.categoryPageValue.value = expectedIdx.toDouble();
+      } else if (currentPage == expectedIdx) {
+        _programmaticTargetPage = null;
+        _programmaticEpoch += 1;
         widget.categoryPageValue.value = expectedIdx.toDouble();
       } else {
         final int epoch = ++_programmaticEpoch;
@@ -1700,8 +1728,11 @@ class _HomeMotionMomentsEntryCard extends StatelessWidget {
                             ),
                             boxShadow: <BoxShadow>[
                               BoxShadow(
-                                color: Colors.black.withValues(
-                                  alpha: theme.isLight ? 0.10 : 0.28,
+                                color: (theme.isLight
+                                        ? const Color(0xFF2F2A26)
+                                        : const Color(0xFF0E0D0C))
+                                    .withValues(
+                                  alpha: theme.isLight ? 0.08 : 0.28,
                                 ),
                                 blurRadius: 4,
                                 offset: const Offset(0, 1.5),

@@ -5,6 +5,7 @@ import 'package:couple_photo_prototype/pages/album/desk_album_layout.dart';
 import 'package:couple_photo_prototype/pages/album_page.dart';
 import 'package:couple_photo_prototype/pages/home/home_album_cards.dart';
 import 'package:couple_photo_prototype/pages/home/home_floating_dock.dart';
+import 'package:couple_photo_prototype/pages/home/home_header_bar.dart';
 import 'package:couple_photo_prototype/pages/home/layouts/desk_home_view.dart';
 import 'package:couple_photo_prototype/pages/home_shell_page.dart';
 import 'package:couple_photo_prototype/pages/motion_moments_page.dart';
@@ -14,6 +15,7 @@ import 'package:couple_photo_prototype/services/memory_interaction_store.dart';
 import 'package:couple_photo_prototype/theme/app_theme.dart';
 import 'package:couple_photo_prototype/theme/gallery_theme_pack.dart';
 import 'package:couple_photo_prototype/widgets/category_manager_sheet.dart';
+import 'package:couple_photo_prototype/widgets/create_album_sheet.dart';
 import 'package:couple_photo_prototype/widgets/framed_photo_shell.dart';
 import 'package:couple_photo_prototype/widgets/gallery_photo_card.dart';
 import 'package:couple_photo_prototype/widgets/silk_shader_canvas.dart';
@@ -939,6 +941,7 @@ void main() {
         ).first,
       );
       expect(spreadShell.animateThemeTransition, isFalse);
+      expect(spreadShell.suppressShadow, isTrue);
       final spreadPhotoCard = tester.widget<GalleryPhotoCard>(
         find.descendant(
           of: find.byType(DeskAlbumSpreadSliver),
@@ -1122,6 +1125,22 @@ void main() {
       );
       await _pumpFrames(tester, 400);
 
+      // 0) 先切换并停留在后排分类「纪念日」上，检验后续重排与前置删除对 PageView 的同步修复
+      await tester.tap(find.text('纪念日'));
+      await _pumpFrames(tester, 450);
+      final tabBarInitial = tester.widget<HomeCategoryTabBar>(
+        find.byType(HomeCategoryTabBar),
+      );
+      expect(tabBarInitial.selectedCategory, '纪念日');
+      expect(
+        tabBarInitial.categoryPageValue.value,
+        tabBarInitial.tabs.indexOf('纪念日').toDouble(),
+      );
+      expect(
+        tester.getTopLeft(find.byKey(const PageStorageKey<String>('cat_scroll_纪念日'))).dx.abs(),
+        lessThan(5.0),
+      );
+
       // 1) 点击分类栏末尾「管理」胶囊打开管理面板
       await tester.tap(find.byKey(const Key('category_manage_btn')));
       await _pumpFrames(tester, 400);
@@ -1143,7 +1162,7 @@ void main() {
       await _pumpFrames(tester, 360);
       expect(stores.lib.categories, contains('电影感'));
 
-      // 4) 删除含 1 本相册的「旅行」：弹出轻确认，确认后相册仍留在「全部」且 category == ''
+      // 4) 在停留在「纪念日」时，删除排在前面的含 1 本相册「旅行」：弹出轻确认，确认后相册保留在「全部」且 category == ''
       await tester.tap(find.byKey(const Key('category_delete_旅行')));
       await _pumpFrames(tester, 360);
       expect(find.textContaining('本相册不会删除，将保留在「全部」中'), findsOneWidget);
@@ -1156,11 +1175,52 @@ void main() {
         '',
       );
 
-      // 5) 拖拽重排（验证 reorderCategories 与主页同步）
-      stores.lib.reorderCategories(0, 3);
-      await _pumpFrames(tester, 300);
+      // 5) 真实拖拽 ReorderableDragStartListener 手柄把「日常」下移，验证真实 UI 重排生效
+      await tester.ensureVisible(find.byKey(const Key('category_drag_日常')));
+      await tester.drag(
+        find.byKey(const Key('category_drag_日常')),
+        const Offset(0, 120),
+      );
+      await _pumpFrames(tester, 450);
+      expect(stores.lib.categories.first, isNot('日常'));
 
-      // 6) 删除剩余全部分类至 0 个：有相册的弹确认，0 本的一键直接删
+      // 暂时关闭管理面板验证「纪念日」页下标、高亮底线与 PageView 页位置完美同步
+      await tester.tap(find.byKey(const Key('category_manager_close_btn')));
+      await _pumpFrames(tester, 400);
+      final tabBarAfterDeleteBefore = tester.widget<HomeCategoryTabBar>(
+        find.byType(HomeCategoryTabBar),
+      );
+      expect(tabBarAfterDeleteBefore.selectedCategory, '纪念日');
+      expect(
+        tabBarAfterDeleteBefore.categoryPageValue.value,
+        tabBarAfterDeleteBefore.tabs.indexOf('纪念日').toDouble(),
+      );
+      expect(
+        tester.getTopLeft(find.byKey(const PageStorageKey<String>('cat_scroll_纪念日'))).dx.abs(),
+        lessThan(5.0),
+      );
+
+      // 重新打开管理面板，删除当前正在浏览的「纪念日」再关闭，验证安全回退至「全部」且同步至第 0 页
+      await tester.tap(find.byKey(const Key('category_manage_btn')));
+      await _pumpFrames(tester, 400);
+      await tester.ensureVisible(find.byKey(const Key('category_delete_纪念日')));
+      await tester.tap(find.byKey(const Key('category_delete_纪念日')));
+      await _pumpFrames(tester, 300);
+      await tester.tap(find.byKey(const Key('category_manager_close_btn')));
+      await _pumpFrames(tester, 400);
+      final tabBarFallbackAll = tester.widget<HomeCategoryTabBar>(
+        find.byType(HomeCategoryTabBar),
+      );
+      expect(tabBarFallbackAll.selectedCategory, '全部');
+      expect(tabBarFallbackAll.categoryPageValue.value, 0.0);
+      expect(
+        tester.getTopLeft(find.byKey(const PageStorageKey<String>('cat_scroll_全部'))).dx.abs(),
+        lessThan(5.0),
+      );
+
+      // 6) 再次打开管理面板删除剩余全部分类至 0 个：有相册的弹确认，0 本的一键直接删
+      await tester.tap(find.byKey(const Key('category_manage_btn')));
+      await _pumpFrames(tester, 400);
       for (final cat in List<String>.from(stores.lib.categories)) {
         final count = stores.lib.albumsForCategory(cat).length;
         await tester.ensureVisible(find.byKey(Key('category_delete_$cat')));
@@ -1194,10 +1254,17 @@ void main() {
       await tester.tap(find.byKey(const Key('desk_main_frame_stage')));
       await _pumpFrames(tester, 450);
       expect(find.byType(DeskAlbumSpreadSliver), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(AlbumPage),
+          matching: find.text(''),
+        ),
+        findsNothing,
+      );
     });
   });
 
-  testWidgets('14. 320x568 @1.5x + 软键盘弹起打开管理分类面板零溢出', (tester) async {
+  testWidgets('14. 320x568 @1.5x + viewInsets 280 + 0分类空态 + 空提交错误提示零溢出', (tester) async {
     tester.view.physicalSize = const Size(320, 568);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
@@ -1211,6 +1278,10 @@ void main() {
       );
       addTearDown(stores.lib.dispose);
       addTearDown(stores.mem.dispose);
+      for (final cat in List<String>.from(stores.lib.categories)) {
+        stores.lib.deleteCategory(cat);
+      }
+      expect(stores.lib.categories, isEmpty);
 
       await tester.pumpWidget(
         MediaQuery(
@@ -1218,7 +1289,7 @@ void main() {
             size: Size(320, 568),
             devicePixelRatio: 1.0,
             textScaler: TextScaler.linear(1.5),
-            viewInsets: EdgeInsets.only(bottom: 220),
+            viewInsets: EdgeInsets.only(bottom: 280),
           ),
           child: MaterialApp(
             theme: AppTheme.buildTheme(),
@@ -1247,6 +1318,101 @@ void main() {
 
       expect(find.byKey(const Key('category_manager_sheet')), findsOneWidget);
       expect(find.byKey(const Key('category_add_input')), findsOneWidget);
+
+      // 触发空输入错误提示与 0 分类空态并存，在 viewInsets: 280 下仍零溢出
+      await tester.tap(find.byKey(const Key('category_add_submit')));
+      await _pumpFrames(tester, 240);
+      expect(find.text('请输入分类名称'), findsOneWidget);
+      expect(find.text('暂无自定义分类，所有相册都会展示在「全部」里'), findsOneWidget);
+    });
+  });
+
+  testWidgets('15. 20字超长自定义分类名在封面、横卡、分类栏、新建抽屉、管理面板与详情页全链路零溢出', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(320, 568);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    const longCategory = '我们的两千天海风胶片日记纪念日收藏夹';
+    await _runZeroError(tester, 'DeskLongCategoryOverflowCheck', () async {
+      final stores = await createDeskStores(
+        albumCount: 3,
+        withCapsule: false,
+        withMotion: false,
+      );
+      addTearDown(stores.lib.dispose);
+      addTearDown(stores.mem.dispose);
+
+      expect(stores.lib.addCategory(longCategory), isTrue);
+      final targetAlbum = stores.lib.albums.first;
+      stores.lib.updateAlbum(albumId: targetAlbum.albumId, category: longCategory);
+
+      await tester.pumpWidget(
+        _wrapViewport(
+          size: const Size(320, 568),
+          textScale: 1.5,
+          child: HomeShellPage(
+            libraryStore: stores.lib,
+            interactionStore: stores.mem,
+          ),
+        ),
+      );
+      await _pumpFrames(tester, 450);
+
+      // 1) 首页封面主相框 & 分类栏展示超长分类不溢出
+      expect(find.text(longCategory), findsWidgets);
+
+      // 2) 横向滑出分类栏末尾的「管理」按钮，检验列表项中的超长分类单行省略且零溢出
+      final tabScrollable = find.descendant(
+        of: find.byType(HomeCategoryTabBar),
+        matching: find.byType(Scrollable),
+      );
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('category_manage_btn')),
+        120.0,
+        scrollable: tabScrollable,
+      );
+      await tester.ensureVisible(find.byKey(const Key('category_manage_btn')));
+      await _pumpFrames(tester, 200);
+      await tester.tap(find.byKey(const Key('category_manage_btn')));
+      await _pumpFrames(tester, 400);
+      expect(find.byKey(const Key('category_manager_sheet')), findsOneWidget);
+      final mgrScrollable = find.descendant(
+        of: find.byType(ReorderableListView),
+        matching: find.byType(Scrollable),
+      );
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('category_rename_$longCategory')),
+        100.0,
+        scrollable: mgrScrollable,
+      );
+      await _pumpFrames(tester, 200);
+      expect(find.byKey(const Key('category_rename_$longCategory')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('category_manager_close_btn')));
+      await _pumpFrames(tester, 350);
+
+      // 3) 点开详情页检验 Hero 封面超长分类胶囊零溢出
+      await tester.tap(find.byKey(const Key('desk_main_frame_stage')));
+      await _pumpFrames(tester, 450);
+      expect(find.byType(DeskAlbumSpreadSliver), findsOneWidget);
+      expect(find.text(longCategory), findsWidgets);
+      Navigator.of(tester.element(find.byType(DeskAlbumSpreadSliver))).pop();
+      await _pumpFrames(tester, 350);
+
+      // 4) 打开新建/编辑相册抽屉检验超长分类芯片零溢出
+      final sheetFuture = showCreateOrEditAlbumSheet(
+        tester.element(find.byType(HomeShellPage)),
+        libraryStore: stores.lib,
+        theme: AdaptivePhotoTheme.fallbackLight,
+        initialCategory: longCategory,
+      );
+      await _pumpFrames(tester, 400);
+      expect(find.text('所属分类'), findsOneWidget);
+      Navigator.of(tester.element(find.text('所属分类'))).pop();
+      await _pumpFrames(tester, 350);
+      await sheetFuture;
     });
   });
 }

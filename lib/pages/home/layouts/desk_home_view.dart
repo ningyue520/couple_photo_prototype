@@ -81,33 +81,24 @@ class _DeskSunlightPainter extends CustomPainter {
     };
 
     final Rect fullRect = Offset.zero & size;
-    // 第一层：极柔和顶部漫射光晕，随半径自然羽化至透明
+    // 基于容器尺寸自适配的顶部椭圆漫光，确保在 y = 0.96 * size.height（裁切区 0.58H 内）完全归零无接缝
+    final Rect glowRect = Rect.fromCenter(
+      center: Offset(size.width * 0.42, 0.0),
+      width: size.width * 1.65,
+      height: size.height * 1.92,
+    );
     final Paint radialWash = Paint()
       ..shader = RadialGradient(
-        center: const Alignment(-0.18, -0.92),
-        radius: 1.02,
+        center: Alignment.center,
+        radius: 0.5,
         colors: <Color>[
           topGlowColor.withValues(alpha: peakAlpha),
           secondaryAccent.withValues(alpha: isLight ? 0.045 : 0.025),
           Colors.transparent,
         ],
         stops: const <double>[0.0, 0.48, 1.0],
-      ).createShader(fullRect);
+      ).createShader(glowRect);
     canvas.drawRect(fullRect, radialWash);
-
-    // 第二层：底部软羽化遮罩确保 0.58 高度下缘零接缝（纯线性淡出）
-    final Paint softTopFade = Paint()
-      ..shader = LinearGradient(
-        begin: Alignment.topCenter,
-        end: Alignment.bottomCenter,
-        colors: <Color>[
-          topGlowColor.withValues(alpha: isLight ? 0.10 : 0.04),
-          topGlowColor.withValues(alpha: isLight ? 0.03 : 0.015),
-          Colors.transparent,
-        ],
-        stops: const <double>[0.0, 0.45, 1.0],
-      ).createShader(fullRect);
-    canvas.drawRect(fullRect, softTopFade);
   }
 
   @override
@@ -706,9 +697,8 @@ class _DeskMainFrameStage extends StatelessWidget {
   Widget build(BuildContext context) {
     final pack = pageTheme.pack;
     final bool reduceMotion = AppMotion.reduceMotionOf(context);
-    final Duration switchDuration = Duration(
-      milliseconds: reduceMotion ? 120 : 280,
-    );
+    final Duration switchDuration =
+        reduceMotion ? Duration.zero : const Duration(milliseconds: 280);
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -728,7 +718,7 @@ class _DeskMainFrameStage extends StatelessWidget {
               switchOutCurve: Curves.easeInCubic,
               transitionBuilder: (child, animation) {
                 if (reduceMotion) {
-                  return FadeTransition(opacity: animation, child: child);
+                  return child;
                 }
                 return FadeTransition(
                   opacity: animation,
@@ -749,7 +739,7 @@ class _DeskMainFrameStage extends StatelessWidget {
                   dpr: dpr,
                   tilt: tilt,
                   highlightNew: highlightNew,
-                  coverAspectRatio: compactHeight ? 2.20 : null,
+                  coverAspectRatio: compactHeight ? 2.35 : null,
                   onOpenAlbum: onOpenAlbum,
                   onLongPress: onLongPress,
                   onPlayAlbum: onPlayAlbum,
@@ -822,7 +812,7 @@ class DeskEmptyGalleryStage extends StatelessWidget {
     final double deckWidth = screenWidth >= 520
         ? 146.0
         : (ultraNarrow ? 104.0 : 120.0);
-    final double deckHeight = compactHeight ? 76.0 : 112.0;
+    final double deckHeight = compactHeight ? 90.0 : 112.0;
     final double gap = ultraNarrow ? 10.0 : 14.0;
     final double topGap = compactHeight ? 2.0 : 8.0;
     final double sectionGap = compactHeight ? 10.0 : 14.0;
@@ -1058,7 +1048,6 @@ class _DeskEmptyPrintStack extends StatelessWidget {
     final pack = theme.pack;
     final double cardW = (width - 14.0).clamp(76.0, 128.0);
     final double cardH = height - 10.0;
-    final bool isPorcelain = pack.usesHardEditorialOutline;
 
     return RepaintBoundary(
       child: Semantics(
@@ -1083,7 +1072,7 @@ class _DeskEmptyPrintStack extends StatelessWidget {
                   width: cardW,
                   height: cardH,
                   child: Transform.rotate(
-                    angle: isPorcelain ? 0.016 : 0.068,
+                    angle: 0.068,
                     child: _DeskBlankPadSlab(theme: theme, depthLevel: 2),
                   ),
                 ),
@@ -1094,7 +1083,7 @@ class _DeskEmptyPrintStack extends StatelessWidget {
                   width: cardW,
                   height: cardH,
                   child: Transform.rotate(
-                    angle: isPorcelain ? -0.014 : -0.052,
+                    angle: -0.052,
                     child: _DeskBlankPadSlab(theme: theme, depthLevel: 1),
                   ),
                 ),
@@ -1173,7 +1162,7 @@ class _DeskInteractivePropsRow extends StatelessWidget {
     final double deckWidth = screenWidth >= 520
         ? 146.0
         : (ultraNarrow ? 104.0 : 120.0);
-    final double deckHeight = compactHeight ? 76.0 : 112.0;
+    final double deckHeight = compactHeight ? 90.0 : 112.0;
     final double gap = ultraNarrow ? 10.0 : 14.0;
 
     return Row(
@@ -1352,9 +1341,7 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
               ),
             )
           : Container(
-              color: theme.surfaceSecondary.withValues(
-                alpha: pack.usesHardEditorialOutline ? 0.55 : 0.72,
-              ),
+              color: theme.surfaceSecondary.withValues(alpha: 0.72),
               child: Icon(
                 Icons.photo_library_outlined,
                 size: 18,
@@ -1482,7 +1469,6 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
   Widget build(BuildContext context) {
     final albums = widget.albums;
     final theme = widget.theme;
-    final bool isPorcelain = theme.pack.usesHardEditorialOutline;
     final count = albums.length;
     final bool canCycle = count >= 2;
     final int safeFocused =
@@ -1520,7 +1506,7 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
                       top: 6,
                       width: cardW,
                       height: cardH,
-                      angle: isPorcelain ? -0.01 : -0.03,
+                      angle: -0.03,
                       child: _DeskPrintPaperSlab(
                         theme: theme,
                         badgeText: '00',
@@ -1539,7 +1525,7 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
                       top: 2,
                       width: cardW,
                       height: cardH,
-                      angle: isPorcelain ? 0.015 : 0.055,
+                      angle: 0.055,
                       child: _DeskBlankPadSlab(theme: theme),
                     ),
                   );
@@ -1549,7 +1535,7 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
                       top: 6,
                       width: cardW,
                       height: cardH,
-                      angle: isPorcelain ? -0.008 : -0.018,
+                      angle: -0.018,
                       child: _buildAlbumSlab(0),
                     ),
                   );
@@ -1560,8 +1546,8 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
                     (slot) => (safeFocused + slot) % count,
                   );
 
-                  final double slot1Base = isPorcelain ? -0.014 : -0.055;
-                  final double slot2Base = isPorcelain ? 0.017 : 0.062;
+                  const double slot1Base = -0.055;
+                  const double slot2Base = 0.062;
                   for (int slot = visibleLayers - 1; slot >= 0; slot--) {
                     final int albumIdx = slotAlbumIndices[slot];
                     final album = albums[albumIdx];
@@ -1569,7 +1555,7 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
                         ? (slot + (1.0 - t))
                         : slot.toDouble();
                     final double angle = switch (slot) {
-                      0 => 0.0 + (dragDy * (isPorcelain ? 0.0008 : 0.0022)),
+                      0 => 0.0 + (dragDy * 0.0022),
                       1 =>
                         slot1Base *
                             (1.0 - (1.0 - t) * (_hasOutgoing ? 0.3 : 0.0)),
@@ -1603,9 +1589,7 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
                     final double arc = math.sin(math.pi * t);
                     final double slideX = -24.0 * arc + 10.0 * t;
                     final double slideY = -18.0 * arc + 4.0 * t;
-                    final double outAngle = isPorcelain
-                        ? (-0.03 * arc + 0.015 * t)
-                        : (-0.14 * arc + 0.06 * t);
+                    final double outAngle = -0.14 * arc + 0.06 * t;
                     final double opacity = (1.0 - t * 0.85).clamp(0.0, 1.0);
 
                     final Widget outLayer = _buildPositionedPrint(

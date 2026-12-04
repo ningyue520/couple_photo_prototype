@@ -127,7 +127,22 @@ void main() {
           greaterThanOrEqualTo(4.5),
           reason: '${pack.label} accent on ${bgEntry.key} 必须 >= 4.5:1',
         );
+        expect(
+          contrastRatio(pack.dangerColor, bgEntry.value),
+          greaterThanOrEqualTo(4.5),
+          reason: '${pack.label} dangerColor on ${bgEntry.key} 必须 >= 4.5:1',
+        );
       }
+      // 时间流多选删除按钮：dangerColor 文字叠在 alpha 0.10/0.12 半透明底色上也必须 >= 4.5:1
+      final dockDeleteBg = Color.alphaBlend(
+        pack.dangerColor.withValues(alpha: pack.isDark ? 0.12 : 0.10),
+        pack.glassFillElevated,
+      );
+      expect(
+        contrastRatio(pack.dangerColor, dockDeleteBg),
+        greaterThanOrEqualTo(4.5),
+        reason: '${pack.label} 多选删除按钮 dangerColor 叠加半透明底必须 >= 4.5:1',
+      );
       expect(
         contrastRatio(pack.onAccent, pack.accent),
         greaterThanOrEqualTo(4.5),
@@ -605,7 +620,6 @@ void main() {
                             children: <Widget>[
                               FramedPhotoShell(
                                 theme: theme,
-                                frameIndexLabel: '01',
                                 child: const AspectRatio(
                                   aspectRatio: 1.6,
                                   child: ColoredBox(color: Color(0xFF9E9B95)),
@@ -876,6 +890,17 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('所属分类'), findsOneWidget);
     expect(find.text('不分类'), findsOneWidget);
+    // 验证「不分类」芯片处于选中激活态（文字使用 controlActiveFg）
+    final uncatText = tester.widget<Text>(find.text('不分类'));
+    expect(uncatText.style?.color, AdaptivePhotoTheme.fallbackLight.controlActiveFg);
+    // 点击「+ 新建」输入非法「全部」应弹出提示并拦截，不污染分类列表
+    await tester.tap(find.text('+ 新建'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).last, '全部');
+    await tester.tap(find.text('确定'));
+    await tester.pumpAndSettle();
+    expect(find.text('「全部」为默认总览，不能作为分类名'), findsOneWidget);
+    expect(store.categories, isNot(contains('全部')));
     expect(tester.takeException(), isNull);
   });
 
@@ -929,5 +954,14 @@ void main() {
     addTearDown(store3.dispose);
     await store3.load();
     expect(store3.categories, <String>['咖啡', '日落', '胶片']);
+
+    // 5. 全删并验证 reloadFromDisk 读取 "categories": [] 绝不复活默认 4 分类
+    for (final cat in List<String>.from(store3.categories)) {
+      store3.deleteCategory(cat);
+    }
+    await store3.flush();
+    expect(memoryFiles['library_state.json'], contains('"categories":[]'));
+    await store3.reloadFromDisk();
+    expect(store3.categories, isEmpty);
   });
 }

@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../theme/app_motion.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/theme_typography.dart';
 import '../../widgets/spring_pressable.dart';
@@ -320,10 +321,13 @@ class _HomeCategoryTabBarState extends State<HomeCategoryTabBar> {
   void _scrollCategoryIntoView(String category) {
     final ctx = _effectiveKeys[category]?.currentContext;
     if (ctx == null) return;
+    final duration = AppMotion.reduceMotionOf(ctx)
+        ? Duration.zero
+        : const Duration(milliseconds: 280);
     Scrollable.ensureVisible(
       ctx,
       alignment: 0.45,
-      duration: const Duration(milliseconds: 280),
+      duration: duration,
       curve: Curves.easeOutCubic,
     );
   }
@@ -339,87 +343,82 @@ class _HomeCategoryTabBarState extends State<HomeCategoryTabBar> {
 
     return SizedBox(
       height: barHeight,
-      child: ValueListenableBuilder<double>(
-        valueListenable: widget.categoryPageValue,
-        builder: (context, currentPageValue, _) {
-          return ListView(
-            scrollDirection: Axis.horizontal,
-            physics: const BouncingScrollPhysics(),
-            padding: const EdgeInsets.symmetric(horizontal: 20),
-            children: <Widget>[
-              for (int i = 0; i < widget.tabs.length; i++)
-                _CategoryTabItem(
-                  category: widget.tabs[i],
-                  tabKey: keys.putIfAbsent(widget.tabs[i], GlobalKey.new),
-                  index: i,
-                  currentPageValue: currentPageValue,
-                  barHeight: barHeight,
-                  theme: widget.theme,
-                  editable: i > 0,
-                  onSelect: () {
-                    _scrollCategoryIntoView(widget.tabs[i]);
-                    widget.onSelectCategory(widget.tabs[i]);
-                  },
-                  onLongPress: i > 0
-                      ? () => widget.onLongPressCategory(widget.tabs[i])
-                      : null,
-                ),
-              SizedBox(
-                height: barHeight,
-                child: Center(
-                  child: Padding(
-                    padding: const EdgeInsets.only(left: 2),
-                    child: Semantics(
-                      button: true,
-                      label: '管理分类',
-                      child: SpringPressable(
-                        key: const Key('category_manage_btn'),
-                        onTap: widget.onAddCategoryTap,
-                        borderRadius: manageRadius,
-                        rippleColor: widget.theme.accent,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 4.5,
-                          ),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(manageRadius),
-                            color: widget.theme.surfaceSecondary.withValues(
-                              alpha: widget.theme.isLight ? 0.72 : 0.85,
-                            ),
-                            border: Border.all(
-                              color: widget.theme.cardBorderColor,
-                              width: widget.theme.cardBorderWidth,
-                            ),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: <Widget>[
-                              Icon(
-                                Icons.tune_rounded,
-                                size: 12.5,
-                                color: widget.theme.textSecondary,
-                              ),
-                              const SizedBox(width: 4),
-                              Text(
-                                '管理',
-                                style: ThemeTypography.metaStyle(
-                                  fontSize: 12.0,
-                                  fontWeight: FontWeight.w500,
-                                  color: widget.theme.textSecondary,
-                                ),
-                              ),
-                            ],
-                          ),
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        physics: const BouncingScrollPhysics(),
+        padding: const EdgeInsets.symmetric(horizontal: 20),
+        children: <Widget>[
+          for (int i = 0; i < widget.tabs.length; i++)
+            _CategoryTabItem(
+              category: widget.tabs[i],
+              tabKey: keys.putIfAbsent(widget.tabs[i], GlobalKey.new),
+              index: i,
+              categoryPageValue: widget.categoryPageValue,
+              barHeight: barHeight,
+              theme: widget.theme,
+              editable: i > 0,
+              onSelect: () {
+                _scrollCategoryIntoView(widget.tabs[i]);
+                widget.onSelectCategory(widget.tabs[i]);
+              },
+              onLongPress: i > 0
+                  ? () => widget.onLongPressCategory(widget.tabs[i])
+                  : null,
+            ),
+          SizedBox(
+            height: barHeight,
+            child: Center(
+              child: Padding(
+                padding: const EdgeInsets.only(left: 2),
+                child: Semantics(
+                  button: true,
+                  label: '管理分类',
+                  child: SpringPressable(
+                    key: const Key('category_manage_btn'),
+                    onTap: widget.onAddCategoryTap,
+                    borderRadius: manageRadius,
+                    rippleColor: widget.theme.accent,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 4.5,
+                      ),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(manageRadius),
+                        color: widget.theme.surfaceSecondary.withValues(
+                          alpha: widget.theme.isLight ? 0.72 : 0.85,
                         ),
+                        border: Border.all(
+                          color: widget.theme.cardBorderColor,
+                          width: widget.theme.cardBorderWidth,
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Icon(
+                            Icons.tune_rounded,
+                            size: 12.5,
+                            color: widget.theme.textSecondary,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            '管理',
+                            style: ThemeTypography.metaStyle(
+                              fontSize: 12.0,
+                              fontWeight: FontWeight.w500,
+                              color: widget.theme.textSecondary,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ),
                 ),
               ),
-            ],
-          );
-        },
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -430,7 +429,7 @@ class _CategoryTabItem extends StatelessWidget {
     required this.category,
     required this.tabKey,
     required this.index,
-    required this.currentPageValue,
+    required this.categoryPageValue,
     required this.barHeight,
     required this.theme,
     required this.editable,
@@ -441,7 +440,7 @@ class _CategoryTabItem extends StatelessWidget {
   final String category;
   final GlobalKey tabKey;
   final int index;
-  final double currentPageValue;
+  final ValueListenable<double> categoryPageValue;
   final double barHeight;
   final AdaptivePhotoTheme theme;
   final bool editable;
@@ -450,17 +449,6 @@ class _CategoryTabItem extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final double delta = index - currentPageValue;
-    final double proximity = (1.0 - delta.abs()).clamp(0.0, 1.0);
-    final Color labelColor = Color.lerp(
-      theme.textSecondary,
-      theme.textPrimary,
-      proximity,
-    )!;
-    final double curveVal = Curves.easeOutCubic.transform(proximity);
-    final double indicatorWidth = 20.0 * curveVal;
-    final double indicatorOffsetX = -delta.clamp(-1.0, 1.0) * 8.0;
-
     return Padding(
       key: tabKey,
       padding: const EdgeInsets.only(right: 16.0),
@@ -476,35 +464,61 @@ class _CategoryTabItem extends StatelessWidget {
           child: Center(
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: <Widget>[
-                  Text(
-                    category,
-                    style: ThemeTypography.bodyStyle(
-                      fontSize: 14.0,
-                      height: 1.25,
-                      fontWeight:
-                          proximity >= 0.55 ? FontWeight.w600 : FontWeight.w400,
-                      color: labelColor,
-                    ),
-                  ),
-                  const SizedBox(height: 3.5),
-                  Transform.translate(
-                    offset: Offset(indicatorOffsetX, 0),
-                    child: Container(
-                      width: indicatorWidth,
-                      height: 2.4,
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(99),
-                        color: theme.controlActiveBg.withValues(
-                          alpha: proximity,
+              child: ValueListenableBuilder<double>(
+                valueListenable: categoryPageValue,
+                builder: (context, currentPageValue, _) {
+                  final double delta = index - currentPageValue;
+                  final double proximity = (1.0 - delta.abs()).clamp(0.0, 1.0);
+                  final Color labelColor = Color.lerp(
+                    theme.textSecondary,
+                    theme.textPrimary,
+                    proximity,
+                  )!;
+                  final double curveVal =
+                      Curves.easeOutCubic.transform(proximity);
+                  final double indicatorOffsetX = -delta.clamp(-1.0, 1.0) * 6.0;
+
+                  return Column(
+                    mainAxisSize: MainAxisSize.min,
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: <Widget>[
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 140),
+                        child: Text(
+                          category,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: ThemeTypography.bodyStyle(
+                            fontSize: 14.0,
+                            height: 1.25,
+                            fontWeight: FontWeight.w500,
+                            color: labelColor,
+                          ),
                         ),
                       ),
-                    ),
-                  ),
-                ],
+                      const SizedBox(height: 3.5),
+                      Transform.translate(
+                        offset: Offset(indicatorOffsetX, 0),
+                        child: SizedBox(
+                          width: 20.0,
+                          height: 2.4,
+                          child: Transform.scale(
+                            scaleX: curveVal,
+                            alignment: Alignment.center,
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(99),
+                                color: theme.controlActiveBg.withValues(
+                                  alpha: proximity,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  );
+                },
               ),
             ),
           ),

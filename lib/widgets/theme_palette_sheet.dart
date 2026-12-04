@@ -53,16 +53,14 @@ class _ThemePaletteSheetBody extends StatelessWidget {
           ambientTintEnabled: false,
         );
         final pack = currentTheme.pack;
-        final bool isPorcelain = pack.usesHardEditorialOutline;
-        final double sheetRadius = isPorcelain
-            ? 6.0
-            : (pack.dockRadius >= 24.0 ? 26.0 : 16.0);
+        const double sheetRadius = 26.0;
         final double controlRadius = pack.controlPillRadius;
-        final double tileRadius = isPorcelain
-            ? 3.0
-            : (pack.cardRadius * 0.85).clamp(8.0, 18.0);
+        final double tileRadius = (pack.cardRadius * 0.85).clamp(12.0, 18.0);
         final media = MediaQuery.of(context);
         final maxH = (media.size.height * 0.80).clamp(240.0, 560.0);
+        final Color shadowInk = currentTheme.isLight
+            ? const Color(0xFF2F2A26)
+            : const Color(0xFF0E0D0C);
 
         return SafeArea(
           top: false,
@@ -77,21 +75,18 @@ class _ThemePaletteSheetBody extends StatelessWidget {
                 padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
                 decoration: BoxDecoration(
                   borderRadius: BorderRadius.circular(sheetRadius),
-                  color: isPorcelain
-                      ? pack.paperSurface
-                      : currentTheme.glassFillElevated,
+                  color: currentTheme.glassFillElevated,
                   border: Border.all(
-                    color: isPorcelain
-                        ? pack.cardBorder
-                        : currentTheme.cardBorderColor,
-                    width: isPorcelain ? 1.0 : 0.9,
+                    color: currentTheme.cardBorderColor,
+                    width: pack.cardBorderWidth,
                   ),
-                  boxShadow: isPorcelain || pack.shadowStrength <= 0.01
+                  boxShadow: pack.shadowStrength <= 0.01
                       ? const <BoxShadow>[]
                       : <BoxShadow>[
                           BoxShadow(
-                            color: Colors.black.withValues(
-                              alpha: pack.isDark ? 0.44 : 0.12,
+                            color: shadowInk.withValues(
+                              alpha: (pack.isDark ? 0.30 : 0.08) *
+                                  pack.shadowStrength,
                             ),
                             blurRadius: 24,
                             offset: const Offset(0, 8),
@@ -109,11 +104,9 @@ class _ThemePaletteSheetBody extends StatelessWidget {
                         Center(
                           child: Container(
                             width: 36,
-                            height: isPorcelain ? 2.0 : 3.5,
+                            height: 3.5,
                             decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(
-                                isPorcelain ? 0 : 99,
-                              ),
+                              borderRadius: BorderRadius.circular(99),
                               color: currentTheme.textSecondary.withValues(
                                 alpha: 0.38,
                               ),
@@ -217,7 +210,7 @@ class _ThemePaletteSheetBody extends StatelessWidget {
                             color: currentTheme.paperFrameBg,
                             border: Border.all(
                               color: currentTheme.cardBorderColor,
-                              width: isPorcelain ? 0.9 : 0.8,
+                              width: pack.cardBorderWidth,
                             ),
                           ),
                           child: Row(
@@ -295,7 +288,8 @@ class _ThemeSwatchCard extends StatelessWidget {
     final textScale = MediaQuery.textScalerOf(context).scale(1.0);
     final double cardWidth = textScale > 1.25 ? 124.0 : 114.0;
     final double outerRadius = _outerRadius;
-    final bool isPorcelain = pack.usesHardEditorialOutline;
+    final Color shadowInk =
+        pack.isDark ? const Color(0xFF0E0D0C) : const Color(0xFF2F2A26);
 
     return Semantics(
       button: true,
@@ -316,22 +310,18 @@ class _ThemeSwatchCard extends StatelessWidget {
             borderRadius: BorderRadius.circular(outerRadius),
             color: pack.canvasBase,
             border: Border.all(
-              color: selected
-                  ? (isPorcelain ? pack.textPrimary : pack.accent)
-                  : pack.cardBorder,
-              width: selected ? 1.8 : (isPorcelain ? 1.0 : 0.85),
+              color: selected ? pack.accent : pack.cardBorder,
+              width: selected ? 1.8 : pack.cardBorderWidth,
             ),
-            boxShadow: isPorcelain
-                ? const <BoxShadow>[]
-                : <BoxShadow>[
-                    BoxShadow(
-                      color: Colors.black.withValues(
-                        alpha: pack.isDark ? 0.30 : 0.09,
-                      ),
-                      blurRadius: selected ? 12 : 6,
-                      offset: const Offset(0, 4),
-                    ),
-                  ],
+            boxShadow: <BoxShadow>[
+              BoxShadow(
+                color: shadowInk.withValues(
+                  alpha: pack.isDark ? 0.26 : 0.075,
+                ),
+                blurRadius: selected ? 12 : 6,
+                offset: const Offset(0, 4),
+              ),
+            ],
           ),
           child: Column(
             mainAxisSize: MainAxisSize.min,

@@ -326,8 +326,11 @@ class HomeMemoriesCapsule extends StatelessWidget {
                   border: Border.all(color: theme.cardBorderColor, width: 0.6),
                   boxShadow: <BoxShadow>[
                     BoxShadow(
-                      color: Colors.black.withValues(
-                        alpha: theme.isLight ? 0.10 : 0.28,
+                      color: (theme.isLight
+                              ? const Color(0xFF2F2A26)
+                              : const Color(0xFF0E0D0C))
+                          .withValues(
+                        alpha: theme.isLight ? 0.08 : 0.28,
                       ),
                       blurRadius: 4,
                       offset: const Offset(0, 1.5),

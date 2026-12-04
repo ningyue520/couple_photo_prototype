@@ -131,11 +131,8 @@ class _CardSwapStackState extends State<CardSwapStack>
     _cachedThemeId = pack.id;
     _cachedScreenWidth = widget.screenWidth;
     _cachedDpr = widget.devicePixelRatio;
-    final double slabOuterRadius = pack.usesHardEditorialOutline
-        ? pack.cardRadius
-        : (pack.cardRadius * 0.68).clamp(5.5, 16.0);
+    final double slabOuterRadius = (pack.cardRadius * 0.68).clamp(5.5, 16.0);
     final double slabInnerRadius = (slabOuterRadius - 2.0).clamp(1.5, 13.5);
-    final bool hardOutline = pack.usesHardEditorialOutline;
 
     _cachedCardSlabs = List<Widget>.generate(_visiblePhotos.length, (idx) {
       final photo = _visiblePhotos[idx];
@@ -156,7 +153,6 @@ class _CardSwapStackState extends State<CardSwapStack>
           hairlineBorder: hairlineBorder,
           outerRadius: slabOuterRadius,
           innerRadius: slabInnerRadius,
-          hardOutline: hardOutline,
           isFront: true,
           child: photo.isMotion
               ? Stack(
@@ -411,14 +407,10 @@ class _CardSwapStackState extends State<CardSwapStack>
     final pack = widget.theme.pack;
     final bool isLight = widget.theme.isLight;
     final Color slabBg = pack.paperSurface;
-    final Color hairlineBorder = pack.usesHardEditorialOutline
-        ? pack.cardBorder
-        : (isLight ? const Color(0x1F211C18) : const Color(0x28F0EAE1));
-    final double slabOuterRadius = pack.usesHardEditorialOutline
-        ? pack.cardRadius
-        : (pack.cardRadius * 0.68).clamp(5.5, 16.0);
+    final Color hairlineBorder =
+        isLight ? const Color(0x1F211C18) : const Color(0x28F0EAE1);
+    final double slabOuterRadius = (pack.cardRadius * 0.68).clamp(5.5, 16.0);
     final double slabInnerRadius = (slabOuterRadius - 2.0).clamp(1.5, 13.5);
-    final bool hardOutline = pack.usesHardEditorialOutline;
 
     if (_visiblePhotos.isEmpty) {
       return Semantics(
@@ -446,7 +438,6 @@ class _CardSwapStackState extends State<CardSwapStack>
                       hairlineBorder: hairlineBorder,
                       outerRadius: slabOuterRadius,
                       innerRadius: slabInnerRadius,
-                      hardOutline: hardOutline,
                       isFront: false,
                       child: DecoratedBox(
                         decoration: BoxDecoration(
@@ -471,7 +462,6 @@ class _CardSwapStackState extends State<CardSwapStack>
                       hairlineBorder: hairlineBorder,
                       outerRadius: slabOuterRadius,
                       innerRadius: slabInnerRadius,
-                      hardOutline: hardOutline,
                       isFront: true,
                       child: DecoratedBox(
                         decoration: BoxDecoration(
@@ -550,7 +540,6 @@ class _CardSwapStackState extends State<CardSwapStack>
                           hairlineBorder: hairlineBorder,
                           outerRadius: slabOuterRadius,
                           innerRadius: slabInnerRadius,
-                          hardOutline: hardOutline,
                           isFront: false,
                           child: DecoratedBox(
                             decoration: BoxDecoration(
@@ -620,7 +609,6 @@ class _SlabFrame extends StatelessWidget {
     required this.hairlineBorder,
     required this.outerRadius,
     required this.innerRadius,
-    required this.hardOutline,
     required this.isFront,
     required this.child,
   });
@@ -629,7 +617,6 @@ class _SlabFrame extends StatelessWidget {
   final Color hairlineBorder;
   final double outerRadius;
   final double innerRadius;
-  final bool hardOutline;
   final bool isFront;
   final Widget child;
 
@@ -641,10 +628,10 @@ class _SlabFrame extends StatelessWidget {
         color: slabBg,
         borderRadius: BorderRadius.circular(outerRadius),
         border: Border.all(color: hairlineBorder, width: 1.0),
-        boxShadow: isFront && !hardOutline
+        boxShadow: isFront
             ? <BoxShadow>[
                 BoxShadow(
-                  color: Colors.black.withValues(alpha: 0.07),
+                  color: const Color(0xFF2F2A26).withValues(alpha: 0.07),
                   blurRadius: 6,
                   offset: const Offset(0, 2),
                 ),

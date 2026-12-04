@@ -375,7 +375,7 @@ class AlbumModel {
     required this.coverPhotoId,
     required this.closingLine,
     required this.photos,
-    this.category = '旅行',
+    this.category = '',
     this.createdAtMs = 0,
     this.isPinned = false,
     this.bgmPath,
@@ -496,6 +496,13 @@ class AlbumModel {
     final rawBgmPath = json['bgmPath'];
     final rawBgmTitle = json['bgmTitle'];
     final rawCategory = json['category'];
+    final String parsedCategory;
+    if (rawCategory is String) {
+      final trimmed = rawCategory.trim();
+      parsedCategory = trimmed == '全部' ? '' : trimmed;
+    } else {
+      parsedCategory = '';
+    }
     return AlbumModel(
       albumId: json['albumId'] as String,
       title: (json['title'] as String?) ?? '未命名相册',
@@ -504,7 +511,7 @@ class AlbumModel {
       coupleLabel: (json['coupleLabel'] as String?) ?? '我 & 你',
       coverPhotoId: (json['coverPhotoId'] as String?) ?? '',
       closingLine: (json['closingLine'] as String?) ?? '下一次一起去哪里呢',
-      category: rawCategory is String ? rawCategory.trim() : '旅行',
+      category: parsedCategory,
       createdAtMs: (json['createdAtMs'] as num?)?.toInt() ?? 0,
       isPinned: (json['isPinned'] as bool?) ?? false,
       bgmPath: rawBgmPath is String && rawBgmPath.trim().isNotEmpty

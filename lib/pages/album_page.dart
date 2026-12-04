@@ -762,9 +762,8 @@ class _AlbumPageState extends State<AlbumPage> {
               children: <Widget>[
                 Positioned.fill(
                   child: RepaintBoundary(
-                    child: ValueListenableBuilder<double>(
-                      valueListenable: _scrollRatio,
-                      builder: (context, ratio, _) {
+                    child: Builder(
+                      builder: (context) {
                         final bgTheme = AdaptivePhotoTheme.fromAlbumWithPack(
                           album,
                           themeId: effectiveThemeId,
@@ -1008,31 +1007,37 @@ class _AlbumPageState extends State<AlbumPage> {
                       Row(
                         children: <Widget>[
                           if (album.category.trim().isNotEmpty) ...<Widget>[
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 9,
-                                vertical: 3.5,
-                              ),
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(999),
-                                color: const Color(0xCC2B2622),
-                                border: Border.all(
-                                  color: Colors.white.withValues(alpha: 0.24),
-                                  width: 0.6,
+                            Flexible(
+                              flex: 2,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 9,
+                                  vertical: 3.5,
                                 ),
-                              ),
-                              child: Text(
-                                album.category,
-                                style: const TextStyle(
-                                  fontSize: 10.5,
-                                  color: Colors.white,
-                                  fontWeight: FontWeight.w500,
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(999),
+                                  color: const Color(0xCC2B2622),
+                                  border: Border.all(
+                                    color: Colors.white.withValues(alpha: 0.24),
+                                    width: 0.6,
+                                  ),
+                                ),
+                                child: Text(
+                                  album.category,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 10.5,
+                                    color: Colors.white,
+                                    fontWeight: FontWeight.w500,
+                                  ),
                                 ),
                               ),
                             ),
                             const SizedBox(width: 8),
                           ],
                           Expanded(
+                            flex: 3,
                             child: Text(
                               '${album.date} · ${album.coupleLabel}',
                               maxLines: 1,

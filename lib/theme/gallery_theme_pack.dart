@@ -151,10 +151,7 @@ class GalleryThemePack {
   Duration effectiveSwitchDuration(BuildContext context) =>
       AppMotion.reduceMotionOf(context) ? Duration.zero : switchDuration;
 
-  /// 山野茶笺刊头「同框」小方印深茶墨字色（WCAG AA >= 4.5:1）。
-  static const Color teaHerbSealInk = Color(0xFF425A44);
-
-  /// 晨光奶白（默认）：极净暖白纯色画布 + 纯白柔光浮卡 + 温润深暖炭控件（全色阶 WCAG AA >= 4.5:1）。
+  /// 晨光奶白（默认）：极净暖白纯色画布 + 纯白柔光浮卡 + 温润深暖炭控件（全色阶 WCAG AA >= 4.9:1）。
   static const GalleryThemePack warmPaper = GalleryThemePack(
     id: GalleryThemeId.warmPaper,
     isDark: false,
@@ -163,11 +160,11 @@ class GalleryThemePack {
     cardSurface: Color(0xFFFFFFFF),
     surfaceSecondary: Color(0xFFEFECE6),
     textPrimary: Color(0xFF2F2A26),
-    textSecondary: Color(0xFF716962),
-    accent: Color(0xFF816452),
+    textSecondary: Color(0xFF6B635D),
+    accent: Color(0xFF7B5F4E),
     onAccent: Color(0xFFFFFFFF),
     secondaryAccent: Color(0xFFC8B8A6),
-    dangerColor: Color(0xFFB83B4E),
+    dangerColor: Color(0xFFB1394B),
     controlActiveBg: Color(0xFF332E2A),
     controlActiveFg: Color(0xFFFAF8F5),
     glassFill: Color(0xEBF7F5F0),
@@ -191,7 +188,7 @@ class GalleryThemePack {
     switchCurve: Curves.easeOutCubic,
   );
 
-  /// 海盐云白：冰雾纯色画布 + 轻盈清透纯白浮卡（全色阶 WCAG AA >= 4.5:1）。
+  /// 海盐云白：冰雾纯色画布 + 轻盈清透纯白浮卡（全色阶 WCAG AA >= 4.9:1）。
   static const GalleryThemePack seaSalt = GalleryThemePack(
     id: GalleryThemeId.seaSalt,
     isDark: false,
@@ -200,11 +197,11 @@ class GalleryThemePack {
     cardSurface: Color(0xFFFFFFFF),
     surfaceSecondary: Color(0xFFE5EDF2),
     textPrimary: Color(0xFF24313B),
-    textSecondary: Color(0xFF5D6C78),
-    accent: Color(0xFF526D81),
+    textSecondary: Color(0xFF586672),
+    accent: Color(0xFF4E677A),
     onAccent: Color(0xFFFFFFFF),
     secondaryAccent: Color(0xFFB8C8D4),
-    dangerColor: Color(0xFFB64957),
+    dangerColor: Color(0xFFA64350),
     controlActiveBg: Color(0xFF2C3B47),
     controlActiveFg: Color(0xFFF7FAFC),
     glassFill: Color(0xEBF1F5F8),
@@ -228,7 +225,7 @@ class GalleryThemePack {
     switchCurve: Curves.easeOutCubic,
   );
 
-  /// 青瓷浅雾：浅竹纯色画布 + 淡雅静气纯白浮卡（全色阶 WCAG AA >= 4.5:1）。
+  /// 青瓷浅雾：浅竹纯色画布 + 淡雅静气纯白浮卡（全色阶 WCAG AA >= 4.9:1）。
   static const GalleryThemePack teaHerb = GalleryThemePack(
     id: GalleryThemeId.teaHerb,
     isDark: false,
@@ -237,11 +234,11 @@ class GalleryThemePack {
     cardSurface: Color(0xFFFFFFFF),
     surfaceSecondary: Color(0xFFE6ECE3),
     textPrimary: Color(0xFF27322A),
-    textSecondary: Color(0xFF5D6C61),
-    accent: Color(0xFF566F5D),
+    textSecondary: Color(0xFF59675D),
+    accent: Color(0xFF526958),
     onAccent: Color(0xFFFFFFFF),
     secondaryAccent: Color(0xFFBAC8BC),
-    dangerColor: Color(0xFFB54D54),
+    dangerColor: Color(0xFFA2454B),
     controlActiveBg: Color(0xFF2E3B32),
     controlActiveFg: Color(0xFFF7FAF7),
     glassFill: Color(0xEBF2F5F0),
@@ -265,7 +262,7 @@ class GalleryThemePack {
     switchCurve: Curves.easeOutCubic,
   );
 
-  /// 静夜暖炭：深炭纯色画布 + 静谧高光暖炭浮卡（深炭 onAccent 对比度 7.98:1）。
+  /// 静夜暖炭：深炭纯色画布 + 静谧高光暖炭浮卡（深炭 onAccent 对比度 7.98:1，dangerColor 5.43:1）。
   static const GalleryThemePack eveningCinema = GalleryThemePack(
     id: GalleryThemeId.eveningCinema,
     isDark: true,
@@ -278,7 +275,7 @@ class GalleryThemePack {
     accent: Color(0xFFC9A97E),
     onAccent: Color(0xFF1A1816),
     secondaryAccent: Color(0xFF7E6E5D),
-    dangerColor: Color(0xFFE07A86),
+    dangerColor: Color(0xFFE28590),
     controlActiveBg: Color(0xFFEAE4DC),
     controlActiveFg: Color(0xFF1E1C1A),
     glassFill: Color(0xE022201E),
@@ -302,7 +299,7 @@ class GalleryThemePack {
     switchCurve: Curves.easeOutCubic,
   );
 
-  /// 月光冷灰：美术馆极净冷灰纯色画布 + 柔光浮卡（全色阶 WCAG AA >= 4.5:1）。
+  /// 月光冷灰：美术馆极净冷灰纯色画布 + 柔光浮卡（全色阶 WCAG AA >= 4.9:1）。
   static const GalleryThemePack porcelain = GalleryThemePack(
     id: GalleryThemeId.porcelain,
     isDark: false,
@@ -311,11 +308,11 @@ class GalleryThemePack {
     cardSurface: Color(0xFFFFFFFF),
     surfaceSecondary: Color(0xFFE8E8EC),
     textPrimary: Color(0xFF25262A),
-    textSecondary: Color(0xFF62646C),
+    textSecondary: Color(0xFF61626A),
     accent: Color(0xFF5E626E),
     onAccent: Color(0xFFFFFFFF),
     secondaryAccent: Color(0xFFC2C4CC),
-    dangerColor: Color(0xFFB04450),
+    dangerColor: Color(0xFFA5404B),
     controlActiveBg: Color(0xFF2E3036),
     controlActiveFg: Color(0xFFF8F8FA),
     glassFill: Color(0xEBF3F3F5),

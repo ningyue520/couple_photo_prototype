@@ -8,6 +8,7 @@ import '../services/diagnostic_log_service.dart';
 import '../services/media_import_service.dart';
 import '../services/photo_palette_extractor.dart';
 import '../theme/app_theme.dart';
+import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
 import 'album_action_sheets.dart';
 import 'glass_toast.dart';
@@ -270,9 +271,19 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
       context,
       theme: _liveTheme,
       title: '新建分类',
+      existingNames: widget.libraryStore.categories,
     );
     if (newCat == null || !mounted) return;
-    widget.libraryStore.addCategory(newCat);
+    final added = widget.libraryStore.addCategory(newCat);
+    if (!added) {
+      GlassToast.show(
+        context,
+        newCat.trim() == '全部' ? '「全部」为默认总览，不能作为分类名' : '无法添加重复或空分类',
+        theme: _liveTheme,
+        icon: Icons.info_outline_rounded,
+      );
+      return;
+    }
     setState(() {
       _selectedCategory = newCat;
     });
@@ -363,7 +374,7 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
           child: LiquidGlassContainer(
             theme: _liveTheme,
             fillColor: _liveTheme.glassFillElevated,
-            borderRadius: 28,
+            borderRadius: _liveTheme.cardRadius,
             blurSigma: 12,
             padding: const EdgeInsets.fromLTRB(22, 16, 22, 18),
             child: Column(
@@ -531,7 +542,10 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
                         ),
                         child: Text(
                           '不分类',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: TextStyle(
+                            fontFamilyFallback: ThemeTypography.sansBodyFallback,
                             fontSize: 12.5,
                             color: _selectedCategory.trim().isEmpty
                                 ? _liveTheme.controlActiveFg
@@ -567,16 +581,23 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
                                   : _liveTheme.cardBorderColor,
                             ),
                           ),
-                          child: Text(
-                            cat,
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              color: _selectedCategory == cat
-                                  ? _liveTheme.controlActiveFg
-                                  : _liveTheme.textPrimary,
-                              fontWeight: _selectedCategory == cat
-                                  ? FontWeight.w500
-                                  : FontWeight.w400,
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 180),
+                            child: Text(
+                              cat,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontFamilyFallback:
+                                    ThemeTypography.sansBodyFallback,
+                                fontSize: 12.5,
+                                color: _selectedCategory == cat
+                                    ? _liveTheme.controlActiveFg
+                                    : _liveTheme.textPrimary,
+                                fontWeight: _selectedCategory == cat
+                                    ? FontWeight.w500
+                                    : FontWeight.w400,
+                              ),
                             ),
                           ),
                         ),
@@ -595,7 +616,10 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
                         ),
                         child: Text(
                           '+ 新建',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: TextStyle(
+                            fontFamilyFallback: ThemeTypography.sansBodyFallback,
                             fontSize: 12.5,
                             color: _liveTheme.accent,
                           ),

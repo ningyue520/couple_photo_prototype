@@ -1181,6 +1181,7 @@ Future<String?> showCategoryNameDialog(
   required AdaptivePhotoTheme theme,
   String title = '新建相册分类',
   String initialValue = '',
+  Iterable<String>? existingNames,
 }) async {
   final result = await showDialog<String>(
     context: context,
@@ -1188,6 +1189,7 @@ Future<String?> showCategoryNameDialog(
       theme: theme,
       title: title,
       initialValue: initialValue,
+      existingNames: existingNames?.toSet(),
     ),
   );
   return (result != null && result.isNotEmpty) ? result : null;
@@ -1198,11 +1200,13 @@ class _CategoryNameDialog extends StatefulWidget {
     required this.theme,
     required this.title,
     required this.initialValue,
+    this.existingNames,
   });
 
   final AdaptivePhotoTheme theme;
   final String title;
   final String initialValue;
+  final Set<String>? existingNames;
 
   @override
   State<_CategoryNameDialog> createState() => _CategoryNameDialogState();
@@ -1210,6 +1214,7 @@ class _CategoryNameDialog extends StatefulWidget {
 
 class _CategoryNameDialogState extends State<_CategoryNameDialog> {
   late final TextEditingController _ctrl;
+  String? _errorText;
 
   @override
   void initState() {
@@ -1223,6 +1228,26 @@ class _CategoryNameDialogState extends State<_CategoryNameDialog> {
     super.dispose();
   }
 
+  void _confirm() {
+    final trimmed = _ctrl.text.trim();
+    if (trimmed.isEmpty) {
+      setState(() => _errorText = '请输入分类名称');
+      return;
+    }
+    if (trimmed == '全部') {
+      setState(() => _errorText = '「全部」为默认总览，不能作为分类名');
+      return;
+    }
+    final existing = widget.existingNames;
+    if (existing != null &&
+        trimmed != widget.initialValue.trim() &&
+        existing.contains(trimmed)) {
+      setState(() => _errorText = '「$trimmed」分类已存在');
+      return;
+    }
+    Navigator.of(context).pop(trimmed);
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = widget.theme;
@@ -1232,7 +1257,7 @@ class _CategoryNameDialogState extends State<_CategoryNameDialog> {
       child: LiquidGlassContainer(
         theme: theme,
         fillColor: theme.glassFillElevated,
-        borderRadius: 24,
+        borderRadius: theme.cardRadius,
         blurSigma: 12,
         padding: const EdgeInsets.fromLTRB(22, 20, 22, 16),
         child: SingleChildScrollView(
@@ -1240,69 +1265,85 @@ class _CategoryNameDialogState extends State<_CategoryNameDialog> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
-            Text(
-              widget.title,
-              style: AppTheme.chapterQuoteStyle.copyWith(
-                fontSize: 16.5,
-                color: theme.textPrimary,
-              ),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: _ctrl,
-              autofocus: true,
-              style: AppTheme.bodyStyle.copyWith(color: theme.textPrimary),
-              cursorColor: theme.accent,
-              decoration: InputDecoration(
-                hintText: '如：胶片、演唱会、居家日常…',
-                hintStyle: TextStyle(
-                  color: theme.textSecondary.withValues(alpha: 0.65),
-                  fontSize: 13.5,
-                ),
-                enabledBorder: UnderlineInputBorder(
-                  borderSide: BorderSide(color: theme.dividerColor),
-                ),
-                focusedBorder: UnderlineInputBorder(
-                  borderSide: BorderSide(color: theme.accent),
+              Text(
+                widget.title,
+                style: AppTheme.chapterQuoteStyle.copyWith(
+                  fontSize: 16.5,
+                  color: theme.textPrimary,
                 ),
               ),
-            ),
-            const SizedBox(height: 18),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: <Widget>[
-                TextButton(
-                  onPressed: () => Navigator.of(context).pop(),
-                  child: Text('取消', style: TextStyle(color: theme.textSecondary)),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _ctrl,
+                autofocus: true,
+                onChanged: (_) {
+                  if (_errorText != null) {
+                    setState(() => _errorText = null);
+                  }
+                },
+                onSubmitted: (_) => _confirm(),
+                style: AppTheme.bodyStyle.copyWith(color: theme.textPrimary),
+                cursorColor: theme.accent,
+                decoration: InputDecoration(
+                  hintText: '如：胶片、演唱会、居家日常…',
+                  hintStyle: TextStyle(
+                    color: theme.textSecondary.withValues(alpha: 0.65),
+                    fontSize: 13.5,
+                  ),
+                  enabledBorder: UnderlineInputBorder(
+                    borderSide: BorderSide(color: theme.dividerColor),
+                  ),
+                  focusedBorder: UnderlineInputBorder(
+                    borderSide: BorderSide(color: theme.accent),
+                  ),
                 ),
-                const SizedBox(width: 8),
-                SpringPressable(
-                  onTap: () => Navigator.of(context).pop(_ctrl.text.trim()),
-                  borderRadius: 999,
-                  rippleColor: theme.accent,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 18,
-                      vertical: 8,
-                    ),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(999),
-                      color: theme.controlActiveBg,
-                    ),
-                    child: Text(
-                      '确定',
-                      style: TextStyle(
-                        color: theme.controlActiveFg,
-                        fontSize: 13.5,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
+              ),
+              if (_errorText != null) ...<Widget>[
+                const SizedBox(height: 6),
+                Text(
+                  _errorText!,
+                  style: TextStyle(
+                    color: theme.dangerColor,
+                    fontSize: 11.5,
                   ),
                 ),
               ],
-            ),
-          ],
-        ),
+              const SizedBox(height: 18),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: <Widget>[
+                  TextButton(
+                    onPressed: () => Navigator.of(context).pop(),
+                    child: Text('取消', style: TextStyle(color: theme.textSecondary)),
+                  ),
+                  const SizedBox(width: 8),
+                  SpringPressable(
+                    onTap: _confirm,
+                    borderRadius: 999,
+                    rippleColor: theme.accent,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 18,
+                        vertical: 8,
+                      ),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(999),
+                        color: theme.controlActiveBg,
+                      ),
+                      child: Text(
+                        '确定',
+                        style: TextStyle(
+                          color: theme.controlActiveFg,
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
         ),
       ),
     );

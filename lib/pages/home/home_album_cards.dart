@@ -234,7 +234,6 @@ class HomeFeaturedAlbumCard extends StatelessWidget {
         rippleColor: albumTheme.accent,
         child: FramedPhotoShell(
           theme: albumTheme,
-          frameIndexLabel: '01',
           footer: Padding(
             padding: const EdgeInsets.fromLTRB(14, 11, 12, 13),
             child: Row(
@@ -327,58 +326,68 @@ class HomeFeaturedAlbumCard extends StatelessWidget {
                   Positioned(
                     top: 10,
                     left: 10,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 5,
-                      ),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(
-                          albumTheme.controlPillRadius,
+                    right: 10,
+                    child: Align(
+                      alignment: Alignment.topLeft,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 5,
                         ),
-                        color: albumTheme.isLight
-                            ? const Color(0xDCFAF8F5)
-                            : const Color(0xCC282420),
-                        border: Border.all(
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(
+                            albumTheme.controlPillRadius,
+                          ),
                           color: albumTheme.isLight
-                              ? const Color(0x1F2F2A26)
-                              : const Color(0x28F2EEE8),
-                          width: 0.6,
+                              ? const Color(0xDCFAF8F5)
+                              : const Color(0xCC282420),
+                          border: Border.all(
+                            color: albumTheme.isLight
+                                ? const Color(0x1F2F2A26)
+                                : const Color(0x28F2EEE8),
+                            width: 0.6,
+                          ),
                         ),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          if (album.isPinned) ...<Widget>[
-                            Icon(
-                              Icons.push_pin_rounded,
-                              size: 11,
-                              color: albumTheme.accent,
-                            ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            if (album.isPinned) ...<Widget>[
+                              Icon(
+                                Icons.push_pin_rounded,
+                                size: 11,
+                                color: albumTheme.accent,
+                              ),
+                              if (album.category.trim().isNotEmpty)
+                                const SizedBox(width: 4)
+                              else ...<Widget>[
+                                const SizedBox(width: 3),
+                                Text(
+                                  '置顶',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.metaStyle(
+                                    fontSize: 11.2,
+                                    color: albumTheme.textPrimary,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              ],
+                            ],
                             if (album.category.trim().isNotEmpty)
-                              const SizedBox(width: 4)
-                            else ...<Widget>[
-                              const SizedBox(width: 3),
-                              Text(
-                                '置顶',
-                                style: ThemeTypography.metaStyle(
-                                  fontSize: 11.2,
-                                  color: albumTheme.textPrimary,
-                                  fontWeight: FontWeight.w500,
+                              Flexible(
+                                child: Text(
+                                  album.category,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.metaStyle(
+                                    fontSize: 11.2,
+                                    color: albumTheme.textPrimary,
+                                    fontWeight: FontWeight.w500,
+                                  ),
                                 ),
                               ),
-                            ],
                           ],
-                          if (album.category.trim().isNotEmpty)
-                            Text(
-                              album.category,
-                              style: ThemeTypography.metaStyle(
-                                fontSize: 11.2,
-                                color: albumTheme.textPrimary,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                        ],
+                        ),
                       ),
                     ),
                   ),
@@ -607,31 +616,37 @@ class _HomeHorizontalAlbumCardState extends State<HomeHorizontalAlbumCard> {
                           Row(
                             children: <Widget>[
                               if (hasCategory) ...<Widget>[
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 7,
-                                    vertical: 2,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    borderRadius: BorderRadius.circular(
-                                      badgeRadius,
+                                Flexible(
+                                  flex: 2,
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 7,
+                                      vertical: 2,
                                     ),
-                                    color: albumTheme.accent.withValues(
-                                      alpha: pageTheme.isLight ? 0.12 : 0.20,
+                                    decoration: BoxDecoration(
+                                      borderRadius: BorderRadius.circular(
+                                        badgeRadius,
+                                      ),
+                                      color: albumTheme.accent.withValues(
+                                        alpha: pageTheme.isLight ? 0.12 : 0.20,
+                                      ),
                                     ),
-                                  ),
-                                  child: Text(
-                                    album.category,
-                                    style: ThemeTypography.metaStyle(
-                                      fontSize: 10.5,
-                                      fontWeight: FontWeight.w500,
-                                      color: albumTheme.accent,
+                                    child: Text(
+                                      album.category,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: ThemeTypography.metaStyle(
+                                        fontSize: 10.5,
+                                        fontWeight: FontWeight.w500,
+                                        color: albumTheme.accent,
+                                      ),
                                     ),
                                   ),
                                 ),
                                 const SizedBox(width: 6),
                               ],
                               Expanded(
+                                flex: 3,
                                 child: Text(
                                   album.date,
                                   maxLines: 1,
@@ -658,7 +673,9 @@ class _HomeHorizontalAlbumCardState extends State<HomeHorizontalAlbumCard> {
                           ),
                           const SizedBox(height: 5),
                           AnimatedSwitcher(
-                            duration: const Duration(milliseconds: 240),
+                            duration: AppMotion.reduceMotionOf(context)
+                                ? Duration.zero
+                                : const Duration(milliseconds: 240),
                             layoutBuilder: (currentChild, previousChildren) =>
                                 Stack(
                               alignment: Alignment.centerLeft,
@@ -792,9 +809,7 @@ class HomeCreateAlbumInlineTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final double tileRadius = theme.cardRadius;
-    final double iconRadius = theme.usesHardEditorialOutline
-        ? 3.0
-        : (theme.dockRadius >= 24 ? 17.0 : 8.0);
+    final double iconRadius = (theme.dockRadius - 10.0).clamp(12.0, 17.0);
     return SpringPressable(
       onTap: onTap,
       borderRadius: tileRadius,
@@ -805,9 +820,7 @@ class HomeCreateAlbumInlineTile extends StatelessWidget {
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(tileRadius),
-          color: theme.usesHardEditorialOutline
-              ? theme.paperFrameBg
-              : theme.cardSurfaceBg.withValues(alpha: 0.72),
+          color: theme.cardSurfaceBg.withValues(alpha: 0.72),
           border: Border.all(
             color: theme.cardBorderColor,
             width: theme.cardBorderWidth,
