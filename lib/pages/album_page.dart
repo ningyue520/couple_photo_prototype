@@ -17,7 +17,6 @@ import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
 import '../widgets/album_action_sheets.dart';
 import '../widgets/create_album_sheet.dart';
-import '../widgets/framed_photo_shell.dart';
 import '../widgets/gallery_photo_card.dart';
 import '../widgets/glass_toast.dart';
 import '../widgets/liquid_glass.dart';
@@ -25,6 +24,7 @@ import '../widgets/photo_zoom_route.dart';
 import '../widgets/silk_shader_canvas.dart';
 import '../widgets/spring_pressable.dart';
 import '../widgets/surface_texture_layer.dart';
+import 'album/desk_album_layout.dart';
 import 'memory_player_page.dart';
 import 'photo_viewer_page.dart';
 
@@ -1209,271 +1209,41 @@ class _AlbumPageState extends State<AlbumPage> {
     );
   }
 
-  double _aspectRatioForHint(String hint) {
-    final parsed = double.tryParse(hint);
-    if (parsed != null && parsed > 0.3 && parsed < 3.0) return parsed;
-    switch (hint) {
-      case 'landscape':
-        return 1.38;
-      case 'square':
-        return 1.0;
-      case 'portrait':
-      default:
-        return 0.78;
-    }
-  }
-
   Widget _buildEditorialSliver(
     AlbumModel album,
     List<PhotoItem> photos,
     AdaptivePhotoTheme theme,
   ) {
-    final screenWidth = MediaQuery.sizeOf(context).width;
-    final dpr = MediaQuery.devicePixelRatioOf(context);
-    final chapterStarts = <int>{};
-    final photoIndices = <String, int>{};
-    String lastChapterTag = '';
-
-    for (var i = 0; i < photos.length; i++) {
-      final photo = photos[i];
-      photoIndices[photo.id] = i;
-      if (photo.chapterTag.isNotEmpty && photo.chapterTag != lastChapterTag) {
-        lastChapterTag = photo.chapterTag;
-        chapterStarts.add(i);
-      }
-    }
-
-    Widget buildPhoto(int i) {
-      final photo = photos[i];
-      final ratio = _aspectRatioForHint(photo.aspectHint).clamp(0.65, 1.65);
-      final isLandscape = ratio >= 1.05;
-      final horizontalPad = isLandscape ? 16.0 : 18.0;
-      final widthFraction = isLandscape ? 1.0 : 0.84;
-      final alignLeft = isLandscape || i.isEven;
-      final isCover = photo.id == album.coverPhotoId;
-      final isRecentlyAdded = widget.libraryStore.isRecentlyAddedPhoto(photo.id);
-      final frameIndexStr = (i + 1).toString().padLeft(2, '0');
-
-      final provider = PhotoImageProviders.stillForTier(
-        photo.assetPath,
-        tier: PhotoDecodeTier.editorialCard,
-        logicalScreenWidth: screenWidth * widthFraction,
-        devicePixelRatio: dpr,
-        isAnimated: photo.isAnimatedImage,
-      );
-
-      Widget itemBlock = Padding(
-        padding: EdgeInsets.fromLTRB(
-          horizontalPad,
-          0,
-          horizontalPad,
-          28,
-        ),
-        child: Align(
-          alignment: alignLeft ? Alignment.centerLeft : Alignment.centerRight,
-          child: FractionallySizedBox(
-            widthFactor: widthFraction,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                FramedPhotoShell(
-                  theme: theme,
-                  compact: true,
-                  borderRadius: theme.cardRadius,
-                  photoRadius: theme.photoRadius,
-                  frameIndexLabel: frameIndexStr,
-                  child: GalleryPhotoCard(
-                    photo: photo,
-                    provider: provider,
-                    theme: theme,
-                    sourceKey: _keyForPhoto(photo.id),
-                    hiddenPhotoIdListenable: _hiddenSourcePhotoId,
-                    borderRadius: theme.photoRadius,
-                    aspectRatio: ratio,
-                    selectionMode: _isSelecting,
-                    isSelected: _selectedPhotoIds.contains(photo.id),
-                    badgeText: isCover ? '封面' : null,
-                    onTap: () {
-                      if (_isSelecting) {
-                        V3HapticsBridge.trigger('light_tap');
-                        setState(() {
-                          if (!_selectedPhotoIds.remove(photo.id)) {
-                            _selectedPhotoIds.add(photo.id);
-                          }
-                        });
-                      } else {
-                        _openViewer(album, photos, i);
-                      }
-                    },
-                    onLongPress: () {
-                      V3HapticsBridge.trigger('light_tap');
-                      setState(() {
-                        _isSelecting = true;
-                        _selectedPhotoIds.add(photo.id);
-                      });
-                    },
-                  ),
-                ),
-                const SizedBox(height: 10),
-                // 元信息正下方横排，等宽衬线序号 + 地点时间
-                Row(
-                  children: <Widget>[
-                    Text(
-                      frameIndexStr,
-                      style: ThemeTypography.numeralStyle(
-                        color: theme.accent,
-                        fontSize: 15,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        '${photo.timeLabel} · ${photo.location}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: AppTheme.secondaryMetaStyle.copyWith(
-                          fontSize: 12,
-                          color: theme.textSecondary,
-                          fontFeatures: ThemeTypography.tabularFigures,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    ValueListenableBuilder<int>(
-                      valueListenable: widget.interactionStore
-                          .extraHeartListenableFor(photo.id),
-                      builder: (context, extra, _) {
-                        final total = photo.initialHearts + extra;
-                        return Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: <Widget>[
-                            Icon(
-                              Icons.favorite_rounded,
-                              size: 12,
-                              color: theme.accent,
-                            ),
-                            const SizedBox(width: 3),
-                            Text(
-                              '$total',
-                              style: AppTheme.secondaryMetaStyle.copyWith(
-                                fontSize: 11.5,
-                                color: theme.textSecondary,
-                              ),
-                            ),
-                          ],
-                        );
-                      },
-                    ),
-                  ],
-                ),
-                if (photo.caption.isNotEmpty) ...<Widget>[
-                  const SizedBox(height: 5),
-                  Text(
-                    photo.caption,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: AppTheme.bodyStyle.copyWith(
-                      fontSize: 14.5,
-                      height: 1.5,
-                      color: theme.textPrimary,
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-        ),
-      );
-
-      if (isRecentlyAdded) {
-        itemBlock = TweenAnimationBuilder<double>(
-          key: ValueKey<String>('editorial_in_${photo.id}'),
-          tween: Tween<double>(begin: 0.93, end: 1.0),
-          duration: Duration(milliseconds: 280 + (i % 4) * 45),
-          curve: Curves.easeOutBack,
-          builder: (context, val, child) => Opacity(
-            opacity: ((val - 0.93) / 0.07).clamp(0.2, 1.0),
-            child: Transform.scale(scale: val, child: child),
-          ),
-          child: itemBlock,
-        );
-      }
-
-      return Column(
-        key: ValueKey<String>(photo.id),
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          if (chapterStarts.contains(i))
-            Padding(
-              padding: EdgeInsets.fromLTRB(20, i == 0 ? 18 : 34, 20, 14),
-              child: _buildChapterHeading(
-                eyebrow: photo.chapterTag,
-                quote: photo.chapterNote.isNotEmpty
-                    ? photo.chapterNote
-                    : photo.caption,
-                theme: theme,
-              ),
-            )
-          else if (i == 0)
-            const SizedBox(height: 16),
-          itemBlock,
-        ],
-      );
-    }
-
-    return SliverList.builder(
-      itemCount: photos.length,
-      itemBuilder: (_, index) => buildPhoto(index),
-      findChildIndexCallback: (key) =>
-          key is ValueKey<String> ? photoIndices[key.value] : null,
-    );
-  }
-
-  Widget _buildChapterHeading({
-    required String eyebrow,
-    required String quote,
-    required AdaptivePhotoTheme theme,
-  }) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: <Widget>[
-        Row(
-          children: <Widget>[
-            Container(
-              width: 18,
-              height: 1.2,
-              color: theme.accent,
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                eyebrow,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: AppTheme.secondaryMetaStyle.copyWith(
-                  fontSize: 12,
-                  letterSpacing: 1.4,
-                  color: theme.accent,
-                  fontWeight: FontWeight.w500,
-                ),
-              ),
-            ),
-          ],
-        ),
-        if (quote.isNotEmpty) ...<Widget>[
-          const SizedBox(height: 4),
-          Text(
-            quote,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: AppTheme.chapterQuoteStyle.copyWith(
-              fontSize: 17,
-              color: theme.textPrimary,
-            ),
-          ),
-        ],
-      ],
+    return DeskAlbumSpreadSliver(
+      album: album,
+      photos: photos,
+      theme: theme,
+      libraryStore: widget.libraryStore,
+      interactionStore: widget.interactionStore,
+      hiddenSourcePhotoId: _hiddenSourcePhotoId,
+      isSelecting: _isSelecting,
+      selectedPhotoIds: _selectedPhotoIds,
+      keyForPhoto: _keyForPhoto,
+      onPhotoTap: (i) {
+        final photo = photos[i];
+        if (_isSelecting) {
+          V3HapticsBridge.trigger('light_tap');
+          setState(() {
+            if (!_selectedPhotoIds.remove(photo.id)) {
+              _selectedPhotoIds.add(photo.id);
+            }
+          });
+        } else {
+          _openViewer(album, photos, i);
+        }
+      },
+      onPhotoLongPress: (photo) {
+        V3HapticsBridge.trigger('light_tap');
+        setState(() {
+          _isSelecting = true;
+          _selectedPhotoIds.add(photo.id);
+        });
+      },
     );
   }
 

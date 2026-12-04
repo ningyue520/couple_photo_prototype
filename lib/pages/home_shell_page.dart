@@ -22,12 +22,12 @@ import '../widgets/spring_pressable.dart';
 import '../widgets/surface_texture_layer.dart';
 import '../widgets/theme_palette_sheet.dart';
 import 'album_page.dart';
-import 'home/home_album_cards.dart';
 import 'home/home_floating_dock.dart';
 import 'home/home_header_bar.dart';
 import 'home/home_memories_capsule.dart';
 import 'home/home_timeline_view.dart';
 import 'home/home_types.dart';
+import 'home/layouts/desk_home_view.dart';
 import 'memory_player_page.dart';
 import 'motion_moments_page.dart';
 import 'photo_viewer_page.dart';
@@ -1129,6 +1129,8 @@ class _HomeShellPageState extends State<HomeShellPage> {
                                 theme: liveBgTheme,
                               ),
                             ),
+                            if (_activeTab == HomeTab.albums)
+                              DeskSunlightOverlay(theme: liveBgTheme),
                           ],
                         );
                       },
@@ -1330,21 +1332,18 @@ class _HomeShellPageState extends State<HomeShellPage> {
                 ),
               );
 
-              if (reduceMotion) {
-                return pageChild;
-              }
-
               return AnimatedBuilder(
                 animation: _categoryPageCtrl,
                 builder: (context, child) {
-                  final double current = (_categoryPageCtrl.hasClients &&
+                  final double current = (!reduceMotion &&
+                          _categoryPageCtrl.hasClients &&
                           _categoryPageCtrl.position.haveDimensions)
                       ? (_categoryPageCtrl.page ?? _categoryPageValue.value)
                       : _categoryPageValue.value;
-                  final double delta = index - current;
+                  final double delta = reduceMotion ? 0.0 : (index - current);
                   final double absDelta = delta.abs().clamp(0.0, 1.0);
-                  final double scale = 1.0 - absDelta * 0.038;
-                  final double parallaxX = -delta * 18.0;
+                  final double scale = reduceMotion ? 1.0 : (1.0 - absDelta * 0.038);
+                  final double parallaxX = reduceMotion ? 0.0 : (-delta * 18.0);
 
                   return Transform.translate(
                     offset: Offset(parallaxX, 0),
@@ -1373,10 +1372,6 @@ class _HomeShellPageState extends State<HomeShellPage> {
   }) {
     final store = widget.libraryStore;
     final filteredAlbums = store.albumsForCategory(category);
-    final featured = filteredAlbums.isNotEmpty ? filteredAlbums.first : null;
-    final secondaryAlbums = filteredAlbums.length > 1
-        ? filteredAlbums.sublist(1)
-        : const <AlbumModel>[];
     final today = DateTime.now();
     final capsule = category == '全部'
         ? store.resolveTodayCapsule(
@@ -1394,179 +1389,85 @@ class _HomeShellPageState extends State<HomeShellPage> {
     final screenWidth = MediaQuery.sizeOf(context).width;
     final dpr = MediaQuery.devicePixelRatioOf(context);
 
-    Widget buildCapsuleWidget(MemoriesCapsulePayload payload) {
-      return HomeMemoriesCapsule(
-        payload: payload,
-        dismissed: capsuleDismissed,
+    final Widget? capsuleWidget = capsule == null
+        ? null
+        : HomeMemoriesCapsule(
+            payload: capsule,
+            dismissed: capsuleDismissed,
+            theme: theme,
+            screenWidth: screenWidth,
+            dpr: dpr,
+            onTapCard: () {
+              if (capsule.entries.isNotEmpty) {
+                _openPhotoEntriesViewer(capsule.entries, 0, resolveRect: null);
+              }
+            },
+            onPlayTap: () => _playCapsuleMemory(capsule),
+            onDismissTap: () {
+              V3HapticsBridge.trigger('light_tap');
+              store.dismissCapsuleForDate(today);
+            },
+            onExpandTap: () {
+              V3HapticsBridge.trigger('light_tap');
+              store.expandCapsule();
+            },
+          );
+
+    final Widget? motionEntryWidget = motionEntries.isEmpty
+        ? null
+        : _HomeMotionMomentsEntryCard(
+            key: const Key('home_motion_moments_entry'),
+            motionEntries: motionEntries,
+            theme: theme,
+            screenWidth: screenWidth,
+            dpr: dpr,
+            onTap: _openMotionMoments,
+          );
+
+    return DeskHomeCategoryPage(
+      category: category,
+      filteredAlbums: filteredAlbums,
+      theme: theme,
+      themeId: _effectiveThemeId(store),
+      ambientTintEnabled: store.ambientTintEnabled,
+      recentlyAddedAlbumId: store.recentlyAddedAlbumId,
+      tilt: tilt,
+      safeBottom: safeBottom,
+      coupleLabel: store.coupleLabel,
+      coupleSignature: store.coupleSignature,
+      togetherDays: store.togetherDays,
+      nextMilestoneSummary: store.nextMilestoneSummary,
+      capsule: capsule,
+      capsuleDismissed: capsuleDismissed,
+      capsuleWidget: capsuleWidget,
+      motionEntries: motionEntries,
+      motionEntryWidget: motionEntryWidget,
+      onOpenAlbum: _openAlbum,
+      onLongPressAlbum: _showAlbumContextMenu,
+      onPlayAlbum: _playAlbumMemory,
+      onCreateAlbum: () => _handleCreateAlbum(theme),
+      onCoupleProfileTap: () => showCoupleLabelDialog(
+        context,
+        libraryStore: store,
         theme: theme,
-        screenWidth: screenWidth,
-        dpr: dpr,
-        onTapCard: () {
-          if (payload.entries.isNotEmpty) {
-            _openPhotoEntriesViewer(payload.entries, 0, resolveRect: null);
-          }
-        },
-        onPlayTap: () => _playCapsuleMemory(payload),
-        onDismissTap: () {
-          V3HapticsBridge.trigger('light_tap');
-          store.dismissCapsuleForDate(today);
-        },
-        onExpandTap: () {
+      ),
+      onOpenMotionMoments: _openMotionMoments,
+      onCapsuleQuickTap: () {
+        if (capsule == null) return;
+        if (capsuleDismissed) {
           V3HapticsBridge.trigger('light_tap');
           store.expandCapsule();
-        },
-      );
-    }
-
-    return NotificationListener<ScrollUpdateNotification>(
-      onNotification: (notification) {
-        if (notification.metrics.axis == Axis.vertical &&
-            notification.scrollDelta != null) {
-          _handleScrollDelta(
-            notification.scrollDelta!,
-            notification.metrics.pixels,
+        } else if (capsule.entries.isNotEmpty) {
+          _openPhotoEntriesViewer(capsule.entries, 0, resolveRect: null);
+        } else {
+          showCoupleLabelDialog(
+            context,
+            libraryStore: store,
+            theme: theme,
           );
         }
-        return false;
       },
-      child: CustomScrollView(
-        key: PageStorageKey<String>('cat_scroll_$category'),
-        physics: const BouncingScrollPhysics(
-          parent: AlwaysScrollableScrollPhysics(),
-        ),
-        slivers: <Widget>[
-          if (filteredAlbums.isEmpty) ...<Widget>[
-            if (capsule != null)
-              SliverToBoxAdapter(
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 6, 20, 12),
-                  child: buildCapsuleWidget(capsule),
-                ),
-              ),
-            SliverFillRemaining(
-              hasScrollBody: false,
-              fillOverscroll: false,
-              child: HomeEmptyCategoryState(
-                category: category,
-                theme: theme,
-                safeBottom: safeBottom,
-                onCreateAlbum: () => _handleCreateAlbum(theme),
-              ),
-            ),
-          ] else ...<Widget>[
-            const SliverToBoxAdapter(child: SizedBox(height: 6)),
-            if (capsule != null)
-              SliverToBoxAdapter(
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
-                  child: buildCapsuleWidget(capsule),
-                ),
-              )
-            else if (motionEntries.isNotEmpty)
-              SliverToBoxAdapter(
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
-                  child: _HomeMotionMomentsEntryCard(
-                    key: const Key('home_motion_moments_entry'),
-                    motionEntries: motionEntries,
-                    theme: theme,
-                    screenWidth: screenWidth,
-                    dpr: dpr,
-                    onTap: _openMotionMoments,
-                  ),
-                ),
-              ),
-            if (featured != null)
-              SliverToBoxAdapter(
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
-                  child: Builder(
-                    builder: (_) {
-                      final featuredTheme = AdaptivePhotoTheme.fromAlbumWithPack(
-                        featured,
-                        themeId: _effectiveThemeId(store),
-                        ambientTintEnabled: store.ambientTintEnabled,
-                      );
-                      return HomeFeaturedAlbumCard(
-                        album: featured,
-                        albumTheme: featuredTheme,
-                        screenWidth: screenWidth,
-                        dpr: dpr,
-                        tilt: tilt,
-                        highlightNew:
-                            store.recentlyAddedAlbumId == featured.albumId,
-                        onOpenAlbum: () => _openAlbum(featured),
-                        onLongPress: () =>
-                            _showAlbumContextMenu(featured, featuredTheme),
-                        onPlayAlbum: () => _playAlbumMemory(featured),
-                      );
-                    },
-                  ),
-                ),
-              ),
-            if (capsule != null && motionEntries.isNotEmpty)
-              SliverToBoxAdapter(
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 0, 20, 14),
-                  child: _HomeMotionMomentsEntryCard(
-                    key: const Key('home_motion_moments_entry'),
-                    motionEntries: motionEntries,
-                    theme: theme,
-                    screenWidth: screenWidth,
-                    dpr: dpr,
-                    onTap: _openMotionMoments,
-                  ),
-                ),
-              ),
-            if (secondaryAlbums.isNotEmpty)
-              SliverPadding(
-                padding: const EdgeInsets.symmetric(horizontal: 20),
-                sliver: SliverList(
-                  delegate: SliverChildBuilderDelegate(
-                    (context, index) {
-                      final album = secondaryAlbums[index];
-                      final albumTheme = AdaptivePhotoTheme.fromAlbumWithPack(
-                        album,
-                        themeId: _effectiveThemeId(store),
-                        ambientTintEnabled: store.ambientTintEnabled,
-                      );
-                      return Padding(
-                        padding: const EdgeInsets.only(bottom: 14),
-                        child: HomeHorizontalAlbumCard(
-                          key: ValueKey<String>('h_card_${album.albumId}'),
-                          album: album,
-                          pageTheme: theme,
-                          albumTheme: albumTheme,
-                          screenWidth: screenWidth,
-                          dpr: dpr,
-                          highlightNew:
-                              store.recentlyAddedAlbumId == album.albumId,
-                          onOpenAlbum: () => _openAlbum(album),
-                          onLongPress: () =>
-                              _showAlbumContextMenu(album, albumTheme),
-                          onPlayAlbum: () => _playAlbumMemory(album),
-                        ),
-                      );
-                    },
-                    childCount: secondaryAlbums.length,
-                  ),
-                ),
-              ),
-            if (filteredAlbums.length <= 2)
-              SliverToBoxAdapter(
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 2, 20, 10),
-                  child: HomeCreateAlbumInlineTile(
-                    theme: theme,
-                    coupleSignature: store.coupleSignature,
-                    onTap: () => _handleCreateAlbum(theme),
-                  ),
-                ),
-              ),
-            SliverToBoxAdapter(child: SizedBox(height: safeBottom + 104)),
-          ],
-        ],
-      ),
+      onScrollDelta: _handleScrollDelta,
     );
   }
 }
