@@ -282,12 +282,18 @@ void main() {
     await pumpFrames(tester, 350);
     expect(find.byKey(const Key('theme_palette_sheet')), findsNothing);
 
-    // 6. 打开双人档案与纪念日弹窗，验证中文日期选择器并保存签名
+    // 6. 打开瘦身版 B 轻分段半屏面板，验证中文日期选择器并保存签名
     await tester.tap(find.textContaining('小满 & 阿泽'));
     await pumpFrames(tester, 350);
-    expect(find.text('双人档案与纪念日'), findsOneWidget);
+    expect(find.byKey(const Key('couple_anniversary_sheet')), findsOneWidget);
+    expect(find.byKey(const Key('couple_tab_profile')), findsOneWidget);
 
-    await tester.tap(find.text('点此选择纪念日'));
+    // 切至「纪念日」Tab 点「+ 添加」验证中文日期选择器
+    await tester.tap(find.byKey(const Key('couple_tab_anniversaries')));
+    await pumpFrames(tester, 250);
+    await tester.tap(find.byKey(const Key('anniversary_add_btn')));
+    await pumpFrames(tester, 350);
+    await tester.tap(find.byKey(const Key('anniversary_date_picker_row')));
     await pumpFrames(tester, 350);
     expect(find.text('选择相爱纪念日'), findsOneWidget);
     expect(find.text('取消'), findsWidgets);
@@ -297,10 +303,20 @@ void main() {
     expect(find.text('OK'), findsNothing);
     await tester.tap(find.text('取消').last);
     await pumpFrames(tester, 300);
+    // 关闭二级纪念日编辑弹层，切回「双人档案」Tab 保存签名
+    Navigator.of(
+      tester.element(find.byKey(const Key('anniversary_editor_sheet'))),
+    ).pop();
+    await pumpFrames(tester, 300);
+    await tester.tap(find.byKey(const Key('couple_tab_profile')));
+    await pumpFrames(tester, 250);
 
-    await tester.enterText(find.byType(TextField).last, '每一帧都是偏爱');
+    await tester.enterText(
+      find.byKey(const Key('couple_profile_signature_input')),
+      '每一帧都是偏爱',
+    );
     await pumpFrames(tester, 150);
-    await tester.tap(find.text('保存'));
+    await tester.tap(find.byKey(const Key('couple_profile_save_btn')));
     await pumpFrames(tester, 300);
     expect(libraryStore.coupleSignature, '每一帧都是偏爱');
 

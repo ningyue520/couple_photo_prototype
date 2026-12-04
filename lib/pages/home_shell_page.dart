@@ -13,6 +13,7 @@ import '../theme/gallery_theme_pack.dart';
 import '../utils/image_providers.dart';
 import '../widgets/album_action_sheets.dart';
 import '../widgets/category_manager_sheet.dart';
+import '../widgets/couple_anniversary_sheet.dart';
 import '../widgets/create_album_sheet.dart';
 import '../widgets/gallery_page_route.dart';
 import '../widgets/gallery_settings_sheet.dart';
@@ -1205,10 +1206,12 @@ class _HomeShellPageState extends State<HomeShellPage> {
                             onAtmosphereTap: () =>
                                 _openThemePaletteSheet(theme),
                             onSettingsTap: () => _openSettingsSheet(theme),
-                            onCoupleProfileTap: () => showCoupleLabelDialog(
+                            onCoupleProfileTap: () =>
+                                showCoupleAnniversarySheet(
                               context,
                               libraryStore: store,
                               theme: theme,
+                              initialTab: CoupleHubTab.profile,
                             ),
                             onSelectCategory: (cat) => _selectCategoryTab(cat),
                             onLongPressCategory: (cat) =>
@@ -1443,6 +1446,8 @@ class _HomeShellPageState extends State<HomeShellPage> {
       coupleSignature: store.coupleSignature,
       togetherDays: store.togetherDays,
       nextMilestoneSummary: store.nextMilestoneSummary,
+      nearestAnniversary: store.nearestAnniversary,
+      anniversaryCount: store.anniversaries.length,
       capsule: capsule,
       capsuleDismissed: capsuleDismissed,
       capsuleWidget: capsuleWidget,
@@ -1452,10 +1457,11 @@ class _HomeShellPageState extends State<HomeShellPage> {
       onLongPressAlbum: _showAlbumContextMenu,
       onPlayAlbum: _playAlbumMemory,
       onCreateAlbum: () => _handleCreateAlbum(theme),
-      onCoupleProfileTap: () => showCoupleLabelDialog(
+      onCoupleProfileTap: () => showCoupleAnniversarySheet(
         context,
         libraryStore: store,
         theme: theme,
+        initialTab: CoupleHubTab.anniversaries,
       ),
       onOpenMotionMoments: _openMotionMoments,
       onCapsuleQuickTap: () {
@@ -1466,10 +1472,11 @@ class _HomeShellPageState extends State<HomeShellPage> {
         } else if (capsule.entries.isNotEmpty) {
           _openPhotoEntriesViewer(capsule.entries, 0, resolveRect: null);
         } else {
-          showCoupleLabelDialog(
+          showCoupleAnniversarySheet(
             context,
             libraryStore: store,
             theme: theme,
+            initialTab: CoupleHubTab.anniversaries,
           );
         }
       },

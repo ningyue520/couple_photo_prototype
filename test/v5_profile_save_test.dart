@@ -56,18 +56,21 @@ void main() {
     );
     await tester.tap(find.text('Open profile'));
     await tester.pumpAndSettle();
-    await tester.enterText(find.byType(TextField).first, 'After');
-    await tester.ensureVisible(find.text('保存'));
-    await tester.tap(find.text('保存'));
+    await tester.enterText(
+      find.byKey(const Key('couple_profile_label_input')),
+      'After',
+    );
+    await tester.ensureVisible(find.byKey(const Key('couple_profile_save_btn')));
+    await tester.tap(find.byKey(const Key('couple_profile_save_btn')));
     await tester.pumpAndSettle();
     expect(find.text('档案尚未保存，请重试。'), findsOneWidget);
     expect(find.text('After'), findsOneWidget);
     expect(writes, 1);
 
-    await tester.ensureVisible(find.text('保存'));
-    await tester.tap(find.text('保存'));
+    await tester.ensureVisible(find.byKey(const Key('couple_profile_save_btn')));
+    await tester.tap(find.byKey(const Key('couple_profile_save_btn')));
     await tester.pumpAndSettle();
-    expect(find.text('双人档案与纪念日'), findsNothing);
+    expect(find.byKey(const Key('couple_anniversary_sheet')), findsNothing);
     expect(store.coupleLabel, 'After');
     expect(writes, 2);
   });

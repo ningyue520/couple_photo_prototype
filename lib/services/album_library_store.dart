@@ -8,11 +8,14 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
+import '../models/anniversary_item.dart';
 import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../utils/image_providers.dart';
 import 'media_import_service.dart';
 import 'photo_palette_extractor.dart';
+
+export '../models/anniversary_item.dart';
 
 /// 全库照片时间流条目，附带所属相册引用以便看图页与操作面板复用。
 class LibraryPhotoEntry {
@@ -150,6 +153,7 @@ class AlbumLibraryStore extends ChangeNotifier {
 
   String _coupleLabel = '我 & 你';
   String _anniversaryDate = '';
+  final List<AnniversaryItem> _anniversaries = <AnniversaryItem>[];
   String _coupleSignature = '把并肩看过的光影，都收进私人画册';
   ThemeAtmosphere _themeAtmosphere = ThemeAtmosphere.adaptive;
   GalleryThemeId _galleryTheme = GalleryThemeId.warmPaper;
@@ -177,6 +181,10 @@ class AlbumLibraryStore extends ChangeNotifier {
   bool get isLoaded => _loaded;
   String get coupleLabel => _coupleLabel;
   String get anniversaryDate => _anniversaryDate;
+  List<AnniversaryItem> get anniversaries =>
+      List<AnniversaryItem>.unmodifiable(_anniversaries);
+  ResolvedAnniversary? get nearestAnniversary =>
+      resolveNearestAnniversaryOn(DateTime.now());
   String get coupleSignature => _coupleSignature;
   ThemeAtmosphere get themeAtmosphere => _themeAtmosphere;
   GalleryThemeId get galleryTheme => _galleryTheme;
@@ -249,6 +257,112 @@ class AlbumLibraryStore extends ChangeNotifier {
     return dt;
   }
 
+  /// 校验并格式化纪念日日期为 `YYYY.MM.DD`；非法日期（如 `2023.02.29`）返回 `null`。
+  static String? normalizeAnniversaryDate(String raw) {
+    final parsed = _parseDate(raw);
+    if (parsed == null) return null;
+    final y = parsed.year.toString().padLeft(4, '0');
+    final m = parsed.month.toString().padLeft(2, '0');
+    final d = parsed.day.toString().padLeft(2, '0');
+    return '$y.$m.$d';
+  }
+
+  /// 按「离 `now` 最近」规则计算并排序全部纪念日：
+  /// 1. 未到期（`daysUntil >= 0`）永远排在已过期（`daysUntil < 0`）之前；
+  /// 2. 未到期按 `daysUntil` 升序（`0` = 今天最优先），同天并列优先 `isPrimary`，再保序；
+  /// 3. 已过期按 `daysUntil` 降序（刚过 1 天排在刚过 30 天前面），同天并列优先 `isPrimary`，再保序。
+  List<ResolvedAnniversary> resolveAnniversariesOn(DateTime now) {
+    if (_anniversaries.isEmpty) return const <ResolvedAnniversary>[];
+    final today = DateTime(now.year, now.month, now.day);
+    final todayUtc = DateTime.utc(today.year, today.month, today.day);
+
+    final scored = <({ResolvedAnniversary resolved, int originalIndex})>[];
+    for (var i = 0; i < _anniversaries.length; i++) {
+      final item = _anniversaries[i];
+      final originUtc = _parseDate(item.date);
+      if (originUtc == null) continue;
+
+      final elapsedDiff = todayUtc.difference(originUtc).inDays;
+      final int? elapsedDays = elapsedDiff >= 0 ? elapsedDiff + 1 : null;
+
+      DateTime nextOccurrence;
+      int daysUntil;
+      int? anniversaryNumber;
+
+      if (item.repeatYearly) {
+        DateTime occurrenceForYear(int year) {
+          final lastDay = DateTime.utc(year, originUtc.month + 1, 0).day;
+          return DateTime(year, originUtc.month, originUtc.day.clamp(1, lastDay));
+        }
+
+        var candidate = occurrenceForYear(today.year);
+        var candidateUtc = DateTime.utc(
+          candidate.year,
+          candidate.month,
+          candidate.day,
+        );
+        if (candidateUtc.isBefore(todayUtc)) {
+          candidate = occurrenceForYear(today.year + 1);
+          candidateUtc = DateTime.utc(
+            candidate.year,
+            candidate.month,
+            candidate.day,
+          );
+        }
+        nextOccurrence = candidate;
+        daysUntil = candidateUtc.difference(todayUtc).inDays;
+        anniversaryNumber = nextOccurrence.year > originUtc.year
+            ? (nextOccurrence.year - originUtc.year)
+            : null;
+      } else {
+        nextOccurrence = DateTime(
+          originUtc.year,
+          originUtc.month,
+          originUtc.day,
+        );
+        daysUntil = originUtc.difference(todayUtc).inDays;
+        anniversaryNumber = null;
+      }
+
+      scored.add((
+        resolved: ResolvedAnniversary(
+          item: item,
+          nextOccurrence: nextOccurrence,
+          daysUntil: daysUntil,
+          anniversaryNumber: anniversaryNumber,
+          elapsedDays: elapsedDays,
+        ),
+        originalIndex: i,
+      ));
+    }
+
+    scored.sort((a, b) {
+      final aUpcoming = a.resolved.daysUntil >= 0;
+      final bUpcoming = b.resolved.daysUntil >= 0;
+      if (aUpcoming != bUpcoming) {
+        return aUpcoming ? -1 : 1;
+      }
+      final daysCmp = aUpcoming
+          ? a.resolved.daysUntil.compareTo(b.resolved.daysUntil)
+          : b.resolved.daysUntil.compareTo(a.resolved.daysUntil);
+      if (daysCmp != 0) return daysCmp;
+      if (a.resolved.item.isPrimary != b.resolved.item.isPrimary) {
+        return a.resolved.item.isPrimary ? -1 : 1;
+      }
+      return a.originalIndex.compareTo(b.originalIndex);
+    });
+
+    return List<ResolvedAnniversary>.unmodifiable(
+      scored.map((e) => e.resolved),
+    );
+  }
+
+  /// 返回相对于 `now` 最近的一条纪念日；若无纪念日则返回 `null`。
+  ResolvedAnniversary? resolveNearestAnniversaryOn(DateTime now) {
+    final resolved = resolveAnniversariesOn(now);
+    return resolved.isEmpty ? null : resolved.first;
+  }
+
   List<String> get categories => List<String>.unmodifiable(_categories);
 
   List<AlbumModel> get albums {
@@ -314,6 +428,7 @@ class AlbumLibraryStore extends ChangeNotifier {
     _recentlyAddedAlbumId = null;
     _coupleLabel = '我 & 你';
     _anniversaryDate = '';
+    _anniversaries.clear();
     _coupleSignature = '把并肩看过的光影，都收进私人画册';
     _themeAtmosphere = ThemeAtmosphere.adaptive;
     _galleryTheme = GalleryThemeId.warmPaper;
@@ -452,8 +567,48 @@ class AlbumLibraryStore extends ChangeNotifier {
         }
       }
       final savedAnniversary = decoded['anniversaryDate'];
-      if (savedAnniversary is String) {
-        _anniversaryDate = savedAnniversary.trim();
+      final trimmedLegacyAnniversary =
+          savedAnniversary is String ? savedAnniversary.trim() : '';
+      final rawAnniversaries = decoded['anniversaries'];
+      _anniversaries.clear();
+      if (rawAnniversaries is List) {
+        final seenIds = <String>{};
+        var hasPrimary = false;
+        for (final entry in rawAnniversaries) {
+          final parsed = AnniversaryItem.tryFromJson(
+            entry,
+            normalizeDate: normalizeAnniversaryDate,
+          );
+          if (parsed == null || !seenIds.add(parsed.id)) continue;
+          final effectivePrimary = parsed.isPrimary && !hasPrimary;
+          if (effectivePrimary) hasPrimary = true;
+          _anniversaries.add(
+            effectivePrimary == parsed.isPrimary
+                ? parsed
+                : parsed.copyWith(isPrimary: false),
+          );
+        }
+        final primaryIdx = _anniversaries.indexWhere((e) => e.isPrimary);
+        _anniversaryDate =
+            primaryIdx >= 0 ? _anniversaries[primaryIdx].date : '';
+      } else {
+        final normalizedLegacy = normalizeAnniversaryDate(
+          trimmedLegacyAnniversary,
+        );
+        if (normalizedLegacy != null) {
+          _anniversaryDate = trimmedLegacyAnniversary;
+          _anniversaries.add(
+            AnniversaryItem(
+              id: 'primary_together',
+              title: '在一起',
+              date: normalizedLegacy,
+              repeatYearly: true,
+              isPrimary: true,
+            ),
+          );
+        } else {
+          _anniversaryDate = trimmedLegacyAnniversary;
+        }
       }
       final savedSignature = decoded['coupleSignature'];
       if (savedSignature is String && savedSignature.trim().isNotEmpty) {
@@ -1115,6 +1270,9 @@ class AlbumLibraryStore extends ChangeNotifier {
     updateCoupleProfile(coupleLabel: label);
   }
 
+  String _nextAnniversaryId() =>
+      'anniv_${DateTime.now().millisecondsSinceEpoch}_${_idSeq++}';
+
   void updateCoupleProfile({
     String? coupleLabel,
     String? anniversaryDate,
@@ -1138,9 +1296,52 @@ class AlbumLibraryStore extends ChangeNotifier {
     }
     if (anniversaryDate != null) {
       final trimmed = anniversaryDate.trim();
-      if (trimmed != _anniversaryDate) {
-        _anniversaryDate = trimmed;
-        changed = true;
+      if (trimmed.isEmpty) {
+        if (_anniversaryDate.isNotEmpty) {
+          _anniversaryDate = '';
+          changed = true;
+        }
+        final primaryIdx = _anniversaries.indexWhere((e) => e.isPrimary);
+        if (primaryIdx >= 0) {
+          final currentPrimary = _anniversaries[primaryIdx];
+          if (currentPrimary.title == '在一起') {
+            _anniversaries.removeAt(primaryIdx);
+          } else {
+            _anniversaries[primaryIdx] = currentPrimary.copyWith(
+              isPrimary: false,
+            );
+          }
+          changed = true;
+        }
+      } else {
+        final normalized = normalizeAnniversaryDate(trimmed)!;
+        if (trimmed != _anniversaryDate) {
+          _anniversaryDate = trimmed;
+          changed = true;
+        }
+        final primaryIdx = _anniversaries.indexWhere((e) => e.isPrimary);
+        if (primaryIdx >= 0) {
+          if (_anniversaries[primaryIdx].date != normalized) {
+            _anniversaries[primaryIdx] = _anniversaries[primaryIdx].copyWith(
+              date: normalized,
+            );
+            changed = true;
+          }
+        } else {
+          final hasDefaultId = _anniversaries.any(
+            (e) => e.id == 'primary_together',
+          );
+          _anniversaries.add(
+            AnniversaryItem(
+              id: hasDefaultId ? _nextAnniversaryId() : 'primary_together',
+              title: '在一起',
+              date: normalized,
+              repeatYearly: true,
+              isPrimary: true,
+            ),
+          );
+          changed = true;
+        }
       }
     }
     if (signature != null) {
@@ -1153,6 +1354,122 @@ class AlbumLibraryStore extends ChangeNotifier {
     if (!changed) return;
     notifyListeners();
     _scheduleWrite();
+  }
+
+  /// 新增一条纪念日记录并自动持久化；若设为主纪念日或首条「在一起」循环日，同步顶栏相伴天数。
+  AnniversaryItem addAnniversary({
+    required String title,
+    required String date,
+    bool repeatYearly = true,
+    bool isPrimary = false,
+  }) {
+    final cleanTitle = title.trim();
+    if (cleanTitle.isEmpty) {
+      throw ArgumentError.value(title, 'title', 'Anniversary title is empty');
+    }
+    final normalizedDate = normalizeAnniversaryDate(date);
+    if (normalizedDate == null) {
+      throw const FormatException('Invalid anniversary date');
+    }
+    final hasAnyPrimary = _anniversaries.any((e) => e.isPrimary);
+    final effectivePrimary =
+        isPrimary ||
+        (!hasAnyPrimary &&
+            _anniversaryDate.isEmpty &&
+            cleanTitle == '在一起' &&
+            repeatYearly);
+    if (effectivePrimary) {
+      for (var i = 0; i < _anniversaries.length; i++) {
+        if (_anniversaries[i].isPrimary) {
+          _anniversaries[i] = _anniversaries[i].copyWith(isPrimary: false);
+        }
+      }
+      _anniversaryDate = normalizedDate;
+    }
+    final item = AnniversaryItem(
+      id: _nextAnniversaryId(),
+      title: cleanTitle,
+      date: normalizedDate,
+      repeatYearly: repeatYearly,
+      isPrimary: effectivePrimary,
+    );
+    _anniversaries.add(item);
+    notifyListeners();
+    _scheduleWrite();
+    return item;
+  }
+
+  /// 修改已有纪念日并保持唯一主纪念日与 `_anniversaryDate` 双向同步。
+  bool updateAnniversary(
+    String id, {
+    String? title,
+    String? date,
+    bool? repeatYearly,
+    bool? isPrimary,
+  }) {
+    final idx = _anniversaries.indexWhere((e) => e.id == id);
+    if (idx < 0) return false;
+    final current = _anniversaries[idx];
+
+    final nextTitle = title == null ? current.title : title.trim();
+    if (nextTitle.isEmpty) {
+      throw ArgumentError.value(title, 'title', 'Anniversary title is empty');
+    }
+    String nextDate = current.date;
+    if (date != null) {
+      final normalized = normalizeAnniversaryDate(date);
+      if (normalized == null) {
+        throw const FormatException('Invalid anniversary date');
+      }
+      nextDate = normalized;
+    }
+    final nextRepeat = repeatYearly ?? current.repeatYearly;
+    final nextPrimary = isPrimary ?? current.isPrimary;
+
+    final updated = current.copyWith(
+      title: nextTitle,
+      date: nextDate,
+      repeatYearly: nextRepeat,
+      isPrimary: nextPrimary,
+    );
+
+    var changed = updated != current;
+    if (nextPrimary) {
+      for (var i = 0; i < _anniversaries.length; i++) {
+        if (i != idx && _anniversaries[i].isPrimary) {
+          _anniversaries[i] = _anniversaries[i].copyWith(isPrimary: false);
+          changed = true;
+        }
+      }
+      if (_anniversaryDate != nextDate) {
+        _anniversaryDate = nextDate;
+        changed = true;
+      }
+    } else if (current.isPrimary) {
+      if (_anniversaryDate.isNotEmpty) {
+        _anniversaryDate = '';
+        changed = true;
+      }
+    }
+
+    if (!changed) return false;
+    _anniversaries[idx] = updated;
+    notifyListeners();
+    _scheduleWrite();
+    return true;
+  }
+
+  /// 删除指定纪念日；允许删至 0 条并平滑清空主纪念日日期。
+  bool deleteAnniversary(String id) {
+    final idx = _anniversaries.indexWhere((e) => e.id == id);
+    if (idx < 0) return false;
+    final removed = _anniversaries.removeAt(idx);
+    if (removed.isPrimary) {
+      _anniversaryDate = '';
+    }
+    notifyListeners();
+    _scheduleWrite();
+    return true;
   }
 
   /// 全局搜索匹配的影集。
@@ -1998,6 +2315,7 @@ class AlbumLibraryStore extends ChangeNotifier {
       'categories': List<String>.of(_categories),
       'coupleLabel': _coupleLabel,
       'anniversaryDate': _anniversaryDate,
+      'anniversaries': _anniversaries.map((e) => e.toJson()).toList(),
       'coupleSignature': _coupleSignature,
       'themeAtmosphere': _themeAtmosphere.storageValue,
       'galleryTheme': _galleryTheme.storageValue,

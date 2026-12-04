@@ -62,7 +62,12 @@ void main() {
     await tester.tap(find.text('打开双人档案'));
     await tester.pumpAndSettle();
 
+    // 切到「纪念日」Tab 并点选已有纪念日条目进入编辑，再唤起中文日期选择器
+    await tester.tap(find.byKey(const Key('couple_tab_anniversaries')));
+    await tester.pumpAndSettle();
     await tester.tap(find.textContaining('2025.05.20'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('anniversary_date_picker_row')));
     await tester.pumpAndSettle();
 
     expect(find.text('选择相爱纪念日'), findsOneWidget);

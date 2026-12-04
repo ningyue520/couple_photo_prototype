@@ -130,6 +130,8 @@ class DeskHomeCategoryPage extends StatefulWidget {
     required this.coupleSignature,
     required this.togetherDays,
     required this.nextMilestoneSummary,
+    this.nearestAnniversary,
+    this.anniversaryCount = 0,
     required this.capsule,
     required this.capsuleDismissed,
     required this.capsuleWidget,
@@ -157,6 +159,8 @@ class DeskHomeCategoryPage extends StatefulWidget {
   final String coupleSignature;
   final int? togetherDays;
   final String? nextMilestoneSummary;
+  final ResolvedAnniversary? nearestAnniversary;
+  final int anniversaryCount;
   final MemoriesCapsulePayload? capsule;
   final bool capsuleDismissed;
   final Widget? capsuleWidget;
@@ -320,6 +324,8 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
                     coupleSignature: widget.coupleSignature,
                     togetherDays: widget.togetherDays,
                     nextMilestoneSummary: widget.nextMilestoneSummary,
+                    nearestAnniversary: widget.nearestAnniversary,
+                    anniversaryCount: widget.anniversaryCount,
                     capsule: widget.capsule,
                     capsuleDismissed: widget.capsuleDismissed,
                     motionCount: widget.motionEntries.length,
@@ -413,6 +419,8 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
                         coupleSignature: widget.coupleSignature,
                         togetherDays: widget.togetherDays,
                         nextMilestoneSummary: widget.nextMilestoneSummary,
+                        nearestAnniversary: widget.nearestAnniversary,
+                        anniversaryCount: widget.anniversaryCount,
                         capsule: widget.capsule,
                         capsuleDismissed: widget.capsuleDismissed,
                         motionCount: widget.motionEntries.length,
@@ -779,6 +787,8 @@ class DeskEmptyGalleryStage extends StatelessWidget {
     required this.coupleSignature,
     required this.togetherDays,
     required this.nextMilestoneSummary,
+    this.nearestAnniversary,
+    this.anniversaryCount = 0,
     required this.capsule,
     required this.capsuleDismissed,
     required this.motionCount,
@@ -798,6 +808,8 @@ class DeskEmptyGalleryStage extends StatelessWidget {
   final String coupleSignature;
   final int? togetherDays;
   final String? nextMilestoneSummary;
+  final ResolvedAnniversary? nearestAnniversary;
+  final int anniversaryCount;
   final MemoriesCapsulePayload? capsule;
   final bool capsuleDismissed;
   final int motionCount;
@@ -832,7 +844,7 @@ class DeskEmptyGalleryStage extends StatelessWidget {
           ),
           SizedBox(height: sectionGap),
           Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: <Widget>[
               _DeskEmptyPrintStack(
                 theme: theme,
@@ -848,6 +860,8 @@ class DeskEmptyGalleryStage extends StatelessWidget {
                   coupleSignature: coupleSignature,
                   togetherDays: togetherDays,
                   nextMilestoneSummary: nextMilestoneSummary,
+                  nearestAnniversary: nearestAnniversary,
+                  anniversaryCount: anniversaryCount,
                   capsule: capsule,
                   capsuleDismissed: capsuleDismissed,
                   motionCount: motionCount,
@@ -1127,6 +1141,8 @@ class _DeskInteractivePropsRow extends StatelessWidget {
     required this.coupleSignature,
     required this.togetherDays,
     required this.nextMilestoneSummary,
+    this.nearestAnniversary,
+    this.anniversaryCount = 0,
     required this.capsule,
     required this.capsuleDismissed,
     required this.motionCount,
@@ -1147,6 +1163,8 @@ class _DeskInteractivePropsRow extends StatelessWidget {
   final String coupleSignature;
   final int? togetherDays;
   final String? nextMilestoneSummary;
+  final ResolvedAnniversary? nearestAnniversary;
+  final int anniversaryCount;
   final MemoriesCapsulePayload? capsule;
   final bool capsuleDismissed;
   final int motionCount;
@@ -1166,7 +1184,7 @@ class _DeskInteractivePropsRow extends StatelessWidget {
     final double gap = ultraNarrow ? 10.0 : 14.0;
 
     return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
+      crossAxisAlignment: CrossAxisAlignment.center,
       children: <Widget>[
         DeskAlbumDeckStack(
           albums: albums,
@@ -1187,6 +1205,8 @@ class _DeskInteractivePropsRow extends StatelessWidget {
             coupleSignature: coupleSignature,
             togetherDays: togetherDays,
             nextMilestoneSummary: nextMilestoneSummary,
+            nearestAnniversary: nearestAnniversary,
+            anniversaryCount: anniversaryCount,
             capsule: capsule,
             capsuleDismissed: capsuleDismissed,
             motionCount: motionCount,
@@ -1821,12 +1841,12 @@ class _DeskPrintPaperSlab extends StatelessWidget {
   }
 }
 
-/// 右下角：Apple Widget 风格高定纯白（或暖炭）纪念日小卡。
+/// 右下角：方案 2 · 轻日历徽章分栏卡。
 ///
-/// 彻底去掉双孔和两条拥挤灰底胶囊条：
-/// - 顶行：轻日期标签（如 `12月04日 · 纪念日`）配右侧极简小编辑图标；
-/// - 中部：大留白清晰呈现「相伴 X 天」或「记录纪念日」；
-/// - 底部：一行克制次文字（支持跳转动态瞬间 / 时光胶囊或显示单行签名），极端小屏和大字体下零溢出。
+/// 与左侧相纸叠等高对齐：
+/// - 左侧：圆角柔和低饱和日历徽章（有纪念日展示下一次到来的月/日，0 条展示极简 `+` 图标）；
+/// - 中间：0.6px 极淡垂直分隔线；
+/// - 右侧：居中紧凑 3 行（名称 + 倒计时主行 + `共 N 个纪念日 ›` / `管理纪念日 ›`；0 条时 2 行引导）。
 class DeskCalendarMemoCard extends StatelessWidget {
   const DeskCalendarMemoCard({
     super.key,
@@ -1835,6 +1855,8 @@ class DeskCalendarMemoCard extends StatelessWidget {
     required this.coupleSignature,
     required this.togetherDays,
     required this.nextMilestoneSummary,
+    this.nearestAnniversary,
+    this.anniversaryCount = 0,
     required this.capsule,
     required this.capsuleDismissed,
     required this.motionCount,
@@ -1850,6 +1872,8 @@ class DeskCalendarMemoCard extends StatelessWidget {
   final String coupleSignature;
   final int? togetherDays;
   final String? nextMilestoneSummary;
+  final ResolvedAnniversary? nearestAnniversary;
+  final int anniversaryCount;
   final MemoriesCapsulePayload? capsule;
   final bool capsuleDismissed;
   final int motionCount;
@@ -1861,13 +1885,17 @@ class DeskCalendarMemoCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final now = DateTime.now();
-    final String monthDayStr =
-        '${now.month}月${now.day.toString().padLeft(2, '0')}日 · 纪念日';
     final pack = theme.pack;
     final double cardRadius = pack.cardRadius;
+    final double targetHeight = compactHeight ? 90.0 : 112.0;
+    final double screenWidth = MediaQuery.sizeOf(context).width;
+    final bool ultraNarrow = screenWidth <= 340;
     final Color shadowInk =
         theme.isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
+    final Color badgeBg = Color.alphaBlend(
+      theme.accent.withValues(alpha: theme.isLight ? 0.10 : 0.16),
+      theme.paperFrameBg,
+    );
 
     final List<BoxShadow> cardShadows = pack.shadowStrength <= 0.01
         ? const <BoxShadow>[]
@@ -1888,167 +1916,176 @@ class DeskCalendarMemoCard extends StatelessWidget {
             ),
           ];
 
-    final String bottomLabel;
-    final VoidCallback? bottomTap;
-    final bool bottomHighlight;
-    if (motionCount > 0) {
-      bottomLabel = '动态瞬间 · $motionCount 帧';
-      bottomTap = onOpenMotionMoments;
-      bottomHighlight = true;
-    } else if (capsule != null) {
-      bottomLabel = capsuleDismissed
-          ? '${capsule!.badgeLabel}（已收起）'
-          : '${capsule!.badgeLabel} · ${capsule!.title}';
-      bottomTap = onCapsuleQuickTap;
-      bottomHighlight = true;
-    } else {
-      bottomLabel = nextMilestoneSummary ?? coupleSignature;
-      bottomTap = null;
-      bottomHighlight = false;
-    }
+    final nearest = nearestAnniversary;
+    final double badgeWidth = ultraNarrow
+        ? (compactHeight ? 44.0 : 50.0)
+        : (compactHeight ? 50.0 : 58.0);
+    final double badgeHeight = compactHeight ? 62.0 : 80.0;
+    final double dividerGap = ultraNarrow ? 8.0 : 12.0;
+    final double hPad = ultraNarrow ? 10.0 : 13.0;
+    final double vPad = compactHeight ? 8.0 : 12.0;
 
-    return AnimatedContainer(
-      key: const Key('desk_calendar_memo_card'),
-      duration: pack.effectiveSwitchDuration(context),
-      curve: pack.switchCurve,
-      constraints: BoxConstraints(minHeight: compactHeight ? 76 : 112),
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(cardRadius),
-        color: theme.paperFrameBg,
-        border: Border.all(
-          color: theme.cardBorderColor,
-          width: pack.cardBorderWidth,
+    return SpringPressable(
+      onTap: onCoupleProfileTap,
+      borderRadius: cardRadius,
+      pressedScale: 0.985,
+      rippleColor: theme.accent,
+      child: AnimatedContainer(
+        key: const Key('desk_calendar_memo_card'),
+        duration: pack.effectiveSwitchDuration(context),
+        curve: pack.switchCurve,
+        constraints: BoxConstraints(minHeight: targetHeight),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(cardRadius),
+          color: theme.paperFrameBg,
+          border: Border.all(
+            color: theme.cardBorderColor,
+            width: pack.cardBorderWidth,
+          ),
+          boxShadow: cardShadows,
         ),
-        boxShadow: cardShadows,
-      ),
-      child: Padding(
-        padding: EdgeInsets.fromLTRB(
-          13,
-          compactHeight ? 7 : 11,
-          13,
-          compactHeight ? 7 : 11,
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: <Widget>[
-            // 1. 顶行：轻日期标签 + 右侧极简小编辑图标
-            SpringPressable(
-              onTap: onCoupleProfileTap,
-              borderRadius: 10.0,
-              rippleColor: theme.accent,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Row(
-                    children: <Widget>[
-                      Expanded(
-                        child: Text(
-                          monthDayStr,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: ThemeTypography.metaStyle(
-                            color: theme.textSecondary,
-                            fontSize: compactHeight ? 10.0 : 10.8,
-                            letterSpacing: 0.2,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 4),
-                      Icon(
-                        Icons.edit_outlined,
-                        size: 12,
-                        color: theme.textSecondary,
-                      ),
-                    ],
-                  ),
-                  SizedBox(height: compactHeight ? 3 : 7),
-                  // 2. 中部：大留白清晰呈现「相伴 X 天」或「记录纪念日」
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      alignment: Alignment.centerLeft,
-                      child: togetherDays != null
-                          ? Row(
-                              mainAxisSize: MainAxisSize.min,
-                              crossAxisAlignment: CrossAxisAlignment.baseline,
-                              textBaseline: TextBaseline.alphabetic,
-                              children: <Widget>[
-                                Text(
-                                  '相伴 ',
-                                  style: ThemeTypography.metaStyle(
-                                    color: theme.textSecondary,
-                                    fontSize: compactHeight ? 11 : 12,
-                                  ),
-                                ),
-                                Text(
-                                  '$togetherDays',
-                                  style: ThemeTypography.numeralStyle(
-                                    color: theme.textPrimary,
-                                    fontSize: compactHeight ? 17 : 23,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                                Text(
-                                  ' 天',
-                                  style: ThemeTypography.metaStyle(
-                                    color: theme.textSecondary,
-                                    fontSize: compactHeight ? 11 : 12,
-                                  ),
-                                ),
-                              ],
-                            )
-                          : Text(
-                              '记录纪念日',
+        child: Padding(
+          padding: EdgeInsets.symmetric(horizontal: hPad, vertical: vPad),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: <Widget>[
+              // 左侧：轻日历徽章
+              Container(
+                key: nearest != null
+                    ? const Key('desk_anniversary_badge')
+                    : const Key('desk_anniversary_empty_badge'),
+                width: badgeWidth,
+                height: badgeHeight,
+                decoration: BoxDecoration(
+                  color: badgeBg,
+                  borderRadius: BorderRadius.circular(compactHeight ? 12 : 14),
+                ),
+                alignment: Alignment.center,
+                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+                child: nearest != null
+                    ? FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: <Widget>[
+                            Text(
+                              '${nearest.nextOccurrence.month}月',
                               maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: ThemeTypography.sectionHeadingStyle(
-                                color: theme.textPrimary,
-                                fontSize: compactHeight ? 13.5 : 15.0,
+                              softWrap: false,
+                              style: ThemeTypography.metaStyle(
+                                color: theme.textSecondary,
+                                fontSize: compactHeight ? 10.5 : 11.5,
+                                height: 1.15,
+                                fontWeight: FontWeight.w500,
                               ),
                             ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            SizedBox(height: compactHeight ? 4 : 8),
-            // 3. 底部：一行克制次文字签名或交互入口（零灰底胶囊挤压）
-            GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: bottomTap ?? onCoupleProfileTap,
-              child: Row(
-                children: <Widget>[
-                  Expanded(
-                    child: Text(
-                      bottomLabel,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: ThemeTypography.metaStyle(
-                        color: bottomHighlight
-                            ? theme.accent
-                            : theme.textSecondary,
-                        fontSize: compactHeight ? 10.5 : 11.5,
-                        fontWeight:
-                            bottomHighlight ? FontWeight.w500 : FontWeight.w400,
+                            const SizedBox(height: 2),
+                            Text(
+                              '${nearest.nextOccurrence.day}',
+                              maxLines: 1,
+                              softWrap: false,
+                              style: ThemeTypography.numeralStyle(
+                                color: theme.textPrimary,
+                                fontSize: compactHeight ? 19.0 : 23.0,
+                                height: 1.05,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ],
+                        ),
+                      )
+                    : Icon(
+                        Icons.add_rounded,
+                        size: compactHeight ? 20 : 23,
+                        color: theme.accent,
                       ),
-                    ),
-                  ),
-                  if (bottomTap != null) ...<Widget>[
-                    const SizedBox(width: 2),
-                    Icon(
-                      Icons.chevron_right_rounded,
-                      size: 13,
-                      color: theme.accent,
-                    ),
-                  ],
-                ],
               ),
-            ),
-          ],
+              SizedBox(width: dividerGap),
+              Container(
+                width: 0.6,
+                height: compactHeight ? 46 : 58,
+                color: theme.dividerColor,
+              ),
+              SizedBox(width: dividerGap),
+              // 右侧：居中紧凑信息区（绝不使用 spaceBetween 产生死白）
+              Expanded(
+                child: nearest != null
+                    ? Column(
+                        mainAxisSize: MainAxisSize.min,
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Text(
+                            nearest.cardTitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.sectionHeadingStyle(
+                              color: theme.textPrimary,
+                              fontSize: compactHeight ? 13.5 : 15.0,
+                              height: 1.2,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          SizedBox(height: compactHeight ? 3.0 : 4.5),
+                          Text(
+                            nearest.cardCountdownLabel,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.numeralStyle(
+                              color: theme.accent,
+                              fontSize: compactHeight ? 12.5 : 13.8,
+                              height: 1.2,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          SizedBox(height: compactHeight ? 3.0 : 5.5),
+                          Text(
+                            anniversaryCount > 1
+                                ? '共 $anniversaryCount 个纪念日 ›'
+                                : '管理纪念日 ›',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.metaStyle(
+                              color: theme.textSecondary,
+                              fontSize: compactHeight ? 10.5 : 11.5,
+                              height: 1.2,
+                            ),
+                          ),
+                        ],
+                      )
+                    : Column(
+                        mainAxisSize: MainAxisSize.min,
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Text(
+                            '记录重要纪念日',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.sectionHeadingStyle(
+                              color: theme.textPrimary,
+                              fontSize: compactHeight ? 13.0 : 14.5,
+                              height: 1.25,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          SizedBox(height: compactHeight ? 3.0 : 5.0),
+                          Text(
+                            '添加专属日子 ›',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.metaStyle(
+                              color: theme.textSecondary,
+                              fontSize: compactHeight ? 11.0 : 12.0,
+                              height: 1.25,
+                            ),
+                          ),
+                        ],
+                      ),
+              ),
+            ],
+          ),
         ),
       ),
     );

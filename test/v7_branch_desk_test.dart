@@ -293,18 +293,37 @@ void main() {
         await _pumpFrames(tester, 180);
         expect(memoCardFinder, findsOneWidget);
 
-        // 在台历便签卡中能找到相伴天数数字及动态瞬间入口
-        final memoTexts = tester
-            .widgetList<Text>(
-              find.descendant(of: memoCardFinder, matching: find.byType(Text)),
-            )
-            .map((t) => t.data)
-            .toList();
-        final memoMotionChip = find.text('动态瞬间 · 1 帧');
-        expect(memoMotionChip, findsOneWidget, reason: '$label memoTexts=$memoTexts');
-        await tester.ensureVisible(memoMotionChip);
+        // 在方案 2 轻日历徽章分栏卡中验证日历徽章与最近纪念日倒计时完整展示，且首页动态瞬间入口可直达聚合页
+        expect(
+          find.descendant(
+            of: memoCardFinder,
+            matching: find.byKey(const Key('desk_anniversary_badge')),
+          ),
+          findsOneWidget,
+          reason: '$label 应展示方案 2 轻日历徽章',
+        );
+        expect(
+          find.descendant(
+            of: memoCardFinder,
+            matching: find.textContaining('在一起'),
+          ),
+          findsOneWidget,
+          reason: '$label 应展示最近纪念日名称',
+        );
+
+        final motionEntry = find.byKey(const Key('home_motion_moments_entry'));
+        await tester.scrollUntilVisible(
+          motionEntry,
+          -120,
+          scrollable: find
+              .descendant(
+                of: find.byType(CustomScrollView).first,
+                matching: find.byType(Scrollable),
+              )
+              .first,
+        );
         await _pumpFrames(tester, 180);
-        await tester.tap(memoMotionChip);
+        await tester.tap(motionEntry);
         await _pumpFrames(tester, 400);
         expect(find.byType(MotionMomentsPage), findsOneWidget);
 
@@ -1053,18 +1072,16 @@ void main() {
       Navigator.of(tester.element(find.text('新建专属相册'))).pop();
       await _pumpFrames(tester, 350);
 
-      // 3) 空态真实点击右下活页双孔台历便签卡可打开双人档案与纪念日弹窗
-      await tester.tap(
-        find.descendant(
-          of: find.byKey(const Key('desk_calendar_memo_card')),
-          matching: find.text('相伴 '),
-        ),
-      );
+      // 3) 空态真实点击右下方案 2 轻日历徽章纪念日卡可打开瘦身版 B 面板并默认落「纪念日」Tab
+      await tester.tap(find.byKey(const Key('desk_calendar_memo_card')));
       await _pumpFrames(tester, 400);
-      expect(find.text('双人档案与纪念日'), findsOneWidget);
-      await tester.tap(find.text('取消'));
+      expect(find.byKey(const Key('couple_anniversary_sheet')), findsOneWidget);
+      expect(find.text('首页自动展示最近的一个'), findsOneWidget);
+      Navigator.of(
+        tester.element(find.byKey(const Key('couple_anniversary_sheet'))),
+      ).pop();
       await _pumpFrames(tester, 350);
-      expect(find.text('双人档案与纪念日'), findsNothing);
+      expect(find.byKey(const Key('couple_anniversary_sheet')), findsNothing);
 
       // 4) 在 teaHerb 与 porcelain 主题下验证长按分类菜单与跨多格精准跳页
       for (final themeId in const <GalleryThemeId>[

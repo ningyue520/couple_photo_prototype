@@ -8,6 +8,7 @@ import '../services/media_import_service.dart';
 import '../theme/app_theme.dart';
 import '../utils/image_providers.dart';
 import 'anniversary_date_picker.dart';
+import 'couple_anniversary_sheet.dart';
 import 'create_album_sheet.dart';
 import 'glass_toast.dart';
 import 'liquid_glass.dart';
@@ -1415,326 +1416,34 @@ class _CategoryNameDialogState extends State<_CategoryNameDialog> {
   }
 }
 
-/// 修改双人署名、在一起纪念日与专属画册签名弹窗。
+/// 兼容旧调用入口：打开瘦身版 B 轻分段半屏面板并默认停留在「双人档案」页签。
 Future<void> showCoupleLabelDialog(
   BuildContext context, {
   required AlbumLibraryStore libraryStore,
   required AdaptivePhotoTheme theme,
+  CoupleHubTab initialTab = CoupleHubTab.profile,
 }) {
-  return showDialog<void>(
-    context: context,
-    builder: (dialogCtx) => _CoupleProfileDialog(
-      libraryStore: libraryStore,
-      theme: theme,
-    ),
+  return showCoupleAnniversarySheet(
+    context,
+    libraryStore: libraryStore,
+    theme: theme,
+    initialTab: initialTab,
   );
 }
 
-class _CoupleProfileDialog extends StatefulWidget {
-  const _CoupleProfileDialog({
-    required this.libraryStore,
-    required this.theme,
-  });
-
-  final AlbumLibraryStore libraryStore;
-  final AdaptivePhotoTheme theme;
-
-  @override
-  State<_CoupleProfileDialog> createState() => _CoupleProfileDialogState();
-}
-
-class _CoupleProfileDialogState extends State<_CoupleProfileDialog> {
-  late final TextEditingController _nameCtrl;
-  late final TextEditingController _sigCtrl;
-  late String _dateText;
-  bool _saving = false;
-  String? _saveError;
-
-  @override
-  void initState() {
-    super.initState();
-    _nameCtrl = TextEditingController(text: widget.libraryStore.coupleLabel);
-    _sigCtrl = TextEditingController(text: widget.libraryStore.coupleSignature);
-    _dateText = widget.libraryStore.anniversaryDate;
-  }
-
-  @override
-  void dispose() {
-    _nameCtrl.dispose();
-    _sigCtrl.dispose();
-    super.dispose();
-  }
-
-  DateTime _parseInitialDate(String raw) {
-    final parts = raw.trim().split(RegExp(r'[./-]'));
-    if (parts.length == 3) {
-      final y = int.tryParse(parts[0]);
-      final m = int.tryParse(parts[1]);
-      final d = int.tryParse(parts[2]);
-      if (y != null &&
-          m != null &&
-          d != null &&
-          m >= 1 &&
-          m <= 12 &&
-          d >= 1 &&
-          d <= 31) {
-        return DateTime(y, m, d);
-      }
-    }
-    final now = DateTime.now();
-    return DateTime(now.year - 1, now.month, now.day);
-  }
-
-  Future<void> _saveProfile() async {
-    if (_saving) return;
-    setState(() {
-      _saving = true;
-      _saveError = null;
-    });
-    try {
-      final store = widget.libraryStore;
-      store.updateCoupleProfile(
-        coupleLabel: _nameCtrl.text,
-        anniversaryDate: _dateText,
-        signature: _sigCtrl.text,
-      );
-      await store.flushChanges();
-      if (mounted && ModalRoute.of(context)?.isCurrent == true) {
-        Navigator.of(context).pop();
-      }
-    } on FormatException {
-      if (mounted) setState(() => _saveError = '请选择有效的纪念日。');
-    } catch (_) {
-      if (mounted) setState(() => _saveError = '档案尚未保存，请重试。');
-    } finally {
-      if (mounted) setState(() => _saving = false);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = widget.theme;
-    final days = AlbumLibraryStore.civilDayCount(_dateText, DateTime.now());
-    return Dialog(
-      backgroundColor: Colors.transparent,
-      insetPadding: const EdgeInsets.symmetric(horizontal: 22),
-      child: LiquidGlassContainer(
-        theme: theme,
-        fillColor: theme.glassFillElevated,
-        borderRadius: 24,
-        padding: const EdgeInsets.fromLTRB(22, 20, 22, 16),
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              Text(
-                '双人档案与纪念日',
-                style: AppTheme.chapterQuoteStyle.copyWith(
-                  fontSize: 17,
-                  color: theme.textPrimary,
-                ),
-              ),
-              const SizedBox(height: 5),
-              Text(
-                '使用 & 连接两位名字，翻面写悄悄话会自动同步切换署名',
-                style: AppTheme.secondaryMetaStyle.copyWith(
-                  fontSize: 12,
-                  color: theme.textSecondary,
-                ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: _nameCtrl,
-                style: AppTheme.bodyStyle.copyWith(color: theme.textPrimary),
-                cursorColor: theme.accent,
-                decoration: InputDecoration(
-                  labelText: '情侣署名',
-                  labelStyle:
-                      TextStyle(color: theme.textSecondary, fontSize: 12.5),
-                  hintText: '我 & 你',
-                  hintStyle: TextStyle(color: theme.textSecondary),
-                  enabledBorder: UnderlineInputBorder(
-                    borderSide: BorderSide(color: theme.dividerColor),
-                  ),
-                  focusedBorder: UnderlineInputBorder(
-                    borderSide: BorderSide(color: theme.accent),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 14),
-              Text(
-                '在一起的日子',
-                style: TextStyle(
-                  fontSize: 12,
-                  color: theme.textSecondary,
-                ),
-              ),
-              const SizedBox(height: 6),
-              Row(
-                children: <Widget>[
-                  Expanded(
-                    child: SpringPressable(
-                      onTap: () async {
-                        final now = DateTime.now();
-                        final today = DateTime(now.year, now.month, now.day);
-                        final initial = _parseInitialDate(_dateText);
-                        final firstDate = DateTime(2000, 1, 1);
-                        final lastDate =
-                            initial.isAfter(today) ? initial : today;
-                        final picked = await showAnniversaryDatePickerDialog(
-                          context,
-                          initialDate: initial,
-                          firstDate: firstDate,
-                          lastDate: lastDate,
-                          theme: theme,
-                        );
-                        if (picked != null && mounted) {
-                          final formatted =
-                              '${picked.year.toString().padLeft(4, '0')}.'
-                              '${picked.month.toString().padLeft(2, '0')}.'
-                              '${picked.day.toString().padLeft(2, '0')}';
-                          setState(() => _dateText = formatted);
-                        }
-                      },
-                      borderRadius: 12,
-                      rippleColor: theme.accent,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 10,
-                        ),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(12),
-                          color: theme.cardSurfaceBg,
-                          border: Border.all(color: theme.cardBorderColor),
-                        ),
-                        child: Row(
-                          children: <Widget>[
-                            Icon(
-                              Icons.calendar_today_outlined,
-                              size: 16,
-                              color: theme.accent,
-                            ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Text(
-                                _dateText.isEmpty
-                                    ? '点此选择纪念日'
-                                    : (days != null
-                                          ? '$_dateText · 已相伴 $days 天'
-                                          : _dateText),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 13,
-                                  color: theme.textPrimary,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                  if (_dateText.isNotEmpty) ...<Widget>[
-                    const SizedBox(width: 6),
-                    IconButton(
-                      tooltip: '清除日期',
-                      onPressed: () => setState(() => _dateText = ''),
-                      icon: Icon(
-                        Icons.close_rounded,
-                        size: 18,
-                        color: theme.textSecondary,
-                      ),
-                    ),
-                  ],
-                ],
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: _sigCtrl,
-                maxLength: 32,
-                style: AppTheme.bodyStyle.copyWith(
-                  color: theme.textPrimary,
-                  fontSize: 14,
-                ),
-                cursorColor: theme.accent,
-                decoration: InputDecoration(
-                  labelText: '专属画册签名',
-                  labelStyle:
-                      TextStyle(color: theme.textSecondary, fontSize: 12.5),
-                  counterStyle: TextStyle(
-                    fontSize: 11,
-                    color: theme.textSecondary,
-                  ),
-                  enabledBorder: UnderlineInputBorder(
-                    borderSide: BorderSide(color: theme.dividerColor),
-                  ),
-                  focusedBorder: UnderlineInputBorder(
-                    borderSide: BorderSide(color: theme.accent),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 14),
-              if (_saveError case final error?) ...[
-                Text(
-                  error,
-                  style: AppTheme.secondaryMetaStyle.copyWith(
-                    color: theme.textPrimary,
-                  ),
-                ),
-                const SizedBox(height: 8),
-              ],
-              Row(
-                mainAxisAlignment: MainAxisAlignment.end,
-                children: <Widget>[
-                  TextButton(
-                    onPressed: _saving
-                        ? null
-                        : () {
-                            if (ModalRoute.of(context)?.isCurrent != true) {
-                              return;
-                            }
-                            Navigator.of(context).pop();
-                          },
-                    child: Text(
-                      '取消',
-                      style: TextStyle(color: theme.textSecondary),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  SpringPressable(
-                    onTap: _saving ? null : _saveProfile,
-                    borderRadius: 999,
-                    rippleColor: theme.accent,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 18,
-                        vertical: 9,
-                      ),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(999),
-                        color: theme.controlActiveBg,
-                      ),
-                      child: Text(
-                        _saving ? '保存中…' : '保存',
-                        style: TextStyle(
-                          color: theme.controlActiveFg,
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
+/// 兼容别名：打开瘦身版 B 轻分段半屏面板（默认「双人档案」页签）。
+Future<void> showCoupleProfileDialog(
+  BuildContext context, {
+  required AlbumLibraryStore libraryStore,
+  required AdaptivePhotoTheme theme,
+  CoupleHubTab initialTab = CoupleHubTab.profile,
+}) {
+  return showCoupleAnniversarySheet(
+    context,
+    libraryStore: libraryStore,
+    theme: theme,
+    initialTab: initialTab,
+  );
 }
 
 class _SheetOptionRow extends StatelessWidget {
