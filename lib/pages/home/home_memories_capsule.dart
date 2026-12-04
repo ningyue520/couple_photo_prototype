@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../services/album_library_store.dart';
 import '../../theme/app_theme.dart';
+import '../../theme/theme_typography.dart';
 import '../../utils/image_providers.dart';
 import '../../widgets/liquid_glass.dart';
 import '../../widgets/spring_pressable.dart';
@@ -87,7 +88,7 @@ class HomeMemoriesCapsule extends StatelessWidget {
                 children: <Widget>[
                   Text(
                     '展开',
-                    style: TextStyle(
+                    style: ThemeTypography.metaStyle(
                       fontSize: 11.5,
                       fontWeight: FontWeight.w500,
                       color: theme.accent,
@@ -207,31 +208,37 @@ class HomeMemoriesCapsule extends StatelessWidget {
                       borderRadius: 999,
                       rippleColor: theme.accent,
                       feedbackStyle: SpringFeedbackStyle.ritual,
-                      child: Container(
-                        width: 32,
-                        height: 32,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: theme.controlActiveBg,
-                          boxShadow: <BoxShadow>[
-                            BoxShadow(
-                              color: theme.accent.withValues(
-                                alpha: theme.isLight ? 0.22 : 0.30,
-                              ),
-                              blurRadius: 8,
-                              offset: const Offset(0, 2),
+                      child: SizedBox(
+                        width: 40,
+                        height: 40,
+                        child: Center(
+                          child: Container(
+                            width: 34,
+                            height: 34,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: theme.controlActiveBg,
+                              boxShadow: <BoxShadow>[
+                                BoxShadow(
+                                  color: theme.accent.withValues(
+                                    alpha: theme.isLight ? 0.22 : 0.30,
+                                  ),
+                                  blurRadius: 8,
+                                  offset: const Offset(0, 2),
+                                ),
+                              ],
                             ),
-                          ],
-                        ),
-                        child: Icon(
-                          Icons.play_arrow_rounded,
-                          size: 18,
-                          color: theme.controlActiveFg,
+                            child: Icon(
+                              Icons.play_arrow_rounded,
+                              size: 18,
+                              color: theme.controlActiveFg,
+                            ),
+                          ),
                         ),
                       ),
                     ),
                   ),
-                  const SizedBox(width: 4),
+                  const SizedBox(width: 8),
                 ],
                 Semantics(
                   button: true,
@@ -241,19 +248,25 @@ class HomeMemoriesCapsule extends StatelessWidget {
                     onTap: onDismissTap,
                     borderRadius: 999,
                     rippleColor: theme.accent,
-                    child: Container(
-                      width: 26,
-                      height: 26,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: theme.dividerColor.withValues(
-                          alpha: theme.isLight ? 0.55 : 0.38,
+                    child: SizedBox(
+                      width: 40,
+                      height: 40,
+                      child: Center(
+                        child: Container(
+                          width: 28,
+                          height: 28,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: theme.dividerColor.withValues(
+                              alpha: theme.isLight ? 0.55 : 0.38,
+                            ),
+                          ),
+                          child: Icon(
+                            Icons.keyboard_arrow_up_rounded,
+                            size: 16,
+                            color: theme.textSecondary,
+                          ),
                         ),
-                      ),
-                      child: Icon(
-                        Icons.keyboard_arrow_up_rounded,
-                        size: 16,
-                        color: theme.textSecondary,
                       ),
                     ),
                   ),

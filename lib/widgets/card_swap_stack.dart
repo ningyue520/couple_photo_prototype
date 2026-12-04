@@ -51,7 +51,7 @@ class _CardSwapStackState extends State<CardSwapStack>
   static const double _skewRad = 0.104719755; // ~6 deg
 
   late final AnimationController _swapCtrl;
-  late final Animation<double> _swapCurve;
+  late final CurvedAnimation _swapCurve;
   late final AnimationController _snapCtrl;
   late final Listenable _animListenable;
 
@@ -210,6 +210,7 @@ class _CardSwapStackState extends State<CardSwapStack>
 
   @override
   void dispose() {
+    _swapCurve.dispose();
     _swapCtrl.dispose();
     _snapCtrl.dispose();
     super.dispose();

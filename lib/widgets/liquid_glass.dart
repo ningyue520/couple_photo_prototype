@@ -227,7 +227,7 @@ class JewelPlayButton extends StatelessWidget {
   }
 }
 
-/// 周期性斜向流光扫光遮罩。
+/// 周期性斜向流光扫光遮罩（支持通过 [repeatCount] 限制有限扫光次数后自动静止）。
 class ShimmerSweep extends StatefulWidget {
   const ShimmerSweep({
     super.key,
@@ -235,12 +235,14 @@ class ShimmerSweep extends StatefulWidget {
     this.borderRadius = 999.0,
     this.enabled = true,
     this.tintColor = AppTheme.accentGold,
+    this.repeatCount,
   });
 
   final Widget child;
   final double borderRadius;
   final bool enabled;
   final Color tintColor;
+  final int? repeatCount;
 
   @override
   State<ShimmerSweep> createState() => _ShimmerSweepState();
@@ -249,6 +251,8 @@ class ShimmerSweep extends StatefulWidget {
 class _ShimmerSweepState extends State<ShimmerSweep>
     with SingleTickerProviderStateMixin {
   late final AnimationController _controller;
+  int _completedLoops = 0;
+  bool _finishedFiniteLoops = false;
 
   @override
   void initState() {
@@ -256,26 +260,55 @@ class _ShimmerSweepState extends State<ShimmerSweep>
     _controller = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 3400),
-    );
-    if (widget.enabled) {
+    )..addStatusListener(_onAnimationStatus);
+    _startIfEnabled();
+  }
+
+  void _onAnimationStatus(AnimationStatus status) {
+    if (status != AnimationStatus.completed) return;
+    final maxLoops = widget.repeatCount;
+    if (maxLoops == null) return;
+    _completedLoops += 1;
+    if (_completedLoops >= maxLoops) {
+      _controller.stop();
+      if (mounted && !_finishedFiniteLoops) {
+        setState(() => _finishedFiniteLoops = true);
+      }
+      return;
+    }
+    if (widget.enabled && mounted) {
+      _controller.forward(from: 0.0);
+    }
+  }
+
+  void _startIfEnabled() {
+    final maxLoops = widget.repeatCount;
+    if (!widget.enabled || (maxLoops != null && maxLoops <= 0)) {
+      _finishedFiniteLoops = maxLoops != null && maxLoops <= 0;
+      _controller.stop();
+      return;
+    }
+    _completedLoops = 0;
+    _finishedFiniteLoops = false;
+    if (maxLoops == null) {
       _controller.repeat();
+    } else {
+      _controller.forward(from: 0.0);
     }
   }
 
   @override
   void didUpdateWidget(covariant ShimmerSweep oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.enabled != oldWidget.enabled) {
-      if (widget.enabled) {
-        _controller.repeat();
-      } else {
-        _controller.stop();
-      }
+    if (widget.enabled != oldWidget.enabled ||
+        widget.repeatCount != oldWidget.repeatCount) {
+      _startIfEnabled();
     }
   }
 
   @override
   void dispose() {
+    _controller.removeStatusListener(_onAnimationStatus);
     _controller.dispose();
     super.dispose();
   }
@@ -283,7 +316,7 @@ class _ShimmerSweepState extends State<ShimmerSweep>
   @override
   Widget build(BuildContext context) {
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
-    if (!widget.enabled || reduceMotion) {
+    if (!widget.enabled || _finishedFiniteLoops || reduceMotion) {
       return widget.child;
     }
 

@@ -148,32 +148,30 @@ class _ThemePaletteSheetBody extends StatelessWidget {
                         ],
                       ),
                       const SizedBox(height: 16),
-                      SizedBox(
-                        height: 146,
-                        child: SingleChildScrollView(
-                          scrollDirection: Axis.horizontal,
-                          physics: const BouncingScrollPhysics(),
-                          child: Row(
-                            children: <Widget>[
-                              for (int i = 0; i < GalleryThemePack.all.length; i++) ...<Widget>[
-                                if (i > 0) const SizedBox(width: 10),
-                                _ThemeSwatchCard(
-                                  pack: GalleryThemePack.all[i],
-                                  selected:
-                                      GalleryThemePack.all[i].id == activeId,
-                                  onTap: () {
-                                    V3HapticsBridge.trigger('glass_switch');
-                                    libraryStore.setGalleryTheme(
-                                      GalleryThemePack.all[i].id,
-                                    );
-                                    onThemeSelected?.call(
-                                      GalleryThemePack.all[i].id,
-                                    );
-                                  },
-                                ),
-                              ],
+                      SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        physics: const BouncingScrollPhysics(),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            for (int i = 0; i < GalleryThemePack.all.length; i++) ...<Widget>[
+                              if (i > 0) const SizedBox(width: 10),
+                              _ThemeSwatchCard(
+                                pack: GalleryThemePack.all[i],
+                                selected:
+                                    GalleryThemePack.all[i].id == activeId,
+                                onTap: () {
+                                  V3HapticsBridge.trigger('glass_switch');
+                                  libraryStore.setGalleryTheme(
+                                    GalleryThemePack.all[i].id,
+                                  );
+                                  onThemeSelected?.call(
+                                    GalleryThemePack.all[i].id,
+                                  );
+                                },
+                              ),
                             ],
-                          ),
+                          ],
                         ),
                       ),
                       const SizedBox(height: 14),
@@ -255,6 +253,9 @@ class _ThemeSwatchCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final textScale = MediaQuery.textScalerOf(context).scale(1.0);
+    final double cardWidth = textScale > 1.25 ? 122.0 : 112.0;
+
     return Semantics(
       button: true,
       selected: selected,
@@ -268,7 +269,7 @@ class _ThemeSwatchCard extends StatelessWidget {
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 220),
           curve: Curves.easeOutCubic,
-          width: 112,
+          width: cardWidth,
           padding: const EdgeInsets.all(9),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(18),
@@ -288,11 +289,13 @@ class _ThemeSwatchCard extends StatelessWidget {
             ],
           ),
           child: Column(
+            mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
-              Expanded(
+              SizedBox(
+                height: 76,
+                width: double.infinity,
                 child: Container(
-                  width: double.infinity,
                   padding: const EdgeInsets.all(5),
                   decoration: BoxDecoration(
                     borderRadius: BorderRadius.circular(

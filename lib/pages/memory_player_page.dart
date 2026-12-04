@@ -382,7 +382,7 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                       key: const Key('theater_bgm_sheet'),
                       theme: theme,
                       isDark: true,
-                      fillColor: const Color(0xF21A171C),
+                      fillColor: const Color(0xF21C1916),
                       borderRadius: 26,
                       blurSigma: 0,
                       enableBlur: false,

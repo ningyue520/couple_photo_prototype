@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 
 import '../../models/album_model.dart';
+import '../../theme/app_motion.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/theme_typography.dart';
 import '../../utils/image_providers.dart';
@@ -113,7 +114,7 @@ class HomeEmptyCategoryState extends StatelessWidget {
                     ),
                     child: Text(
                       category == '全部' ? '创建第一本相册' : '创建「$category」相册',
-                      style: TextStyle(
+                      style: ThemeTypography.bodyStyle(
                         color: theme.controlActiveFg,
                         fontSize: 13,
                         fontWeight: FontWeight.w500,
@@ -317,7 +318,7 @@ class HomeFeaturedAlbumCard extends StatelessWidget {
                         ],
                         Text(
                           album.category,
-                          style: const TextStyle(
+                          style: ThemeTypography.metaStyle(
                             fontSize: 11.5,
                             color: Colors.white,
                             fontWeight: FontWeight.w500,
@@ -334,7 +335,7 @@ class HomeFeaturedAlbumCard extends StatelessWidget {
       ),
     );
 
-    if (highlightNew) {
+    if (highlightNew && !AppMotion.reduceMotionOf(context)) {
       card = TweenAnimationBuilder<double>(
         key: ValueKey<String>('new_album_${album.albumId}'),
         tween: Tween<double>(begin: 0.92, end: 1.0),
@@ -345,6 +346,7 @@ class HomeFeaturedAlbumCard extends StatelessWidget {
           child: ShimmerSweep(
             borderRadius: 24,
             tintColor: albumTheme.accent,
+            repeatCount: 2,
             child: child!,
           ),
         ),
@@ -513,41 +515,85 @@ class _HomeHorizontalAlbumCardState extends State<HomeHorizontalAlbumCard> {
               child: GestureDetector(
                 behavior: HitTestBehavior.opaque,
                 onTap: widget.onOpenAlbum,
-                child: SizedBox(
-                  height: 130,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 130),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: <Widget>[
-                      Row(
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
                         children: <Widget>[
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 7,
-                              vertical: 2,
-                            ),
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(999),
-                              color: albumTheme.accent.withValues(
-                                alpha: pageTheme.isLight ? 0.14 : 0.22,
+                          Row(
+                            children: <Widget>[
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 7,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(999),
+                                  color: albumTheme.accent.withValues(
+                                    alpha: pageTheme.isLight ? 0.14 : 0.22,
+                                  ),
+                                ),
+                                child: Text(
+                                  album.category,
+                                  style: ThemeTypography.metaStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w500,
+                                    color: albumTheme.accent,
+                                  ),
+                                ),
                               ),
-                            ),
-                            child: Text(
-                              album.category,
-                              style: TextStyle(
-                                fontSize: 10.5,
-                                fontWeight: FontWeight.w500,
-                                color: albumTheme.accent,
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  album.date,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: AppTheme.secondaryMetaStyle.copyWith(
+                                    fontSize: 11.5,
+                                    color: pageTheme.textSecondary,
+                                  ),
+                                ),
                               ),
+                            ],
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            album.title,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: AppTheme.chapterQuoteStyle.copyWith(
+                              fontSize: 17,
+                              height: 1.22,
+                              fontWeight: FontWeight.w500,
+                              color: pageTheme.textPrimary,
                             ),
                           ),
-                          const SizedBox(width: 6),
-                          Expanded(
+                          const SizedBox(height: 5),
+                          AnimatedSwitcher(
+                            duration: const Duration(milliseconds: 240),
+                            layoutBuilder: (currentChild, previousChildren) =>
+                                Stack(
+                              alignment: Alignment.centerLeft,
+                              children: <Widget>[
+                                ...previousChildren,
+                                ?currentChild,
+                              ],
+                            ),
                             child: Text(
-                              album.date,
-                              maxLines: 1,
+                              snippet,
+                              key: ValueKey<String>(
+                                '${album.albumId}_${_frontIndex}_$snippet',
+                              ),
+                              maxLines: 2,
                               overflow: TextOverflow.ellipsis,
                               style: AppTheme.secondaryMetaStyle.copyWith(
-                                fontSize: 11.5,
+                                fontSize: 12.5,
+                                height: 1.38,
                                 color: pageTheme.textSecondary,
                               ),
                             ),
@@ -555,53 +601,6 @@ class _HomeHorizontalAlbumCardState extends State<HomeHorizontalAlbumCard> {
                         ],
                       ),
                       const SizedBox(height: 6),
-                      Text(
-                        album.title,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: AppTheme.chapterQuoteStyle.copyWith(
-                          fontSize: 17,
-                          height: 1.22,
-                          fontWeight: FontWeight.w500,
-                          color: pageTheme.textPrimary,
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      Expanded(
-                        child: LayoutBuilder(
-                          builder: (context, constraints) {
-                            final int snippetLines =
-                                constraints.maxHeight >= 34 ? 2 : 1;
-                            return Align(
-                              alignment: Alignment.centerLeft,
-                              child: AnimatedSwitcher(
-                                duration: const Duration(milliseconds: 240),
-                                layoutBuilder:
-                                    (currentChild, previousChildren) => Stack(
-                                  alignment: Alignment.centerLeft,
-                                  children: <Widget>[
-                                    ...previousChildren,
-                                    ?currentChild,
-                                  ],
-                                ),
-                                child: Text(
-                                  snippet,
-                                  key: ValueKey<String>(
-                                    '${album.albumId}_${_frontIndex}_$snippet',
-                                  ),
-                                  maxLines: snippetLines,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: AppTheme.secondaryMetaStyle.copyWith(
-                                    fontSize: 12.5,
-                                    height: 1.4,
-                                    color: pageTheme.textSecondary,
-                                  ),
-                                ),
-                              ),
-                            );
-                          },
-                        ),
-                      ),
                       Row(
                         children: <Widget>[
                           Expanded(
@@ -632,20 +631,31 @@ class _HomeHorizontalAlbumCardState extends State<HomeHorizontalAlbumCard> {
                               ],
                             ),
                           ),
-                          const SizedBox(width: 8),
-                          GestureDetector(
-                            onTap: widget.onPlayAlbum,
-                            child: Container(
-                              width: 30,
-                              height: 30,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                color: pageTheme.controlActiveBg,
-                              ),
-                              child: Icon(
-                                Icons.play_arrow_rounded,
-                                size: 17,
-                                color: pageTheme.controlActiveFg,
+                          const SizedBox(width: 6),
+                          Semantics(
+                            button: true,
+                            label: '放映「${album.title}」',
+                            child: GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onTap: widget.onPlayAlbum,
+                              child: SizedBox(
+                                width: 40,
+                                height: 40,
+                                child: Center(
+                                  child: Container(
+                                    width: 32,
+                                    height: 32,
+                                    decoration: BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      color: pageTheme.controlActiveBg,
+                                    ),
+                                    child: Icon(
+                                      Icons.play_arrow_rounded,
+                                      size: 18,
+                                      color: pageTheme.controlActiveFg,
+                                    ),
+                                  ),
+                                ),
                               ),
                             ),
                           ),
@@ -661,7 +671,7 @@ class _HomeHorizontalAlbumCardState extends State<HomeHorizontalAlbumCard> {
       ),
     );
 
-    if (widget.highlightNew) {
+    if (widget.highlightNew && !AppMotion.reduceMotionOf(context)) {
       card = TweenAnimationBuilder<double>(
         key: ValueKey<String>('new_h_card_${album.albumId}'),
         tween: Tween<double>(begin: 0.94, end: 1.0),
@@ -672,6 +682,7 @@ class _HomeHorizontalAlbumCardState extends State<HomeHorizontalAlbumCard> {
           child: ShimmerSweep(
             borderRadius: 22,
             tintColor: albumTheme.accent,
+            repeatCount: 2,
             child: child!,
           ),
         ),

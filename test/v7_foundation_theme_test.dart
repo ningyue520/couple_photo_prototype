@@ -1,7 +1,16 @@
+import 'package:couple_photo_prototype/main.dart';
+import 'package:couple_photo_prototype/models/album_model.dart';
+import 'package:couple_photo_prototype/pages/home/home_album_cards.dart';
 import 'package:couple_photo_prototype/services/album_library_store.dart';
+import 'package:couple_photo_prototype/services/memory_interaction_store.dart';
 import 'package:couple_photo_prototype/theme/app_theme.dart';
 import 'package:couple_photo_prototype/theme/gallery_theme_pack.dart';
+import 'package:couple_photo_prototype/widgets/glass_toast.dart';
+import 'package:couple_photo_prototype/widgets/liquid_glass.dart';
+import 'package:couple_photo_prototype/widgets/postcard_export_sheet.dart';
+import 'package:couple_photo_prototype/widgets/sparkle_burst_overlay.dart';
 import 'package:couple_photo_prototype/widgets/theme_palette_sheet.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -164,6 +173,261 @@ void main() {
     await tester.tap(find.byKey(const Key('theme_palette_close_btn')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('theme_palette_sheet')), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('HomeShellPage 260ms 内连切 Dock 相册与照片绝不触发重复 GlobalKey 异常', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(GlassToast.dismiss);
+
+    final store = AlbumLibraryStore();
+    addTearDown(store.dispose);
+
+    await tester.pumpWidget(
+      CouplePhotoApp(
+        albumOverride: buildTestSeasideAlbum(),
+        libraryStoreOverride: store,
+        skipIntro: true,
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 在 AnimatedSwitcher 260ms 过渡窗口内快速连切 4 次
+    await tester.tap(find.text('照片'));
+    await tester.pump(const Duration(milliseconds: 80));
+    await tester.tap(find.text('相册'));
+    await tester.pump(const Duration(milliseconds: 80));
+    await tester.tap(find.text('照片'));
+    await tester.pump(const Duration(milliseconds: 80));
+    await tester.tap(find.text('相册'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('海边那天'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('靠后分类浏览时删除靠前分类自动校准页码不越界错位', (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(GlassToast.dismiss);
+
+    final store = AlbumLibraryStore();
+    addTearDown(store.dispose);
+
+    await tester.pumpWidget(
+      CouplePhotoApp(
+        albumOverride: buildTestSeasideAlbum(),
+        libraryStoreOverride: store,
+        skipIntro: true,
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 切到第 3 个分类「纪念日」（空分类态）
+    await tester.tap(find.text('纪念日'));
+    await tester.pumpAndSettle();
+    expect(find.text('「纪念日」里还没有相册'), findsOneWidget);
+
+    // 删除靠前的「旅行」分类后，当前仍停留在「纪念日」且页面校准对齐
+    await tester.longPress(find.text('旅行'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('删除此分类'));
+    await tester.pumpAndSettle();
+
+    final annivPage = find.byKey(const PageStorageKey<String>('cat_scroll_纪念日'));
+    expect(annivPage, findsOneWidget);
+    expect(tester.getTopLeft(annivPage).dx.abs(), lessThan(5.0));
+    expect(find.text('「纪念日」里还没有相册'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('ShimmerSweep(repeatCount: 2) 有限次扫光后自动停止零空转', (tester) async {
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(
+          body: Center(
+            child: ShimmerSweep(
+              repeatCount: 2,
+              child: SizedBox(width: 140, height: 80),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(
+      SchedulerBinding.instance.transientCallbackCount,
+      greaterThan(0),
+      reason: '扫光期间应当正在驱动动画帧',
+    );
+
+    // 推进两轮扫光周期（3400ms * 2 + 余量）
+    await tester.pump(const Duration(milliseconds: 3400));
+    await tester.pump(const Duration(milliseconds: 3400));
+    await tester.pump(const Duration(milliseconds: 200));
+
+    expect(
+      SchedulerBinding.instance.transientCallbackCount,
+      equals(0),
+      reason: '有限次扫光结束后必须彻底停止 Ticker，禁止首页静止态空转',
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('SparkleBurstOverlay 与 PostcardExportSheet 遵守低饱和暖色红线且零紫黑残留', (
+    tester,
+  ) async {
+    final sparkleCtrl = SparkleBurstController();
+    addTearDown(sparkleCtrl.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Stack(
+            children: <Widget>[
+              const SizedBox.expand(),
+              SparkleBurstOverlay(controller: sparkleCtrl),
+            ],
+          ),
+        ),
+      ),
+    );
+    sparkleCtrl.burstHeartAt(const Offset(120, 200));
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pump(const Duration(milliseconds: 900));
+    expect(tester.takeException(), isNull);
+    expect(
+      HSVColor.fromColor(AppTheme.accentRoseGlow).saturation,
+      lessThanOrEqualTo(0.35),
+    );
+
+    final store = AlbumLibraryStore();
+    final interactions = MemoryInteractionStore();
+    addTearDown(store.dispose);
+    addTearDown(interactions.dispose);
+    final seed = buildTestSeasideAlbum();
+    await store.load(initialSeedAlbum: seed);
+    await interactions.load();
+    final entry = LibraryPhotoEntry(album: seed, photo: seed.photos.first);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => Scaffold(
+            body: ElevatedButton(
+              onPressed: () => showPostcardExportSheet(
+                context,
+                entry: entry,
+                libraryStore: store,
+                interactionStore: interactions,
+                theme: AdaptivePhotoTheme.fromGalleryTheme(
+                  themeId: GalleryThemeId.eveningCinema,
+                  ambientTintEnabled: false,
+                ),
+              ),
+              child: const Text('打开明信片'),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('打开明信片'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('杂志胶片卡'));
+    await tester.pumpAndSettle();
+
+    // 确认胶片卡容器底色为低饱和暖炭黑（<= 0.18）且无旧紫黑 #141118 / #1A171C
+    final containers = tester.widgetList<Container>(find.byType(Container));
+    final hasOldPurpleBlack = containers.any((c) {
+      final dec = c.decoration;
+      if (dec is BoxDecoration && dec.color != null) {
+        final hex = dec.color!.toARGB32() & 0x00FFFFFF;
+        return hex == 0x141118 || hex == 0x1A171C;
+      }
+      return false;
+    });
+    expect(hasOldPurpleBlack, isFalse);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('HomeHorizontalAlbumCard 在 320dp @1.5x 与 40 字超长标题下摘要不被压碎且播放钮可点击', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(320, 568);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final base = buildTestSeasideAlbum();
+    final longAlbum = AlbumModel(
+      albumId: 'long_title_40',
+      title: '跨越四季与星辰大海的独家浪漫摄影回忆珍藏纪念画册合集第一辑完整版典藏永远不忘呀',
+      date: '2026.09.19',
+      subtitle: '风很大，但橘子汽水是甜的',
+      coupleLabel: base.coupleLabel,
+      coverPhotoId: base.coverPhotoId,
+      closingLine: base.closingLine,
+      photos: base.photos,
+      category: '旅行',
+    );
+    final theme = AdaptivePhotoTheme.fromGalleryTheme(
+      themeId: GalleryThemeId.warmPaper,
+      ambientTintEnabled: false,
+    );
+    var played = false;
+
+    await tester.pumpWidget(
+      MediaQuery(
+        data: const MediaQueryData(
+          size: Size(320, 568),
+          textScaler: TextScaler.linear(1.5),
+        ),
+        child: MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 20),
+                child: HomeHorizontalAlbumCard(
+                  album: longAlbum,
+                  pageTheme: theme,
+                  albumTheme: theme,
+                  screenWidth: 320,
+                  dpr: 1.0,
+                  highlightNew: false,
+                  onOpenAlbum: () {},
+                  onLongPress: () {},
+                  onPlayAlbum: () => played = true,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final snippetFinder = find.text(longAlbum.photos.first.caption);
+    expect(snippetFinder, findsOneWidget);
+    expect(
+      tester.getSize(snippetFinder).height,
+      greaterThanOrEqualTo(16.0),
+      reason: '40字长标题@1.5x下摘要不得被压碎成单像素线',
+    );
+
+    final playBtn = find.bySemanticsLabel('放映「${longAlbum.title}」');
+    expect(playBtn.hitTestable(), findsOneWidget);
+    await tester.tap(playBtn);
+    await tester.pump();
+    expect(played, isTrue);
     expect(tester.takeException(), isNull);
   });
 }

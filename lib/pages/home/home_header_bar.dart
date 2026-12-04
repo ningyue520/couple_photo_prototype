@@ -223,12 +223,13 @@ class _HeaderCapsuleAction extends StatelessWidget {
 }
 
 /// 轻盈杂志风分类联动导航条（含流淌指示条与新建分类入口）。
-class HomeCategoryTabBar extends StatelessWidget {
+class HomeCategoryTabBar extends StatefulWidget {
   const HomeCategoryTabBar({
     super.key,
     required this.tabs,
     required this.categoryPageValue,
-    required this.categoryTabKeys,
+    this.selectedCategory,
+    this.categoryTabKeys,
     required this.theme,
     required this.onSelectCategory,
     required this.onLongPressCategory,
@@ -237,43 +238,82 @@ class HomeCategoryTabBar extends StatelessWidget {
 
   final List<String> tabs;
   final ValueListenable<double> categoryPageValue;
-  final Map<String, GlobalKey> categoryTabKeys;
+  final String? selectedCategory;
+  final Map<String, GlobalKey>? categoryTabKeys;
   final AdaptivePhotoTheme theme;
   final ValueChanged<String> onSelectCategory;
   final ValueChanged<String> onLongPressCategory;
   final VoidCallback onAddCategoryTap;
 
   @override
+  State<HomeCategoryTabBar> createState() => _HomeCategoryTabBarState();
+}
+
+class _HomeCategoryTabBarState extends State<HomeCategoryTabBar> {
+  final Map<String, GlobalKey> _ownedTabKeys = <String, GlobalKey>{};
+
+  Map<String, GlobalKey> get _effectiveKeys =>
+      widget.categoryTabKeys ?? _ownedTabKeys;
+
+  @override
+  void didUpdateWidget(covariant HomeCategoryTabBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final nextCat = widget.selectedCategory;
+    if (nextCat != null && nextCat != oldWidget.selectedCategory) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _scrollCategoryIntoView(nextCat);
+        }
+      });
+    }
+  }
+
+  void _scrollCategoryIntoView(String category) {
+    final ctx = _effectiveKeys[category]?.currentContext;
+    if (ctx == null) return;
+    Scrollable.ensureVisible(
+      ctx,
+      alignment: 0.45,
+      duration: const Duration(milliseconds: 280),
+      curve: Curves.easeOutCubic,
+    );
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final keys = _effectiveKeys;
     return SizedBox(
       height: 44,
       child: ValueListenableBuilder<double>(
-        valueListenable: categoryPageValue,
+        valueListenable: widget.categoryPageValue,
         builder: (context, currentPageValue, _) {
           return ListView(
             scrollDirection: Axis.horizontal,
             physics: const BouncingScrollPhysics(),
             padding: const EdgeInsets.symmetric(horizontal: 20),
             children: <Widget>[
-              for (int i = 0; i < tabs.length; i++)
+              for (int i = 0; i < widget.tabs.length; i++)
                 _CategoryTabItem(
-                  category: tabs[i],
-                  tabKey: categoryTabKeys.putIfAbsent(tabs[i], GlobalKey.new),
+                  category: widget.tabs[i],
+                  tabKey: keys.putIfAbsent(widget.tabs[i], GlobalKey.new),
                   index: i,
                   currentPageValue: currentPageValue,
-                  theme: theme,
+                  theme: widget.theme,
                   editable: i > 0,
-                  onSelect: () => onSelectCategory(tabs[i]),
+                  onSelect: () {
+                    _scrollCategoryIntoView(widget.tabs[i]);
+                    widget.onSelectCategory(widget.tabs[i]);
+                  },
                   onLongPress: i > 0
-                      ? () => onLongPressCategory(tabs[i])
+                      ? () => widget.onLongPressCategory(widget.tabs[i])
                       : null,
                 ),
               Padding(
                 padding: const EdgeInsets.only(left: 2),
                 child: SpringPressable(
-                  onTap: onAddCategoryTap,
+                  onTap: widget.onAddCategoryTap,
                   borderRadius: 999,
-                  rippleColor: theme.accent,
+                  rippleColor: widget.theme.accent,
                   child: Padding(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 10,
@@ -285,14 +325,14 @@ class HomeCategoryTabBar extends StatelessWidget {
                         Icon(
                           Icons.add_rounded,
                           size: 14,
-                          color: theme.textSecondary,
+                          color: widget.theme.textSecondary,
                         ),
                         const SizedBox(width: 2),
                         Text(
                           '分类',
-                          style: TextStyle(
+                          style: ThemeTypography.metaStyle(
                             fontSize: 12.5,
-                            color: theme.textSecondary,
+                            color: widget.theme.textSecondary,
                           ),
                         ),
                       ],
