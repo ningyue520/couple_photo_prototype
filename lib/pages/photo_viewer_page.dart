@@ -1697,28 +1697,51 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
             );
           }
 
+          // 常驻保活正面 PageView 子树，避免翻至背面卸载后再切回正面时
+          // ScrollPosition 误按旧 initialPage 复位跳回最初打开的那一张。
+          final Widget frontPhotoLayer = _buildFrontPhotoPageView(
+            media,
+            reduceMotion,
+            entries,
+            currentPhoto,
+            theme,
+          );
+
           final Widget viewerCardLayer = reduceMotion
-              ? AnimatedSwitcher(
-                  duration: AppMotion.reducedMotionFade,
-                  child: _isFlipped
-                      ? KeyedSubtree(
-                          key: const ValueKey<String>('viewer_back_reduced'),
-                          child: buildBackPostcard(),
-                        )
-                      : KeyedSubtree(
-                          key: const ValueKey<String>('viewer_front_reduced'),
-                          child: _buildFrontPhotoPageView(
-                            media,
-                            reduceMotion,
-                            entries,
-                            currentPhoto,
-                            theme,
-                          ),
-                        ),
+              ? Stack(
+                  fit: StackFit.expand,
+                  children: <Widget>[
+                    Visibility(
+                      visible: !_isFlipped,
+                      maintainState: true,
+                      maintainAnimation: true,
+                      maintainSize: true,
+                      child: KeyedSubtree(
+                        key: const ValueKey<String>('viewer_front_reduced'),
+                        child: frontPhotoLayer,
+                      ),
+                    ),
+                    AnimatedSwitcher(
+                      duration: AppMotion.reducedMotionFade,
+                      child: _isFlipped
+                          ? KeyedSubtree(
+                              key: const ValueKey<String>(
+                                'viewer_back_reduced',
+                              ),
+                              child: buildBackPostcard(),
+                            )
+                          : const SizedBox.shrink(
+                              key: ValueKey<String>(
+                                'viewer_back_reduced_empty',
+                              ),
+                            ),
+                    ),
+                  ],
                 )
               : AnimatedBuilder(
                   animation: _flipController,
-                  builder: (context, _) {
+                  child: frontPhotoLayer,
+                  builder: (context, frontChild) {
                     final rawV = _flipController.value;
                     final v = rawV.clamp(0.0, 1.0);
                     final angleX = -rawV * math.pi;
@@ -1735,22 +1758,18 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                     return Transform(
                       transform: matrix,
                       alignment: Alignment.center,
-                      child: showBack
-                          ? Transform(
-                              alignment: Alignment.center,
-                              transform: Matrix4.rotationX(math.pi),
-                              child: buildBackPostcard(),
-                            )
-                          : Stack(
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: <Widget>[
+                          Visibility(
+                            visible: !showBack,
+                            maintainState: true,
+                            maintainAnimation: true,
+                            maintainSize: true,
+                            child: Stack(
                               fit: StackFit.expand,
                               children: <Widget>[
-                                _buildFrontPhotoPageView(
-                                  media,
-                                  reduceMotion,
-                                  entries,
-                                  currentPhoto,
-                                  theme,
-                                ),
+                                frontChild!,
                                 if (v > 0.01 && v < 0.5)
                                   Positioned.fill(
                                     child: IgnorePointer(
@@ -1769,11 +1788,13 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                                               Colors.transparent,
                                               Colors.white.withValues(
                                                 alpha:
-                                                    0.24 * math.sin(v * math.pi),
+                                                    0.24 *
+                                                    math.sin(v * math.pi),
                                               ),
                                               theme.accent.withValues(
                                                 alpha:
-                                                    0.16 * math.sin(v * math.pi),
+                                                    0.16 *
+                                                    math.sin(v * math.pi),
                                               ),
                                               Colors.transparent,
                                             ],
@@ -1784,6 +1805,15 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                                   ),
                               ],
                             ),
+                          ),
+                          if (showBack)
+                            Transform(
+                              alignment: Alignment.center,
+                              transform: Matrix4.rotationX(math.pi),
+                              child: buildBackPostcard(),
+                            ),
+                        ],
+                      ),
                     );
                   },
                 );

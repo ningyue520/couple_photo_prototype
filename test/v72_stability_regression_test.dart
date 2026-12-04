@@ -1042,4 +1042,147 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+
+  for (final bool reduceMotion in const <bool>[false, true]) {
+    testWidgets(
+      'PhotoViewerPage 翻页后再翻至明信片背面再翻回正面稳居新页码绝不跳回初始页（${reduceMotion ? "reduceMotion" : "常规3D"}）',
+      (tester) async {
+        messenger.setMockMethodCallHandler(_storageChannel, (call) async {
+          return call.method == 'read' ? null : true;
+        });
+
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final dir = await tester.runAsync(
+          () => Directory.systemTemp.createTemp(
+            reduceMotion ? 'v73_flip_rm_' : 'v73_flip_3d_',
+          ),
+        );
+        addTearDown(() async {
+          PaintingBinding.instance.imageCache.clear();
+          await tester.runAsync(() async {
+            if (dir != null && dir.existsSync()) {
+              await dir.delete(recursive: true);
+            }
+          });
+        });
+
+        final files = <File>[];
+        for (var i = 1; i <= 4; i++) {
+          final f = await tester.runAsync(() => _writePng(dir!, 'p$i.png'));
+          files.add(f!);
+        }
+
+        final captions = <String>['图一·出发', '图二·海风', '图三·黄昏', '图四·星夜'];
+        final photos = <PhotoItem>[
+          for (var i = 0; i < 4; i++)
+            PhotoItem(
+              id: 'flip_p_${i + 1}',
+              assetPath: files[i].path,
+              timeLabel: '10:0$i',
+              caption: captions[i],
+              aspectHint: 'portrait',
+              isLightTone: false,
+            ),
+        ];
+        final album = AlbumModel(
+          albumId: 'flip_keep_page_album',
+          title: '翻面保页相册',
+          date: '2026.12.05',
+          subtitle: '',
+          coupleLabel: '我 & 你',
+          coverPhotoId: photos.first.id,
+          closingLine: '',
+          photos: photos,
+        );
+
+        final library = AlbumLibraryStore();
+        final interactions = MemoryInteractionStore();
+        addTearDown(library.dispose);
+        addTearDown(interactions.dispose);
+        await library.load(initialSeedAlbum: album);
+        await interactions.load();
+
+        final entries = photos
+            .map((p) => LibraryPhotoEntry(album: album, photo: p))
+            .toList(growable: false);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.buildTheme(),
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(context).copyWith(
+                disableAnimations: reduceMotion,
+              ),
+              child: child!,
+            ),
+            home: PhotoViewerPage(
+              entries: entries,
+              initialIndex: 2, // 03 / 04
+              interactionStore: interactions,
+              libraryStore: library,
+              thumbnailProviders: const <String, ImageProvider>{},
+            ),
+          ),
+        );
+        await _pumpFrames(tester, 450);
+
+        // 1) 初始打开应停在第 3 张（03 / 04）
+        expect(find.text('03 / 04'), findsOneWidget);
+        expect(find.textContaining('图三·黄昏'), findsOneWidget);
+
+        // 2) 向左横滑翻页到第 4 张（04 / 04）
+        await tester.fling(
+          find.byType(ExtendedImageGesturePageView),
+          const Offset(-320, 0),
+          1000,
+        );
+        await _pumpFrames(tester, 650);
+        expect(find.text('04 / 04'), findsOneWidget);
+        expect(find.textContaining('图四·星夜'), findsOneWidget);
+        expect(find.text('03 / 04'), findsNothing);
+
+        // 3) 翻转至明信片背面（断言明信片背面对应的正是第 4 张图）
+        await tester.tap(find.bySemanticsLabel('上滑翻面查看悄悄话'));
+        await _pumpFrames(tester, 900);
+        final postcardFinder = find.byType(FloatingCrystalPostcard);
+        expect(postcardFinder, findsOneWidget);
+        expect(
+          tester.widget<FloatingCrystalPostcard>(postcardFinder).photo.id,
+          'flip_p_4',
+        );
+
+        // 4) 再翻回正面：必须稳稳停在 04 / 04（图四·星夜），绝不跳回 03 / 04
+        await tester.tap(find.text('下拉翻回正面'));
+        await _pumpFrames(tester, 900);
+        expect(find.byType(FloatingCrystalPostcard), findsNothing);
+        expect(find.text('04 / 04'), findsOneWidget);
+        expect(find.textContaining('图四·星夜'), findsOneWidget);
+        expect(find.text('03 / 04'), findsNothing);
+        expect(find.textContaining('图三·黄昏'), findsNothing);
+
+        final pageView = tester.widget<ExtendedImageGesturePageView>(
+          find.byType(ExtendedImageGesturePageView),
+        );
+        expect(pageView.controller.hasClients, isTrue);
+        expect(pageView.controller.page, closeTo(3.0, 0.05));
+
+        // 5) 翻回正面后正面手势翻页依然完全正常，可右滑回到 03 / 04
+        await tester.fling(
+          find.byType(ExtendedImageGesturePageView),
+          const Offset(320, 0),
+          1000,
+        );
+        await _pumpFrames(tester, 650);
+        expect(find.text('03 / 04'), findsOneWidget);
+        expect(find.textContaining('图三·黄昏'), findsOneWidget);
+
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+  }
 }
