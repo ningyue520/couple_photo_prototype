@@ -35,15 +35,15 @@ void main() {
   float waveB = 0.5 + 0.5 * cos(shifted.y * 2.1 - r.y * 1.25 - t * 0.5);
   float silkMix = smoothstep(0.15, 0.88, waveA * 0.62 + waveB * 0.38);
 
-  // 自适应明暗双重流光丝绸基底（暗态中性暖炭暗房 / 亮态宣纸暖白 + 极轻微染）
-  vec3 silk = mix(uColorA, uColorB, silkMix);
-  vec3 darkBase = mix(vec3(0.071, 0.067, 0.063), silk, 0.34);
-  vec3 lightBase = mix(vec3(0.980, 0.969, 0.949), silk, 0.28);
+  // V7.1 忠实还原各套主题莫兰迪自然画布色温（保留 uColorA 主体色阶，叠加克制 uColorB 柔和层次）
+  vec3 silk = mix(uColorA, uColorB, silkMix * 0.42);
+  vec3 darkBase = mix(uColorA * 0.90, silk, 0.85);
+  vec3 lightBase = mix(uColorA, silk, 0.84);
   vec3 col = mix(darkBase, lightBase, clamp(uLightMode, 0.0, 1.0));
 
   // 柔和微光丝绸脊线
   float ridge = pow(max(0.0, sin(r.x * 2.4 + r.y * 1.8 + t)), 4.0);
-  vec3 ridgeTint = mix(uHighlight * 0.07, vec3(1.0, 0.99, 0.97) * 0.05, uLightMode);
+  vec3 ridgeTint = mix(uHighlight * 0.06, vec3(1.0, 1.0, 1.0) * 0.032, uLightMode);
   col += ridgeTint * ridge;
 
   // 丁达尔斜射体积光束（uRays 控制强度）
@@ -53,17 +53,17 @@ void main() {
     float beam2 = pow(max(0.0, 1.0 - abs(diag - 0.58) * 4.6), 3.0);
     float verticalFade = smoothstep(0.85, 0.05, uv.y);
     float rays = (beam1 * 0.65 + beam2 * 0.45) * verticalFade * uRays;
-    vec3 rayColor = mix(uHighlight * 0.12, vec3(1.0, 0.99, 0.97) * 0.10, uLightMode);
+    vec3 rayColor = mix(uHighlight * 0.11, vec3(1.0, 1.0, 1.0) * 0.06, uLightMode);
     col += rayColor * rays;
   }
 
   // 轻微暗角/雾边凝聚
   float vignette = smoothstep(1.22, 0.24, length(p));
-  float vigWeight = mix(0.20, 0.04, uLightMode);
+  float vigWeight = mix(0.18, 0.035, uLightMode);
   col *= (1.0 - vigWeight + vigWeight * vignette);
 
-  // 平滑范围约束，保留暖纸白与暖炭暗房沉静质感
-  col = clamp(col, vec3(0.055, 0.051, 0.048), vec3(0.984, 0.973, 0.955));
+  // 平滑范围约束，保持冷暖色温准确不偏黄
+  col = clamp(col, vec3(0.055, 0.051, 0.048), vec3(0.988, 0.990, 0.994));
 
   fragColor = vec4(col, 1.0);
 }

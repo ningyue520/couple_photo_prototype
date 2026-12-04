@@ -199,11 +199,7 @@ class _SilkShaderCanvasState extends State<SilkShaderCanvas>
   @override
   Widget build(BuildContext context) {
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
-    final anchorBase = Color.lerp(
-      const Color(0xFF121110),
-      const Color(0xFFFAF7F2),
-      _toLightFactor,
-    )!;
+    final anchorBase = _toPalette.primary;
 
     return Stack(
       fit: StackFit.expand,
@@ -353,27 +349,30 @@ class _SilkFallbackPainter extends CustomPainter {
     final tilt = readTilt();
     final lightMode = readLightMode();
 
+    // 忠实铺满当前主题自然画布底色，避免 4 套浅色画布被硬编码白底洗白撞色
+    canvas.drawRect(Offset.zero & size, Paint()..color = palette.primary);
+
     final shiftX = tilt.dx * size.width * 0.08;
     final shiftY = tilt.dy * size.height * 0.05;
 
     final c1 = Offset(size.width * 0.28 + shiftX, size.height * 0.18 + shiftY);
     final r1 = size.width * 0.95;
-    final primaryAlpha = lightMode >= 0.5 ? 0.22 : 0.48;
+    final primaryAlpha = lightMode >= 0.5 ? 0.34 : 0.44;
     canvas.drawCircle(
       c1,
       r1,
       Paint()
         ..shader = RadialGradient(
           colors: <Color>[
-            palette.primary.withValues(alpha: primaryAlpha),
-            palette.primary.withValues(alpha: 0.0),
+            palette.secondary.withValues(alpha: primaryAlpha),
+            palette.secondary.withValues(alpha: 0.0),
           ],
         ).createShader(Rect.fromCircle(center: c1, radius: r1)),
     );
 
     final c2 = Offset(size.width * 0.78 - shiftX, size.height * 0.65 - shiftY);
     final r2 = size.width * 0.90;
-    final secondaryAlpha = lightMode >= 0.5 ? 0.16 : 0.38;
+    final secondaryAlpha = lightMode >= 0.5 ? 0.26 : 0.36;
     canvas.drawCircle(
       c2,
       r2,
@@ -394,7 +393,7 @@ class _SilkFallbackPainter extends CustomPainter {
           begin: const Alignment(-0.8, -1.0),
           end: const Alignment(0.5, 0.5),
           colors: <Color>[
-            rayColor.withValues(alpha: (lightMode >= 0.5 ? 0.16 : 0.12) * tyndall),
+            rayColor.withValues(alpha: (lightMode >= 0.5 ? 0.10 : 0.12) * tyndall),
             Colors.transparent,
           ],
         ).createShader(Offset.zero & size);
