@@ -139,6 +139,8 @@ class AlbumLibraryStore extends ChangeNotifier {
     _capsuleCache = null;
   }
 
+  void _invalidateDerivedCaches() => _invalidateQueryCaches();
+
   String _coupleLabel = '我 & 你';
   String _anniversaryDate = '';
   String _coupleSignature = '把并肩看过的光影，都收进私人画册';
@@ -403,16 +405,13 @@ class AlbumLibraryStore extends ChangeNotifier {
           cleanedAlbums.add(album);
         }
       }
-      final parsedCategories = rawCats == null || rawCats.isEmpty
+      final parsedCategories = rawCats == null
           ? List<String>.from(defaultCategories)
           : (rawCats as List)
                 .cast<String>()
                 .map((s) => s.trim())
-                .where((s) => s.isNotEmpty)
+                .where((s) => s.isNotEmpty && s != '全部')
                 .toList();
-      if (parsedCategories.isEmpty) {
-        throw const FormatException('Invalid categories');
-      }
       final savedCouple = decoded['coupleLabel'] as String?;
       _categories
         ..clear()
@@ -1241,6 +1240,7 @@ class AlbumLibraryStore extends ChangeNotifier {
       return false;
     }
     _categories.add(trimmed);
+    _invalidateDerivedCaches();
     notifyListeners();
     _scheduleWrite();
     return true;
@@ -1262,20 +1262,36 @@ class AlbumLibraryStore extends ChangeNotifier {
         _albums[i] = _albums[i].copyWith(category: trimmed);
       }
     }
+    _invalidateDerivedCaches();
     notifyListeners();
     _scheduleWrite();
     return true;
   }
 
   void deleteCategory(String name) {
-    if (_categories.length <= 1 || !_categories.contains(name)) return;
+    if (!_categories.contains(name)) return;
     _categories.remove(name);
-    final fallback = _categories.first;
     for (var i = 0; i < _albums.length; i++) {
       if (_albums[i].category == name) {
-        _albums[i] = _albums[i].copyWith(category: fallback);
+        _albums[i] = _albums[i].copyWith(category: '');
       }
     }
+    _invalidateDerivedCaches();
+    notifyListeners();
+    _scheduleWrite();
+  }
+
+  void reorderCategories(int oldIndex, int newIndex) {
+    if (oldIndex < 0 || oldIndex >= _categories.length) return;
+    var targetIndex = newIndex;
+    if (targetIndex > oldIndex) {
+      targetIndex -= 1;
+    }
+    if (targetIndex < 0 || targetIndex >= _categories.length) return;
+    if (oldIndex == targetIndex) return;
+    final moved = _categories.removeAt(oldIndex);
+    _categories.insert(targetIndex, moved);
+    _invalidateDerivedCaches();
     notifyListeners();
     _scheduleWrite();
   }
@@ -1284,15 +1300,16 @@ class AlbumLibraryStore extends ChangeNotifier {
     required String title,
     String subtitle = '',
     String? date,
-    String category = '日常',
+    String category = '',
     List<PhotoItem> initialPhotos = const <PhotoItem>[],
     bool isPinned = false,
     String? bgmPath,
     String? bgmTitle,
   }) {
     final cleanTitle = title.trim().isEmpty ? '新的回忆相册' : title.trim();
-    final cleanCat = category.trim().isEmpty ? '日常' : category.trim();
-    if (!_categories.contains(cleanCat) && cleanCat != '全部') {
+    final rawCat = category.trim();
+    final cleanCat = (rawCat.isEmpty || rawCat == '全部') ? '' : rawCat;
+    if (cleanCat.isNotEmpty && !_categories.contains(cleanCat)) {
       _categories.add(cleanCat);
     }
     final now = DateTime.now();
@@ -1350,12 +1367,12 @@ class AlbumLibraryStore extends ChangeNotifier {
   }) {
     final idx = _albums.indexWhere((a) => a.albumId == albumId);
     if (idx < 0) return;
-    final cleanCat = category?.trim();
-    if (cleanCat != null &&
-        cleanCat.isNotEmpty &&
-        cleanCat != '全部' &&
-        !_categories.contains(cleanCat)) {
-      _categories.add(cleanCat);
+    final String? trimmedCat = category?.trim();
+    final String? nextCat = trimmedCat == null
+        ? null
+        : ((trimmedCat.isEmpty || trimmedCat == '全部') ? '' : trimmedCat);
+    if (nextCat != null && nextCat.isNotEmpty && !_categories.contains(nextCat)) {
+      _categories.add(nextCat);
     }
     final current = _albums[idx];
     final oldBgmPath = current.bgmPath;
@@ -1376,7 +1393,7 @@ class AlbumLibraryStore extends ChangeNotifier {
       title: title?.trim().isNotEmpty == true ? title!.trim() : null,
       subtitle: subtitle?.trim(),
       date: date?.trim().isNotEmpty == true ? date!.trim() : null,
-      category: cleanCat?.isNotEmpty == true ? cleanCat : null,
+      category: nextCat,
       coverPhotoId: coverPhotoId,
       isPinned: isPinned,
       bgmPath: nextBgmPath,

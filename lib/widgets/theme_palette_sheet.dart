@@ -1,5 +1,3 @@
-import 'dart:math' as math;
-
 import 'package:material_ui/material_ui.dart';
 
 import '../services/album_library_store.dart';
@@ -8,8 +6,8 @@ import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
 import 'spring_pressable.dart';
 
-/// V7.1 首页快捷「画廊主题与材质」实景微缩样卡抽屉：
-/// 5 张样卡分别以真实画布色阶、背景材质纹理、缩微装裱相框轮廓与核心装帧符号呈现，
+/// V7.2 首页快捷「纯色主题与柔光」实景微缩浮卡抽屉：
+/// 5 张样卡分别以极净纯色画布、顶部柔和色温柔光与纯白/暖炭微缩浮卡呈现，
 /// 内嵌「封面微光呼应」开关，支持单点平滑切换主题并在 320×568 @1.5x 极端小屏零溢出。
 Future<void> showThemePaletteSheet(
   BuildContext context, {
@@ -131,18 +129,18 @@ class _ThemePaletteSheetBody extends StatelessWidget {
                                 mainAxisSize: MainAxisSize.min,
                                 children: <Widget>[
                                   Text(
-                                    '画廊主题与材质',
+                                    '画廊纯色主题',
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: ThemeTypography.sectionHeadingStyle(
                                       color: currentTheme.textPrimary,
                                       fontSize: 17.5,
-                                      fontWeight: FontWeight.w500,
+                                      fontWeight: FontWeight.w600,
                                     ),
                                   ),
                                   const SizedBox(height: 2),
                                   Text(
-                                    '五套实体纸面、装裱相框与几何骨骼即时切换',
+                                    '纯色画布与柔光浮卡即时切换',
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: ThemeTypography.metaStyle(
@@ -290,13 +288,7 @@ class _ThemeSwatchCard extends StatelessWidget {
   final bool selected;
   final VoidCallback onTap;
 
-  double get _outerRadius => switch (pack.id) {
-    GalleryThemeId.warmPaper => 16.0,
-    GalleryThemeId.seaSalt => 18.0,
-    GalleryThemeId.teaHerb => 9.0,
-    GalleryThemeId.eveningCinema => 8.0,
-    GalleryThemeId.porcelain => 3.0,
-  };
+  double get _outerRadius => (pack.cardRadius * 0.72).clamp(12.0, 18.0);
 
   @override
   Widget build(BuildContext context) {
@@ -371,17 +363,13 @@ class _ThemeSwatchCard extends StatelessWidget {
                           width: 17,
                           height: 17,
                           decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(
-                              isPorcelain ? 2.0 : 99.0,
-                            ),
-                            color: isPorcelain ? pack.textPrimary : pack.accent,
+                            borderRadius: BorderRadius.circular(99.0),
+                            color: pack.accent,
                           ),
                           child: Icon(
                             Icons.check_rounded,
                             size: 11.5,
-                            color: pack.isDark
-                                ? const Color(0xFF181614)
-                                : Colors.white,
+                            color: pack.onAccent,
                           ),
                         ),
                       ),
@@ -395,11 +383,7 @@ class _ThemeSwatchCard extends StatelessWidget {
                     width: 8,
                     height: 8,
                     decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(
-                        isPorcelain
-                            ? 1.0
-                            : (pack.id == GalleryThemeId.teaHerb ? 2.0 : 99.0),
-                      ),
+                      borderRadius: BorderRadius.circular(99.0),
                       color: pack.accent,
                     ),
                   ),
@@ -412,7 +396,7 @@ class _ThemeSwatchCard extends StatelessWidget {
                       style: ThemeTypography.sectionHeadingStyle(
                         color: pack.textPrimary,
                         fontSize: 12.2,
-                        fontWeight: FontWeight.w500,
+                        fontWeight: FontWeight.w600,
                       ),
                     ),
                   ),
@@ -436,8 +420,8 @@ class _ThemeSwatchCard extends StatelessWidget {
   }
 }
 
-/// 实景微缩画廊预览画笔：
-/// 在每个样卡内真实绘制画布微纹理 + 缩微相纸外框 + 莫兰迪风景画芯 + 各主题独有装帧符号。
+/// V7.2 极净纯色微缩浮卡预览画笔：
+/// 纯色底 + 顶部柔和色温漫光 + 纯白/暖炭迷你圆角浮卡 + 克制 accent 点缀（零纹理线条/网格/邮戳/齿孔）。
 class _MiniScenePreviewPainter extends CustomPainter {
   const _MiniScenePreviewPainter({required this.pack});
 
@@ -447,76 +431,78 @@ class _MiniScenePreviewPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     if (size.isEmpty) return;
 
-    // 1. 微缩画布背景色与主题纹理
+    // 1. 纯色画布底 + 顶部极淡色温柔漫光（纯径向渐变）
     canvas.drawRect(Offset.zero & size, Paint()..color = pack.canvasBase);
-    _paintMiniTexture(canvas, size);
+    final Color glowTint = pack.isDark ? pack.accent : const Color(0xFFFFFFFF);
+    final Paint topGlow = Paint()
+      ..shader = RadialGradient(
+        center: const Alignment(-0.25, -0.85),
+        radius: 1.15,
+        colors: <Color>[
+          glowTint.withValues(alpha: pack.isDark ? 0.16 : 0.20),
+          pack.secondaryAccent.withValues(alpha: pack.isDark ? 0.04 : 0.06),
+          Colors.transparent,
+        ],
+        stops: const <double>[0.0, 0.5, 1.0],
+      ).createShader(Offset.zero & size);
+    canvas.drawRect(Offset.zero & size, topGlow);
 
-    // 2. 缩微实体装裱相框外廓与独有装帧符号
-    switch (pack.frameStyle) {
-      case GalleryFrameStyle.classicPaperBorder:
-        _paintWarmPaperMini(canvas, size);
-      case GalleryFrameStyle.postcardTape:
-        _paintSeaSaltMini(canvas, size);
-      case GalleryFrameStyle.specimenDoubleLine:
-        _paintTeaHerbMini(canvas, size);
-      case GalleryFrameStyle.cinema35mm:
-        _paintCinemaMini(canvas, size);
-      case GalleryFrameStyle.galleryRecessedMat:
-        _paintPorcelainMini(canvas, size);
-    }
+    // 2. 迷你纯白/暖炭圆角浮卡 + 双层柔和弥散影 + 0.6px 发丝描边
+    final double cardR = (pack.cardRadius * 0.45).clamp(8.0, 11.0);
+    final Rect frameRect = Rect.fromLTWH(8, 7, size.width - 16, size.height - 14);
+    final RRect frameRRect = RRect.fromRectAndRadius(
+      frameRect,
+      Radius.circular(cardR),
+    );
+    final Color shadowInk =
+        pack.isDark ? const Color(0xFF0E0D0C) : const Color(0xFF2F2A26);
+
+    canvas.drawRRect(
+      frameRRect.shift(const Offset(0, 3.2)),
+      Paint()..color = shadowInk.withValues(alpha: pack.isDark ? 0.22 : 0.055),
+    );
+    canvas.drawRRect(
+      frameRRect.shift(const Offset(0, 1.4)),
+      Paint()..color = shadowInk.withValues(alpha: pack.isDark ? 0.26 : 0.075),
+    );
+    canvas.drawRRect(frameRRect, Paint()..color = pack.paperSurface);
+    canvas.drawRRect(
+      frameRRect,
+      Paint()
+        ..color = pack.cardBorder
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = pack.cardBorderWidth,
+    );
+
+    // 3. 内部纯色留白画芯 + 克制 accent 点缀胶囊
+    final double innerR = (pack.photoRadius * 0.45).clamp(5.0, 7.0);
+    final Rect photoRect = Rect.fromLTWH(
+      frameRect.left + 5.5,
+      frameRect.top + 5.5,
+      frameRect.width - 11.0,
+      frameRect.height - 20.0,
+    );
+    _paintPhotoCore(canvas, photoRect, innerR);
+
+    // 底部左侧克制标题占位柔条 + 右侧克制 accent 胶囊点缀
+    final double footerY = frameRect.bottom - 7.5;
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromLTWH(frameRect.left + 7.5, footerY - 1.5, 26, 3.0),
+        const Radius.circular(99),
+      ),
+      Paint()..color = pack.textSecondary.withValues(alpha: 0.34),
+    );
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromLTWH(frameRect.right - 19.5, footerY - 2.2, 12, 4.4),
+        const Radius.circular(99),
+      ),
+      Paint()..color = pack.accent.withValues(alpha: 0.85),
+    );
   }
 
-  void _paintMiniTexture(Canvas canvas, Size size) {
-    switch (pack.surfaceTexture) {
-      case GallerySurfaceTexture.cottonPaper:
-        final p = Paint()
-          ..color = pack.textPrimary.withValues(alpha: 0.08)
-          ..strokeWidth = 0.5;
-        for (double y = 6; y < size.height; y += 8) {
-          canvas.drawLine(Offset(0, y), Offset(size.width, y), p);
-        }
-        for (double x = 8; x < size.width; x += 10) {
-          canvas.drawLine(Offset(x, 0), Offset(x, size.height), p);
-        }
-      case GallerySurfaceTexture.seaMistLinen:
-        final p = Paint()
-          ..color = pack.accent.withValues(alpha: 0.11)
-          ..strokeWidth = 0.55;
-        for (double x = 5; x < size.width; x += 7) {
-          canvas.drawLine(Offset(x, 0), Offset(x, size.height), p);
-        }
-      case GallerySurfaceTexture.handmadeFiber:
-        final p = Paint()
-          ..color = pack.accent.withValues(alpha: 0.12)
-          ..strokeWidth = 0.55;
-        for (double x = 10; x < size.width; x += 14) {
-          canvas.drawLine(Offset(x, 0), Offset(x, size.height), p);
-        }
-      case GallerySurfaceTexture.filmGrainDark:
-        final glow = Paint()
-          ..shader = RadialGradient(
-            center: const Alignment(-0.7, -0.8),
-            radius: 1.2,
-            colors: <Color>[
-              pack.accent.withValues(alpha: 0.18),
-              Colors.transparent,
-            ],
-          ).createShader(Offset.zero & size);
-        canvas.drawRect(Offset.zero & size, glow);
-      case GallerySurfaceTexture.porcelainMatte:
-        final p = Paint()
-          ..color = pack.textPrimary.withValues(alpha: 0.08)
-          ..strokeWidth = 0.45;
-        for (double x = 8; x < size.width; x += 12) {
-          canvas.drawLine(Offset(x, 0), Offset(x, size.height), p);
-        }
-        for (double y = 8; y < size.height; y += 12) {
-          canvas.drawLine(Offset(0, y), Offset(size.width, y), p);
-        }
-    }
-  }
-
-  /// 在缩微相窗内绘柔和莫兰迪风景画芯，凸显实体相纸装裱感。
+  /// 在缩微相窗内绘柔和低饱和渐变画芯，纯粹干净无多余线饰。
   void _paintPhotoCore(Canvas canvas, Rect rect, double radius) {
     canvas.save();
     canvas.clipRRect(RRect.fromRectAndRadius(rect, Radius.circular(radius)));
@@ -527,29 +513,19 @@ class _MiniScenePreviewPainter extends CustomPainter {
         end: Alignment.bottomRight,
         colors: <Color>[
           pack.surfaceSecondary,
-          pack.secondaryAccent.withValues(alpha: pack.isDark ? 0.42 : 0.46),
+          pack.secondaryAccent.withValues(alpha: pack.isDark ? 0.40 : 0.42),
         ],
       ).createShader(rect);
     canvas.drawRect(rect, skyPaint);
 
-    // 柔阳/柔月圆点
-    canvas.drawCircle(
-      Offset(rect.left + rect.width * 0.72, rect.top + rect.height * 0.30),
-      rect.height * 0.13,
-      Paint()
-        ..color = (pack.isDark ? pack.accent : Colors.white).withValues(
-          alpha: pack.isDark ? 0.55 : 0.65,
-        ),
-    );
-
-    // 远山剪影
+    // 柔光远山色块
     final hillBack = Path()
       ..moveTo(rect.left, rect.bottom)
       ..lineTo(rect.left, rect.top + rect.height * 0.68)
       ..quadraticBezierTo(
-        rect.left + rect.width * 0.32,
-        rect.top + rect.height * 0.42,
-        rect.left + rect.width * 0.66,
+        rect.left + rect.width * 0.34,
+        rect.top + rect.height * 0.45,
+        rect.left + rect.width * 0.68,
         rect.top + rect.height * 0.66,
       )
       ..lineTo(rect.right, rect.top + rect.height * 0.58)
@@ -557,7 +533,7 @@ class _MiniScenePreviewPainter extends CustomPainter {
       ..close();
     canvas.drawPath(
       hillBack,
-      Paint()..color = pack.accent.withValues(alpha: pack.isDark ? 0.38 : 0.34),
+      Paint()..color = pack.accent.withValues(alpha: pack.isDark ? 0.36 : 0.30),
     );
 
     final hillFront = Path()
@@ -565,7 +541,7 @@ class _MiniScenePreviewPainter extends CustomPainter {
       ..lineTo(rect.left, rect.top + rect.height * 0.78)
       ..quadraticBezierTo(
         rect.left + rect.width * 0.58,
-        rect.top + rect.height * 0.56,
+        rect.top + rect.height * 0.58,
         rect.right,
         rect.top + rect.height * 0.76,
       )
@@ -573,332 +549,9 @@ class _MiniScenePreviewPainter extends CustomPainter {
       ..close();
     canvas.drawPath(
       hillFront,
-      Paint()..color = pack.accent.withValues(alpha: pack.isDark ? 0.58 : 0.52),
+      Paint()..color = pack.accent.withValues(alpha: pack.isDark ? 0.56 : 0.48),
     );
     canvas.restore();
-  }
-
-  /// 1. 午后暖纸：拍立得宽下边 + 内凹压痕横线 + 温润暖影。
-  void _paintWarmPaperMini(Canvas canvas, Size size) {
-    final frameRect = Rect.fromLTWH(8, 6, size.width - 16, size.height - 12);
-    final frameRRect = RRect.fromRectAndRadius(
-      frameRect,
-      const Radius.circular(8.0),
-    );
-
-    // 轻量双层偏移柔影替代 MaskFilter.blur，避免抽屉滑动触发 GPU 离屏模糊
-    canvas.drawRRect(
-      frameRRect.shift(const Offset(0, 3.0)),
-      Paint()..color = const Color(0xFF423121).withValues(alpha: 0.06),
-    );
-    canvas.drawRRect(
-      frameRRect.shift(const Offset(0, 1.5)),
-      Paint()..color = const Color(0xFF423121).withValues(alpha: 0.11),
-    );
-    canvas.drawRRect(frameRRect, Paint()..color = pack.paperSurface);
-    canvas.drawRRect(
-      frameRRect,
-      Paint()
-        ..color = pack.cardBorder
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 0.75,
-    );
-
-    final photoRect = Rect.fromLTWH(
-      frameRect.left + 5.5,
-      frameRect.top + 5.5,
-      frameRect.width - 11.0,
-      frameRect.height - 23.0,
-    );
-    _paintPhotoCore(canvas, photoRect, 4.5);
-
-    // 拍立得底部内凹压痕横线
-    final creaseY = photoRect.bottom + 5.0;
-    canvas.drawLine(
-      Offset(frameRect.left + 8, creaseY),
-      Offset(frameRect.right - 8, creaseY),
-      Paint()
-        ..color = pack.textPrimary.withValues(alpha: 0.16)
-        ..strokeWidth = 0.75,
-    );
-    canvas.drawLine(
-      Offset(frameRect.left + 8, creaseY + 0.9),
-      Offset(frameRect.right - 8, creaseY + 0.9),
-      Paint()
-        ..color = Colors.white.withValues(alpha: 0.9)
-        ..strokeWidth = 0.7,
-    );
-    // 底部微题签线
-    canvas.drawLine(
-      Offset(frameRect.left + 10, frameRect.bottom - 5.5),
-      Offset(frameRect.left + 32, frameRect.bottom - 5.5),
-      Paint()
-        ..color = pack.textSecondary.withValues(alpha: 0.34)
-        ..strokeWidth = 1.2
-        ..strokeCap = StrokeCap.round,
-    );
-  }
-
-  /// 2. 海盐晴空：大圆角清透白卡 + 四角斜插相册卡口 + 淡雅波纹邮戳章。
-  void _paintSeaSaltMini(Canvas canvas, Size size) {
-    final frameRect = Rect.fromLTWH(7, 6, size.width - 14, size.height - 12);
-    final frameRRect = RRect.fromRectAndRadius(
-      frameRect,
-      const Radius.circular(11.0),
-    );
-    // 轻量双层偏移柔影替代 MaskFilter.blur
-    canvas.drawRRect(
-      frameRRect.shift(const Offset(0, 2.6)),
-      Paint()..color = pack.accent.withValues(alpha: 0.06),
-    );
-    canvas.drawRRect(
-      frameRRect.shift(const Offset(0, 1.3)),
-      Paint()..color = pack.accent.withValues(alpha: 0.10),
-    );
-    canvas.drawRRect(frameRRect, Paint()..color = pack.paperSurface);
-    canvas.drawRRect(
-      frameRRect,
-      Paint()
-        ..color = pack.accent.withValues(alpha: 0.34)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 0.8,
-    );
-
-    final photoRect = Rect.fromLTWH(
-      frameRect.left + 7.5,
-      frameRect.top + 6.5,
-      frameRect.width - 15.0,
-      frameRect.height - 19.0,
-    );
-    _paintPhotoCore(canvas, photoRect, 7.0);
-
-    // 四角复古斜插相册卡口
-    const double arm = 6.2;
-    const double outset = 1.4;
-    final cFill = Paint()..color = pack.paperSurface.withValues(alpha: 0.78);
-    final cStroke = Paint()
-      ..color = pack.accent.withValues(alpha: 0.65)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 0.75;
-    void corner(Offset o, double sx, double sy) {
-      final p = Path()
-        ..moveTo(o.dx - sx * outset, o.dy - sy * outset)
-        ..lineTo(o.dx + sx * arm, o.dy - sy * outset)
-        ..lineTo(o.dx - sx * outset, o.dy + sy * arm)
-        ..close();
-      canvas.drawPath(p, cFill);
-      canvas.drawPath(p, cStroke);
-    }
-
-    corner(photoRect.topLeft, 1, 1);
-    corner(photoRect.topRight, -1, 1);
-    corner(photoRect.bottomLeft, 1, -1);
-    corner(photoRect.bottomRight, -1, -1);
-
-    // 右下淡雅波纹邮戳章
-    final stampPaint = Paint()
-      ..color = pack.accent.withValues(alpha: 0.44)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 0.7;
-    final stampCenter = Offset(frameRect.right - 12, frameRect.bottom - 6.5);
-    canvas.drawCircle(stampCenter, 4.2, stampPaint);
-    canvas.drawCircle(stampCenter, 2.5, stampPaint..strokeWidth = 0.5);
-    for (int i = -1; i <= 1; i++) {
-      final y = stampCenter.dy + i * 2.1;
-      final wave = Path()..moveTo(stampCenter.dx - 17, y);
-      for (double x = 0; x <= 11; x += 2.2) {
-        wave.lineTo(
-          stampCenter.dx - 17 + x,
-          y + math.sin(x * 0.9) * 0.8,
-        );
-      }
-      canvas.drawPath(wave, stampPaint);
-    }
-  }
-
-  /// 3. 山野茶笺：小圆角宣纸卡 + 宋刻双栏细线 + 四角内凹回纹折角花窗。
-  void _paintTeaHerbMini(Canvas canvas, Size size) {
-    final frameRect = Rect.fromLTWH(8, 6, size.width - 16, size.height - 12);
-    final frameRRect = RRect.fromRectAndRadius(
-      frameRect,
-      const Radius.circular(5.0),
-    );
-    canvas.drawRRect(frameRRect, Paint()..color = pack.paperSurface);
-    canvas.drawRRect(
-      frameRRect,
-      Paint()
-        ..color = pack.accent.withValues(alpha: 0.65)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.15,
-    );
-
-    // 内栏 0.55px 宋刻折角回纹花窗
-    final double l = frameRect.left + 3.2;
-    final double t = frameRect.top + 3.2;
-    final double r = frameRect.right - 3.2;
-    final double b = frameRect.bottom - 3.2;
-    const double n = 4.2;
-    final innerPath = Path()
-      ..moveTo(l + n, t)
-      ..lineTo(r - n, t)
-      ..lineTo(r - n, t + n)
-      ..lineTo(r, t + n)
-      ..lineTo(r, b - n)
-      ..lineTo(r - n, b - n)
-      ..lineTo(r - n, b)
-      ..lineTo(l + n, b)
-      ..lineTo(l + n, b - n)
-      ..lineTo(l, b - n)
-      ..lineTo(l, t + n)
-      ..lineTo(l + n, t + n)
-      ..close();
-    canvas.drawPath(
-      innerPath,
-      Paint()
-        ..color = pack.accent.withValues(alpha: 0.52)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 0.65,
-    );
-
-    final photoRect = Rect.fromLTWH(
-      frameRect.left + 9.0,
-      frameRect.top + 8.5,
-      frameRect.width - 18.0,
-      frameRect.height - 17.0,
-    );
-    _paintPhotoCore(canvas, photoRect, 2.5);
-  }
-
-  /// 4. 晚风映室：深胡桃炭 35mm 胶片框 + 上下缘齿孔带 + 暗金 35MM 编号。
-  void _paintCinemaMini(Canvas canvas, Size size) {
-    final frameRect = Rect.fromLTWH(7, 6, size.width - 14, size.height - 12);
-    final frameRRect = RRect.fromRectAndRadius(
-      frameRect,
-      const Radius.circular(4.5),
-    );
-    canvas.drawRRect(frameRRect, Paint()..color = pack.paperSurface);
-    canvas.drawRRect(
-      frameRRect,
-      Paint()
-        ..color = pack.accent.withValues(alpha: 0.48)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 0.85,
-    );
-
-    // 上下 35mm 胶片齿孔带
-    final holeFill = Paint()..color = const Color(0xFF100E0C);
-    final holeRim = Paint()
-      ..color = pack.accent.withValues(alpha: 0.48)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 0.5;
-    for (double x = frameRect.left + 5; x + 5.5 < frameRect.right - 4; x += 9.5) {
-      final topHole = RRect.fromRectAndRadius(
-        Rect.fromLTWH(x, frameRect.top + 3.2, 5.2, 3.6),
-        const Radius.circular(0.9),
-      );
-      canvas.drawRRect(topHole, holeFill);
-      canvas.drawRRect(topHole, holeRim);
-
-      if (x + 5.5 < frameRect.right - 26) {
-        final botHole = RRect.fromRectAndRadius(
-          Rect.fromLTWH(x, frameRect.bottom - 7.0, 5.2, 3.6),
-          const Radius.circular(0.9),
-        );
-        canvas.drawRRect(botHole, holeFill);
-        canvas.drawRRect(botHole, holeRim);
-      }
-    }
-
-    final photoRect = Rect.fromLTWH(
-      frameRect.left + 5.5,
-      frameRect.top + 10.2,
-      frameRect.width - 11.0,
-      frameRect.height - 20.6,
-    );
-    _paintPhotoCore(canvas, photoRect, 2.0);
-
-    // 右下暗金 35MM 微字
-    _paintMiniText(
-      canvas,
-      '35MM',
-      Offset(frameRect.right - 25.5, frameRect.bottom - 9.0),
-      color: pack.accent.withValues(alpha: 0.92),
-      fontSize: 6.4,
-    );
-  }
-
-  /// 5. 釉白画集：3px 建筑微直角 + 1px 石墨实线零糊影 + 宽幅斜切内衬 + 右下 FIG 展签。
-  void _paintPorcelainMini(Canvas canvas, Size size) {
-    final frameRect = Rect.fromLTWH(8, 6, size.width - 16, size.height - 12);
-    final frameRRect = RRect.fromRectAndRadius(
-      frameRect,
-      const Radius.circular(2.0),
-    );
-    // 零弥散模糊影，纯靠 1px 石墨实线立骨
-    canvas.drawRRect(frameRRect, Paint()..color = pack.paperSurface);
-    canvas.drawRRect(
-      frameRRect,
-      Paint()
-        ..color = pack.cardBorder
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.0,
-    );
-
-    // 宽幅卡纸 Passe-partout 斜切凹槽内衬
-    final matRect = Rect.fromLTWH(
-      frameRect.left + 9.5,
-      frameRect.top + 8.5,
-      frameRect.width - 19.0,
-      frameRect.height - 23.5,
-    );
-    canvas.drawRect(
-      matRect.inflate(1.5),
-      Paint()
-        ..color = pack.textPrimary.withValues(alpha: 0.28)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 0.65,
-    );
-    _paintPhotoCore(canvas, matRect, 1.0);
-
-    // 右下博物馆展签 FIG + 极简小方框
-    canvas.drawRect(
-      Rect.fromLTWH(frameRect.right - 24.5, frameRect.bottom - 8.8, 3.6, 3.6),
-      Paint()
-        ..color = pack.textPrimary.withValues(alpha: 0.8)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 0.7,
-    );
-    _paintMiniText(
-      canvas,
-      'FIG',
-      Offset(frameRect.right - 19.2, frameRect.bottom - 10.6),
-      color: pack.textPrimary.withValues(alpha: 0.84),
-      fontSize: 6.4,
-    );
-  }
-
-  void _paintMiniText(
-    Canvas canvas,
-    String text,
-    Offset offset, {
-    required Color color,
-    required double fontSize,
-  }) {
-    final tp = TextPainter(
-      text: TextSpan(
-        text: text,
-        style: ThemeTypography.metaStyle(
-          color: color,
-          fontSize: fontSize,
-          letterSpacing: 0.6,
-          fontWeight: FontWeight.w600,
-        ),
-      ),
-      textDirection: TextDirection.ltr,
-      maxLines: 1,
-    )..layout();
-    tp.paint(canvas, offset);
-    tp.dispose();
   }
 
   @override

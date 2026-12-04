@@ -1,5 +1,4 @@
 import 'dart:io';
-import 'dart:math' as math;
 
 import 'package:couple_photo_prototype/models/album_model.dart';
 import 'package:couple_photo_prototype/pages/album/desk_album_layout.dart';
@@ -14,6 +13,7 @@ import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/memory_interaction_store.dart';
 import 'package:couple_photo_prototype/theme/app_theme.dart';
 import 'package:couple_photo_prototype/theme/gallery_theme_pack.dart';
+import 'package:couple_photo_prototype/widgets/category_manager_sheet.dart';
 import 'package:couple_photo_prototype/widgets/framed_photo_shell.dart';
 import 'package:couple_photo_prototype/widgets/gallery_photo_card.dart';
 import 'package:couple_photo_prototype/widgets/silk_shader_canvas.dart';
@@ -469,24 +469,9 @@ void main() {
     });
   });
 
-  testWidgets('4. 相册详情页摊开相纸错落流（确定性 -1.2°~+1.2° 微倾 + 点开平稳看图）', (
+  testWidgets('4. 相册详情页极净 0° 端正画廊流（无胶带无歪斜 + 点开平稳看图）', (
     tester,
   ) async {
-    // 校验确定性角度分布范围与无抖动
-    for (var i = 0; i < 40; i++) {
-      final a1 = DeskAlbumSpreadSliver.deterministicTiltRadians('photo_$i', i);
-      final a2 = DeskAlbumSpreadSliver.deterministicTiltRadians('photo_$i', i);
-      expect(a1, equals(a2));
-      expect(
-        a1.abs(),
-        lessThanOrEqualTo(DeskAlbumSpreadSliver.maxTiltRadians + 1e-9),
-      );
-      expect(
-        a1.abs() * 180.0 / math.pi,
-        inInclusiveRange(0.25, 1.21),
-      );
-    }
-
     tester.view.physicalSize = const Size(360, 780);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
@@ -514,7 +499,22 @@ void main() {
       expect(find.byType(DeskAlbumSpreadSliver), findsOneWidget);
       expect(find.text('桌面相纸描述 0-0'), findsOneWidget);
 
-      // 点开摊开的相纸，平稳放大进入看图页
+      // 校验详情页所有相片卡均端正 0° 陈列（无歪斜 Transform.rotate）
+      final transforms = tester.widgetList<Transform>(
+        find.descendant(
+          of: find.byType(DeskAlbumSpreadSliver),
+          matching: find.byType(Transform),
+        ),
+      );
+      for (final t in transforms) {
+        expect(
+          t.transform.storage[1].abs(),
+          lessThan(1e-6),
+          reason: 'V7.2 极净端正画廊流禁止相片卡歪斜旋转',
+        );
+      }
+
+      // 点开相片卡，平稳放大进入看图页
       await tester.tap(find.byType(Image).at(1));
       await _pumpFrames(tester, 450);
       expect(find.byType(PhotoViewerPage), findsOneWidget);
@@ -807,12 +807,12 @@ void main() {
           );
           await _pumpFrames(tester, 400);
 
-          // 专属阳光桌面空态核心组件齐全且保留 HomeEmptyCategoryState 兼容锚点
+          // 专属阳光桌面极净纯色空态核心组件齐全且彻底移除木条底座与拟物装饰
           expect(find.byType(DeskSunlightOverlay), findsOneWidget);
           expect(find.byType(HomeEmptyCategoryState), findsOneWidget);
           expect(find.byKey(const Key('desk_empty_gallery_stage')), findsOneWidget);
           expect(find.byKey(const Key('desk_empty_frame_stage')), findsOneWidget);
-          expect(find.byKey(const Key('desk_frame_plinth_base')), findsOneWidget);
+          expect(find.byKey(const Key('desk_frame_plinth_base')), findsNothing);
           expect(find.text('私人画廊还是空的'), findsOneWidget);
 
           // 建册按钮在首屏直接可见且可命中（不被底部 Dock 遮挡）
@@ -825,7 +825,7 @@ void main() {
             reason: '$label: 空态建册按钮不得被底部浮动 Dock 遮挡',
           );
 
-          // 滚至底部后，空白相纸叠与活页双孔台历便签完整露在 Dock 之上
+          // 滚至底部后，空白相纸叠与极简纪念日小卡完整露在 Dock 之上
           final scrollable = find
               .descendant(
                 of: find.byType(CustomScrollView).first,
@@ -843,16 +843,12 @@ void main() {
           expect(
             tester.getRect(memoCard).bottom,
             lessThanOrEqualTo(dockRect.top + 1.0),
-            reason: '$label: 滚到底部后空态台历便签不得被 Dock 遮挡',
+            reason: '$label: 滚到底部后空态纪念日小卡不得被 Dock 遮挡',
           );
 
-          // 验证主题特征标号在空装裱主相框中正确呈现
-          if (themeId == GalleryThemeId.eveningCinema) {
-            expect(find.text('FILM · 00A'), findsOneWidget);
-          }
-          if (themeId == GalleryThemeId.porcelain) {
-            expect(find.text('FIG.00'), findsOneWidget);
-          }
+          // 极净纯色空态不渲染 FILM / FIG 装饰标签
+          expect(find.text('FILM · 00A'), findsNothing);
+          expect(find.text('FIG.00'), findsNothing);
 
           await tester.pumpWidget(const SizedBox.shrink());
           await tester.pump();
@@ -861,7 +857,7 @@ void main() {
     }
   });
 
-  testWidgets('10. 5 主题窗光、立体底座、几何圆角联动（含 porcelain 3px 零糊影）与抽牌/详情页验证', (
+  testWidgets('10. 5 套极净纯色主题漫光、圆角与柔光浮卡联动 + 抽牌与 0° 详情页验证', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(390, 844);
@@ -869,7 +865,7 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    await _runZeroError(tester, 'DeskV71GeometryAndPlinth', () async {
+    await _runZeroError(tester, 'DeskV72PureColorAndCards', () async {
       final stores = await createDeskStores(
         albumCount: 3,
         withCapsule: false,
@@ -897,9 +893,9 @@ void main() {
 
         expect(find.byType(DeskSunlightOverlay), findsOneWidget);
         expect(find.byKey(const Key('desk_main_frame_stage')), findsOneWidget);
-        expect(find.byKey(const Key('desk_frame_plinth_base')), findsOneWidget);
+        expect(find.byKey(const Key('desk_frame_plinth_base')), findsNothing);
 
-        // 校验右侧活页台历便签卡 AnimatedContainer 精确同步 GalleryThemePack.cardRadius 与零糊影规则
+        // 校验右侧 Apple Widget 纪念日小卡 AnimatedContainer 精确同步圆角与双层柔光投影
         final memoContainer = tester.widget<AnimatedContainer>(
           find.byKey(const Key('desk_calendar_memo_card')),
         );
@@ -907,27 +903,18 @@ void main() {
         expect(
           memoDeco.borderRadius,
           BorderRadius.circular(pack.cardRadius),
-          reason: '${pack.label} 台历便签圆角应精确同步 ${pack.cardRadius}px',
+          reason: '${pack.label} 纪念日小卡圆角应精确同步 ${pack.cardRadius}px',
         );
+        expect(memoDeco.boxShadow, isNotEmpty);
 
         final stageContainer = tester.widget<AnimatedContainer>(
           find.byKey(const Key('desk_main_frame_stage')),
         );
         final stageDeco = stageContainer.decoration! as BoxDecoration;
-        // 去主框外层重复阴影：外层阶段容器在全 5 套主题均不叠加重复投影，阴影交由 FramedPhotoShell 统一收敛
         expect(stageDeco.boxShadow, isEmpty);
-
-        if (themeId == GalleryThemeId.porcelain) {
-          expect(pack.cardRadius, 3.0);
-          expect(memoDeco.boxShadow, isEmpty);
-          final border = memoDeco.border! as Border;
-          expect(border.top.width, 1.0);
-        } else {
-          expect(memoDeco.boxShadow, isNotEmpty);
-        }
       }
 
-      // 在釉白画集主题下测试抽牌切换联动与进入详情页摊开相纸流
+      // 测试抽牌切换联动与进入详情页 0° 端正画廊流
       final deckFinder = find.byKey(const Key('desk_album_deck'));
       final mainStage = find.byKey(const Key('desk_main_frame_stage'));
       final expectedNextTitle = stores.lib.albums[1].title;
@@ -943,8 +930,8 @@ void main() {
       );
       await _pumpFrames(tester, 450);
       expect(find.byType(DeskAlbumSpreadSliver), findsOneWidget);
-      expect(find.text('NO.01'), findsOneWidget);
-      // 校验详情页长列表退化为静态 FramedPhotoShell 且 GalleryPhotoCard 抑制重复糊影
+      expect(find.text('01'), findsOneWidget);
+      expect(find.text('NO.01'), findsNothing);
       final spreadShell = tester.widget<FramedPhotoShell>(
         find.descendant(
           of: find.byType(DeskAlbumSpreadSliver),
@@ -962,7 +949,7 @@ void main() {
     });
   });
 
-  testWidgets('11. 320x568 @1.5x 有图态：主相框齐宽不缩水、放映回忆首屏稳居 Dock 之上、窗光 0.62x 裁剪且去叠白', (
+  testWidgets('11. 320x568 @1.5x 有图态：主相框齐宽不缩水、放映回忆首屏稳居 Dock 之上、漫光 0.58x 裁剪且去叠白', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(320, 568);
@@ -995,10 +982,10 @@ void main() {
       final silk = tester.widget<SilkShaderCanvas>(find.byType(SilkShaderCanvas));
       expect(silk.tyndallIntensity, 0.0);
 
-      // 2) DeskSunlightOverlay 严格裁剪在顶部 0.62 高度，省离屏显存
+      // 2) DeskSunlightOverlay 严格裁剪在顶部 0.58 高度，省离屏显存
       final sunlightRect = tester.getRect(find.byType(DeskSunlightOverlay));
       expect(sunlightRect.top, closeTo(0.0, 1.0));
-      expect(sunlightRect.height, closeTo(568 * 0.62, 2.0));
+      expect(sunlightRect.height, closeTo(568 * 0.58, 2.0));
 
       // 3) 320x568 紧凑高度下主相框与下方双小物齐宽（不再出现 38px 缩水跳变）
       final mainStageRect = tester.getRect(
@@ -1103,6 +1090,163 @@ void main() {
         await _pumpFrames(tester, 300);
         expect(find.text('管理分类 · 日常'), findsNothing);
       }
+    });
+  });
+
+  testWidgets('13. 首页点「管理」面板端到端：新增、改名、删含相册分类留全部、重排与全删至 0 态', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await _runZeroError(tester, 'DeskCategoryManagerE2E', () async {
+      final stores = await createDeskStores(
+        albumCount: 2,
+        withCapsule: false,
+        withMotion: false,
+      );
+      addTearDown(stores.lib.dispose);
+      addTearDown(stores.mem.dispose);
+
+      await tester.pumpWidget(
+        _wrapViewport(
+          size: const Size(390, 844),
+          textScale: 1.0,
+          child: HomeShellPage(
+            libraryStore: stores.lib,
+            interactionStore: stores.mem,
+          ),
+        ),
+      );
+      await _pumpFrames(tester, 400);
+
+      // 1) 点击分类栏末尾「管理」胶囊打开管理面板
+      await tester.tap(find.byKey(const Key('category_manage_btn')));
+      await _pumpFrames(tester, 400);
+      expect(find.byKey(const Key('category_manager_sheet')), findsOneWidget);
+
+      // 2) 输入并添加新分类「胶片」
+      await tester.enterText(find.byKey(const Key('category_add_input')), '胶片');
+      await tester.tap(find.byKey(const Key('category_add_submit')));
+      await _pumpFrames(tester, 300);
+      expect(stores.lib.categories, contains('胶片'));
+      expect(find.byKey(const Key('category_rename_胶片')), findsOneWidget);
+
+      // 3) 重命名「胶片」为「电影感」
+      await tester.ensureVisible(find.byKey(const Key('category_rename_胶片')));
+      await tester.tap(find.byKey(const Key('category_rename_胶片')));
+      await _pumpFrames(tester, 360);
+      await tester.enterText(find.byType(TextField).last, '电影感');
+      await tester.tap(find.text('确定'));
+      await _pumpFrames(tester, 360);
+      expect(stores.lib.categories, contains('电影感'));
+
+      // 4) 删除含 1 本相册的「旅行」：弹出轻确认，确认后相册仍留在「全部」且 category == ''
+      await tester.tap(find.byKey(const Key('category_delete_旅行')));
+      await _pumpFrames(tester, 360);
+      expect(find.textContaining('本相册不会删除，将保留在「全部」中'), findsOneWidget);
+      await tester.tap(find.text('确认删除'));
+      await _pumpFrames(tester, 360);
+      expect(stores.lib.categories, isNot(contains('旅行')));
+      expect(stores.lib.albums, hasLength(2));
+      expect(
+        stores.lib.albums.firstWhere((a) => a.title == '海边日落相框').category,
+        '',
+      );
+
+      // 5) 拖拽重排（验证 reorderCategories 与主页同步）
+      stores.lib.reorderCategories(0, 3);
+      await _pumpFrames(tester, 300);
+
+      // 6) 删除剩余全部分类至 0 个：有相册的弹确认，0 本的一键直接删
+      for (final cat in List<String>.from(stores.lib.categories)) {
+        final count = stores.lib.albumsForCategory(cat).length;
+        await tester.ensureVisible(find.byKey(Key('category_delete_$cat')));
+        await tester.tap(find.byKey(Key('category_delete_$cat')));
+        await _pumpFrames(tester, 300);
+        if (count > 0) {
+          await tester.tap(find.text('确认删除'));
+          await _pumpFrames(tester, 300);
+        }
+      }
+      expect(stores.lib.categories, isEmpty);
+      expect(
+        find.text('暂无自定义分类，所有相册都会展示在「全部」里'),
+        findsOneWidget,
+      );
+
+      // 关闭管理面板，验证 2 本未分类相册仍在「全部」且不渲染空标签
+      await tester.tap(find.byKey(const Key('category_manager_close_btn')));
+      await _pumpFrames(tester, 400);
+      expect(find.byKey(const Key('desk_main_frame_stage')), findsOneWidget);
+      expect(stores.lib.albumsForCategory('全部'), hasLength(2));
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('desk_main_frame_stage')),
+          matching: find.text(''),
+        ),
+        findsNothing,
+      );
+
+      // 点开未分类相册详情页，头图也不渲染空分类胶囊
+      await tester.tap(find.byKey(const Key('desk_main_frame_stage')));
+      await _pumpFrames(tester, 450);
+      expect(find.byType(DeskAlbumSpreadSliver), findsOneWidget);
+    });
+  });
+
+  testWidgets('14. 320x568 @1.5x + 软键盘弹起打开管理分类面板零溢出', (tester) async {
+    tester.view.physicalSize = const Size(320, 568);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await _runZeroError(tester, 'DeskCategoryManagerKeyboard320', () async {
+      final stores = await createDeskStores(
+        albumCount: 1,
+        withCapsule: false,
+        withMotion: false,
+      );
+      addTearDown(stores.lib.dispose);
+      addTearDown(stores.mem.dispose);
+
+      await tester.pumpWidget(
+        MediaQuery(
+          data: const MediaQueryData(
+            size: Size(320, 568),
+            devicePixelRatio: 1.0,
+            textScaler: TextScaler.linear(1.5),
+            viewInsets: EdgeInsets.only(bottom: 220),
+          ),
+          child: MaterialApp(
+            theme: AppTheme.buildTheme(),
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: Center(
+                  child: ElevatedButton(
+                    onPressed: () {
+                      showCategoryManagerSheet(
+                        context,
+                        libraryStore: stores.lib,
+                        theme: AdaptivePhotoTheme.fallbackLight,
+                      );
+                    },
+                    child: const Text('打开分类管理'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await _pumpFrames(tester, 200);
+      await tester.tap(find.text('打开分类管理'));
+      await _pumpFrames(tester, 400);
+
+      expect(find.byKey(const Key('category_manager_sheet')), findsOneWidget);
+      expect(find.byKey(const Key('category_add_input')), findsOneWidget);
     });
   });
 }

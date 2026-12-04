@@ -1140,7 +1140,9 @@ Future<String?> showMovePhotosSheet(
                                           ),
                                         ),
                                         Text(
-                                          '${target.category} · ${target.photos.length} 张',
+                                          target.category.trim().isNotEmpty
+                                              ? '${target.category} · ${target.photos.length} 张'
+                                              : '${target.photos.length} 张',
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
                                           style: AppTheme.secondaryMetaStyle

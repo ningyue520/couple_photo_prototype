@@ -92,11 +92,9 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
                 widget.libraryStore.categories.contains(widget.initialCategory)
             ? widget.initialCategory
             : null;
-    _selectedCategory = existing?.category ??
-        validInitialCategory ??
-        (widget.libraryStore.categories.isNotEmpty
-            ? widget.libraryStore.categories.first
-            : '日常');
+    _selectedCategory = existing != null
+        ? existing.category
+        : (validInitialCategory ?? '');
     _bgmPath = existing?.hasCustomBgm == true ? existing!.bgmPath!.trim() : null;
     _bgmTitle = existing?.hasCustomBgm == true ? existing!.bgmTitle : null;
     _liveTheme = widget.initialTheme;
@@ -507,6 +505,44 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
                   spacing: 8,
                   runSpacing: 8,
                   children: <Widget>[
+                    GestureDetector(
+                      key: const Key('create_album_cat_uncategorized'),
+                      onTap: () {
+                        V3HapticsBridge.trigger('light_tap');
+                        setState(() => _selectedCategory = '');
+                      },
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 220),
+                        curve: Curves.easeOutCubic,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 7,
+                        ),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(999),
+                          color: _selectedCategory.trim().isEmpty
+                              ? _liveTheme.controlActiveBg
+                              : _liveTheme.cardSurfaceBg,
+                          border: Border.all(
+                            color: _selectedCategory.trim().isEmpty
+                                ? _liveTheme.controlActiveBg
+                                : _liveTheme.cardBorderColor,
+                          ),
+                        ),
+                        child: Text(
+                          '不分类',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: _selectedCategory.trim().isEmpty
+                                ? _liveTheme.controlActiveFg
+                                : _liveTheme.textPrimary,
+                            fontWeight: _selectedCategory.trim().isEmpty
+                                ? FontWeight.w500
+                                : FontWeight.w400,
+                          ),
+                        ),
+                      ),
+                    ),
                     for (final cat in cats)
                       GestureDetector(
                         onTap: () {
@@ -546,6 +582,7 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
                         ),
                       ),
                     GestureDetector(
+                      key: const Key('create_album_cat_add'),
                       onTap: _addInlineCategory,
                       child: Container(
                         padding: const EdgeInsets.symmetric(
@@ -557,7 +594,7 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
                           border: Border.all(color: _liveTheme.dividerColor),
                         ),
                         child: Text(
-                          '+ 新分类',
+                          '+ 新建',
                           style: TextStyle(
                             fontSize: 12.5,
                             color: _liveTheme.accent,

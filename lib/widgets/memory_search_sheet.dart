@@ -498,7 +498,9 @@ class _SearchAlbumRow extends StatelessWidget {
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      '${album.category} · ${album.date} · ${album.photos.length} 帧',
+                      album.category.trim().isNotEmpty
+                          ? '${album.category} · ${album.date} · ${album.photos.length} 帧'
+                          : '${album.date} · ${album.photos.length} 帧',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: AppTheme.secondaryMetaStyle.copyWith(

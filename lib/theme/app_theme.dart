@@ -44,25 +44,23 @@ class AppTheme {
   static const double gridTileRadius = 12.0;
   static const double minTapTarget = 48.0;
 
-  static const List<String> serifFallback = ThemeTypography.serifDisplayFallback;
+  static const List<String> serifFallback = ThemeTypography.sansBodyFallback;
 
   static const TextStyle albumTitleStyle = TextStyle(
-    fontFamily: 'serif',
-    fontFamilyFallback: serifFallback,
+    fontFamilyFallback: ThemeTypography.sansBodyFallback,
     fontSize: 32,
-    fontWeight: FontWeight.w400,
-    letterSpacing: 1.6,
+    fontWeight: FontWeight.w600,
+    letterSpacing: 0.4,
     height: 1.18,
     color: textPrimary,
     fontFeatures: ThemeTypography.tabularFigures,
   );
 
   static const TextStyle albumDateStyle = TextStyle(
-    fontFamily: 'serif',
-    fontFamilyFallback: serifFallback,
+    fontFamilyFallback: ThemeTypography.sansBodyFallback,
     fontSize: 12.5,
-    fontWeight: FontWeight.w400,
-    letterSpacing: 1.5,
+    fontWeight: FontWeight.w500,
+    letterSpacing: 0.6,
     height: 1.35,
     color: accentGold,
     fontFeatures: ThemeTypography.tabularFigures,
@@ -71,44 +69,42 @@ class AppTheme {
   static const TextStyle eyebrowStyle = TextStyle(
     fontSize: 11,
     fontWeight: FontWeight.w500,
-    letterSpacing: 2.0,
+    letterSpacing: 1.6,
     height: 1.3,
     color: accentGold,
     fontFeatures: ThemeTypography.tabularFigures,
   );
 
   static const TextStyle editorialNumeralStyle = TextStyle(
-    fontFamily: 'serif',
-    fontFamilyFallback: serifFallback,
+    fontFamilyFallback: ThemeTypography.sansBodyFallback,
     fontSize: 36,
-    fontWeight: FontWeight.w300,
-    letterSpacing: 1.0,
+    fontWeight: FontWeight.w500,
+    letterSpacing: 0.4,
     height: 1.0,
     color: Color(0x88C9A472),
     fontFeatures: ThemeTypography.tabularFigures,
   );
 
   static const TextStyle chapterTagStyle = TextStyle(
-    fontFamily: 'serif',
-    fontFamilyFallback: serifFallback,
+    fontFamilyFallback: ThemeTypography.sansBodyFallback,
     fontSize: 12.5,
-    fontWeight: FontWeight.w500,
-    letterSpacing: 1.8,
+    fontWeight: FontWeight.w600,
+    letterSpacing: 0.8,
     height: 1.3,
     color: accentGold,
   );
 
   static const TextStyle chapterQuoteStyle = TextStyle(
-    fontFamily: 'serif',
-    fontFamilyFallback: serifFallback,
+    fontFamilyFallback: ThemeTypography.sansBodyFallback,
     fontSize: 15,
-    fontWeight: FontWeight.w400,
-    letterSpacing: 0.5,
+    fontWeight: FontWeight.w500,
+    letterSpacing: 0.2,
     height: 1.55,
     color: textPrimary,
   );
 
   static const TextStyle bodyStyle = TextStyle(
+    fontFamilyFallback: ThemeTypography.sansBodyFallback,
     fontSize: 14.5,
     fontWeight: FontWeight.w400,
     height: 1.5,
@@ -116,11 +112,10 @@ class AppTheme {
   );
 
   static const TextStyle captionLightStyle = TextStyle(
-    fontFamily: 'serif',
-    fontFamilyFallback: serifFallback,
+    fontFamilyFallback: ThemeTypography.sansBodyFallback,
     fontSize: 15,
     fontWeight: FontWeight.w400,
-    letterSpacing: 0.5,
+    letterSpacing: 0.2,
     height: 1.5,
     color: viewerFg,
   );
@@ -357,18 +352,18 @@ class AdaptivePhotoTheme {
   );
 
   static const AdaptivePhotoTheme fallbackDark = AdaptivePhotoTheme(
-    surfacePrimary: Color(0xFF181614),
-    surfaceSecondary: Color(0xFF2E2924),
-    accent: Color(0xFFC6A272),
+    surfacePrimary: Color(0xFF171615),
+    surfaceSecondary: Color(0xFF2D2A27),
+    accent: Color(0xFFC9A97E),
     isLight: false,
     lightFactor: 0.0,
     themePack: GalleryThemePack.eveningCinema,
   );
 
   static const AdaptivePhotoTheme fallbackLight = AdaptivePhotoTheme(
-    surfacePrimary: Color(0xFFEFE6D8),
-    surfaceSecondary: Color(0xFFE4D8C7),
-    accent: Color(0xFF8C5A4F),
+    surfacePrimary: Color(0xFFF7F5F0),
+    surfaceSecondary: Color(0xFFEFECE6),
+    accent: Color(0xFF816452),
     isLight: true,
     lightFactor: 1.0,
     themePack: GalleryThemePack.warmPaper,

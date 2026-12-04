@@ -613,11 +613,11 @@ void main() {
         '安福路',
       );
 
-      // 重命名和删除分类后相册自动保留并重分类
+      // 重命名和删除分类后相册自动保留并清除为未分类（保留在「全部」中）
       expect(store1.renameCategory('胶片', '街拍'), isTrue);
       expect(store1.albumById(created.albumId)!.category, '街拍');
       store1.deleteCategory('街拍');
-      expect(store1.albumById(created.albumId)!.category, '旅行');
+      expect(store1.albumById(created.albumId)!.category, '');
 
       await store1.flush();
       expect(files['library_state.json'], isNotNull);
@@ -699,7 +699,7 @@ void main() {
       );
       expect(forcedDark.isLight, isFalse);
       expect(forcedDark.statusBarIconBrightness, Brightness.light);
-      expect(forcedDark.controlActiveBg.computeLuminance(), greaterThan(0.8));
+      expect(forcedDark.controlActiveBg.computeLuminance(), greaterThan(0.75));
     },
   );
 

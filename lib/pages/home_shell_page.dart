@@ -12,6 +12,7 @@ import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../utils/image_providers.dart';
 import '../widgets/album_action_sheets.dart';
+import '../widgets/category_manager_sheet.dart';
 import '../widgets/create_album_sheet.dart';
 import '../widgets/gallery_page_route.dart';
 import '../widgets/gallery_settings_sheet.dart';
@@ -374,11 +375,12 @@ class _HomeShellPageState extends State<HomeShellPage> {
           _activeTab = HomeTab.albums;
         });
       }
-      if (_selectedCategory != '全部' &&
-          _selectedCategory != created.category) {
+      final String targetTab =
+          created.category.trim().isEmpty ? '全部' : created.category;
+      if (_selectedCategory != '全部' && _selectedCategory != targetTab) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) {
-            _selectCategoryTab(created.category);
+            _selectCategoryTab(targetTab);
           }
         });
       }
@@ -505,7 +507,6 @@ class _HomeShellPageState extends State<HomeShellPage> {
     AdaptivePhotoTheme theme,
   ) async {
     V3HapticsBridge.trigger('light_tap');
-    final canDelete = widget.libraryStore.categories.length > 1;
     final action = await showModalBottomSheet<String>(
       context: context,
       isScrollControlled: true,
@@ -552,27 +553,25 @@ class _HomeShellPageState extends State<HomeShellPage> {
                         ),
                         onTap: () => Navigator.of(sheetCtx).pop('rename'),
                       ),
-                      if (canDelete) ...<Widget>[
-                        Divider(height: 1, color: theme.dividerColor),
-                        ListTile(
-                          leading: Icon(
-                            Icons.delete_outline_rounded,
-                            color: theme.dangerColor,
-                          ),
-                          title: Text(
-                            '删除此分类',
-                            style: TextStyle(color: theme.dangerColor),
-                          ),
-                          subtitle: Text(
-                            '该分类下的相册将自动保留并归入首个可用分类',
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              color: theme.textSecondary,
-                            ),
-                          ),
-                          onTap: () => Navigator.of(sheetCtx).pop('delete'),
+                      Divider(height: 1, color: theme.dividerColor),
+                      ListTile(
+                        leading: Icon(
+                          Icons.delete_outline_rounded,
+                          color: theme.dangerColor,
                         ),
-                      ],
+                        title: Text(
+                          '删除此分类',
+                          style: TextStyle(color: theme.dangerColor),
+                        ),
+                        subtitle: Text(
+                          '该分类下的相册不会删除，将保留在「全部」中',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: theme.textSecondary,
+                          ),
+                        ),
+                        onTap: () => Navigator.of(sheetCtx).pop('delete'),
+                      ),
                     ],
                   ),
                 ),
@@ -1048,7 +1047,7 @@ class _HomeShellPageState extends State<HomeShellPage> {
                                 alignment: Alignment.topCenter,
                                 child: FractionallySizedBox(
                                   widthFactor: 1.0,
-                                  heightFactor: 0.62,
+                                  heightFactor: 0.58,
                                   child: DeskSunlightOverlay(
                                     theme: liveBgTheme,
                                   ),
@@ -1093,18 +1092,17 @@ class _HomeShellPageState extends State<HomeShellPage> {
                             onSelectCategory: (cat) => _selectCategoryTab(cat),
                             onLongPressCategory: (cat) =>
                                 _showCategoryContextMenu(cat, theme),
-                            onAddCategoryTap: () async {
-                              final name = await showCategoryNameDialog(
+                            onAddCategoryTap: () {
+                              showCategoryManagerSheet(
                                 context,
+                                libraryStore: store,
                                 theme: theme,
+                                onCategoryRenamed: (oldName, newName) {
+                                  if (_selectedCategory == oldName && mounted) {
+                                    setState(() => _selectedCategory = newName);
+                                  }
+                                },
                               );
-                              if (name != null && store.addCategory(name)) {
-                                WidgetsBinding.instance.addPostFrameCallback((
-                                  _,
-                                ) {
-                                  if (mounted) _selectCategoryTab(name);
-                                });
-                              }
                             },
                             onPageCategoryChanged: (cat) {
                               if (_selectedCategory != cat) {
@@ -1429,7 +1427,12 @@ class _HomeAlbumsTabViewState extends State<_HomeAlbumsTabView> {
       if (tabsChanged || AppMotion.reduceMotionOf(context)) {
         _programmaticTargetPage = null;
         _programmaticEpoch += 1;
-        _pageCtrl.jumpToPage(expectedIdx);
+        final double currentPos = _pageCtrl.position.haveDimensions
+            ? (_pageCtrl.page ?? -1.0)
+            : -1.0;
+        if ((currentPos - expectedIdx).abs() > 0.01) {
+          _pageCtrl.jumpToPage(expectedIdx);
+        }
         widget.categoryPageValue.value = expectedIdx.toDouble();
       } else {
         final int epoch = ++_programmaticEpoch;

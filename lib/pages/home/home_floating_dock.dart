@@ -2,16 +2,13 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../theme/app_motion.dart';
 import '../../theme/app_theme.dart';
-import '../../theme/gallery_theme_pack.dart';
+import '../../theme/theme_typography.dart';
 import '../../widgets/spring_pressable.dart';
 import 'home_types.dart';
 
-/// 首页底部悬浮主导航 Dock（相册 / 照片 / 新建或导入）：
-/// V7.1 采用 [AnimatedContainer] 随 [GalleryThemePack.dockRadius] 丝滑变形：
-/// - warmPaper / seaSalt：28px 温润大圆胶囊
-/// - teaHerb：12px 双细线书签木牌
-/// - eveningCinema：12px 暗金细描边暗房控制台
-/// - porcelain：4px 建筑微直角白底 + 1px 石墨实线零糊影
+/// V7.2 极净 Apple / Muji 底部悬浮主导航 Dock：
+/// 统一使用极净纯白/暖炭浮胶囊 + `0.6px` 透光发丝描边 + 细腻双层弥散投影，
+/// 选中态使用温润深暖炭 `controlActiveBg` 与高对比 `controlActiveFg`。
 class HomeFloatingDock extends StatelessWidget {
   const HomeFloatingDock({
     super.key,
@@ -30,18 +27,6 @@ class HomeFloatingDock extends StatelessWidget {
   final ValueChanged<HomeTab> onSelectTab;
   final VoidCallback onPlusPressed;
 
-  double _resolveInnerRadius(GalleryThemePack pack) {
-    if (pack.usesHardEditorialOutline) return 2.5;
-    if (pack.dockRadius >= 24.0) return 22.0;
-    return 8.0;
-  }
-
-  double _resolvePlusRadius(GalleryThemePack pack) {
-    if (pack.usesHardEditorialOutline) return 3.0;
-    if (pack.dockRadius >= 24.0) return 19.0;
-    return 9.0;
-  }
-
   @override
   Widget build(BuildContext context) {
     final pack = theme.pack;
@@ -54,42 +39,30 @@ class HomeFloatingDock extends StatelessWidget {
         ? AppMotion.reducedMotionFade
         : const Duration(milliseconds: 240);
 
-    final bool isPorcelain = pack.usesHardEditorialOutline;
-    final bool isTeaHerb = pack.id == GalleryThemeId.teaHerb;
-    final bool isCinema = pack.id == GalleryThemeId.eveningCinema;
     final double outerRadius = pack.dockRadius;
-    final double innerRadius = _resolveInnerRadius(pack);
-    final double plusRadius = _resolvePlusRadius(pack);
+    final double innerRadius = (outerRadius - 6.0).clamp(16.0, 24.0);
+    final double plusRadius = (outerRadius - 9.0).clamp(14.0, 20.0);
+    final Color shadowInk =
+        theme.isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
 
-    final Color dockFill = isPorcelain
-        ? pack.paperSurface
-        : theme.glassFillElevated;
-    final Color dockBorder = isPorcelain
-        ? pack.cardBorder
-        : isTeaHerb
-            ? pack.accent.withValues(alpha: 0.56)
-            : isCinema
-                ? pack.accent.withValues(alpha: 0.44)
-                : theme.cardBorderColor;
-    final double dockBorderWidth = isPorcelain
-        ? 1.0
-        : isTeaHerb
-            ? 1.1
-            : isCinema
-                ? 0.95
-                : 0.85;
-    final List<BoxShadow> dockShadows =
-        isPorcelain || pack.shadowStrength <= 0.01
-            ? const <BoxShadow>[]
-            : <BoxShadow>[
-                BoxShadow(
-                  color: pack.isDark
-                      ? Colors.black.withValues(alpha: 0.42)
-                      : theme.subtleShadowColor,
-                  blurRadius: pack.isDark ? 20 : 16,
-                  offset: Offset(0, pack.isDark ? 7 : 5),
-                ),
-              ];
+    final List<BoxShadow> dockShadows = pack.shadowStrength <= 0.01
+        ? const <BoxShadow>[]
+        : <BoxShadow>[
+            BoxShadow(
+              color: shadowInk.withValues(
+                alpha: (theme.isLight ? 0.06 : 0.28) * pack.shadowStrength,
+              ),
+              blurRadius: 10,
+              offset: const Offset(0, 3),
+            ),
+            BoxShadow(
+              color: shadowInk.withValues(
+                alpha: (theme.isLight ? 0.06 : 0.24) * pack.shadowStrength,
+              ),
+              blurRadius: 24,
+              offset: const Offset(0, 10),
+            ),
+          ];
 
     return Center(
       child: AnimatedOpacity(
@@ -106,97 +79,74 @@ class HomeFloatingDock extends StatelessWidget {
               curve: pack.switchCurve,
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(outerRadius),
-                color: dockFill,
+                color: theme.glassFillElevated,
                 border: Border.all(
-                  color: dockBorder,
-                  width: dockBorderWidth,
+                  color: theme.cardBorderColor,
+                  width: pack.cardBorderWidth,
                 ),
                 boxShadow: dockShadows,
               ),
-              child: Stack(
-                children: <Widget>[
-                  if (isTeaHerb)
-                    Positioned.fill(
-                      child: IgnorePointer(
-                        child: CustomPaint(
-                          painter: _DockDoubleLinePainter(
-                            color: pack.accent.withValues(alpha: 0.34),
-                            outerRadius: outerRadius,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 6,
+                  vertical: 5,
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    _DockTabButton(
+                      active: activeTab == HomeTab.albums,
+                      icon: Icons.photo_album_outlined,
+                      activeIcon: Icons.photo_album_rounded,
+                      label: '相册',
+                      theme: theme,
+                      pillRadius: innerRadius,
+                      switchDuration: switchDuration,
+                      onTap: () => onSelectTab(HomeTab.albums),
+                    ),
+                    const SizedBox(width: 4),
+                    _DockTabButton(
+                      active: activeTab == HomeTab.timeline,
+                      icon: Icons.grid_view_outlined,
+                      activeIcon: Icons.grid_view_rounded,
+                      label: '照片',
+                      theme: theme,
+                      pillRadius: innerRadius,
+                      switchDuration: switchDuration,
+                      onTap: () => onSelectTab(HomeTab.timeline),
+                    ),
+                    Container(
+                      width: 0.7,
+                      height: 20,
+                      margin: const EdgeInsets.symmetric(horizontal: 6),
+                      color: theme.dividerColor,
+                    ),
+                    Semantics(
+                      button: true,
+                      label: '新建或导入',
+                      child: SpringPressable(
+                        onTap: onPlusPressed,
+                        borderRadius: plusRadius,
+                        rippleColor: theme.accent,
+                        child: AnimatedContainer(
+                          duration: switchDuration,
+                          curve: pack.switchCurve,
+                          width: 38,
+                          height: 38,
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(plusRadius),
+                            color: theme.controlActiveBg,
+                          ),
+                          child: Icon(
+                            Icons.add_rounded,
+                            size: 20,
+                            color: theme.controlActiveFg,
                           ),
                         ),
                       ),
                     ),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 6,
-                      vertical: 5,
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: <Widget>[
-                        _DockTabButton(
-                          active: activeTab == HomeTab.albums,
-                          icon: Icons.photo_album_outlined,
-                          activeIcon: Icons.photo_album_rounded,
-                          label: '相册',
-                          theme: theme,
-                          pillRadius: innerRadius,
-                          switchDuration: switchDuration,
-                          onTap: () => onSelectTab(HomeTab.albums),
-                        ),
-                        const SizedBox(width: 4),
-                        _DockTabButton(
-                          active: activeTab == HomeTab.timeline,
-                          icon: Icons.grid_view_outlined,
-                          activeIcon: Icons.grid_view_rounded,
-                          label: '照片',
-                          theme: theme,
-                          pillRadius: innerRadius,
-                          switchDuration: switchDuration,
-                          onTap: () => onSelectTab(HomeTab.timeline),
-                        ),
-                        Container(
-                          width: isPorcelain ? 1.0 : 0.85,
-                          height: 20,
-                          margin: const EdgeInsets.symmetric(horizontal: 6),
-                          color: theme.dividerColor,
-                        ),
-                        Semantics(
-                          button: true,
-                          label: '新建或导入',
-                          child: SpringPressable(
-                            onTap: onPlusPressed,
-                            borderRadius: plusRadius,
-                            rippleColor: theme.accent,
-                            child: AnimatedContainer(
-                              duration: switchDuration,
-                              curve: pack.switchCurve,
-                              width: 38,
-                              height: 38,
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(plusRadius),
-                                color: theme.accent,
-                                border: isPorcelain
-                                    ? Border.all(
-                                        color: pack.textPrimary.withValues(
-                                          alpha: 0.55,
-                                        ),
-                                        width: 0.85,
-                                      )
-                                    : null,
-                              ),
-                              child: Icon(
-                                Icons.add_rounded,
-                                size: 20,
-                                color: theme.onAccent,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),
@@ -204,35 +154,6 @@ class HomeFloatingDock extends StatelessWidget {
       ),
     );
   }
-}
-
-class _DockDoubleLinePainter extends CustomPainter {
-  const _DockDoubleLinePainter({
-    required this.color,
-    required this.outerRadius,
-  });
-
-  final Color color;
-  final double outerRadius;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (size.width < 12 || size.height < 12) return;
-    final rect = Offset.zero & size;
-    final inner = rect.deflate(2.8);
-    final double r = (outerRadius - 2.6).clamp(2.0, 24.0);
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(inner, Radius.circular(r)),
-      Paint()
-        ..color = color
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 0.6,
-    );
-  }
-
-  @override
-  bool shouldRepaint(covariant _DockDoubleLinePainter oldDelegate) =>
-      oldDelegate.color != color || oldDelegate.outerRadius != outerRadius;
 }
 
 class _DockTabButton extends StatelessWidget {
@@ -291,7 +212,7 @@ class _DockTabButton extends StatelessWidget {
               const SizedBox(width: 6),
               Text(
                 label,
-                style: AppTheme.secondaryMetaStyle.copyWith(
+                style: ThemeTypography.metaStyle(
                   fontSize: 13,
                   fontWeight: active ? FontWeight.w600 : FontWeight.w400,
                   color: active ? theme.controlActiveFg : theme.textPrimary,
@@ -326,13 +247,14 @@ class HomeTimelineSelectionBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final pack = theme.pack;
     final Duration switchDuration = pack.effectiveSwitchDuration(context);
-    final bool isPorcelain = pack.usesHardEditorialOutline;
     final double barRadius = pack.dockRadius;
     final double btnRadius = pack.controlPillRadius;
     final compact = MediaQuery.sizeOf(context).width <= 350;
     final buttonHPad = compact ? 8.5 : 11.0;
     final buttonFontSize = compact ? 11.5 : 12.5;
     final buttonGap = compact ? 4.5 : 6.0;
+    final Color shadowInk =
+        theme.isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
 
     return MediaQuery.withClampedTextScaling(
       maxScaleFactor: 1.15,
@@ -345,18 +267,20 @@ class HomeTimelineSelectionBar extends StatelessWidget {
         ),
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(barRadius),
-          color: isPorcelain ? pack.paperSurface : theme.glassFillElevated,
+          color: theme.glassFillElevated,
           border: Border.all(
-            color: isPorcelain ? pack.cardBorder : theme.cardBorderColor,
-            width: isPorcelain ? 1.0 : 0.85,
+            color: theme.cardBorderColor,
+            width: pack.cardBorderWidth,
           ),
-          boxShadow: isPorcelain || pack.shadowStrength <= 0.01
+          boxShadow: pack.shadowStrength <= 0.01
               ? const <BoxShadow>[]
               : <BoxShadow>[
                   BoxShadow(
-                    color: theme.subtleShadowColor,
-                    blurRadius: 16,
-                    offset: const Offset(0, 5),
+                    color: shadowInk.withValues(
+                      alpha: (theme.isLight ? 0.06 : 0.26) * pack.shadowStrength,
+                    ),
+                    blurRadius: 18,
+                    offset: const Offset(0, 6),
                   ),
                 ],
         ),
@@ -366,7 +290,7 @@ class HomeTimelineSelectionBar extends StatelessWidget {
               '已选 $selectedCount 帧',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: AppTheme.secondaryMetaStyle.copyWith(
+              style: ThemeTypography.metaStyle(
                 fontSize: compact ? 12 : 13,
                 fontWeight: FontWeight.w500,
                 color: theme.textPrimary,

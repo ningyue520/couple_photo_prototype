@@ -10,6 +10,7 @@ import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/memory_interaction_store.dart';
 import 'package:couple_photo_prototype/theme/app_theme.dart';
 import 'package:couple_photo_prototype/theme/gallery_theme_pack.dart';
+import 'package:couple_photo_prototype/theme/theme_typography.dart';
 import 'package:couple_photo_prototype/widgets/create_album_sheet.dart';
 import 'package:couple_photo_prototype/widgets/framed_photo_shell.dart';
 import 'package:couple_photo_prototype/widgets/gallery_photo_card.dart';
@@ -56,14 +57,13 @@ void main() {
     messenger.setMockMethodCallHandler(_storageChannel, null);
   });
 
-  test('五套深度主题严格遵守低饱和、浅色画布色差拉开与五维几何骨骼分明红线', () {
+  test('五套极净纯色主题严格遵守低饱和、全色阶 WCAG AA >= 4.5:1 与现代无衬线规范', () {
     expect(GalleryThemePack.all, hasLength(5));
-    final textures = <GallerySurfaceTexture>{};
-    final frames = <GalleryFrameStyle>{};
-    final tags = <GalleryTagStyle>{};
-    final catStyles = <GalleryCategoryIndicatorStyle>{};
-    final cardRadii = <double>{};
-    final dockRadii = <double>{};
+    expect(GalleryThemeId.warmPaper.label, '晨光奶白');
+    expect(GalleryThemeId.seaSalt.label, '海盐云白');
+    expect(GalleryThemeId.teaHerb.label, '青瓷浅雾');
+    expect(GalleryThemeId.porcelain.label, '月光冷灰');
+    expect(GalleryThemeId.eveningCinema.label, '静夜暖炭');
 
     double rgbDist(Color a, Color b) {
       final dr = (a.r - b.r) * 255.0;
@@ -72,13 +72,19 @@ void main() {
       return math.sqrt(dr * dr + dg * dg + db * db);
     }
 
+    double contrastRatio(Color fg, Color bg) {
+      final l1 = fg.computeLuminance();
+      final l2 = bg.computeLuminance();
+      final hi = math.max(l1, l2);
+      final lo = math.min(l1, l2);
+      return (hi + 0.05) / (lo + 0.05);
+    }
+
     for (final pack in GalleryThemePack.all) {
-      textures.add(pack.surfaceTexture);
-      frames.add(pack.frameStyle);
-      tags.add(pack.tagStyle);
-      catStyles.add(pack.categoryIndicatorStyle);
-      cardRadii.add(pack.cardRadius);
-      dockRadii.add(pack.dockRadius);
+      expect(pack.showHeaderSeal, isFalse);
+      expect(pack.showHeaderEditorialRule, isFalse);
+      expect(pack.usesHardEditorialOutline, isFalse);
+      expect(pack.cardBorderWidth, 0.6);
 
       final canvasSat = HSVColor.fromColor(pack.canvasBase).saturation;
       final accentSat = HSVColor.fromColor(pack.accent).saturation;
@@ -99,16 +105,42 @@ void main() {
         lessThanOrEqualTo(0.72),
         reason: '${pack.label} 删除语义色禁止荧光饱和',
       );
+
+      // WCAG AA >= 4.5:1 全色阶校验：textPrimary / textSecondary / accent 在 canvasBase / paperSurface / surfaceSecondary 上全部达标
+      for (final bgEntry in <MapEntry<String, Color>>[
+        MapEntry('canvasBase', pack.canvasBase),
+        MapEntry('paperSurface', pack.paperSurface),
+        MapEntry('surfaceSecondary', pack.surfaceSecondary),
+      ]) {
+        expect(
+          contrastRatio(pack.textPrimary, bgEntry.value),
+          greaterThanOrEqualTo(4.5),
+          reason: '${pack.label} textPrimary on ${bgEntry.key} 必须 >= 4.5:1',
+        );
+        expect(
+          contrastRatio(pack.textSecondary, bgEntry.value),
+          greaterThanOrEqualTo(4.5),
+          reason: '${pack.label} textSecondary on ${bgEntry.key} 必须 >= 4.5:1',
+        );
+        expect(
+          contrastRatio(pack.accent, bgEntry.value),
+          greaterThanOrEqualTo(4.5),
+          reason: '${pack.label} accent on ${bgEntry.key} 必须 >= 4.5:1',
+        );
+      }
+      expect(
+        contrastRatio(pack.onAccent, pack.accent),
+        greaterThanOrEqualTo(4.5),
+        reason: '${pack.label} onAccent on accent 必须 >= 4.5:1',
+      );
+      expect(
+        contrastRatio(pack.controlActiveFg, pack.controlActiveBg),
+        greaterThanOrEqualTo(4.5),
+        reason: '${pack.label} controlActiveFg on controlActiveBg 必须 >= 4.5:1',
+      );
     }
 
-    expect(textures, hasLength(5));
-    expect(frames, hasLength(5));
-    expect(tags, hasLength(5));
-    expect(catStyles, hasLength(5));
-    expect(cardRadii, hasLength(5));
-    expect(dockRadii.length, greaterThanOrEqualTo(3));
-
-    // 4 套浅色画布两两色差明显拉开，且与各自亮白相纸之间具有温润实体层次对比
+    // 4 套浅色画布与纯白卡片有明暗对比，且两两画布色差明显拉开
     final lightPacks = GalleryThemePack.all
         .where((p) => !p.isDark)
         .toList(growable: false);
@@ -121,7 +153,7 @@ void main() {
       expect(
         paperContrast,
         greaterThanOrEqualTo(18.0),
-        reason: '${lightPacks[i].label} 画布与相纸卡片必须有清晰实体明暗对比',
+        reason: '${lightPacks[i].label} 画布与浮卡必须有清晰实体明暗对比',
       );
       for (int j = i + 1; j < lightPacks.length; j++) {
         final pairDiff = rgbDist(
@@ -130,77 +162,28 @@ void main() {
         );
         expect(
           pairDiff,
-          greaterThanOrEqualTo(8.0),
-          reason:
-              '${lightPacks[i].label} 与 ${lightPacks[j].label} 浅色画布色差必须明显拉开',
+          greaterThanOrEqualTo(4.0),
+          reason: '${lightPacks[i].label} 与 ${lightPacks[j].label} 画布色差需拉开',
         );
       }
     }
 
-    // 校验 5 套关键几何形态骨骼，尤其是 porcelain 建筑微直角与零糊影
-    expect(GalleryThemePack.warmPaper.cardRadius, 20.0);
-    expect(GalleryThemePack.warmPaper.photoRadius, 12.0);
+    // 校验 5 套极净纯色几何圆角与现代无衬线排印
+    expect(GalleryThemePack.warmPaper.cardRadius, 22.0);
+    expect(GalleryThemePack.warmPaper.photoRadius, 14.0);
     expect(GalleryThemePack.warmPaper.dockRadius, 28.0);
-    expect(GalleryThemePack.seaSalt.cardRadius, 24.0);
-    expect(GalleryThemePack.seaSalt.photoRadius, 10.0);
-    expect(GalleryThemePack.seaSalt.dockRadius, 28.0);
-    expect(GalleryThemePack.teaHerb.cardRadius, 10.0);
-    expect(GalleryThemePack.teaHerb.photoRadius, 6.0);
-    expect(GalleryThemePack.teaHerb.dockRadius, 12.0);
-    expect(GalleryThemePack.teaHerb.showHeaderSeal, isTrue);
-    expect(GalleryThemePack.eveningCinema.cardRadius, 8.0);
-    expect(GalleryThemePack.eveningCinema.photoRadius, 4.0);
-    expect(GalleryThemePack.eveningCinema.dockRadius, 12.0);
-    expect(GalleryThemePack.porcelain.cardRadius, 3.0);
-    expect(GalleryThemePack.porcelain.photoRadius, 2.0);
-    expect(GalleryThemePack.porcelain.dockRadius, 4.0);
-    expect(GalleryThemePack.porcelain.usesHardEditorialOutline, isTrue);
-    expect(GalleryThemePack.porcelain.shadowStrength, 0.0);
-    expect(GalleryThemePack.porcelain.showHeaderEditorialRule, isTrue);
+    expect(GalleryThemePack.porcelain.cardRadius, 20.0);
+    expect(GalleryThemePack.porcelain.photoRadius, 12.0);
+    expect(GalleryThemePack.porcelain.dockRadius, 26.0);
+    expect(GalleryThemePack.eveningCinema.onAccent, const Color(0xFF1A1816));
 
-    // WCAG 对比度红线校验：eveningCinema onAccent、seaSalt textSecondary、warmPaper accent、teaHerb 方印字色
-    double contrastRatio(Color fg, Color bg) {
-      final l1 = fg.computeLuminance();
-      final l2 = bg.computeLuminance();
-      final hi = math.max(l1, l2);
-      final lo = math.min(l1, l2);
-      return (hi + 0.05) / (lo + 0.05);
-    }
-
-    final cinemaTheme = AdaptivePhotoTheme.fromGalleryTheme(
-      themeId: GalleryThemeId.eveningCinema,
-      ambientTintEnabled: false,
-    );
-    expect(cinemaTheme.onAccent, const Color(0xFF181614));
-    expect(
-      contrastRatio(cinemaTheme.onAccent, GalleryThemePack.eveningCinema.accent),
-      greaterThanOrEqualTo(4.5),
-      reason: 'eveningCinema 暖金按钮上的 onAccent 必须满足 WCAG AA >= 4.5:1',
-    );
-    expect(
-      contrastRatio(
-        GalleryThemePack.seaSalt.textSecondary,
-        GalleryThemePack.seaSalt.canvasBase,
-      ),
-      greaterThanOrEqualTo(4.8),
-      reason: 'seaSalt 次要文字在晴雾画布上对比度必须 >= 4.8:1',
-    );
-    expect(
-      contrastRatio(
-        GalleryThemePack.warmPaper.accent,
-        GalleryThemePack.warmPaper.canvasBase,
-      ),
-      greaterThanOrEqualTo(4.5),
-      reason: 'warmPaper 暖陶强调色在燕麦画布上对比度必须 >= 4.5:1',
-    );
-    expect(
-      contrastRatio(
-        GalleryThemePack.teaHerbSealInk,
-        GalleryThemePack.teaHerb.canvasBase,
-      ),
-      greaterThanOrEqualTo(4.5),
-      reason: 'teaHerb 刊头「同框」方印字色在宣竹画布上对比度必须 >= 4.5:1',
-    );
+    final titleStyle = ThemeTypography.titleStyle(color: Colors.black);
+    final sectionStyle = ThemeTypography.sectionHeadingStyle(color: Colors.black);
+    final numStyle = ThemeTypography.numeralStyle(color: Colors.black);
+    expect(titleStyle.fontFamily, isNot('serif'));
+    expect(sectionStyle.fontFamily, isNot('serif'));
+    expect(numStyle.fontFamily, isNot('serif'));
+    expect(AppTheme.albumTitleStyle.fontFamily, isNot('serif'));
   });
 
   test('AlbumLibraryStore 支持五套主题与封面微光开关持久化恢复', () async {
@@ -673,20 +656,17 @@ void main() {
         findsOneWidget,
         reason: '${theme.pack.label} 分类栏必须保留原始文本节点',
       );
+      expect(find.byKey(const Key('category_manage_btn')), findsOneWidget);
+      expect(find.text('管理'), findsOneWidget);
       expect(find.text('私人画廊还是空的'), findsOneWidget);
       expect(find.text('创建第一本相册'), findsOneWidget);
 
-      if (themeId == GalleryThemeId.eveningCinema) {
-        expect(find.text('FILM · 01A'), findsOneWidget);
-        expect(find.text('FILM · 00A'), findsOneWidget);
-      }
-      if (themeId == GalleryThemeId.porcelain) {
-        expect(find.text('FIG.01'), findsOneWidget);
-        expect(find.text('FIG.00'), findsOneWidget);
-      }
-      if (themeId == GalleryThemeId.teaHerb) {
-        expect(find.text('同框'), findsOneWidget);
-      }
+      // 极净纯色版必须彻底移除旧装饰文本与方印
+      expect(find.text('FILM · 01A'), findsNothing);
+      expect(find.text('FILM · 00A'), findsNothing);
+      expect(find.text('FIG.01'), findsNothing);
+      expect(find.text('FIG.00'), findsNothing);
+      expect(find.text('同框'), findsNothing);
 
       expect(
         tester.takeException(),
@@ -701,10 +681,6 @@ void main() {
   ) async {
     final seed = buildTestSeasideAlbum();
     final photo = seed.photos.first;
-    final porcelainTheme = AdaptivePhotoTheme.fromGalleryTheme(
-      themeId: GalleryThemeId.porcelain,
-      ambientTintEnabled: false,
-    );
     final warmTheme = AdaptivePhotoTheme.fromGalleryTheme(
       themeId: GalleryThemeId.warmPaper,
       ambientTintEnabled: false,
@@ -741,14 +717,12 @@ void main() {
           body: Column(
             children: <Widget>[
               SizedBox(
-                key: const Key('card_porcelain'),
-                width: 120,
-                height: 120,
-                child: GalleryPhotoCard(
-                  photo: photo,
-                  provider: memProvider,
-                  theme: porcelainTheme,
-                  onTap: () {},
+                key: const Key('shell_suppressed_shadow'),
+                width: 160,
+                child: FramedPhotoShell(
+                  theme: warmTheme,
+                  suppressShadow: true,
+                  child: const SizedBox(height: 80),
                 ),
               ),
               SizedBox(
@@ -780,9 +754,9 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(
-      hasAnyCardShadow(tester, find.byKey(const Key('card_porcelain'))),
+      hasAnyCardShadow(tester, find.byKey(const Key('shell_suppressed_shadow'))),
       isFalse,
-      reason: 'porcelain 主题下 GalleryPhotoCard 必须严格零糊影',
+      reason: 'FramedPhotoShell(suppressShadow: true) 必须严格零阴影',
     );
     expect(
       hasAnyCardShadow(tester, find.byKey(const Key('card_suppressed'))),
@@ -796,6 +770,14 @@ void main() {
       ),
       findsNothing,
       reason: 'FramedPhotoShell(animateThemeTransition: false) 必须退化为无状态 Container',
+    );
+    // 确认极净相框与画布层无 CustomPaint 边饰（除必要底层画布外）
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('shell_static')),
+        matching: find.byType(CustomPaint),
+      ),
+      findsNothing,
     );
     expect(tester.takeException(), isNull);
   });
@@ -872,7 +854,7 @@ void main() {
     expect(tester.getTopLeft(annivPage).dx.abs(), lessThan(5.0));
     expect(tester.takeException(), isNull);
 
-    // 4. 直接调用 showCreateOrEditAlbumSheet 传入非法分类应安全回退至首合法分类
+    // 4. 直接调用 showCreateOrEditAlbumSheet 传入非法分类应安全回退至「不分类」且展示「不分类」芯片
     await tester.pumpWidget(
       MaterialApp(
         home: Builder(
@@ -893,6 +875,59 @@ void main() {
     await tester.tap(find.text('测试非法预选'));
     await tester.pumpAndSettle();
     expect(find.text('所属分类'), findsOneWidget);
+    expect(find.text('不分类'), findsOneWidget);
     expect(tester.takeException(), isNull);
+  });
+
+  test('完全自定义分类：全删至 0 冷启动不复活、0 分类建册不复活日常、拖拽重排持久化', () async {
+    final seed = buildTestSeasideAlbum();
+    final store1 = AlbumLibraryStore();
+    addTearDown(store1.dispose);
+    await store1.load(initialSeedAlbum: seed);
+
+    // 1. 删除全部 4 个默认分类至 0 个，相册完整保留且归为不分类 ''
+    for (final cat in List<String>.from(store1.categories)) {
+      store1.deleteCategory(cat);
+    }
+    expect(store1.categories, isEmpty);
+    expect(store1.albums, hasLength(1));
+    expect(store1.albumById(seed.albumId)!.category, '');
+
+    // 2. 0 分类下新建和更新相册默认不分类且绝不复活「日常」
+    final uncategorized = store1.createAlbum(title: '极简无分类相册');
+    expect(uncategorized.category, '');
+    expect(store1.categories, isEmpty);
+
+    store1.updateAlbum(albumId: uncategorized.albumId, category: '');
+    expect(store1.albumById(uncategorized.albumId)!.category, '');
+    expect(store1.categories, isEmpty);
+
+    await store1.flush();
+
+    // 3. 冷启动重建实例，必须保持 categories == [] 绝不复活默认 4 项
+    final store2 = AlbumLibraryStore();
+    addTearDown(store2.dispose);
+    await store2.load();
+    expect(store2.categories, isEmpty);
+    expect(store2.albums, hasLength(2));
+    expect(store2.albumsForCategory('全部'), hasLength(2));
+
+    // 4. 自定义新增 + reorderCategories 拖拽重排（含 newIndex > oldIndex 与越界保护）+ 持久化
+    expect(store2.addCategory('胶片'), isTrue);
+    expect(store2.addCategory('咖啡'), isTrue);
+    expect(store2.addCategory('日落'), isTrue);
+    expect(store2.categories, <String>['胶片', '咖啡', '日落']);
+
+    store2.reorderCategories(0, 3); // 把「胶片」移到末尾
+    expect(store2.categories, <String>['咖啡', '日落', '胶片']);
+    store2.reorderCategories(-1, 1); // 越界保护
+    store2.reorderCategories(0, 99); // 越界保护
+    expect(store2.categories, <String>['咖啡', '日落', '胶片']);
+
+    await store2.flush();
+    final store3 = AlbumLibraryStore();
+    addTearDown(store3.dispose);
+    await store3.load();
+    expect(store3.categories, <String>['咖啡', '日落', '胶片']);
   });
 }

@@ -495,6 +495,7 @@ class AlbumModel {
     final date = (json['date'] as String?) ?? '2026.09.19';
     final rawBgmPath = json['bgmPath'];
     final rawBgmTitle = json['bgmTitle'];
+    final rawCategory = json['category'];
     return AlbumModel(
       albumId: json['albumId'] as String,
       title: (json['title'] as String?) ?? '未命名相册',
@@ -503,7 +504,7 @@ class AlbumModel {
       coupleLabel: (json['coupleLabel'] as String?) ?? '我 & 你',
       coverPhotoId: (json['coverPhotoId'] as String?) ?? '',
       closingLine: (json['closingLine'] as String?) ?? '下一次一起去哪里呢',
-      category: (json['category'] as String?) ?? '旅行',
+      category: rawCategory is String ? rawCategory.trim() : '旅行',
       createdAtMs: (json['createdAtMs'] as num?)?.toInt() ?? 0,
       isPinned: (json['isPinned'] as bool?) ?? false,
       bgmPath: rawBgmPath is String && rawBgmPath.trim().isNotEmpty
