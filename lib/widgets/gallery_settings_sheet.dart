@@ -483,6 +483,8 @@ class _GallerySettingsSheetContentState
                                 _buildProgressBanner(theme),
                                 const SizedBox(height: 12),
                               ],
+                              _buildLibraryOverviewBar(theme),
+                              const SizedBox(height: 14),
                               _buildSectionTitle('存储优化', theme),
                               const SizedBox(height: 8),
                               Container(
@@ -584,7 +586,7 @@ class _GallerySettingsSheetContentState
                                       vertical: 6,
                                     ),
                                     child: Text(
-                                      '与你同框 · V6.2',
+                                      '与你同框 · V7.0',
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style:
@@ -610,6 +612,37 @@ class _GallerySettingsSheetContentState
             ),
           );
         },
+      ),
+    );
+  }
+
+  Widget _buildLibraryOverviewBar(AdaptivePhotoTheme theme) {
+    final albumCount = widget.libraryStore.albums.length;
+    final photoCount = widget.libraryStore.allPhotoEntries().length;
+    final motionCount = widget.libraryStore.motionPhotoCount;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(16),
+        color: theme.paperFrameBg,
+        border: Border.all(color: theme.cardBorderColor),
+      ),
+      child: Row(
+        children: <Widget>[
+          Icon(Icons.auto_stories_outlined, size: 16, color: theme.accent),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              '$albumCount 本影集 · $photoCount 帧回忆 · $motionCount 帧动态',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: AppTheme.secondaryMetaStyle.copyWith(
+                fontSize: 12,
+                color: theme.textPrimary,
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }

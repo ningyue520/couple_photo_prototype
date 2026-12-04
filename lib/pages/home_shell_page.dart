@@ -7,6 +7,7 @@ import '../models/album_model.dart';
 import '../services/album_library_store.dart';
 import '../services/memory_interaction_store.dart';
 import '../theme/app_theme.dart';
+import '../theme/gallery_theme_pack.dart';
 import '../utils/image_providers.dart';
 import '../widgets/album_action_sheets.dart';
 import '../widgets/create_album_sheet.dart';
@@ -18,6 +19,8 @@ import '../widgets/memory_search_sheet.dart';
 import '../widgets/photo_zoom_route.dart';
 import '../widgets/silk_shader_canvas.dart';
 import '../widgets/spring_pressable.dart';
+import '../widgets/surface_texture_layer.dart';
+import '../widgets/theme_palette_sheet.dart';
 import 'album_page.dart';
 import 'home/home_album_cards.dart';
 import 'home/home_floating_dock.dart';
@@ -191,25 +194,43 @@ class _HomeShellPageState extends State<HomeShellPage> {
     return topLeft & renderObj.size;
   }
 
+  GalleryThemeId _effectiveThemeId(AlbumLibraryStore store) {
+    if (store.themeAtmosphere == ThemeAtmosphere.velvetDark) {
+      return GalleryThemeId.eveningCinema;
+    }
+    return store.galleryTheme;
+  }
+
   AdaptivePhotoTheme _resolveThemeForCategory(
     String category,
     ThemeAtmosphere atmosphere,
   ) {
     final store = widget.libraryStore;
+    final themeId = _effectiveThemeId(store);
+    final ambient = store.ambientTintEnabled;
     final list = store.albumsForCategory(category);
     for (final album in list) {
       if (album.coverPhotoOrNull != null) {
-        return AdaptivePhotoTheme.fromAlbum(album, atmosphere: atmosphere);
+        return AdaptivePhotoTheme.fromAlbumWithPack(
+          album,
+          themeId: themeId,
+          ambientTintEnabled: ambient,
+        );
       }
     }
     for (final album in store.albums) {
       if (album.coverPhotoOrNull != null) {
-        return AdaptivePhotoTheme.fromAlbum(album, atmosphere: atmosphere);
+        return AdaptivePhotoTheme.fromAlbumWithPack(
+          album,
+          themeId: themeId,
+          ambientTintEnabled: ambient,
+        );
       }
     }
-    return atmosphere == ThemeAtmosphere.morningLight
-        ? AdaptivePhotoTheme.fallbackLight
-        : AdaptivePhotoTheme.fallbackDark;
+    return AdaptivePhotoTheme.fromGalleryTheme(
+      themeId: themeId,
+      ambientTintEnabled: false,
+    );
   }
 
   AdaptivePhotoTheme _resolveCurrentTheme(
@@ -218,13 +239,16 @@ class _HomeShellPageState extends State<HomeShellPage> {
   }) {
     final store = widget.libraryStore;
     final atmosphere = store.themeAtmosphere;
+    final themeId = _effectiveThemeId(store);
+    final ambient = store.ambientTintEnabled;
 
     if (_activeTab == HomeTab.albums) {
       final tabs = _categoryTabs(store);
       if (tabs.isEmpty) {
-        return atmosphere == ThemeAtmosphere.morningLight
-            ? AdaptivePhotoTheme.fallbackLight
-            : AdaptivePhotoTheme.fallbackDark;
+        return AdaptivePhotoTheme.fromGalleryTheme(
+          themeId: themeId,
+          ambientTintEnabled: false,
+        );
       }
       final maxIdx = (tabs.length - 1).toDouble();
       final double fallbackIdx = tabs.indexOf(_selectedCategory).clamp(0, tabs.length - 1).toDouble();
@@ -241,21 +265,24 @@ class _HomeShellPageState extends State<HomeShellPage> {
     }
 
     if (filteredEntries.isNotEmpty) {
-      return AdaptivePhotoTheme.fromPhoto(
-        filteredEntries.first.photo,
-        atmosphere: atmosphere,
+      return AdaptivePhotoTheme.fromGalleryTheme(
+        themeId: themeId,
+        photo: filteredEntries.first.photo,
+        ambientTintEnabled: ambient,
       );
     }
     final all = store.allPhotoEntries();
     if (all.isNotEmpty) {
-      return AdaptivePhotoTheme.fromPhoto(
-        all.first.photo,
-        atmosphere: atmosphere,
+      return AdaptivePhotoTheme.fromGalleryTheme(
+        themeId: themeId,
+        photo: all.first.photo,
+        ambientTintEnabled: ambient,
       );
     }
-    return atmosphere == ThemeAtmosphere.morningLight
-        ? AdaptivePhotoTheme.fallbackLight
-        : AdaptivePhotoTheme.fallbackDark;
+    return AdaptivePhotoTheme.fromGalleryTheme(
+      themeId: themeId,
+      ambientTintEnabled: false,
+    );
   }
 
   List<LibraryPhotoEntry> _filteredTimelineEntries(List<LibraryPhotoEntry> all) {
@@ -284,23 +311,11 @@ class _HomeShellPageState extends State<HomeShellPage> {
     }
   }
 
-  void _cycleAtmosphere() {
-    V3HapticsBridge.trigger('glass_switch');
-    final next = widget.libraryStore.cycleThemeAtmosphere();
-    if (!mounted) return;
-    final theme = _resolveCurrentTheme(
-      _filteredTimelineEntries(widget.libraryStore.allPhotoEntries()),
-    );
-    final IconData icon = switch (next) {
-      ThemeAtmosphere.adaptive => Icons.auto_awesome_outlined,
-      ThemeAtmosphere.morningLight => Icons.wb_sunny_outlined,
-      ThemeAtmosphere.velvetDark => Icons.dark_mode_outlined,
-    };
-    GlassToast.show(
+  void _openThemePaletteSheet(AdaptivePhotoTheme theme) {
+    showThemePaletteSheet(
       context,
-      '画廊氛围 · ${next.label}',
+      libraryStore: widget.libraryStore,
       theme: theme,
-      icon: icon,
     );
   }
 
@@ -470,62 +485,71 @@ class _HomeShellPageState extends State<HomeShellPage> {
     V3HapticsBridge.trigger('light_tap');
     final action = await showModalBottomSheet<String>(
       context: context,
+      isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (sheetCtx) {
+        final maxSheetHeight =
+            (MediaQuery.sizeOf(sheetCtx).height * 0.85).clamp(240.0, 520.0);
         return SafeArea(
           child: Padding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-            child: LiquidGlassContainer(
-              theme: theme,
-              fillColor: theme.glassFillElevated,
-              borderRadius: 24,
-              blurSigma: 12,
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  ListTile(
-                    leading: Icon(Icons.add_photo_alternate_outlined,
-                        color: theme.accent),
-                    title: Text(
-                      '新建一本相册',
-                      style: AppTheme.bodyStyle.copyWith(
-                        color: theme.textPrimary,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: maxSheetHeight),
+              child: LiquidGlassContainer(
+                theme: theme,
+                fillColor: theme.glassFillElevated,
+                borderRadius: 24,
+                blurSigma: 12,
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      ListTile(
+                        leading: Icon(Icons.add_photo_alternate_outlined,
+                            color: theme.accent),
+                        title: Text(
+                          '新建一本相册',
+                          style: AppTheme.bodyStyle.copyWith(
+                            color: theme.textPrimary,
+                          ),
+                        ),
+                        subtitle: Text(
+                          '可命名、选分类并立刻导入照片',
+                          style: AppTheme.secondaryMetaStyle.copyWith(
+                            fontSize: 12,
+                            color: theme.textSecondary,
+                          ),
+                        ),
+                        onTap: () => Navigator.of(sheetCtx).pop('new_album'),
                       ),
-                    ),
-                    subtitle: Text(
-                      '可命名、选分类并立刻导入照片',
-                      style: AppTheme.secondaryMetaStyle.copyWith(
-                        fontSize: 12,
-                        color: theme.textSecondary,
+                      Divider(height: 1, color: theme.dividerColor),
+                      ListTile(
+                        leading: Icon(Icons.photo_library_outlined,
+                            color: theme.accent),
+                        title: Text(
+                          '导入照片并归类',
+                          style: AppTheme.bodyStyle.copyWith(
+                            color: theme.textPrimary,
+                          ),
+                        ),
+                        onTap: () =>
+                            Navigator.of(sheetCtx).pop('import_photos'),
                       ),
-                    ),
-                    onTap: () => Navigator.of(sheetCtx).pop('new_album'),
+                      Divider(height: 1, color: theme.dividerColor),
+                      ListTile(
+                        leading: Icon(Icons.sell_outlined, color: theme.accent),
+                        title: Text(
+                          '新建相册分类',
+                          style: AppTheme.bodyStyle.copyWith(
+                            color: theme.textPrimary,
+                          ),
+                        ),
+                        onTap: () => Navigator.of(sheetCtx).pop('new_category'),
+                      ),
+                    ],
                   ),
-                  Divider(height: 1, color: theme.dividerColor),
-                  ListTile(
-                    leading: Icon(Icons.photo_library_outlined,
-                        color: theme.accent),
-                    title: Text(
-                      '导入照片并归类',
-                      style: AppTheme.bodyStyle.copyWith(
-                        color: theme.textPrimary,
-                      ),
-                    ),
-                    onTap: () => Navigator.of(sheetCtx).pop('import_photos'),
-                  ),
-                  Divider(height: 1, color: theme.dividerColor),
-                  ListTile(
-                    leading: Icon(Icons.sell_outlined, color: theme.accent),
-                    title: Text(
-                      '新建相册分类',
-                      style: AppTheme.bodyStyle.copyWith(
-                        color: theme.textPrimary,
-                      ),
-                    ),
-                    onTap: () => Navigator.of(sheetCtx).pop('new_category'),
-                  ),
-                ],
+                ),
               ),
             ),
           ),
@@ -556,61 +580,74 @@ class _HomeShellPageState extends State<HomeShellPage> {
     final canDelete = widget.libraryStore.categories.length > 1;
     final action = await showModalBottomSheet<String>(
       context: context,
+      isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (sheetCtx) {
+        final maxSheetHeight =
+            (MediaQuery.sizeOf(sheetCtx).height * 0.85).clamp(240.0, 520.0);
         return SafeArea(
           child: Padding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-            child: LiquidGlassContainer(
-              theme: theme,
-              fillColor: theme.glassFillElevated,
-              borderRadius: 24,
-              blurSigma: 12,
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 10),
-                    child: Text(
-                      '管理分类 · $category',
-                      style: AppTheme.chapterQuoteStyle.copyWith(
-                        fontSize: 15,
-                        color: theme.textPrimary,
-                      ),
-                    ),
-                  ),
-                  Divider(height: 1, color: theme.dividerColor),
-                  ListTile(
-                    leading: Icon(Icons.edit_outlined, color: theme.accent),
-                    title: Text(
-                      '重命名分类',
-                      style: TextStyle(color: theme.textPrimary),
-                    ),
-                    onTap: () => Navigator.of(sheetCtx).pop('rename'),
-                  ),
-                  if (canDelete) ...<Widget>[
-                    Divider(height: 1, color: theme.dividerColor),
-                    ListTile(
-                      leading: const Icon(
-                        Icons.delete_outline_rounded,
-                        color: Color(0xFFFF6B7A),
-                      ),
-                      title: const Text(
-                        '删除此分类',
-                        style: TextStyle(color: Color(0xFFFF6B7A)),
-                      ),
-                      subtitle: Text(
-                        '该分类下的相册将自动保留并归入首个可用分类',
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          color: theme.textSecondary,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: maxSheetHeight),
+              child: LiquidGlassContainer(
+                theme: theme,
+                fillColor: theme.glassFillElevated,
+                borderRadius: 24,
+                blurSigma: 12,
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 20,
+                          vertical: 10,
+                        ),
+                        child: Text(
+                          '管理分类 · $category',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: AppTheme.chapterQuoteStyle.copyWith(
+                            fontSize: 15,
+                            color: theme.textPrimary,
+                          ),
                         ),
                       ),
-                      onTap: () => Navigator.of(sheetCtx).pop('delete'),
-                    ),
-                  ],
-                ],
+                      Divider(height: 1, color: theme.dividerColor),
+                      ListTile(
+                        leading: Icon(Icons.edit_outlined, color: theme.accent),
+                        title: Text(
+                          '重命名分类',
+                          style: TextStyle(color: theme.textPrimary),
+                        ),
+                        onTap: () => Navigator.of(sheetCtx).pop('rename'),
+                      ),
+                      if (canDelete) ...<Widget>[
+                        Divider(height: 1, color: theme.dividerColor),
+                        ListTile(
+                          leading: Icon(
+                            Icons.delete_outline_rounded,
+                            color: theme.dangerColor,
+                          ),
+                          title: Text(
+                            '删除此分类',
+                            style: TextStyle(color: theme.dangerColor),
+                          ),
+                          subtitle: Text(
+                            '该分类下的相册将自动保留并归入首个可用分类',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: theme.textSecondary,
+                            ),
+                          ),
+                          onTap: () => Navigator.of(sheetCtx).pop('delete'),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
               ),
             ),
           ),
@@ -649,78 +686,89 @@ class _HomeShellPageState extends State<HomeShellPage> {
     V3HapticsBridge.trigger('light_tap');
     final action = await showModalBottomSheet<String>(
       context: context,
+      isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (sheetCtx) {
+        final maxSheetHeight =
+            (MediaQuery.sizeOf(sheetCtx).height * 0.85).clamp(240.0, 560.0);
         return SafeArea(
           child: Padding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-            child: LiquidGlassContainer(
-              theme: theme,
-              fillColor: theme.glassFillElevated,
-              borderRadius: 24,
-              blurSigma: 12,
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 10),
-                    child: Text(
-                      album.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: AppTheme.chapterQuoteStyle.copyWith(
-                        fontSize: 15.5,
-                        color: theme.textPrimary,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: maxSheetHeight),
+              child: LiquidGlassContainer(
+                theme: theme,
+                fillColor: theme.glassFillElevated,
+                borderRadius: 24,
+                blurSigma: 12,
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 20,
+                          vertical: 10,
+                        ),
+                        child: Text(
+                          album.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: AppTheme.chapterQuoteStyle.copyWith(
+                            fontSize: 15.5,
+                            color: theme.textPrimary,
+                          ),
+                        ),
                       ),
-                    ),
+                      Divider(height: 1, color: theme.dividerColor),
+                      ListTile(
+                        leading: Icon(
+                          album.isPinned
+                              ? Icons.push_pin_rounded
+                              : Icons.push_pin_outlined,
+                          color: theme.accent,
+                        ),
+                        title: Text(
+                          album.isPinned ? '取消置顶' : '置顶到大画报位置',
+                          style: TextStyle(color: theme.textPrimary),
+                        ),
+                        onTap: () => Navigator.of(sheetCtx).pop('pin'),
+                      ),
+                      Divider(height: 1, color: theme.dividerColor),
+                      ListTile(
+                        leading: Icon(Icons.edit_outlined, color: theme.accent),
+                        title: Text(
+                          '编辑相册与分类',
+                          style: TextStyle(color: theme.textPrimary),
+                        ),
+                        onTap: () => Navigator.of(sheetCtx).pop('edit'),
+                      ),
+                      Divider(height: 1, color: theme.dividerColor),
+                      ListTile(
+                        leading: Icon(Icons.add_photo_alternate_outlined,
+                            color: theme.accent),
+                        title: Text(
+                          '添置新照片到本册',
+                          style: TextStyle(color: theme.textPrimary),
+                        ),
+                        onTap: () => Navigator.of(sheetCtx).pop('add_photos'),
+                      ),
+                      Divider(height: 1, color: theme.dividerColor),
+                      ListTile(
+                        leading: Icon(
+                          Icons.delete_outline_rounded,
+                          color: theme.dangerColor,
+                        ),
+                        title: Text(
+                          '删除此相册',
+                          style: TextStyle(color: theme.dangerColor),
+                        ),
+                        onTap: () => Navigator.of(sheetCtx).pop('delete'),
+                      ),
+                    ],
                   ),
-                  Divider(height: 1, color: theme.dividerColor),
-                  ListTile(
-                    leading: Icon(
-                      album.isPinned
-                          ? Icons.push_pin_rounded
-                          : Icons.push_pin_outlined,
-                      color: theme.accent,
-                    ),
-                    title: Text(
-                      album.isPinned ? '取消置顶' : '置顶到大画报位置',
-                      style: TextStyle(color: theme.textPrimary),
-                    ),
-                    onTap: () => Navigator.of(sheetCtx).pop('pin'),
-                  ),
-                  Divider(height: 1, color: theme.dividerColor),
-                  ListTile(
-                    leading: Icon(Icons.edit_outlined, color: theme.accent),
-                    title: Text(
-                      '编辑相册与分类',
-                      style: TextStyle(color: theme.textPrimary),
-                    ),
-                    onTap: () => Navigator.of(sheetCtx).pop('edit'),
-                  ),
-                  Divider(height: 1, color: theme.dividerColor),
-                  ListTile(
-                    leading: Icon(Icons.add_photo_alternate_outlined,
-                        color: theme.accent),
-                    title: Text(
-                      '添置新照片到本册',
-                      style: TextStyle(color: theme.textPrimary),
-                    ),
-                    onTap: () => Navigator.of(sheetCtx).pop('add_photos'),
-                  ),
-                  Divider(height: 1, color: theme.dividerColor),
-                  ListTile(
-                    leading: const Icon(
-                      Icons.delete_outline_rounded,
-                      color: Color(0xFFFF6B7A),
-                    ),
-                    title: const Text(
-                      '删除此相册',
-                      style: TextStyle(color: Color(0xFFFF6B7A)),
-                    ),
-                    onTap: () => Navigator.of(sheetCtx).pop('delete'),
-                  ),
-                ],
+                ),
               ),
             ),
           ),
@@ -770,8 +818,8 @@ class _HomeShellPageState extends State<HomeShellPage> {
             ),
             TextButton(
               onPressed: () => Navigator.of(dCtx).pop(true),
-              child: const Text('确认删除',
-                  style: TextStyle(color: Color(0xFFFF6B7A))),
+              child: Text('确认删除',
+                  style: TextStyle(color: theme.dangerColor)),
             ),
           ],
         ),
@@ -980,7 +1028,7 @@ class _HomeShellPageState extends State<HomeShellPage> {
           ),
           TextButton(
             onPressed: () => Navigator.of(dCtx).pop(true),
-            child: const Text('删除', style: TextStyle(color: Color(0xFFFF6B7A))),
+            child: Text('删除', style: TextStyle(color: theme.dangerColor)),
           ),
         ],
       ),
@@ -1057,10 +1105,31 @@ class _HomeShellPageState extends State<HomeShellPage> {
                           filteredTimeline,
                           categoryPage: pageVal,
                         );
-                        return SilkShaderCanvas(
-                          theme: liveBgTheme,
-                          animate: false,
-                          tyndallIntensity: 0.36,
+                        return Stack(
+                          fit: StackFit.expand,
+                          children: <Widget>[
+                            SilkShaderCanvas(
+                              theme: liveBgTheme,
+                              animate: false,
+                              tyndallIntensity: 0.28,
+                            ),
+                            AnimatedSwitcher(
+                              duration: Duration(
+                                milliseconds:
+                                    MediaQuery.disableAnimationsOf(context)
+                                    ? 120
+                                    : 420,
+                              ),
+                              switchInCurve: Curves.easeOutCubic,
+                              switchOutCurve: Curves.easeInCubic,
+                              child: SurfaceTextureLayer(
+                                key: ValueKey<GalleryThemeId>(
+                                  liveBgTheme.pack.id,
+                                ),
+                                theme: liveBgTheme,
+                              ),
+                            ),
+                          ],
                         );
                       },
                     ),
@@ -1210,7 +1279,7 @@ class _HomeShellPageState extends State<HomeShellPage> {
           albumCount: store.albums.length,
           totalPhotoCount: totalPhotoCount,
           onSearchTap: () => _openSearchSheet(theme),
-          onAtmosphereTap: _cycleAtmosphere,
+          onAtmosphereTap: () => _openThemePaletteSheet(theme),
           onSettingsTap: () => _openSettingsSheet(theme),
           onCoupleProfileTap: () => showCoupleLabelDialog(
             context,
@@ -1413,9 +1482,10 @@ class _HomeShellPageState extends State<HomeShellPage> {
                   padding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
                   child: Builder(
                     builder: (_) {
-                      final featuredTheme = AdaptivePhotoTheme.fromAlbum(
+                      final featuredTheme = AdaptivePhotoTheme.fromAlbumWithPack(
                         featured,
-                        atmosphere: store.themeAtmosphere,
+                        themeId: _effectiveThemeId(store),
+                        ambientTintEnabled: store.ambientTintEnabled,
                       );
                       return HomeFeaturedAlbumCard(
                         album: featured,
@@ -1455,9 +1525,10 @@ class _HomeShellPageState extends State<HomeShellPage> {
                   delegate: SliverChildBuilderDelegate(
                     (context, index) {
                       final album = secondaryAlbums[index];
-                      final albumTheme = AdaptivePhotoTheme.fromAlbum(
+                      final albumTheme = AdaptivePhotoTheme.fromAlbumWithPack(
                         album,
-                        atmosphere: store.themeAtmosphere,
+                        themeId: _effectiveThemeId(store),
+                        ambientTintEnabled: store.ambientTintEnabled,
                       );
                       return Padding(
                         padding: const EdgeInsets.only(bottom: 14),

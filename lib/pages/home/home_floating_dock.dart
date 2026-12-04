@@ -273,7 +273,7 @@ class HomeTimelineSelectionBar extends StatelessWidget {
                       SpringPressable(
                         onTap: selectedCount == 0 ? () {} : onDeletePressed,
                         borderRadius: 999,
-                        rippleColor: const Color(0xFFFF6B7A),
+                        rippleColor: theme.dangerColor,
                         child: Container(
                           padding: EdgeInsets.symmetric(
                             horizontal: buttonHPad,
@@ -281,7 +281,7 @@ class HomeTimelineSelectionBar extends StatelessWidget {
                           ),
                           decoration: BoxDecoration(
                             borderRadius: BorderRadius.circular(999),
-                            color: const Color(0xFFFF6B7A).withValues(
+                            color: theme.dangerColor.withValues(
                               alpha: selectedCount == 0 ? 0.12 : 0.2,
                             ),
                           ),
@@ -291,7 +291,7 @@ class HomeTimelineSelectionBar extends StatelessWidget {
                               fontSize: buttonFontSize,
                               color: selectedCount == 0
                                   ? theme.textSecondary
-                                  : const Color(0xFFFF6B7A),
+                                  : theme.dangerColor,
                             ),
                           ),
                         ),

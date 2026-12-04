@@ -4,7 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../models/album_model.dart';
 import '../../theme/app_theme.dart';
-import '../../widgets/liquid_glass.dart';
+import '../../theme/theme_typography.dart';
 import '../../widgets/spring_pressable.dart';
 
 /// 背面「悬浮磨砂水晶明信片」：自适应明暗 + 顶部下拉翻回引导 + 杂志引文体悄悄话 + 细下划线输入栏。
@@ -67,21 +67,44 @@ class FloatingCrystalPostcard extends StatelessWidget {
                     : (compactViewport ? 14 : 24),
               ),
             ),
-            child: LiquidGlassContainer(
-              borderRadius: 24,
-              blurSigma: 12,
-              theme: theme,
-              tilt: tilt,
-              fillColor: theme.glassFillElevated,
+            child: Container(
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(24),
+                color: theme.paperFrameBg,
+                border: Border.all(color: theme.cardBorderColor, width: 0.8),
+                boxShadow: <BoxShadow>[
+                  BoxShadow(
+                    color: theme.subtleShadowColor,
+                    blurRadius: 24,
+                    offset: const Offset(0, 10),
+                  ),
+                ],
+              ),
               padding: EdgeInsets.fromLTRB(
                 compactViewport ? 16 : 22,
                 compactViewport ? 10 : 12,
                 compactViewport ? 16 : 22,
                 compactViewport ? 12 : 18,
               ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
+              child: Stack(
                 children: <Widget>[
+                  if (!compactViewport)
+                    Positioned(
+                      right: 4,
+                      top: 18,
+                      child: IgnorePointer(
+                        child: CustomPaint(
+                          size: const Size(52, 52),
+                          painter: _PostmarkStampPainter(
+                            color: theme.accent.withValues(alpha: 0.22),
+                            dateText: _shortMonthDay(photo.dateLabel),
+                          ),
+                        ),
+                      ),
+                    ),
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
                   Center(
                     child: Semantics(
                       button: true,
@@ -169,25 +192,47 @@ class FloatingCrystalPostcard extends StatelessWidget {
                     const SizedBox(width: 8),
                     Semantics(
                       button: true,
+                      excludeSemantics: true,
                       label: '导出明信片',
                       child: SpringPressable(
                         onTap: onExportPostcard,
                         borderRadius: 999,
                         rippleColor: theme.accent,
                         child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 11,
-                            vertical: 8,
+                          padding: EdgeInsets.symmetric(
+                            horizontal: compactViewport ? 9 : 11,
+                            vertical: 7,
                           ),
                           decoration: BoxDecoration(
                             borderRadius: BorderRadius.circular(999),
-                            color: theme.cardSurfaceBg,
-                            border: Border.all(color: theme.cardBorderColor),
+                            color: theme.accent.withValues(
+                              alpha: theme.isLight ? 0.10 : 0.18,
+                            ),
+                            border: Border.all(
+                              color: theme.accent.withValues(alpha: 0.28),
+                              width: 0.7,
+                            ),
                           ),
-                          child: Icon(
-                            Icons.auto_awesome_mosaic_outlined,
-                            size: 16,
-                            color: theme.textPrimary,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              Icon(
+                                Icons.auto_awesome_mosaic_outlined,
+                                size: 15,
+                                color: theme.accent,
+                              ),
+                              if (!compactViewport) ...<Widget>[
+                                const SizedBox(width: 4),
+                                Text(
+                                  '明信片',
+                                  style: ThemeTypography.metaStyle(
+                                    color: theme.textPrimary,
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              ],
+                            ],
                           ),
                         ),
                       ),
@@ -288,15 +333,21 @@ class FloatingCrystalPostcard extends StatelessWidget {
                           constraints: const BoxConstraints(maxWidth: 72),
                           child: Container(
                             padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 6,
+                              horizontal: 9,
+                              vertical: 5,
+                            ),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(999),
+                              color: theme.accent.withValues(
+                                alpha: theme.isLight ? 0.10 : 0.18,
+                              ),
                             ),
                             child: Text(
                               activeAuthor,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: AppTheme.eyebrowStyle.copyWith(
-                                fontSize: 12,
+                                fontSize: 11.5,
                                 letterSpacing: 1.0,
                                 color: theme.accent,
                               ),
@@ -331,19 +382,23 @@ class FloatingCrystalPostcard extends StatelessWidget {
                         borderRadius: 999,
                         rippleColor: theme.accent,
                         hapticCue: 'light_tap',
-                        child: Padding(
+                        child: Container(
                           padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
+                            horizontal: 12,
                             vertical: 6,
+                          ),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
+                            color: theme.accent,
                           ),
                           child: Text(
                             '记下',
                             maxLines: 1,
                             style: TextStyle(
-                              fontSize: 13,
+                              fontSize: 12.5,
                               fontWeight: FontWeight.w500,
-                              color: theme.accent,
-                              letterSpacing: 1.2,
+                              color: theme.onAccent,
+                              letterSpacing: 1.0,
                             ),
                           ),
                         ),
@@ -353,10 +408,65 @@ class FloatingCrystalPostcard extends StatelessWidget {
                 ),
               ],
             ),
-          ),
+          ],
         ),
       ),
     ),
+    ),
+    ),
     );
   }
+
+  static String _shortMonthDay(String dateLabel) {
+    final parts = dateLabel.split('.');
+    if (parts.length == 3) {
+      return '${parts[1]}.${parts[2]}';
+    }
+    return dateLabel.length >= 5 ? dateLabel.substring(dateLabel.length - 5) : dateLabel;
+  }
+}
+
+class _PostmarkStampPainter extends CustomPainter {
+  const _PostmarkStampPainter({
+    required this.color,
+    required this.dateText,
+  });
+
+  final Color color;
+  final String dateText;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = Offset(size.width / 2, size.height / 2);
+    final ringPaint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.0;
+
+    canvas.drawCircle(center, size.width * 0.46, ringPaint);
+    canvas.drawCircle(center, size.width * 0.34, ringPaint..strokeWidth = 0.65);
+
+    final textPainter = TextPainter(
+      text: TextSpan(
+        text: dateText,
+        style: TextStyle(
+          color: color,
+          fontSize: 8.5,
+          fontWeight: FontWeight.w600,
+          letterSpacing: 0.6,
+          fontFeatures: ThemeTypography.tabularFigures,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout(maxWidth: size.width * 0.72);
+
+    textPainter.paint(
+      canvas,
+      Offset(center.dx - textPainter.width / 2, center.dy - textPainter.height / 2),
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _PostmarkStampPainter oldDelegate) =>
+      oldDelegate.color != color || oldDelegate.dateText != dateText;
 }

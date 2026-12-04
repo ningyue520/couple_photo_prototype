@@ -161,7 +161,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
                       padding: const EdgeInsets.symmetric(horizontal: 12),
                       decoration: BoxDecoration(
                         borderRadius: BorderRadius.circular(999),
-                        color: theme.cardSurfaceBg,
+                        color: theme.paperFrameBg,
                         border: Border.all(color: theme.cardBorderColor),
                       ),
                       child: Row(
@@ -285,16 +285,25 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
                           children: <Widget>[
-                            Icon(
-                              Icons.search_off_rounded,
-                              size: 38,
-                              color: theme.textSecondary.withValues(
-                                alpha: 0.55,
+                            Container(
+                              width: 56,
+                              height: 56,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: theme.accent.withValues(
+                                  alpha: theme.isLight ? 0.10 : 0.16,
+                                ),
+                              ),
+                              child: Icon(
+                                Icons.search_off_rounded,
+                                size: 26,
+                                color: theme.accent,
                               ),
                             ),
-                            const SizedBox(height: 10),
+                            const SizedBox(height: 12),
                             Text(
                               '没有找到与「$trimmed」相关的记忆',
+                              textAlign: TextAlign.center,
                               style: AppTheme.chapterQuoteStyle.copyWith(
                                 fontSize: 14.5,
                                 color: theme.textPrimary,
@@ -303,7 +312,13 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
                           ],
                         ),
                       )
-                    : _buildResults(matchedAlbums, matchedPhotos, theme, dpr),
+                    : _buildResults(
+                        matchedAlbums,
+                        matchedPhotos,
+                        trimmed,
+                        theme,
+                        dpr,
+                      ),
               ),
             ],
           ),
@@ -315,6 +330,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
   Widget _buildResults(
     List<AlbumModel> albums,
     List<({LibraryPhotoEntry entry, String matchHint})> photos,
+    String query,
     AdaptivePhotoTheme theme,
     double dpr,
   ) {
@@ -340,6 +356,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
           final album = albums[index - 1];
           return _SearchAlbumRow(
             album: album,
+            query: query,
             theme: theme,
             dpr: dpr,
             onTap: () {
@@ -354,6 +371,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
         final photoIndex = index - albumRows - 1;
         return _SearchPhotoRow(
           item: photos[photoIndex],
+          query: query,
           theme: theme,
           dpr: dpr,
           onTap: () {
@@ -369,15 +387,49 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
   }
 }
 
+TextSpan _buildHighlightedTextSpan({
+  required String text,
+  required String query,
+  required TextStyle baseStyle,
+  required Color highlightColor,
+}) {
+  final q = query.trim().toLowerCase();
+  if (q.isEmpty) {
+    return TextSpan(text: text, style: baseStyle);
+  }
+  final lower = text.toLowerCase();
+  final matchIdx = lower.indexOf(q);
+  if (matchIdx < 0) {
+    return TextSpan(text: text, style: baseStyle);
+  }
+  return TextSpan(
+    style: baseStyle,
+    children: <InlineSpan>[
+      if (matchIdx > 0) TextSpan(text: text.substring(0, matchIdx)),
+      TextSpan(
+        text: text.substring(matchIdx, matchIdx + q.length),
+        style: baseStyle.copyWith(
+          color: highlightColor,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+      if (matchIdx + q.length < text.length)
+        TextSpan(text: text.substring(matchIdx + q.length)),
+    ],
+  );
+}
+
 class _SearchAlbumRow extends StatelessWidget {
   const _SearchAlbumRow({
     required this.album,
+    required this.query,
     required this.theme,
     required this.dpr,
     required this.onTap,
   });
 
   final AlbumModel album;
+  final String query;
   final AdaptivePhotoTheme theme;
   final double dpr;
   final VoidCallback onTap;
@@ -431,14 +483,18 @@ class _SearchAlbumRow extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
-                    Text(
-                      album.title,
+                    Text.rich(
+                      _buildHighlightedTextSpan(
+                        text: album.title,
+                        query: query,
+                        baseStyle: AppTheme.chapterQuoteStyle.copyWith(
+                          fontSize: 15,
+                          color: theme.textPrimary,
+                        ),
+                        highlightColor: theme.accent,
+                      ),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: AppTheme.chapterQuoteStyle.copyWith(
-                        fontSize: 15,
-                        color: theme.textPrimary,
-                      ),
                     ),
                     const SizedBox(height: 2),
                     Text(
@@ -465,12 +521,14 @@ class _SearchAlbumRow extends StatelessWidget {
 class _SearchPhotoRow extends StatelessWidget {
   const _SearchPhotoRow({
     required this.item,
+    required this.query,
     required this.theme,
     required this.dpr,
     required this.onTap,
   });
 
   final ({LibraryPhotoEntry entry, String matchHint}) item;
+  final String query;
   final AdaptivePhotoTheme theme;
   final double dpr;
   final VoidCallback onTap;
@@ -515,14 +573,18 @@ class _SearchPhotoRow extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
-                    Text(
-                      item.matchHint,
+                    Text.rich(
+                      _buildHighlightedTextSpan(
+                        text: item.matchHint,
+                        query: query,
+                        baseStyle: AppTheme.bodyStyle.copyWith(
+                          fontSize: 14,
+                          color: theme.textPrimary,
+                        ),
+                        highlightColor: theme.accent,
+                      ),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: AppTheme.bodyStyle.copyWith(
-                        fontSize: 14,
-                        color: theme.textPrimary,
-                      ),
                     ),
                     const SizedBox(height: 2),
                     Text(

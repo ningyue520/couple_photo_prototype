@@ -336,19 +336,26 @@ class PhotoPaletteExtractor {
     }
     final safeHue = refineAccentHue(hsl.hue, hsl.saturation);
     final bool isGreenBand = safeHue >= 118.0 && safeHue <= 170.0;
+    final bool isRedPurpleBand = safeHue >= 265.0 || safeHue < 20.0;
     if (isLight) {
-      final double maxSat = isGreenBand ? 0.36 : 0.48;
-      final double minSat = isGreenBand ? 0.22 : 0.28;
+      final double maxSat = isRedPurpleBand
+          ? 0.34
+          : (isGreenBand ? 0.34 : 0.44);
+      final double minSat = isRedPurpleBand
+          ? 0.18
+          : (isGreenBand ? 0.20 : 0.24);
       return hsl
           .withHue(safeHue)
           .withSaturation(hsl.saturation.clamp(minSat, maxSat))
-          .withLightness(hsl.lightness.clamp(0.40, 0.52))
+          .withLightness(hsl.lightness.clamp(0.42, 0.54))
           .toColor();
     }
-    final double maxSat = isGreenBand ? 0.40 : 0.54;
+    final double maxSat = isRedPurpleBand
+        ? 0.36
+        : (isGreenBand ? 0.38 : 0.48);
     return hsl
         .withHue(safeHue)
-        .withSaturation(hsl.saturation.clamp(0.32, maxSat))
+        .withSaturation(hsl.saturation.clamp(0.24, maxSat))
         .withLightness(hsl.lightness.clamp(0.68, 0.78))
         .toColor();
   }

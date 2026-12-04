@@ -19,6 +19,7 @@ import 'package:couple_photo_prototype/theme/app_theme.dart';
 import 'package:couple_photo_prototype/utils/image_providers.dart';
 import 'package:couple_photo_prototype/widgets/card_swap_stack.dart';
 import 'package:couple_photo_prototype/widgets/create_album_sheet.dart';
+import 'package:couple_photo_prototype/widgets/gallery_photo_card.dart';
 import 'package:couple_photo_prototype/widgets/gallery_settings_sheet.dart';
 import 'package:couple_photo_prototype/widgets/liquid_glass.dart';
 import 'package:couple_photo_prototype/widgets/postcard_export_sheet.dart';
@@ -360,6 +361,8 @@ void main() {
   });
 
   setUp(() {
+    PaintingBinding.instance.imageCache.clear();
+    PaintingBinding.instance.imageCache.clearLiveImages();
     PhotoImageProviders.clearProviderCache();
     PhotoPaletteExtractor.clearCache();
     DiagnosticLogService.instance.clear();
@@ -409,6 +412,8 @@ void main() {
   });
 
   tearDown(() {
+    PaintingBinding.instance.imageCache.clear();
+    PaintingBinding.instance.imageCache.clearLiveImages();
     PhotoImageProviders.clearProviderCache();
     PhotoPaletteExtractor.clearCache();
     DiagnosticLogService.instance.clear();
@@ -669,7 +674,7 @@ void main() {
               reason: '$label: 有胶囊时动态瞬间入口必须顺延至置顶大画报下方',
             );
 
-            // 滚动到 CardSwap 3D 叠牌宽卡并验证零溢出
+            // 滚动到 CardSwap 3D 叠牌宽卡并验证零溢出 + 长按弹出相册上下文菜单零溢出
             final horizontalCard = find.byType(HomeHorizontalAlbumCard);
             await tester.scrollUntilVisible(
               horizontalCard,
@@ -683,6 +688,12 @@ void main() {
             );
             await _pumpFrames(tester, 200);
             expect(horizontalCard, findsOneWidget);
+
+            await tester.longPress(horizontalCard);
+            await _pumpFrames(tester, 360);
+            expect(find.text('删除此相册').hitTestable(), findsOneWidget);
+            Navigator.of(tester.element(find.text('删除此相册'))).pop();
+            await _pumpFrames(tester, 240);
             expect(find.byType(CardSwapStack), findsOneWidget);
 
             // 滚回顶部测试胶囊收起 → 折叠态 → 再展开
@@ -827,6 +838,22 @@ void main() {
             );
             addTearDown(stores.lib.dispose);
             addTearDown(stores.mem.dispose);
+            // 额外创建 5 本 40 字超长相册，压测「移动到相册」在 320×568 @ 1.5x 最大列表高度下绝不溢出
+            for (var extra = 0; extra < 5; extra++) {
+              stores.lib.createAlbum(
+                title: '${kLongAlbumTitle40}_$extra',
+                subtitle: '目标相册 $extra',
+                date: '2025.11.0${extra + 1}',
+                category: '日常',
+                initialPhotos: <PhotoItem>[
+                  _makeExtremePhoto(
+                    id: 'move_target_p_$extra',
+                    assetPath: extra.isEven ? darkPhotoPath : lightPhotoPath,
+                    dateLabel: '2025.11.0${extra + 1}',
+                  ),
+                ],
+              );
+            }
             final album = stores.lib.albums.first;
 
             await tester.pumpWidget(
@@ -842,7 +869,7 @@ void main() {
             );
             await _pumpFrames(tester, 420);
 
-            // 切到网格再切回画册
+            // 切到网格并验证动态筛选
             final gridBtn = find.text('网格');
             expect(gridBtn.hitTestable(), findsOneWidget);
             await tester.tap(gridBtn);
@@ -861,18 +888,77 @@ void main() {
             await tester.tap(allFilter);
             await _pumpFrames(tester, 180);
 
-            // 进入多选模式并选中 1 张验证 4 按钮底栏零溢出
+            // 向下滚动触发吸顶态，验证吸顶栏下「动态」「管理」「更多」唯一且 100% hitTestable
+            await tester.drag(
+              find.byType(CustomScrollView).first,
+              const Offset(0, -460),
+            );
+            await _pumpFrames(tester, 360);
+            expect(
+              find.byKey(const Key('album_filter_motion')).hitTestable(),
+              findsOneWidget,
+              reason: '$label: 吸顶态下动态筛选必须仍可点击',
+            );
             final manageBtn = find.text('管理');
-            expect(manageBtn.hitTestable(), findsOneWidget);
+            expect(
+              manageBtn.hitTestable(),
+              findsOneWidget,
+              reason: '$label: 吸顶态下管理按钮必须唯一且可点击',
+            );
             await tester.tap(manageBtn);
             await _pumpFrames(tester, 200);
-            expect(find.text('整理').hitTestable(), findsOneWidget);
-            expect(find.text('移动').hitTestable(), findsOneWidget);
-            expect(find.text('删除').hitTestable(), findsOneWidget);
+
+            // 点选第 1 张可见网格照片，触发「已选 1 帧」+ 4 按钮同屏（「设为封面/整理/移动/删除」）
+            final visibleCards = find.byType(GalleryPhotoCard).hitTestable();
+            expect(visibleCards, findsWidgets);
+            await tester.tap(visibleCards.first);
+            await _pumpFrames(tester, 200);
+            expect(find.text('已选 1 帧'), findsOneWidget);
+            expect(
+              find.text('设为封面').hitTestable(),
+              findsOneWidget,
+              reason: '$label: 选中1张时「设为封面」必须可点击',
+            );
+            expect(
+              find.text('整理').hitTestable(),
+              findsOneWidget,
+              reason: '$label: 选中1张时「整理」必须可点击',
+            );
+            expect(
+              find.text('移动').hitTestable(),
+              findsOneWidget,
+              reason: '$label: 选中1张时「移动」必须可点击',
+            );
+            expect(
+              find.text('删除').hitTestable(),
+              findsOneWidget,
+              reason: '$label: 选中1张时「删除」必须可点击',
+            );
+
+            // 压测「移动到相册」底部弹窗（6本40字超长名候选相册）
+            await tester.tap(find.text('移动'));
+            await _pumpFrames(tester, 360);
+            expect(find.text('移动到相册'), findsOneWidget);
+            expect(
+              find.text('新建相册').hitTestable(),
+              findsOneWidget,
+              reason: '$label: 移动到相册弹窗中「新建相册」必须可点击',
+            );
+            Navigator.of(tester.element(find.text('移动到相册'))).pop();
+            await _pumpFrames(tester, 300);
+
+            // 压测「批量整理」弹窗在 320×568 @ 1.5x 下零溢出
+            await tester.tap(find.text('整理'));
+            await _pumpFrames(tester, 360);
+            expect(find.text('批量整理（1 张）'), findsOneWidget);
+            expect(find.text('应用').hitTestable(), findsOneWidget);
+            await tester.tap(find.text('取消'));
+            await _pumpFrames(tester, 240);
+
             await tester.tap(find.text('完成'));
             await _pumpFrames(tester, 180);
 
-            // 打开更多菜单并检查 35 字超长曲名 BGM 行 + 配乐子面板
+            // 打开吸顶态「更多」菜单并检查 35 字超长曲名 BGM 行 + 配乐子面板
             final moreBtn = find.byIcon(Icons.more_horiz_rounded);
             expect(moreBtn.hitTestable(), findsOneWidget);
             await tester.tap(moreBtn);
@@ -1012,6 +1098,8 @@ void main() {
                   interactionStore: stores.mem,
                   libraryStore: stores.lib,
                   thumbnailProviders: const <String, ImageProvider>{},
+                  onRequestEditPhoto: (_, _) async {},
+                  onRequestMovePhoto: (_, _) async {},
                 ),
               ),
             );
@@ -1035,10 +1123,12 @@ void main() {
               reason: '$label: 顶栏更多按钮必须可点击',
             );
 
-            // 打开更多菜单（包含 40 字超长相册名「设为「...」封面」）
+            // 打开完整 5 项更多菜单（含 40 字超长相册名「设为「...」封面」+「移动到其他相册」）
             await tester.tap(moreBtn);
             await _pumpFrames(tester, 360);
             expect(find.text('生成明信片分享').hitTestable(), findsOneWidget);
+            expect(find.text('移动到其他相册').hitTestable(), findsOneWidget);
+            expect(find.text('删除这张照片').hitTestable(), findsOneWidget);
             // 关闭更多菜单
             Navigator.of(
               tester.element(find.text('生成明信片分享')),
@@ -2295,7 +2385,9 @@ void main() {
                 .toList(growable: false);
             expect(entries[0].photo.isLivePhoto, isTrue);
 
-            // 预热首图到 ImageCache，确保 ExtendedImageGesture 首帧即可接收 2.0x 缩放
+            // 清理前序测试残留的 pending ImageStreamCompleter，再预热首图到 ImageCache
+            PaintingBinding.instance.imageCache.clear();
+            PaintingBinding.instance.imageCache.clearLiveImages();
             await tester.pumpWidget(
               _wrapViewport(
                 size: const Size(390, 844),
@@ -2420,6 +2512,28 @@ void main() {
           );
         }
 
+        // 额外压测大小写/连字符/点号变体绕过尝试
+        for (final variant in const <String>[
+          'user-photos',
+          'USER_PHOTOS',
+          'user.audio',
+          'library-state',
+          'memories.state',
+          'User_Photos_Leak',
+        ]) {
+          expect(
+            DiagnosticLogService.sanitizeToken(variant, fallback: 'blocked'),
+            'blocked',
+            reason: '脱敏变体 $variant 必须被严格拦截回退',
+          );
+          diag.record(
+            module: variant,
+            action: variant,
+            code: variant,
+            timestampMs: 1765000900000,
+          );
+        }
+
         expect(
           diag.events.length,
           lessThanOrEqualTo(DiagnosticLogService.maxEvents),
@@ -2437,9 +2551,9 @@ void main() {
             },
             <String, Object?>{
               'timestampMs': 1765000999500,
-              'module': 'user_photos',
+              'module': 'user-photos',
               'action': r'D:\secret\user_audio\song.flac',
-              'code': 'user_audio_decode_fail',
+              'code': 'user.audio.decode',
               'count': 1,
             },
           ],
@@ -2448,16 +2562,20 @@ void main() {
         expect(summary, contains('Events: 80'));
         expect(summary, isNot(contains('/')), reason: '摘要绝对禁止包含斜杠 /');
         expect(summary, isNot(contains(r'\')), reason: '摘要绝对禁止包含反斜杠 \\');
-        expect(
-          summary.toLowerCase(),
-          isNot(contains('user_photos')),
-          reason: '摘要绝对禁止泄露私有目录名 user_photos',
-        );
-        expect(
-          summary.toLowerCase(),
-          isNot(contains('user_audio')),
-          reason: '摘要绝对禁止泄露私有目录名 user_audio',
-        );
+        for (final forbidden in const <String>[
+          'user_photos',
+          'user-photos',
+          'user_audio',
+          'user-audio',
+          'library_state',
+          'memories_state',
+        ]) {
+          expect(
+            summary.toLowerCase(),
+            isNot(contains(forbidden)),
+            reason: '摘要绝对禁止泄露私有存储标识 $forbidden',
+          );
+        }
         expect(
           RegExp(r'[\u4e00-\u9fff]').hasMatch(summary),
           isFalse,

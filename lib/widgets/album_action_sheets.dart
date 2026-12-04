@@ -68,58 +68,66 @@ Future<List<ImportedPhotoRecord>> showImportPhotosSheet(
   V3HapticsBridge.trigger('light_tap');
   final choice = await showModalBottomSheet<String>(
     context: context,
+    isScrollControlled: true,
     backgroundColor: Colors.transparent,
     builder: (sheetCtx) {
+      final maxSheetHeight =
+          (MediaQuery.sizeOf(sheetCtx).height * 0.85).clamp(240.0, 520.0);
       return SafeArea(
         child: Padding(
           padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-          child: LiquidGlassContainer(
-            theme: theme,
-            fillColor: theme.glassFillElevated,
-            borderRadius: 24,
-            padding: const EdgeInsets.symmetric(vertical: 10),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 8, 20, 10),
-                  child: Row(
-                    children: <Widget>[
-                      Expanded(
-                        child: Text(
-                          '收录新照片',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: AppTheme.chapterQuoteStyle.copyWith(
-                            color: theme.textPrimary,
-                            fontSize: 16,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: maxSheetHeight),
+            child: LiquidGlassContainer(
+              theme: theme,
+              fillColor: theme.glassFillElevated,
+              borderRadius: 24,
+              padding: const EdgeInsets.symmetric(vertical: 10),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(20, 8, 20, 10),
+                      child: Row(
+                        children: <Widget>[
+                          Expanded(
+                            child: Text(
+                              '收录新照片',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: AppTheme.chapterQuoteStyle.copyWith(
+                                color: theme.textPrimary,
+                                fontSize: 16,
+                              ),
+                            ),
                           ),
-                        ),
+                        ],
                       ),
-                    ],
-                  ),
+                    ),
+                    Divider(height: 1, color: theme.dividerColor),
+                    if (previousImport != null)
+                      _SheetOptionRow(
+                        icon: Icons.history_rounded,
+                        title: '继续上次导入（${previousImport.photos.length} 张）',
+                        theme: theme,
+                        onTap: () => Navigator.of(sheetCtx).pop('recover'),
+                      ),
+                    _SheetOptionRow(
+                      icon: Icons.photo_library_outlined,
+                      title: '从手机相册选择（支持多选）',
+                      theme: theme,
+                      onTap: () => Navigator.of(sheetCtx).pop('pick'),
+                    ),
+                    _SheetOptionRow(
+                      icon: Icons.photo_camera_outlined,
+                      title: '拍一张立刻收录',
+                      theme: theme,
+                      onTap: () => Navigator.of(sheetCtx).pop('camera'),
+                    ),
+                  ],
                 ),
-                Divider(height: 1, color: theme.dividerColor),
-                if (previousImport != null)
-                  _SheetOptionRow(
-                    icon: Icons.history_rounded,
-                    title: '继续上次导入（${previousImport.photos.length} 张）',
-                    theme: theme,
-                    onTap: () => Navigator.of(sheetCtx).pop('recover'),
-                  ),
-                _SheetOptionRow(
-                  icon: Icons.photo_library_outlined,
-                  title: '从手机相册选择（支持多选）',
-                  theme: theme,
-                  onTap: () => Navigator.of(sheetCtx).pop('pick'),
-                ),
-                _SheetOptionRow(
-                  icon: Icons.photo_camera_outlined,
-                  title: '拍一张立刻收录',
-                  theme: theme,
-                  onTap: () => Navigator.of(sheetCtx).pop('camera'),
-                ),
-              ],
+              ),
             ),
           ),
         ),
@@ -1029,147 +1037,159 @@ Future<String?> showMovePhotosSheet(
 
   return showModalBottomSheet<String>(
     context: context,
+    isScrollControlled: true,
     backgroundColor: Colors.transparent,
     builder: (sheetCtx) {
+      final maxSheetHeight =
+          (MediaQuery.sizeOf(sheetCtx).height * 0.85).clamp(240.0, 560.0);
       return SafeArea(
         child: Padding(
           padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-          child: LiquidGlassContainer(
-            theme: theme,
-            fillColor: theme.glassFillElevated,
-            borderRadius: 24,
-            padding: const EdgeInsets.symmetric(vertical: 12),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 6, 16, 10),
-                  child: Row(
-                    children: <Widget>[
-                      Expanded(
-                        child: Text(
-                          '移动到相册',
-                          style: AppTheme.chapterQuoteStyle.copyWith(
-                            fontSize: 16,
-                            color: theme.textPrimary,
-                          ),
-                        ),
-                      ),
-                      TextButton.icon(
-                        onPressed: () async {
-                          final created = await showCreateOrEditAlbumSheet(
-                            sheetCtx,
-                            libraryStore: libraryStore,
-                            theme: theme,
-                          );
-                          if (created != null && sheetCtx.mounted) {
-                            Navigator.of(sheetCtx).pop(created.albumId);
-                          }
-                        },
-                        icon: Icon(Icons.add_rounded, size: 18, color: theme.accent),
-                        label: Text(
-                          '新建相册',
-                          style: TextStyle(color: theme.accent, fontSize: 13),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                Divider(height: 1, color: theme.dividerColor),
-                if (candidates.isEmpty)
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: maxSheetHeight),
+            child: LiquidGlassContainer(
+              theme: theme,
+              fillColor: theme.glassFillElevated,
+              borderRadius: 24,
+              padding: const EdgeInsets.symmetric(vertical: 12),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
                   Padding(
-                    padding: const EdgeInsets.all(24),
-                    child: Text(
-                      '还没有其他相册，点右上角新建一个吧',
-                      style: AppTheme.secondaryMetaStyle.copyWith(
-                        color: theme.textSecondary,
-                      ),
-                    ),
-                  )
-                else
-                  ConstrainedBox(
-                    constraints: const BoxConstraints(maxHeight: 280),
-                    child: ListView.builder(
-                      shrinkWrap: true,
-                      itemCount: candidates.length,
-                      itemBuilder: (context, index) {
-                        final target = candidates[index];
-                        final cover = target.coverPhotoOrNull;
-                        return InkWell(
-                          onTap: () =>
-                              Navigator.of(sheetCtx).pop(target.albumId),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 20,
-                              vertical: 10,
-                            ),
-                            child: Row(
-                              children: <Widget>[
-                                ClipRRect(
-                                  borderRadius: BorderRadius.circular(8),
-                                  child: SizedBox(
-                                    width: 44,
-                                    height: 44,
-                                    child: cover != null
-                                        ? Image(
-                                            image: PhotoImageProviders.stillForTier(
-                                              cover.assetPath,
-                                              tier: PhotoDecodeTier.microGrid,
-                                              logicalScreenWidth: 360,
-                                              devicePixelRatio: 2,
-                                              isAnimated: cover.isAnimatedImage,
-                                            ),
-                                            fit: BoxFit.cover,
-                                          )
-                                        : ColoredBox(
-                                            color: theme.accentSoft,
-                                            child: Icon(
-                                              Icons.photo_album_outlined,
-                                              size: 20,
-                                              color: theme.accent,
-                                            ),
-                                          ),
-                                  ),
-                                ),
-                                const SizedBox(width: 12),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: <Widget>[
-                                      Text(
-                                        target.title,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: AppTheme.bodyStyle.copyWith(
-                                          color: theme.textPrimary,
-                                        ),
-                                      ),
-                                      Text(
-                                        '${target.category} · ${target.photos.length} 张',
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: AppTheme.secondaryMetaStyle
-                                            .copyWith(
-                                              fontSize: 11.5,
-                                              color: theme.textSecondary,
-                                            ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                Icon(
-                                  Icons.chevron_right_rounded,
-                                  color: theme.textSecondary,
-                                ),
-                              ],
+                    padding: const EdgeInsets.fromLTRB(20, 6, 16, 10),
+                    child: Row(
+                      children: <Widget>[
+                        Expanded(
+                          child: Text(
+                            '移动到相册',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: AppTheme.chapterQuoteStyle.copyWith(
+                              fontSize: 16,
+                              color: theme.textPrimary,
                             ),
                           ),
-                        );
-                      },
+                        ),
+                        TextButton.icon(
+                          onPressed: () async {
+                            final created = await showCreateOrEditAlbumSheet(
+                              sheetCtx,
+                              libraryStore: libraryStore,
+                              theme: theme,
+                            );
+                            if (created != null && sheetCtx.mounted) {
+                              Navigator.of(sheetCtx).pop(created.albumId);
+                            }
+                          },
+                          icon: Icon(Icons.add_rounded,
+                              size: 18, color: theme.accent),
+                          label: Text(
+                            '新建相册',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(color: theme.accent, fontSize: 13),
+                          ),
+                        ),
+                      ],
                     ),
                   ),
-              ],
+                  Divider(height: 1, color: theme.dividerColor),
+                  if (candidates.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Text(
+                        '还没有其他相册，点右上角新建一个吧',
+                        style: AppTheme.secondaryMetaStyle.copyWith(
+                          color: theme.textSecondary,
+                        ),
+                      ),
+                    )
+                  else
+                    Flexible(
+                      child: ListView.builder(
+                        shrinkWrap: true,
+                        itemCount: candidates.length,
+                        itemBuilder: (context, index) {
+                          final target = candidates[index];
+                          final cover = target.coverPhotoOrNull;
+                          return InkWell(
+                            onTap: () =>
+                                Navigator.of(sheetCtx).pop(target.albumId),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 20,
+                                vertical: 10,
+                              ),
+                              child: Row(
+                                children: <Widget>[
+                                  ClipRRect(
+                                    borderRadius: BorderRadius.circular(8),
+                                    child: SizedBox(
+                                      width: 44,
+                                      height: 44,
+                                      child: cover != null
+                                          ? Image(
+                                              image: PhotoImageProviders
+                                                  .stillForTier(
+                                                cover.assetPath,
+                                                tier: PhotoDecodeTier.microGrid,
+                                                logicalScreenWidth: 360,
+                                                devicePixelRatio: 2,
+                                                isAnimated:
+                                                    cover.isAnimatedImage,
+                                              ),
+                                              fit: BoxFit.cover,
+                                            )
+                                          : ColoredBox(
+                                              color: theme.accentSoft,
+                                              child: Icon(
+                                                Icons.photo_album_outlined,
+                                                size: 20,
+                                                color: theme.accent,
+                                              ),
+                                            ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 12),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: <Widget>[
+                                        Text(
+                                          target.title,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: AppTheme.bodyStyle.copyWith(
+                                            color: theme.textPrimary,
+                                          ),
+                                        ),
+                                        Text(
+                                          '${target.category} · ${target.photos.length} 张',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: AppTheme.secondaryMetaStyle
+                                              .copyWith(
+                                                fontSize: 11.5,
+                                                color: theme.textSecondary,
+                                              ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  Icon(
+                                    Icons.chevron_right_rounded,
+                                    color: theme.textSecondary,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                ],
+              ),
             ),
           ),
         ),

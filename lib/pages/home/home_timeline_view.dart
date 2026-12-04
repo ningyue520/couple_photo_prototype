@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../services/album_library_store.dart';
 import '../../services/memory_interaction_store.dart';
 import '../../theme/app_theme.dart';
+import '../../theme/theme_typography.dart';
 import '../../utils/image_providers.dart';
 import '../../widgets/gallery_photo_card.dart';
 import '../../widgets/liquid_glass.dart';
@@ -361,25 +362,11 @@ class HomeTimelineView extends StatelessWidget {
           for (final group in groups) ...<Widget>[
             SliverToBoxAdapter(
               child: Padding(
-                padding: const EdgeInsets.fromLTRB(20, 14, 20, 8),
-                child: Row(
-                  children: <Widget>[
-                    Text(
-                      group.dateLabel,
-                      style: AppTheme.chapterQuoteStyle.copyWith(
-                        fontSize: 15,
-                        color: theme.textPrimary,
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Text(
-                      '${group.entries.length}张',
-                      style: AppTheme.secondaryMetaStyle.copyWith(
-                        fontSize: 11.5,
-                        color: theme.textSecondary,
-                      ),
-                    ),
-                  ],
+                padding: const EdgeInsets.fromLTRB(20, 16, 20, 9),
+                child: _TimelineDateSectionHeader(
+                  dateLabel: group.dateLabel,
+                  count: group.entries.length,
+                  theme: theme,
                 ),
               ),
             ),
@@ -403,7 +390,7 @@ class HomeTimelineView extends StatelessWidget {
                     final hasWhisper =
                         interactionStore.whispersFor(entry.photo).isNotEmpty;
 
-                    return Stack(
+                    final photoCard = Stack(
                       fit: StackFit.expand,
                       children: <Widget>[
                         GalleryPhotoCard(
@@ -413,7 +400,7 @@ class HomeTimelineView extends StatelessWidget {
                           lightweight: true,
                           sourceKey: keyForPhotoId(entry.photo.id),
                           hiddenPhotoIdListenable: hiddenSourcePhotoId,
-                          borderRadius: gridColumns == 4 ? 8 : 11,
+                          borderRadius: gridColumns == 4 ? 8 : (gridColumns == 2 ? 10 : 11),
                           selectionMode: isSelecting,
                           isSelected: selected,
                           onTap: () {
@@ -444,7 +431,7 @@ class HomeTimelineView extends StatelessWidget {
                                 ),
                                 decoration: BoxDecoration(
                                   borderRadius: BorderRadius.circular(999),
-                                  color: Colors.black.withValues(alpha: 0.48),
+                                  color: AppTheme.warmScrimDark.withValues(alpha: 0.56),
                                 ),
                                 child: Row(
                                   mainAxisSize: MainAxisSize.min,
@@ -470,6 +457,65 @@ class HomeTimelineView extends StatelessWidget {
                           ),
                       ],
                     );
+
+                    if (gridColumns == 2) {
+                      final captionText = entry.photo.caption.trim().isNotEmpty
+                          ? entry.photo.caption.trim()
+                          : entry.photo.location;
+                      return Container(
+                        padding: const EdgeInsets.fromLTRB(5, 5, 5, 6),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(14),
+                          color: theme.paperFrameBg,
+                          border: Border.all(
+                            color: theme.cardBorderColor,
+                            width: 0.7,
+                          ),
+                          boxShadow: <BoxShadow>[
+                            BoxShadow(
+                              color: theme.subtleShadowColor,
+                              blurRadius: 10,
+                              offset: const Offset(0, 3),
+                            ),
+                          ],
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: <Widget>[
+                            Expanded(child: photoCard),
+                            const SizedBox(height: 5),
+                            Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 3),
+                              child: Row(
+                                children: <Widget>[
+                                  Text(
+                                    entry.photo.timeLabel,
+                                    style: ThemeTypography.metaStyle(
+                                      color: theme.accent,
+                                      fontSize: 10,
+                                      fontWeight: FontWeight.w500,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 5),
+                                  Expanded(
+                                    child: Text(
+                                      captionText,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: ThemeTypography.metaStyle(
+                                        color: theme.textSecondary,
+                                        fontSize: 10.5,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      );
+                    }
+                    return photoCard;
                   },
                   childCount: group.entries.length,
                 ),
@@ -477,13 +523,80 @@ class HomeTimelineView extends StatelessWidget {
                   crossAxisCount: gridColumns,
                   crossAxisSpacing: gridColumns == 4 ? 5 : 8,
                   mainAxisSpacing: gridColumns == 4 ? 5 : 8,
-                  childAspectRatio: 1.0,
+                  childAspectRatio: gridColumns == 2 ? 0.84 : 1.0,
                 ),
               ),
             ),
           ],
           SliverToBoxAdapter(child: SizedBox(height: safeBottom + 104)),
         ],
+      ],
+    );
+  }
+}
+
+class _TimelineDateSectionHeader extends StatelessWidget {
+  const _TimelineDateSectionHeader({
+    required this.dateLabel,
+    required this.count,
+    required this.theme,
+  });
+
+  final String dateLabel;
+  final int count;
+  final AdaptivePhotoTheme theme;
+
+  @override
+  Widget build(BuildContext context) {
+    final parts = dateLabel.split('.');
+    final hasFullParts = parts.length == 3 && parts[0].length == 4;
+    final monthDay = hasFullParts ? '${parts[1]}.${parts[2]}' : dateLabel;
+    final yearPrefix = hasFullParts ? '${parts[0]} · ' : '';
+
+    return Row(
+      children: <Widget>[
+        Container(
+          width: 6,
+          height: 6,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: theme.accent,
+          ),
+        ),
+        const SizedBox(width: 8),
+        Text(
+          monthDay,
+          style: ThemeTypography.numeralStyle(
+            color: theme.textPrimary,
+            fontSize: 17,
+            fontWeight: FontWeight.w500,
+          ),
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Row(
+            children: <Widget>[
+              Flexible(
+                child: Text(
+                  '$yearPrefix$count 帧',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.metaStyle(
+                    color: theme.textSecondary,
+                    fontSize: 11.5,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Container(
+                  height: 0.6,
+                  color: theme.dividerColor,
+                ),
+              ),
+            ],
+          ),
+        ),
       ],
     );
   }

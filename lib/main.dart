@@ -165,6 +165,10 @@ class _CouplePhotoAppState extends State<CouplePhotoApp> {
               if (shouldShowIntro)
                 IntroRitualOverlay(
                   coupleLabel: _libraryStore.coupleLabel,
+                  theme: AdaptivePhotoTheme.fromGalleryTheme(
+                    themeId: _libraryStore.galleryTheme,
+                    ambientTintEnabled: false,
+                  ),
                   onFinished: () {
                     _libraryStore.markIntroSeen();
                     if (mounted) {

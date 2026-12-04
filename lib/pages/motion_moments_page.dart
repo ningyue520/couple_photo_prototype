@@ -362,9 +362,9 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
           ),
           TextButton(
             onPressed: () => Navigator.of(dCtx).pop(true),
-            child: const Text(
+            child: Text(
               '确认删除',
-              style: TextStyle(color: Color(0xFFFF6B7A)),
+              style: TextStyle(color: theme.dangerColor),
             ),
           ),
         ],

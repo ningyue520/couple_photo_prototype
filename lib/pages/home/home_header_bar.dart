@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../theme/app_theme.dart';
+import '../../theme/theme_typography.dart';
 import '../../widgets/liquid_glass.dart';
 import '../../widgets/spring_pressable.dart';
 
@@ -34,12 +35,6 @@ class HomeMagazineHeader extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final IconData atmosphereIcon = switch (atmosphere) {
-      ThemeAtmosphere.adaptive => Icons.auto_awesome_outlined,
-      ThemeAtmosphere.morningLight => Icons.wb_sunny_outlined,
-      ThemeAtmosphere.velvetDark => Icons.dark_mode_outlined,
-    };
-
     return SafeArea(
       bottom: false,
       child: Padding(
@@ -57,86 +52,63 @@ class HomeMagazineHeader extends StatelessWidget {
                     overflow: TextOverflow.ellipsis,
                     style: AppTheme.albumTitleStyle.copyWith(
                       fontSize: 28,
-                      letterSpacing: 1.4,
+                      letterSpacing: theme.pack.titleLetterSpacing,
                       color: theme.textPrimary,
                     ),
                   ),
                 ),
                 const SizedBox(width: 8),
-                Semantics(
-                  button: true,
-                  label: '搜索回忆',
-                  child: SpringPressable(
-                    onTap: onSearchTap,
-                    borderRadius: 999,
-                    rippleColor: theme.accent,
-                    child: LiquidGlassContainer(
-                      theme: theme,
-                      borderRadius: 999,
-                      blurSigma: 0,
-                      enableBlur: false,
-                      fillColor: theme.glassFillElevated,
-                      padding: const EdgeInsets.all(8.5),
-                      child: Icon(
-                        Icons.search_rounded,
-                        size: 18,
-                        color: theme.textPrimary,
-                      ),
-                    ),
+                LiquidGlassContainer(
+                  theme: theme,
+                  borderRadius: 999,
+                  blurSigma: 0,
+                  enableBlur: false,
+                  fillColor: theme.glassFillElevated,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 4,
+                    vertical: 3,
                   ),
-                ),
-                const SizedBox(width: 6),
-                Semantics(
-                  button: true,
-                  label: '切换主题氛围',
-                  child: SpringPressable(
-                    onTap: onAtmosphereTap,
-                    borderRadius: 999,
-                    rippleColor: theme.accent,
-                    child: LiquidGlassContainer(
-                      theme: theme,
-                      borderRadius: 999,
-                      blurSigma: 0,
-                      enableBlur: false,
-                      fillColor: theme.glassFillElevated,
-                      padding: const EdgeInsets.all(8.5),
-                      child: Icon(
-                        atmosphereIcon,
-                        size: 18,
-                        color: theme.textPrimary,
-                      ),
-                    ),
-                  ),
-                ),
-                if (onSettingsTap != null) ...<Widget>[
-                  const SizedBox(width: 6),
-                  Semantics(
-                    button: true,
-                    label: '画廊设置与备份',
-                    child: SpringPressable(
-                      key: const Key('home_settings_btn'),
-                      onTap: onSettingsTap!,
-                      borderRadius: 999,
-                      rippleColor: theme.accent,
-                      child: LiquidGlassContainer(
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      _HeaderCapsuleAction(
+                        icon: Icons.search_rounded,
+                        semanticLabel: '搜索回忆',
                         theme: theme,
-                        borderRadius: 999,
-                        blurSigma: 0,
-                        enableBlur: false,
-                        fillColor: theme.glassFillElevated,
-                        padding: const EdgeInsets.all(8.5),
-                        child: Icon(
-                          Icons.tune_rounded,
-                          size: 18,
-                          color: theme.textPrimary,
-                        ),
+                        onTap: onSearchTap,
                       ),
-                    ),
+                      Container(
+                        width: 0.6,
+                        height: 14,
+                        color: theme.dividerColor,
+                      ),
+                      _HeaderCapsuleAction(
+                        icon: Icons.palette_outlined,
+                        semanticLabel: '切换主题氛围',
+                        theme: theme,
+                        accentTint: true,
+                        onTap: onAtmosphereTap,
+                      ),
+                      if (onSettingsTap != null) ...<Widget>[
+                        Container(
+                          width: 0.6,
+                          height: 14,
+                          color: theme.dividerColor,
+                        ),
+                        _HeaderCapsuleAction(
+                          buttonKey: const Key('home_settings_btn'),
+                          icon: Icons.tune_rounded,
+                          semanticLabel: '画廊设置与备份',
+                          theme: theme,
+                          onTap: onSettingsTap!,
+                        ),
+                      ],
+                    ],
                   ),
-                ],
+                ),
               ],
             ),
-            const SizedBox(height: 4),
+            const SizedBox(height: 5),
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: <Widget>[
@@ -175,6 +147,7 @@ class HomeMagazineHeader extends StatelessWidget {
                               style: AppTheme.secondaryMetaStyle.copyWith(
                                 fontSize: 12.5,
                                 color: theme.textPrimary,
+                                fontFeatures: ThemeTypography.tabularFigures,
                               ),
                             ),
                           ),
@@ -197,11 +170,52 @@ class HomeMagazineHeader extends StatelessWidget {
                   style: AppTheme.secondaryMetaStyle.copyWith(
                     fontSize: 11.5,
                     color: theme.textSecondary,
+                    fontFeatures: ThemeTypography.tabularFigures,
                   ),
                 ),
               ],
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+class _HeaderCapsuleAction extends StatelessWidget {
+  const _HeaderCapsuleAction({
+    this.buttonKey,
+    required this.icon,
+    required this.semanticLabel,
+    required this.theme,
+    required this.onTap,
+    this.accentTint = false,
+  });
+
+  final Key? buttonKey;
+  final IconData icon;
+  final String semanticLabel;
+  final AdaptivePhotoTheme theme;
+  final VoidCallback onTap;
+  final bool accentTint;
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      button: true,
+      label: semanticLabel,
+      child: SpringPressable(
+        key: buttonKey,
+        onTap: onTap,
+        borderRadius: 999,
+        rippleColor: theme.accent,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 7.5, vertical: 5.5),
+          child: Icon(
+            icon,
+            size: 17.5,
+            color: accentTint ? theme.accent : theme.textPrimary,
+          ),
         ),
       ),
     );

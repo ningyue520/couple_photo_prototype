@@ -260,21 +260,27 @@ void main() {
       findsOneWidget,
     );
 
-    // 5. 切换主题氛围（智能随图 -> 浅色晨光 -> 深色暗房）并验证顶部悬浮 GlassToast 不出现 SnackBar
+    // 5. 点击主题画板入口，切换海盐晴空与晚风映室两套深度主题并关闭画板
     expect(libraryStore.themeAtmosphere, ThemeAtmosphere.adaptive);
     await tester.tap(find.bySemanticsLabel('切换主题氛围'));
-    await pumpFrames(tester, 250);
+    await pumpFrames(tester, 350);
+    expect(find.byKey(const Key('theme_palette_sheet')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('theme_option_sea_salt')));
+    await pumpFrames(tester, 300);
     expect(libraryStore.themeAtmosphere, ThemeAtmosphere.morningLight);
-    expect(find.byType(SnackBar), findsNothing);
-    expect(find.text('画廊氛围 · 浅色晨光'), findsOneWidget);
 
-    await tester.tap(find.bySemanticsLabel('切换主题氛围'));
-    await pumpFrames(tester, 250);
+    final eveningOption = find.byKey(
+      const Key('theme_option_evening_cinema'),
+    );
+    await tester.ensureVisible(eveningOption);
+    await pumpFrames(tester, 200);
+    await tester.tap(eveningOption);
+    await pumpFrames(tester, 300);
     expect(libraryStore.themeAtmosphere, ThemeAtmosphere.velvetDark);
-    expect(find.text('画廊氛围 · 深色暗房'), findsOneWidget);
-    // 等待 GlassToast 自动淡出（1.6s + 220ms）
-    await pumpFrames(tester, 1950);
-    expect(find.text('画廊氛围 · 深色暗房'), findsNothing);
+
+    await tester.tap(find.byKey(const Key('theme_palette_close_btn')));
+    await pumpFrames(tester, 350);
+    expect(find.byKey(const Key('theme_palette_sheet')), findsNothing);
 
     // 6. 打开双人档案与纪念日弹窗，验证中文日期选择器并保存签名
     await tester.tap(find.textContaining('小满 & 阿泽'));

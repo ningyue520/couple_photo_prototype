@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
 import '../theme/app_theme.dart';
+import '../theme/gallery_theme_pack.dart';
 import '../utils/image_providers.dart';
 import 'media_import_service.dart';
 import 'photo_palette_extractor.dart';
@@ -142,6 +143,9 @@ class AlbumLibraryStore extends ChangeNotifier {
   String _anniversaryDate = '';
   String _coupleSignature = '把并肩看过的光影，都收进私人画册';
   ThemeAtmosphere _themeAtmosphere = ThemeAtmosphere.adaptive;
+  GalleryThemeId _galleryTheme = GalleryThemeId.warmPaper;
+  GalleryThemeId _lastLightGalleryTheme = GalleryThemeId.warmPaper;
+  bool _ambientTintEnabled = true;
   bool _hasSeenIntro = false;
   bool _motionSoundEnabled = false;
   bool _spaceSaverEnabled = false;
@@ -166,6 +170,9 @@ class AlbumLibraryStore extends ChangeNotifier {
   String get anniversaryDate => _anniversaryDate;
   String get coupleSignature => _coupleSignature;
   ThemeAtmosphere get themeAtmosphere => _themeAtmosphere;
+  GalleryThemeId get galleryTheme => _galleryTheme;
+  GalleryThemePack get activeThemePack => GalleryThemePack.of(_galleryTheme);
+  bool get ambientTintEnabled => _ambientTintEnabled;
   bool get hasSeenIntro => _hasSeenIntro;
   bool get motionSoundEnabled => _motionSoundEnabled;
   bool get spaceSaverEnabled => _spaceSaverEnabled;
@@ -300,6 +307,9 @@ class AlbumLibraryStore extends ChangeNotifier {
     _anniversaryDate = '';
     _coupleSignature = '把并肩看过的光影，都收进私人画册';
     _themeAtmosphere = ThemeAtmosphere.adaptive;
+    _galleryTheme = GalleryThemeId.warmPaper;
+    _lastLightGalleryTheme = GalleryThemeId.warmPaper;
+    _ambientTintEnabled = true;
     _hasSeenIntro = false;
     _motionSoundEnabled = false;
     _spaceSaverEnabled = false;
@@ -445,6 +455,19 @@ class AlbumLibraryStore extends ChangeNotifier {
       final savedAtmosphere = decoded['themeAtmosphere'];
       if (savedAtmosphere is String) {
         _themeAtmosphere = ThemeAtmosphere.fromStorage(savedAtmosphere);
+      }
+      final savedGalleryTheme = decoded['galleryTheme'];
+      if (savedGalleryTheme is String) {
+        _galleryTheme = GalleryThemeId.fromStorage(savedGalleryTheme);
+        if (!_galleryTheme.isDark) {
+          _lastLightGalleryTheme = _galleryTheme;
+        }
+      } else if (_themeAtmosphere == ThemeAtmosphere.velvetDark) {
+        _galleryTheme = GalleryThemeId.eveningCinema;
+      }
+      final savedAmbientTint = decoded['ambientTintEnabled'];
+      if (savedAmbientTint is bool) {
+        _ambientTintEnabled = savedAmbientTint;
       }
       final savedMotionSound = decoded['motionSoundEnabled'];
       if (savedMotionSound is bool) {
@@ -1038,6 +1061,35 @@ class AlbumLibraryStore extends ChangeNotifier {
   void setThemeAtmosphere(ThemeAtmosphere mode) {
     if (_themeAtmosphere == mode) return;
     _themeAtmosphere = mode;
+    if (mode == ThemeAtmosphere.velvetDark) {
+      if (!_galleryTheme.isDark) {
+        _lastLightGalleryTheme = _galleryTheme;
+      }
+      _galleryTheme = GalleryThemeId.eveningCinema;
+    } else if (mode == ThemeAtmosphere.morningLight && _galleryTheme.isDark) {
+      _galleryTheme = _lastLightGalleryTheme;
+    }
+    notifyListeners();
+    _scheduleWrite();
+  }
+
+  void setGalleryTheme(GalleryThemeId id) {
+    final nextAtmosphere = id.isDark
+        ? ThemeAtmosphere.velvetDark
+        : ThemeAtmosphere.morningLight;
+    if (_galleryTheme == id && _themeAtmosphere == nextAtmosphere) return;
+    _galleryTheme = id;
+    if (!id.isDark) {
+      _lastLightGalleryTheme = id;
+    }
+    _themeAtmosphere = nextAtmosphere;
+    notifyListeners();
+    _scheduleWrite();
+  }
+
+  void setAmbientTintEnabled(bool enabled) {
+    if (_ambientTintEnabled == enabled) return;
+    _ambientTintEnabled = enabled;
     notifyListeners();
     _scheduleWrite();
   }
@@ -1901,6 +1953,8 @@ class AlbumLibraryStore extends ChangeNotifier {
       'anniversaryDate': _anniversaryDate,
       'coupleSignature': _coupleSignature,
       'themeAtmosphere': _themeAtmosphere.storageValue,
+      'galleryTheme': _galleryTheme.storageValue,
+      'ambientTintEnabled': _ambientTintEnabled,
       'hasSeenIntro': _hasSeenIntro,
       'motionSoundEnabled': _motionSoundEnabled,
       'spaceSaverEnabled': _spaceSaverEnabled,

@@ -12,15 +12,19 @@ import '../services/media_import_service.dart';
 import '../services/memory_interaction_store.dart';
 import '../services/photo_warmup_service.dart';
 import '../theme/app_theme.dart';
+import '../theme/gallery_theme_pack.dart';
+import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
 import '../widgets/album_action_sheets.dart';
 import '../widgets/create_album_sheet.dart';
+import '../widgets/framed_photo_shell.dart';
 import '../widgets/gallery_photo_card.dart';
 import '../widgets/glass_toast.dart';
 import '../widgets/liquid_glass.dart';
 import '../widgets/photo_zoom_route.dart';
 import '../widgets/silk_shader_canvas.dart';
 import '../widgets/spring_pressable.dart';
+import '../widgets/surface_texture_layer.dart';
 import 'memory_player_page.dart';
 import 'photo_viewer_page.dart';
 
@@ -249,71 +253,81 @@ class _AlbumPageState extends State<AlbumPage> {
     V3HapticsBridge.trigger('light_tap');
     final action = await showModalBottomSheet<String>(
       context: context,
+      isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (sheetCtx) {
+        final maxSheetHeight =
+            (MediaQuery.sizeOf(sheetCtx).height * 0.85).clamp(240.0, 560.0);
         return SafeArea(
           child: Padding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-            child: LiquidGlassContainer(
-              theme: theme,
-              fillColor: theme.glassFillElevated,
-              borderRadius: 24,
-              blurSigma: 12,
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  ListTile(
-                    leading: Icon(Icons.edit_outlined, color: theme.accent),
-                    title: Text('编辑相册名称 / 分类 / 封面',
-                        style: TextStyle(color: theme.textPrimary)),
-                    onTap: () => Navigator.of(sheetCtx).pop('edit'),
-                  ),
-                  Divider(height: 1, color: theme.dividerColor),
-                  ListTile(
-                    key: const Key('album_more_bgm_tile'),
-                    leading: Icon(Icons.music_note_rounded, color: theme.accent),
-                    title: Text('剧场配乐',
-                        style: TextStyle(color: theme.textPrimary)),
-                    subtitle: Text(
-                      album.hasCustomBgm
-                          ? (album.bgmTitle?.trim().isNotEmpty == true
-                              ? album.bgmTitle!.trim()
-                              : '专属配乐')
-                          : '默认 · 海浪轻语',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: theme.textSecondary,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: maxSheetHeight),
+              child: LiquidGlassContainer(
+                theme: theme,
+                fillColor: theme.glassFillElevated,
+                borderRadius: 24,
+                blurSigma: 12,
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      ListTile(
+                        leading: Icon(Icons.edit_outlined, color: theme.accent),
+                        title: Text('编辑相册名称 / 分类 / 封面',
+                            style: TextStyle(color: theme.textPrimary)),
+                        onTap: () => Navigator.of(sheetCtx).pop('edit'),
                       ),
-                    ),
-                    onTap: () => Navigator.of(sheetCtx).pop('bgm'),
+                      Divider(height: 1, color: theme.dividerColor),
+                      ListTile(
+                        key: const Key('album_more_bgm_tile'),
+                        leading:
+                            Icon(Icons.music_note_rounded, color: theme.accent),
+                        title: Text('剧场配乐',
+                            style: TextStyle(color: theme.textPrimary)),
+                        subtitle: Text(
+                          album.hasCustomBgm
+                              ? (album.bgmTitle?.trim().isNotEmpty == true
+                                  ? album.bgmTitle!.trim()
+                                  : '专属配乐')
+                              : '默认 · 海浪轻语',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: theme.textSecondary,
+                          ),
+                        ),
+                        onTap: () => Navigator.of(sheetCtx).pop('bgm'),
+                      ),
+                      Divider(height: 1, color: theme.dividerColor),
+                      ListTile(
+                        leading: Icon(Icons.play_circle_outline_rounded,
+                            color: theme.accent),
+                        title: Text('播放这本相册的回忆影片',
+                            style: TextStyle(color: theme.textPrimary)),
+                        onTap: () => Navigator.of(sheetCtx).pop('play'),
+                      ),
+                      Divider(height: 1, color: theme.dividerColor),
+                      ListTile(
+                        leading: Icon(Icons.checklist_rounded,
+                            color: theme.accent),
+                        title: Text('批量管理相册内照片',
+                            style: TextStyle(color: theme.textPrimary)),
+                        onTap: () => Navigator.of(sheetCtx).pop('select'),
+                      ),
+                      Divider(height: 1, color: theme.dividerColor),
+                      ListTile(
+                        leading: Icon(Icons.delete_outline_rounded,
+                            color: theme.dangerColor),
+                        title: Text('删除整本相册',
+                            style: TextStyle(color: theme.dangerColor)),
+                        onTap: () => Navigator.of(sheetCtx).pop('delete'),
+                      ),
+                    ],
                   ),
-                  Divider(height: 1, color: theme.dividerColor),
-                  ListTile(
-                    leading: Icon(Icons.play_circle_outline_rounded,
-                        color: theme.accent),
-                    title: Text('播放这本相册的回忆影片',
-                        style: TextStyle(color: theme.textPrimary)),
-                    onTap: () => Navigator.of(sheetCtx).pop('play'),
-                  ),
-                  Divider(height: 1, color: theme.dividerColor),
-                  ListTile(
-                    leading: Icon(Icons.checklist_rounded, color: theme.accent),
-                    title: Text('批量管理相册内照片',
-                        style: TextStyle(color: theme.textPrimary)),
-                    onTap: () => Navigator.of(sheetCtx).pop('select'),
-                  ),
-                  Divider(height: 1, color: theme.dividerColor),
-                  ListTile(
-                    leading: const Icon(Icons.delete_outline_rounded,
-                        color: Color(0xFFFF6B7A)),
-                    title: const Text('删除整本相册',
-                        style: TextStyle(color: Color(0xFFFF6B7A))),
-                    onTap: () => Navigator.of(sheetCtx).pop('delete'),
-                  ),
-                ],
+                ),
               ),
             ),
           ),
@@ -356,8 +370,8 @@ class _AlbumPageState extends State<AlbumPage> {
             ),
             TextButton(
               onPressed: () => Navigator.of(dCtx).pop(true),
-              child: const Text('删除',
-                  style: TextStyle(color: Color(0xFFFF6B7A))),
+              child: Text('删除',
+                  style: TextStyle(color: theme.dangerColor)),
             ),
           ],
         ),
@@ -387,98 +401,106 @@ class _AlbumPageState extends State<AlbumPage> {
 
     final choice = await showModalBottomSheet<String>(
       context: context,
+      isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (sheetCtx) {
+        final maxSheetHeight =
+            (MediaQuery.sizeOf(sheetCtx).height * 0.85).clamp(240.0, 520.0);
         return SafeArea(
           child: Padding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-            child: LiquidGlassContainer(
-              key: const Key('album_bgm_sheet'),
-              theme: theme,
-              fillColor: theme.glassFillElevated,
-              borderRadius: 24,
-              blurSigma: 12,
-              padding: const EdgeInsets.symmetric(vertical: 10),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: <Widget>[
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(20, 6, 20, 10),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: <Widget>[
-                        Text(
-                          '剧场配乐',
-                          style: AppTheme.chapterQuoteStyle.copyWith(
-                            fontSize: 16,
-                            color: theme.textPrimary,
-                          ),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: maxSheetHeight),
+              child: LiquidGlassContainer(
+                key: const Key('album_bgm_sheet'),
+                theme: theme,
+                fillColor: theme.glassFillElevated,
+                borderRadius: 24,
+                blurSigma: 12,
+                padding: const EdgeInsets.symmetric(vertical: 10),
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(20, 6, 20, 10),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            Text(
+                              '剧场配乐',
+                              style: AppTheme.chapterQuoteStyle.copyWith(
+                                fontSize: 16,
+                                color: theme.textPrimary,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              '当前：$currentTitle',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: AppTheme.secondaryMetaStyle.copyWith(
+                                fontSize: 12,
+                                color: theme.textSecondary,
+                              ),
+                            ),
+                          ],
                         ),
-                        const SizedBox(height: 2),
-                        Text(
-                          '当前：$currentTitle',
+                      ),
+                      Divider(height: 1, color: theme.dividerColor),
+                      ListTile(
+                        key: const Key('album_bgm_pick_btn'),
+                        leading: Icon(
+                          Icons.library_music_outlined,
+                          color: theme.accent,
+                        ),
+                        title: Text(
+                          '选择本地音乐',
+                          style: TextStyle(color: theme.textPrimary),
+                        ),
+                        subtitle: Text(
+                          '支持 MP3 / M4A / FLAC / WAV 等常见音频',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: AppTheme.secondaryMetaStyle.copyWith(
-                            fontSize: 12,
+                          style: TextStyle(
+                            fontSize: 11.5,
                             color: theme.textSecondary,
                           ),
                         ),
-                      ],
-                    ),
-                  ),
-                  Divider(height: 1, color: theme.dividerColor),
-                  ListTile(
-                    key: const Key('album_bgm_pick_btn'),
-                    leading: Icon(
-                      Icons.library_music_outlined,
-                      color: theme.accent,
-                    ),
-                    title: Text(
-                      '选择本地音乐',
-                      style: TextStyle(color: theme.textPrimary),
-                    ),
-                    subtitle: Text(
-                      '支持 MP3 / M4A / FLAC / WAV 等常见音频',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        color: theme.textSecondary,
+                        onTap: () => Navigator.of(sheetCtx).pop('pick'),
                       ),
-                    ),
-                    onTap: () => Navigator.of(sheetCtx).pop('pick'),
-                  ),
-                  Divider(height: 1, color: theme.dividerColor),
-                  ListTile(
-                    key: const Key('album_bgm_clear_btn'),
-                    leading: Icon(
-                      Icons.waves_rounded,
-                      color: album.hasCustomBgm
-                          ? theme.accent
-                          : theme.textSecondary,
-                    ),
-                    title: Text(
-                      '恢复默认海浪音',
-                      style: TextStyle(
-                        color: album.hasCustomBgm
-                            ? theme.textPrimary
-                            : theme.textSecondary,
-                      ),
-                    ),
-                    trailing: album.hasCustomBgm
-                        ? null
-                        : Text(
-                            '使用中',
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              color: theme.textSecondary,
-                            ),
+                      Divider(height: 1, color: theme.dividerColor),
+                      ListTile(
+                        key: const Key('album_bgm_clear_btn'),
+                        leading: Icon(
+                          Icons.waves_rounded,
+                          color: album.hasCustomBgm
+                              ? theme.accent
+                              : theme.textSecondary,
+                        ),
+                        title: Text(
+                          '恢复默认海浪音',
+                          style: TextStyle(
+                            color: album.hasCustomBgm
+                                ? theme.textPrimary
+                                : theme.textSecondary,
                           ),
-                    onTap: () => Navigator.of(sheetCtx).pop('clear'),
+                        ),
+                        trailing: album.hasCustomBgm
+                            ? null
+                            : Text(
+                                '使用中',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: theme.textSecondary,
+                                ),
+                              ),
+                        onTap: () => Navigator.of(sheetCtx).pop('clear'),
+                      ),
+                    ],
                   ),
-                ],
+                ),
               ),
             ),
           ),
@@ -641,7 +663,7 @@ class _AlbumPageState extends State<AlbumPage> {
           TextButton(
             onPressed: () => Navigator.of(dCtx).pop(true),
             child:
-                const Text('确认删除', style: TextStyle(color: Color(0xFFFF6B7A))),
+                Text('确认删除', style: TextStyle(color: theme.dangerColor)),
           ),
         ],
       ),
@@ -687,9 +709,14 @@ class _AlbumPageState extends State<AlbumPage> {
           );
         }
 
-        final theme = AdaptivePhotoTheme.fromAlbum(
+        final effectiveThemeId =
+            widget.libraryStore.themeAtmosphere == ThemeAtmosphere.velvetDark
+            ? GalleryThemeId.eveningCinema
+            : widget.libraryStore.galleryTheme;
+        final theme = AdaptivePhotoTheme.fromAlbumWithPack(
           album,
-          atmosphere: widget.libraryStore.themeAtmosphere,
+          themeId: effectiveThemeId,
+          ambientTintEnabled: widget.libraryStore.ambientTintEnabled,
         );
         final motionPhotos = widget.libraryStore.photosInAlbumFiltered(
           album.albumId,
@@ -738,15 +765,22 @@ class _AlbumPageState extends State<AlbumPage> {
                     child: ValueListenableBuilder<double>(
                       valueListenable: _scrollRatio,
                       builder: (context, ratio, _) {
-                        final bgTheme = AdaptivePhotoTheme.forAlbumProgress(
+                        final bgTheme = AdaptivePhotoTheme.fromAlbumWithPack(
                           album,
-                          ratio,
-                          atmosphere: widget.libraryStore.themeAtmosphere,
+                          themeId: effectiveThemeId,
+                          ambientTintEnabled:
+                              widget.libraryStore.ambientTintEnabled,
                         );
-                        return SilkShaderCanvas(
-                          theme: bgTheme,
-                          animate: false,
-                          tyndallIntensity: 0.72,
+                        return Stack(
+                          fit: StackFit.expand,
+                          children: <Widget>[
+                            SilkShaderCanvas(
+                              theme: bgTheme,
+                              animate: false,
+                              tyndallIntensity: 0.30,
+                            ),
+                            SurfaceTextureLayer(theme: bgTheme),
+                          ],
                         );
                       },
                     ),
@@ -875,42 +909,30 @@ class _AlbumPageState extends State<AlbumPage> {
       child: Stack(
         fit: StackFit.expand,
         children: <Widget>[
-          // 封面主图 + 底部丝滑融进画布 ShaderMask
-          ShaderMask(
-            shaderCallback: (bounds) => const LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: <Color>[
-                Colors.white,
-                Colors.white,
-                Colors.transparent,
-              ],
-              stops: <double>[0.0, 0.72, 1.0],
-            ).createShader(bounds),
-            blendMode: BlendMode.dstIn,
-            child: cover != null
-                ? Image(
-                    image: PhotoImageProviders.stillForTier(
-                      cover.assetPath,
-                      tier: PhotoDecodeTier.fullHero,
-                      logicalScreenWidth: screenWidth,
-                      devicePixelRatio: dpr,
-                      isAnimated: cover.isAnimatedImage,
-                    ),
-                    fit: BoxFit.cover,
-                    gaplessPlayback: true,
-                  )
-                : Container(
-                    color: theme.surfaceSecondary,
-                    child: Center(
-                      child: Icon(
-                        Icons.photo_album_outlined,
-                        size: 48,
-                        color: theme.textSecondary,
-                      ),
+          // 全幅高清封面（偏上构图保护人脸不切顶，彻底消除浅色漂白）
+          cover != null
+              ? Image(
+                  image: PhotoImageProviders.stillForTier(
+                    cover.assetPath,
+                    tier: PhotoDecodeTier.fullHero,
+                    logicalScreenWidth: screenWidth,
+                    devicePixelRatio: dpr,
+                    isAnimated: cover.isAnimatedImage,
+                  ),
+                  fit: BoxFit.cover,
+                  alignment: const Alignment(0, -0.22),
+                  gaplessPlayback: true,
+                )
+              : Container(
+                  color: theme.surfaceSecondary,
+                  child: Center(
+                    child: Icon(
+                      Icons.photo_album_outlined,
+                      size: 48,
+                      color: theme.textSecondary,
                     ),
                   ),
-          ),
+                ),
 
           // 顶部浅压护眼确保按钮清晰
           Positioned(
@@ -924,7 +946,7 @@ class _AlbumPageState extends State<AlbumPage> {
                   begin: Alignment.topCenter,
                   end: Alignment.bottomCenter,
                   colors: <Color>[
-                    Colors.black.withValues(alpha: 0.42),
+                    AppTheme.warmScrimDark.withValues(alpha: 0.36),
                     Colors.transparent,
                   ],
                 ),
@@ -932,29 +954,39 @@ class _AlbumPageState extends State<AlbumPage> {
             ),
           ),
 
-          // 底部文字底衬渐变（亮态纯浅雾融合，暗态微电影压暗护眼）
+          // 底部 40% 克制暖炭电影压暗，托起清晰白色标题而不漂白照片
           Positioned(
             left: 0,
             right: 0,
             bottom: 0,
-            height: height * 0.54,
+            height: height * 0.44,
             child: DecoratedBox(
               decoration: BoxDecoration(
                 gradient: LinearGradient(
                   begin: Alignment.topCenter,
                   end: Alignment.bottomCenter,
-                  colors: theme.isLight
-                      ? <Color>[
-                          theme.surfacePrimary.withValues(alpha: 0.0),
-                          theme.surfacePrimary.withValues(alpha: 0.78),
-                          theme.surfacePrimary.withValues(alpha: 0.96),
-                        ]
-                      : <Color>[
-                          Colors.transparent,
-                          Colors.black.withValues(alpha: 0.56),
-                          theme.surfacePrimary.withValues(alpha: 0.96),
-                        ],
-                  stops: const <double>[0.0, 0.55, 1.0],
+                  colors: <Color>[
+                    Colors.transparent,
+                    AppTheme.warmScrimDark.withValues(alpha: 0.44),
+                    AppTheme.warmScrimDark.withValues(alpha: 0.78),
+                  ],
+                  stops: const <double>[0.0, 0.48, 1.0],
+                ),
+              ),
+            ),
+          ),
+
+          // 底部实体书封接纸圆弧衔接边
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            height: 12,
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: theme.canvasBase,
+                borderRadius: const BorderRadius.vertical(
+                  top: Radius.circular(18),
                 ),
               ),
             ),
@@ -964,7 +996,7 @@ class _AlbumPageState extends State<AlbumPage> {
           Positioned(
             left: 20,
             right: 20,
-            bottom: 16,
+            bottom: 22,
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.end,
               children: <Widget>[
@@ -982,19 +1014,19 @@ class _AlbumPageState extends State<AlbumPage> {
                             ),
                             decoration: BoxDecoration(
                               borderRadius: BorderRadius.circular(999),
-                              color: theme.accent.withValues(alpha: 0.24),
+                              color: AppTheme.warmScrimDark.withValues(
+                                alpha: 0.52,
+                              ),
                               border: Border.all(
-                                color: theme.accent.withValues(alpha: 0.55),
+                                color: Colors.white.withValues(alpha: 0.28),
                                 width: 0.6,
                               ),
                             ),
                             child: Text(
                               album.category,
-                              style: TextStyle(
+                              style: const TextStyle(
                                 fontSize: 10.5,
-                                color: theme.isLight
-                                    ? theme.textPrimary
-                                    : Colors.white,
+                                color: Colors.white,
                                 fontWeight: FontWeight.w500,
                               ),
                             ),
@@ -1007,9 +1039,8 @@ class _AlbumPageState extends State<AlbumPage> {
                               overflow: TextOverflow.ellipsis,
                               style: AppTheme.secondaryMetaStyle.copyWith(
                                 fontSize: 11.5,
-                                color: theme.isLight
-                                    ? theme.textSecondary
-                                    : Colors.white.withValues(alpha: 0.78),
+                                color: Colors.white.withValues(alpha: 0.86),
+                                fontFeatures: ThemeTypography.tabularFigures,
                               ),
                             ),
                           ),
@@ -1021,11 +1052,18 @@ class _AlbumPageState extends State<AlbumPage> {
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: AppTheme.albumTitleStyle.copyWith(
-                          fontSize: 28,
+                          fontSize: 27,
                           height: 1.18,
-                          color: theme.isLight
-                              ? theme.textPrimary
-                              : Colors.white,
+                          letterSpacing: theme.pack.titleLetterSpacing,
+                          color: Colors.white,
+                          shadows: <Shadow>[
+                            Shadow(
+                              color: AppTheme.warmScrimDark.withValues(
+                                alpha: 0.42,
+                              ),
+                              blurRadius: 10,
+                            ),
+                          ],
                         ),
                       ),
                       if (album.subtitle.isNotEmpty) ...<Widget>[
@@ -1036,9 +1074,7 @@ class _AlbumPageState extends State<AlbumPage> {
                           overflow: TextOverflow.ellipsis,
                           style: AppTheme.bodyStyle.copyWith(
                             fontSize: 13,
-                            color: theme.isLight
-                                ? theme.textSecondary
-                                : Colors.white.withValues(alpha: 0.84),
+                            color: Colors.white.withValues(alpha: 0.88),
                           ),
                         ),
                       ],
@@ -1209,13 +1245,14 @@ class _AlbumPageState extends State<AlbumPage> {
 
     Widget buildPhoto(int i) {
       final photo = photos[i];
-      final ratio = _aspectRatioForHint(photo.aspectHint).clamp(0.68, 1.55);
+      final ratio = _aspectRatioForHint(photo.aspectHint).clamp(0.65, 1.65);
       final isLandscape = ratio >= 1.05;
       final horizontalPad = isLandscape ? 16.0 : 18.0;
       final widthFraction = isLandscape ? 1.0 : 0.84;
       final alignLeft = isLandscape || i.isEven;
       final isCover = photo.id == album.coverPhotoId;
       final isRecentlyAdded = widget.libraryStore.isRecentlyAddedPhoto(photo.id);
+      final frameIndexStr = (i + 1).toString().padLeft(2, '0');
 
       final provider = PhotoImageProviders.stillForTier(
         photo.assetPath,
@@ -1239,48 +1276,54 @@ class _AlbumPageState extends State<AlbumPage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                GalleryPhotoCard(
-                  photo: photo,
-                  provider: provider,
+                FramedPhotoShell(
                   theme: theme,
-                  sourceKey: _keyForPhoto(photo.id),
-                  hiddenPhotoIdListenable: _hiddenSourcePhotoId,
-                  borderRadius: 16,
-                  aspectRatio: ratio,
-                  selectionMode: _isSelecting,
-                  isSelected: _selectedPhotoIds.contains(photo.id),
-                  badgeText: isCover ? '封面' : null,
-                  onTap: () {
-                    if (_isSelecting) {
+                  compact: true,
+                  borderRadius: theme.cardRadius,
+                  photoRadius: theme.photoRadius,
+                  frameIndexLabel: frameIndexStr,
+                  child: GalleryPhotoCard(
+                    photo: photo,
+                    provider: provider,
+                    theme: theme,
+                    sourceKey: _keyForPhoto(photo.id),
+                    hiddenPhotoIdListenable: _hiddenSourcePhotoId,
+                    borderRadius: theme.photoRadius,
+                    aspectRatio: ratio,
+                    selectionMode: _isSelecting,
+                    isSelected: _selectedPhotoIds.contains(photo.id),
+                    badgeText: isCover ? '封面' : null,
+                    onTap: () {
+                      if (_isSelecting) {
+                        V3HapticsBridge.trigger('light_tap');
+                        setState(() {
+                          if (!_selectedPhotoIds.remove(photo.id)) {
+                            _selectedPhotoIds.add(photo.id);
+                          }
+                        });
+                      } else {
+                        _openViewer(album, photos, i);
+                      }
+                    },
+                    onLongPress: () {
                       V3HapticsBridge.trigger('light_tap');
                       setState(() {
-                        if (!_selectedPhotoIds.remove(photo.id)) {
-                          _selectedPhotoIds.add(photo.id);
-                        }
+                        _isSelecting = true;
+                        _selectedPhotoIds.add(photo.id);
                       });
-                    } else {
-                      _openViewer(album, photos, i);
-                    }
-                  },
-                  onLongPress: () {
-                    V3HapticsBridge.trigger('light_tap');
-                    setState(() {
-                      _isSelecting = true;
-                      _selectedPhotoIds.add(photo.id);
-                    });
-                  },
+                    },
+                  ),
                 ),
                 const SizedBox(height: 10),
-                // 元信息正下方横排，彻底杜绝孤字竖折
+                // 元信息正下方横排，等宽衬线序号 + 地点时间
                 Row(
                   children: <Widget>[
                     Text(
-                      (i + 1).toString().padLeft(2, '0'),
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        letterSpacing: 1.0,
+                      frameIndexStr,
+                      style: ThemeTypography.numeralStyle(
                         color: theme.accent,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w500,
                       ),
                     ),
                     const SizedBox(width: 8),
@@ -1292,6 +1335,7 @@ class _AlbumPageState extends State<AlbumPage> {
                         style: AppTheme.secondaryMetaStyle.copyWith(
                           fontSize: 12,
                           color: theme.textSecondary,
+                          fontFeatures: ThemeTypography.tabularFigures,
                         ),
                       ),
                     ),
@@ -1500,54 +1544,85 @@ class _AlbumPageState extends State<AlbumPage> {
 
   Widget _buildEmptyAlbumState(AlbumModel album, AdaptivePhotoTheme theme) {
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 36),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: <Widget>[
-          Icon(
-            Icons.add_photo_alternate_outlined,
-            size: 48,
-            color: theme.textSecondary.withValues(alpha: 0.65),
-          ),
-          const SizedBox(height: 14),
-          Text(
-            '这本画册还在等第一帧光影',
-            style: AppTheme.chapterQuoteStyle.copyWith(
-              fontSize: 16.5,
-              color: theme.textPrimary,
-            ),
-          ),
-          const SizedBox(height: 6),
-          Text(
-            '从手机相册多选导入，或者当场拍一张放进来',
-            textAlign: TextAlign.center,
-            style: AppTheme.secondaryMetaStyle.copyWith(
-              fontSize: 13,
-              color: theme.textSecondary,
-            ),
-          ),
-          const SizedBox(height: 20),
-          SpringPressable(
-            onTap: () => _addPhotosToThisAlbum(album, theme),
-            borderRadius: 999,
-            rippleColor: theme.accent,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 11),
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(999),
-                color: theme.controlActiveBg,
+      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 32),
+      child: Center(
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(20, 22, 20, 22),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(theme.cardRadius),
+            color: theme.paperFrameBg,
+            border: Border.all(color: theme.cardBorderColor),
+            boxShadow: <BoxShadow>[
+              BoxShadow(
+                color: theme.subtleShadowColor,
+                blurRadius: 18,
+                offset: const Offset(0, 6),
               ),
-              child: Text(
-                '立刻添置照片',
-                style: TextStyle(
-                  color: theme.controlActiveFg,
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w500,
+            ],
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Container(
+                width: 58,
+                height: 58,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: theme.accent.withValues(
+                    alpha: theme.isLight ? 0.10 : 0.16,
+                  ),
+                ),
+                child: Icon(
+                  Icons.add_photo_alternate_outlined,
+                  size: 28,
+                  color: theme.accent,
                 ),
               ),
-            ),
+              const SizedBox(height: 14),
+              Text(
+                '这本画册还在等第一帧光影',
+                textAlign: TextAlign.center,
+                style: AppTheme.chapterQuoteStyle.copyWith(
+                  fontSize: 16,
+                  color: theme.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                '从手机相册多选导入，或者当场拍一张放进来',
+                textAlign: TextAlign.center,
+                style: AppTheme.secondaryMetaStyle.copyWith(
+                  fontSize: 12.5,
+                  color: theme.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 18),
+              SpringPressable(
+                onTap: () => _addPhotosToThisAlbum(album, theme),
+                borderRadius: 999,
+                rippleColor: theme.accent,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 22,
+                    vertical: 11,
+                  ),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(999),
+                    color: theme.controlActiveBg,
+                  ),
+                  child: Text(
+                    '立刻添置照片',
+                    style: TextStyle(
+                      color: theme.controlActiveFg,
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+              ),
+            ],
           ),
-        ],
+        ),
       ),
     );
   }
@@ -1559,14 +1634,28 @@ class _AlbumPageState extends State<AlbumPage> {
   ) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(20, 12, 20, 10),
-      child: LiquidGlassContainer(
-        theme: theme,
-        tilt: tilt,
-        borderRadius: 22,
-        blurSigma: 12,
-        padding: const EdgeInsets.fromLTRB(20, 20, 20, 20),
+      child: Container(
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(theme.cardRadius),
+          color: theme.paperFrameBg,
+          border: Border.all(color: theme.cardBorderColor),
+          boxShadow: <BoxShadow>[
+            BoxShadow(
+              color: theme.subtleShadowColor,
+              blurRadius: 20,
+              offset: const Offset(0, 8),
+            ),
+          ],
+        ),
+        padding: const EdgeInsets.fromLTRB(20, 20, 20, 22),
         child: Column(
           children: <Widget>[
+            Container(
+              width: 28,
+              height: 1.5,
+              margin: const EdgeInsets.only(bottom: 14),
+              color: theme.accent.withValues(alpha: 0.45),
+            ),
             Text(
               album.closingLine.isNotEmpty
                   ? album.closingLine
@@ -1755,7 +1844,7 @@ class _AlbumPageState extends State<AlbumPage> {
                             ? () {}
                             : () => _deleteSelectedPhotos(album, theme),
                         borderRadius: 999,
-                        rippleColor: const Color(0xFFFF6B7A),
+                        rippleColor: theme.dangerColor,
                         child: Container(
                           padding: EdgeInsets.symmetric(
                             horizontal: buttonHPad,
@@ -1763,7 +1852,7 @@ class _AlbumPageState extends State<AlbumPage> {
                           ),
                           decoration: BoxDecoration(
                             borderRadius: BorderRadius.circular(999),
-                            color: const Color(0xFFFF6B7A)
+                            color: theme.dangerColor
                                 .withValues(alpha: count == 0 ? 0.12 : 0.2),
                           ),
                           child: Text(
@@ -1772,7 +1861,7 @@ class _AlbumPageState extends State<AlbumPage> {
                               fontSize: compact ? 11.5 : 12.5,
                               color: count == 0
                                   ? theme.textSecondary
-                                  : const Color(0xFFFF6B7A),
+                                  : theme.dangerColor,
                             ),
                           ),
                         ),

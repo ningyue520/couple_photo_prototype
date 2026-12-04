@@ -3,6 +3,8 @@ import 'package:material_ui/material_ui.dart';
 import '../models/album_model.dart';
 import '../services/haptics_service.dart';
 import '../services/photo_palette_extractor.dart';
+import 'gallery_theme_pack.dart';
+import 'theme_typography.dart';
 
 /// 《与你同框》V4 自适应旗舰相册设计令牌（iOS Liquid Glass × 高定摄影画廊）。
 class AppTheme {
@@ -25,6 +27,9 @@ class AppTheme {
   static const Color accentMoonlight = Color(0xFFE8DDD2);
   static const Color accentMistBlueDeep = Color(0xFFB56576);
   static const Color accentGold = Color(0xFFC9A472);
+  static const Color dangerRoseLight = Color(0xFFB83B4E);
+  static const Color dangerRoseDark = Color(0xFFE57A89);
+  static const Color warmScrimDark = Color(0xFF161311);
   static const Color onAccent = Color(0xFFFFFFFF);
 
   static const Color glassLightFill = Color(0xCCFFFDF9);
@@ -39,14 +44,7 @@ class AppTheme {
   static const double gridTileRadius = 12.0;
   static const double minTapTarget = 48.0;
 
-  static const List<String> serifFallback = <String>[
-    'Noto Serif SC',
-    'Source Han Serif SC',
-    'Songti SC',
-    'STSong',
-    'SimSun',
-    'serif',
-  ];
+  static const List<String> serifFallback = ThemeTypography.serifDisplayFallback;
 
   static const TextStyle albumTitleStyle = TextStyle(
     fontFamily: 'serif',
@@ -56,6 +54,7 @@ class AppTheme {
     letterSpacing: 1.6,
     height: 1.18,
     color: textPrimary,
+    fontFeatures: ThemeTypography.tabularFigures,
   );
 
   static const TextStyle albumDateStyle = TextStyle(
@@ -66,6 +65,7 @@ class AppTheme {
     letterSpacing: 1.5,
     height: 1.35,
     color: accentGold,
+    fontFeatures: ThemeTypography.tabularFigures,
   );
 
   static const TextStyle eyebrowStyle = TextStyle(
@@ -74,6 +74,7 @@ class AppTheme {
     letterSpacing: 2.0,
     height: 1.3,
     color: accentGold,
+    fontFeatures: ThemeTypography.tabularFigures,
   );
 
   static const TextStyle editorialNumeralStyle = TextStyle(
@@ -84,6 +85,7 @@ class AppTheme {
     letterSpacing: 1.0,
     height: 1.0,
     color: Color(0x88C9A472),
+    fontFeatures: ThemeTypography.tabularFigures,
   );
 
   static const TextStyle chapterTagStyle = TextStyle(
@@ -185,6 +187,7 @@ class AdaptivePhotoTheme {
     required this.accent,
     required this.isLight,
     required this.lightFactor,
+    this.themePack,
   });
 
   final Color surfacePrimary;
@@ -192,40 +195,55 @@ class AdaptivePhotoTheme {
   final Color accent;
   final bool isLight;
   final double lightFactor;
+  final GalleryThemePack? themePack;
+
+  GalleryThemePack get pack =>
+      themePack ??
+      (isLight ? GalleryThemePack.warmPaper : GalleryThemePack.eveningCinema);
+
+  GalleryThemePack get _lightRefPack =>
+      (themePack != null && !themePack!.isDark)
+      ? themePack!
+      : GalleryThemePack.warmPaper;
+
+  GalleryThemePack get _darkRefPack =>
+      (themePack != null && themePack!.isDark)
+      ? themePack!
+      : GalleryThemePack.eveningCinema;
 
   Color get canvasBase => Color.lerp(
-    const Color(0xFF121110),
-    const Color(0xFFFAF7F2),
+    _darkRefPack.canvasBase,
+    _lightRefPack.canvasBase,
     lightFactor,
   )!;
 
   Color get controlActiveBg => Color.lerp(
-    const Color(0xFFF5EFE8),
-    const Color(0xFF221E1B),
+    _darkRefPack.controlActiveBg,
+    _lightRefPack.controlActiveBg,
     lightFactor,
   )!;
 
   Color get controlActiveFg => Color.lerp(
-    const Color(0xFF161412),
-    const Color(0xFFFAF7F2),
+    _darkRefPack.controlActiveFg,
+    _lightRefPack.controlActiveFg,
     lightFactor,
   )!;
 
   Color get cardSurfaceBg => Color.lerp(
-    const Color(0xD61C1A18),
-    const Color(0xF5FFFCF8),
+    _darkRefPack.cardSurface,
+    _lightRefPack.cardSurface,
     lightFactor,
   )!;
 
   Color get paperFrameBg => Color.lerp(
-    const Color(0xFF1E1B18),
-    const Color(0xFFFFFCF8),
+    _darkRefPack.paperSurface,
+    _lightRefPack.paperSurface,
     lightFactor,
   )!;
 
   Color get cardBorderColor => Color.lerp(
-    const Color(0x1FF5EFE8),
-    const Color(0x18211C18),
+    _darkRefPack.cardBorder,
+    _lightRefPack.cardBorder,
     lightFactor,
   )!;
 
@@ -235,11 +253,32 @@ class AdaptivePhotoTheme {
     lightFactor,
   )!;
 
-  Color get textPrimary =>
-      Color.lerp(AppTheme.textPrimary, AppTheme.textInkDark, lightFactor)!;
+  Color get textPrimary => Color.lerp(
+    _darkRefPack.textPrimary,
+    _lightRefPack.textPrimary,
+    lightFactor,
+  )!;
 
-  Color get textSecondary =>
-      Color.lerp(AppTheme.textSecondary, AppTheme.textInkMuted, lightFactor)!;
+  Color get textSecondary => Color.lerp(
+    _darkRefPack.textSecondary,
+    _lightRefPack.textSecondary,
+    lightFactor,
+  )!;
+
+  Color get dangerColor => Color.lerp(
+    _darkRefPack.dangerColor,
+    _lightRefPack.dangerColor,
+    lightFactor,
+  )!;
+
+  Color get secondaryAccent => Color.lerp(
+    _darkRefPack.secondaryAccent,
+    _lightRefPack.secondaryAccent,
+    lightFactor,
+  )!;
+
+  double get cardRadius => pack.cardRadius;
+  double get photoRadius => pack.photoRadius;
 
   Color get accentSoft => accent.withValues(alpha: isLight ? 0.14 : 0.22);
 
@@ -247,14 +286,14 @@ class AdaptivePhotoTheme {
       accent.computeLuminance() > 0.45 ? AppTheme.textInkDark : Colors.white;
 
   Color get glassFill => Color.lerp(
-    const Color(0x94191715),
-    const Color(0xCCFFFDF9),
+    _darkRefPack.glassFill,
+    _lightRefPack.glassFill,
     lightFactor,
   )!;
 
   Color get glassFillElevated => Color.lerp(
-    const Color(0xE6201D1A),
-    const Color(0xF2FCF9F4),
+    _darkRefPack.glassFillElevated,
+    _lightRefPack.glassFillElevated,
     lightFactor,
   )!;
 
@@ -283,24 +322,84 @@ class AdaptivePhotoTheme {
   );
 
   static const AdaptivePhotoTheme fallbackDark = AdaptivePhotoTheme(
-    surfacePrimary: Color(0xFF1F1C19),
-    surfaceSecondary: Color(0xFF26201E),
-    accent: Color(0xFFDDA8B3),
+    surfacePrimary: Color(0xFF151311),
+    surfaceSecondary: Color(0xFF211E1B),
+    accent: Color(0xFFB8986E),
     isLight: false,
     lightFactor: 0.0,
+    themePack: GalleryThemePack.eveningCinema,
   );
 
   static const AdaptivePhotoTheme fallbackLight = AdaptivePhotoTheme(
-    surfacePrimary: Color(0xFFF6F1EA),
-    surfaceSecondary: Color(0xFFEFE8DF),
-    accent: Color(0xFFB56576),
+    surfacePrimary: Color(0xFFFAF6F0),
+    surfaceSecondary: Color(0xFFF1E9DF),
+    accent: Color(0xFFB0786D),
     isLight: true,
     lightFactor: 1.0,
+    themePack: GalleryThemePack.warmPaper,
   );
+
+  /// V7.0 主题底座派生：以五维深度主题为纯净基底，按开关决定是否叠加 ≤8% 极轻封面余韵微光。
+  factory AdaptivePhotoTheme.fromGalleryTheme({
+    required GalleryThemeId themeId,
+    PhotoItem? photo,
+    bool ambientTintEnabled = true,
+  }) {
+    final pack = GalleryThemePack.of(themeId);
+    final isLight = !pack.isDark;
+    if (!ambientTintEnabled || photo == null) {
+      return AdaptivePhotoTheme(
+        surfacePrimary: pack.canvasBase,
+        surfaceSecondary: pack.surfaceSecondary,
+        accent: pack.accent,
+        isLight: isLight,
+        lightFactor: isLight ? 1.0 : 0.0,
+        themePack: pack,
+      );
+    }
+
+    final cached = PhotoPaletteExtractor.cachedFor(photo.assetPath);
+    final Color rawPrimary = cached != null
+        ? _parseHex(cached.primaryHex, photo.primaryAuraColor)
+        : photo.primaryAuraColor;
+    final Color rawSecondary = cached != null
+        ? _parseHex(cached.secondaryHex, photo.secondaryAuraColor)
+        : photo.secondaryAuraColor;
+    final Color safePrimary = _adjustSurface(rawPrimary, isLight: isLight);
+    final Color safeSecondary = _adjustSurface(rawSecondary, isLight: isLight);
+
+    // 极轻封面余韵微光：浅色最多混入 8%，暗色最多混入 14%，绝不破坏主题基底色温
+    final double tintWeight = isLight ? 0.08 : 0.14;
+    return AdaptivePhotoTheme(
+      surfacePrimary: Color.lerp(pack.canvasBase, safePrimary, tintWeight)!,
+      surfaceSecondary: Color.lerp(
+        pack.surfaceSecondary,
+        safeSecondary,
+        tintWeight + 0.04,
+      )!,
+      accent: pack.accent,
+      isLight: isLight,
+      lightFactor: isLight ? 1.0 : 0.0,
+      themePack: pack,
+    );
+  }
+
+  factory AdaptivePhotoTheme.fromAlbumWithPack(
+    AlbumModel album, {
+    required GalleryThemeId themeId,
+    bool ambientTintEnabled = true,
+  }) {
+    return AdaptivePhotoTheme.fromGalleryTheme(
+      themeId: themeId,
+      photo: album.coverPhotoOrNull,
+      ambientTintEnabled: ambientTintEnabled,
+    );
+  }
 
   factory AdaptivePhotoTheme.fromPhoto(
     PhotoItem photo, {
     ThemeAtmosphere atmosphere = ThemeAtmosphere.adaptive,
+    GalleryThemePack? themePack,
   }) {
     final cached = PhotoPaletteExtractor.cachedFor(photo.assetPath);
     final Color rawPrimary = cached != null
@@ -321,20 +420,13 @@ class AdaptivePhotoTheme {
       ThemeAtmosphere.velvetDark => false,
     };
 
-    if (cached != null && targetLight == cached.isLight) {
-      return _buildFromColors(
-        primary: _adjustSurface(rawPrimary, isLight: targetLight),
-        secondary: _adjustSurface(rawSecondary, isLight: targetLight),
-        accent: _adjustAccent(rawAccent, isLight: targetLight),
-        isLight: targetLight,
-      );
-    }
-
-    return _buildFromColors(
-      primary: _adjustSurface(rawPrimary, isLight: targetLight),
-      secondary: _adjustSurface(rawSecondary, isLight: targetLight),
+    return AdaptivePhotoTheme(
+      surfacePrimary: _adjustSurface(rawPrimary, isLight: targetLight),
+      surfaceSecondary: _adjustSurface(rawSecondary, isLight: targetLight),
       accent: _adjustAccent(rawAccent, isLight: targetLight),
       isLight: targetLight,
+      lightFactor: targetLight ? 1.0 : 0.0,
+      themePack: themePack,
     );
   }
 
@@ -405,21 +497,7 @@ class AdaptivePhotoTheme {
       accent: Color.lerp(a.accent, b.accent, v)!,
       isLight: lf >= 0.5,
       lightFactor: lf,
-    );
-  }
-
-  static AdaptivePhotoTheme _buildFromColors({
-    required Color primary,
-    required Color secondary,
-    required Color accent,
-    required bool isLight,
-  }) {
-    return AdaptivePhotoTheme(
-      surfacePrimary: primary,
-      surfaceSecondary: secondary,
-      accent: accent,
-      isLight: isLight,
-      lightFactor: isLight ? 1.0 : 0.0,
+      themePack: v < 0.5 ? a.themePack : b.themePack,
     );
   }
 

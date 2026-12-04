@@ -1422,20 +1422,26 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     V3HapticsBridge.trigger('light_tap');
     await showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (sheetContext) {
+        final double maxH =
+            (MediaQuery.sizeOf(sheetContext).height * 0.85).clamp(240.0, 560.0);
         return SafeArea(
           child: Padding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-            child: LiquidGlassContainer(
-              theme: theme,
-              fillColor: theme.glassFillElevated,
-              borderRadius: 24,
-              blurSigma: 12,
-              padding: const EdgeInsets.symmetric(vertical: 10),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: maxH),
+              child: LiquidGlassContainer(
+                theme: theme,
+                fillColor: theme.glassFillElevated,
+                borderRadius: 24,
+                blurSigma: 12,
+                padding: const EdgeInsets.symmetric(vertical: 10),
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
                   ViewerSheetActionTile(
                     icon: Icons.auto_awesome_mosaic_outlined,
                     label: '生成明信片分享',
@@ -1524,11 +1530,13 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                         _scheduleAutoPlayCurrentLivePhoto();
                       }
                     },
-                  ),
-                ],
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
+        ),
         );
       },
     );
@@ -1586,6 +1594,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
           final AdaptivePhotoTheme theme = AdaptivePhotoTheme.fromPhoto(
             currentPhoto,
             atmosphere: widget.libraryStore.themeAtmosphere,
+            themePack: widget.libraryStore.activeThemePack,
           );
 
           Widget buildBackPostcard() {
@@ -1743,10 +1752,12 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                               AdaptivePhotoTheme.fromPhoto(
                                 entries[firstIdx].photo,
                                 atmosphere: widget.libraryStore.themeAtmosphere,
+                                themePack: widget.libraryStore.activeThemePack,
                               ),
                               AdaptivePhotoTheme.fromPhoto(
                                 entries[nextIdx].photo,
                                 atmosphere: widget.libraryStore.themeAtmosphere,
+                                themePack: widget.libraryStore.activeThemePack,
                               ),
                               frac,
                             );

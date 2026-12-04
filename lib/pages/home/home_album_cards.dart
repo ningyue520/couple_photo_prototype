@@ -1,13 +1,17 @@
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../models/album_model.dart';
 import '../../theme/app_theme.dart';
+import '../../theme/theme_typography.dart';
 import '../../utils/image_providers.dart';
 import '../../widgets/card_swap_stack.dart';
+import '../../widgets/framed_photo_shell.dart';
 import '../../widgets/liquid_glass.dart';
 import '../../widgets/spring_pressable.dart';
 
-/// 分类空画廊引导状态。
+/// 分类空画廊引导状态：实体空白装裱相纸卡片（邀请放入第一本专属影集）。
 class HomeEmptyCategoryState extends StatelessWidget {
   const HomeEmptyCategoryState({
     super.key,
@@ -25,62 +29,138 @@ class HomeEmptyCategoryState extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: EdgeInsets.fromLTRB(28, 0, 28, safeBottom + 76),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: <Widget>[
-          Icon(
-            Icons.photo_album_outlined,
-            size: 44,
-            color: theme.textSecondary.withValues(alpha: 0.60),
-          ),
-          const SizedBox(height: 12),
-          Text(
-            category == '全部' ? '私人画廊还是空的' : '「$category」里还没有相册',
-            style: AppTheme.chapterQuoteStyle.copyWith(
-              color: theme.textPrimary,
-              fontSize: 16.5,
-            ),
-          ),
-          const SizedBox(height: 6),
-          Text(
-            category == '全部'
-                ? '新建第一本专属影集，把合照与日常收进画廊'
-                : '新建一本专属影集，把合照与风景按主题收进画廊',
-            textAlign: TextAlign.center,
-            style: AppTheme.secondaryMetaStyle.copyWith(
-              color: theme.textSecondary,
-              fontSize: 13,
-            ),
-          ),
-          const SizedBox(height: 18),
-          SpringPressable(
-            onTap: onCreateAlbum,
-            borderRadius: 999,
-            rippleColor: theme.accent,
-            child: Container(
-              padding: const EdgeInsets.symmetric(
-                horizontal: 22,
-                vertical: 11,
-              ),
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(999),
-                color: theme.controlActiveBg,
-              ),
-              child: Text(
-                category == '全部' ? '创建第一本相册' : '创建「$category」相册',
-                style: TextStyle(
-                  color: theme.controlActiveFg,
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w500,
+      padding: EdgeInsets.fromLTRB(28, 8, 28, safeBottom + 76),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 320),
+          child: Container(
+            padding: const EdgeInsets.fromLTRB(18, 18, 18, 20),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(theme.cardRadius),
+              color: theme.paperFrameBg,
+              border: Border.all(color: theme.cardBorderColor, width: 0.8),
+              boxShadow: <BoxShadow>[
+                BoxShadow(
+                  color: theme.subtleShadowColor,
+                  blurRadius: 20,
+                  offset: const Offset(0, 8),
                 ),
-              ),
+              ],
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                CustomPaint(
+                  painter: _DashedMatFramePainter(
+                    color: theme.accent.withValues(alpha: 0.36),
+                    radius: 14,
+                  ),
+                  child: Container(
+                    width: double.infinity,
+                    height: 92,
+                    alignment: Alignment.center,
+                    child: Container(
+                      width: 48,
+                      height: 48,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: theme.accent.withValues(
+                          alpha: theme.isLight ? 0.10 : 0.16,
+                        ),
+                      ),
+                      child: Icon(
+                        Icons.photo_album_outlined,
+                        size: 24,
+                        color: theme.accent,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  category == '全部' ? '私人画廊还是空的' : '「$category」里还没有相册',
+                  textAlign: TextAlign.center,
+                  style: AppTheme.chapterQuoteStyle.copyWith(
+                    color: theme.textPrimary,
+                    fontSize: 16,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+                const SizedBox(height: 5),
+                Text(
+                  category == '全部'
+                      ? '新建第一本专属影集，把合照与日常装裱进相纸'
+                      : '新建一本专属影集，把合照与风景按主题收进画廊',
+                  textAlign: TextAlign.center,
+                  style: AppTheme.secondaryMetaStyle.copyWith(
+                    color: theme.textSecondary,
+                    fontSize: 12.5,
+                  ),
+                ),
+                const SizedBox(height: 16),
+                SpringPressable(
+                  onTap: onCreateAlbum,
+                  borderRadius: 999,
+                  rippleColor: theme.accent,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 20,
+                      vertical: 10,
+                    ),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(999),
+                      color: theme.controlActiveBg,
+                    ),
+                    child: Text(
+                      category == '全部' ? '创建第一本相册' : '创建「$category」相册',
+                      style: TextStyle(
+                        color: theme.controlActiveFg,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
             ),
           ),
-        ],
+        ),
       ),
     );
   }
+}
+
+class _DashedMatFramePainter extends CustomPainter {
+  const _DashedMatFramePainter({required this.color, required this.radius});
+
+  final Color color;
+  final double radius;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final rect = Rect.fromLTWH(0.5, 0.5, size.width - 1, size.height - 1);
+    final rrect = RRect.fromRectAndRadius(rect, Radius.circular(radius));
+    final path = Path()..addRRect(rrect);
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.0;
+
+    const double dash = 5.0;
+    const double gap = 4.0;
+    for (final metric in path.computeMetrics()) {
+      double distance = 0.0;
+      while (distance < metric.length) {
+        final double next = math.min(distance + dash, metric.length);
+        canvas.drawPath(metric.extractPath(distance, next), paint);
+        distance += dash + gap;
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _DashedMatFramePainter oldDelegate) =>
+      oldDelegate.color != color || oldDelegate.radius != radius;
 }
 
 /// 置顶全宽精装实体相纸装裱画报卡。
@@ -116,179 +196,139 @@ class HomeFeaturedAlbumCard extends StatelessWidget {
       onLongPress: onLongPress,
       child: SpringPressable(
         onTap: onOpenAlbum,
-        borderRadius: 24,
+        borderRadius: albumTheme.cardRadius,
         pressedScale: 0.975,
         rippleColor: albumTheme.accent,
-        child: Container(
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(24),
-            color: albumTheme.paperFrameBg,
-            border: Border.all(color: albumTheme.cardBorderColor),
-            boxShadow: <BoxShadow>[
-              BoxShadow(
-                color: albumTheme.subtleShadowColor,
-                blurRadius: 26,
-                spreadRadius: -2,
-                offset: const Offset(0, 12),
-              ),
-              BoxShadow(
-                color: albumTheme.photoAmbientGlowColor,
-                blurRadius: 18,
-                offset: const Offset(0, 6),
-              ),
-            ],
+        child: FramedPhotoShell(
+          theme: albumTheme,
+          frameIndexLabel: '01',
+          footer: Padding(
+            padding: const EdgeInsets.fromLTRB(14, 11, 12, 13),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: <Widget>[
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Text(
+                        album.title,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: AppTheme.albumTitleStyle.copyWith(
+                          fontSize: 20.5,
+                          height: 1.22,
+                          letterSpacing: albumTheme.pack.titleLetterSpacing,
+                          color: albumTheme.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        '${album.date} · ${album.photos.length} 帧记忆',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: AppTheme.secondaryMetaStyle.copyWith(
+                          fontSize: 11.5,
+                          color: albumTheme.textSecondary,
+                          fontFeatures: ThemeTypography.tabularFigures,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 12),
+                JewelPlayButton(
+                  size: 44,
+                  tilt: tilt,
+                  theme: albumTheme,
+                  accentColor: albumTheme.accent,
+                  semanticLabel: '放映回忆',
+                  onPressed: onPlayAlbum,
+                ),
+              ],
+            ),
           ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              Padding(
-                padding: const EdgeInsets.fromLTRB(10, 10, 10, 0),
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(16),
-                  child: AspectRatio(
-                    aspectRatio: 1.62,
-                    child: Stack(
-                      fit: StackFit.expand,
+          child: AspectRatio(
+            aspectRatio: 1.62,
+            child: Stack(
+              fit: StackFit.expand,
+              children: <Widget>[
+                if (cover != null)
+                  Image(
+                    image: PhotoImageProviders.stillForTier(
+                      cover.assetPath,
+                      tier: PhotoDecodeTier.fullHero,
+                      logicalScreenWidth: screenWidth,
+                      devicePixelRatio: dpr,
+                      isAnimated: cover.isAnimatedImage,
+                    ),
+                    fit: BoxFit.cover,
+                    alignment: const Alignment(0, -0.22),
+                    gaplessPlayback: true,
+                  )
+                else
+                  HomeEmptyCoverPlaceholder(
+                    album: album,
+                    albumTheme: albumTheme,
+                    showSubtitle: true,
+                  ),
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: <Color>[
+                            Colors.transparent,
+                            AppTheme.warmScrimDark.withValues(alpha: 0.08),
+                          ],
+                          stops: const <double>[0.72, 1.0],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                Positioned(
+                  top: 10,
+                  left: 10,
+                  child: LiquidGlassContainer(
+                    borderRadius: 999,
+                    blurSigma: 0,
+                    enableBlur: false,
+                    isDark: true,
+                    fillColor: const Color(0x96181513),
+                    accentOverride: albumTheme.accent,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 5,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
                       children: <Widget>[
-                        if (cover != null)
-                          Image(
-                            image: PhotoImageProviders.stillForTier(
-                              cover.assetPath,
-                              tier: PhotoDecodeTier.fullHero,
-                              logicalScreenWidth: screenWidth,
-                              devicePixelRatio: dpr,
-                              isAnimated: cover.isAnimatedImage,
-                            ),
-                            fit: BoxFit.cover,
-                            gaplessPlayback: true,
-                          )
-                        else
-                          HomeEmptyCoverPlaceholder(
-                            album: album,
-                            albumTheme: albumTheme,
-                            showSubtitle: true,
+                        if (album.isPinned) ...<Widget>[
+                          Icon(
+                            Icons.push_pin_rounded,
+                            size: 11,
+                            color: albumTheme.accent,
                           ),
-                        Positioned.fill(
-                          child: IgnorePointer(
-                            child: DecoratedBox(
-                              decoration: BoxDecoration(
-                                gradient: LinearGradient(
-                                  begin: Alignment.topCenter,
-                                  end: Alignment.bottomCenter,
-                                  colors: <Color>[
-                                    Colors.transparent,
-                                    Colors.black.withValues(alpha: 0.08),
-                                  ],
-                                  stops: const <double>[0.72, 1.0],
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                        Positioned.fill(
-                          child: IgnorePointer(
-                            child: DecoratedBox(
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(16),
-                                border: Border.all(
-                                  color: Colors.white.withValues(
-                                    alpha: albumTheme.isLight ? 0.42 : 0.14,
-                                  ),
-                                  width: 0.6,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                        Positioned(
-                          top: 10,
-                          left: 10,
-                          child: LiquidGlassContainer(
-                            borderRadius: 999,
-                            blurSigma: 0,
-                            enableBlur: false,
-                            isDark: true,
-                            fillColor: const Color(0x96181513),
-                            accentOverride: albumTheme.accent,
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 5,
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: <Widget>[
-                                if (album.isPinned) ...<Widget>[
-                                  Icon(
-                                    Icons.push_pin_rounded,
-                                    size: 11,
-                                    color: albumTheme.accent,
-                                  ),
-                                  const SizedBox(width: 4),
-                                ],
-                                Text(
-                                  album.category,
-                                  style: const TextStyle(
-                                    fontSize: 11.5,
-                                    color: Colors.white,
-                                    fontWeight: FontWeight.w500,
-                                  ),
-                                ),
-                              ],
-                            ),
+                          const SizedBox(width: 4),
+                        ],
+                        Text(
+                          album.category,
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            color: Colors.white,
+                            fontWeight: FontWeight.w500,
                           ),
                         ),
                       ],
                     ),
                   ),
                 ),
-              ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(14, 11, 12, 13),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: <Widget>[
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          Text(
-                            album.title,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: AppTheme.albumTitleStyle.copyWith(
-                              fontSize: 20.5,
-                              height: 1.22,
-                              color: albumTheme.textPrimary,
-                            ),
-                          ),
-                          const SizedBox(height: 3),
-                          Text(
-                            '${album.date} · ${album.photos.length} 帧记忆',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: AppTheme.secondaryMetaStyle.copyWith(
-                              fontSize: 11.5,
-                              color: albumTheme.textSecondary,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    JewelPlayButton(
-                      size: 44,
-                      tilt: tilt,
-                      theme: albumTheme,
-                      accentColor: albumTheme.accent,
-                      semanticLabel: '放映回忆',
-                      onPressed: onPlayAlbum,
-                    ),
-                  ],
-                ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),

@@ -1,17 +1,21 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../theme/app_theme.dart';
+import '../theme/theme_typography.dart';
 
-/// 1.2s 深丝绒流光开场仪式：两枚香槟玫瑰微光徽标汇合，溶解透出无框巨幅海报（轻点跳过）。
+/// V7.0 随主题暖纸/暗房开场仪式（约 1.3s，轻点即刻进入画廊）：
+/// 极简双相框线缓缓合拢定格，端正宋体书名与双人副标柔和显影。
 class IntroRitualOverlay extends StatefulWidget {
   const IntroRitualOverlay({
     super.key,
     required this.coupleLabel,
     required this.onFinished,
+    this.theme,
   });
 
   final String coupleLabel;
   final VoidCallback onFinished;
+  final AdaptivePhotoTheme? theme;
 
   @override
   State<IntroRitualOverlay> createState() => _IntroRitualOverlayState();
@@ -27,7 +31,7 @@ class _IntroRitualOverlayState extends State<IntroRitualOverlay>
     super.initState();
     _controller = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 1200),
+      duration: const Duration(milliseconds: 1350),
     )..addStatusListener((status) {
         if (status == AnimationStatus.completed) {
           _finish();
@@ -74,6 +78,7 @@ class _IntroRitualOverlayState extends State<IntroRitualOverlay>
 
   @override
   Widget build(BuildContext context) {
+    final activeTheme = widget.theme ?? AdaptivePhotoTheme.fallbackLight;
     final initials = _extractInitials(widget.coupleLabel);
 
     return GestureDetector(
@@ -84,98 +89,141 @@ class _IntroRitualOverlayState extends State<IntroRitualOverlay>
         builder: (context, _) {
           final t = _controller.value;
           final mergeT =
-              Curves.easeOutCubic.transform((t / 0.55).clamp(0.0, 1.0));
+              Curves.easeOutCubic.transform((t / 0.52).clamp(0.0, 1.0));
           final textT =
-              Curves.easeOut.transform(((t - 0.16) / 0.44).clamp(0.0, 1.0));
+              Curves.easeOutCubic.transform(((t - 0.14) / 0.44).clamp(0.0, 1.0));
           final fadeOutT =
-              Curves.easeInOut.transform(((t - 0.72) / 0.28).clamp(0.0, 1.0));
+              Curves.easeInOut.transform(((t - 0.74) / 0.26).clamp(0.0, 1.0));
           final overallOpacity = (1.0 - fadeOutT).clamp(0.0, 1.0);
-          final gap = (1.0 - mergeT) * 30.0;
+          final frameInset = (1.0 - mergeT) * 18.0;
 
           return Opacity(
             opacity: overallOpacity,
             child: Container(
-              color: AppTheme.pageBg,
+              color: activeTheme.canvasBase,
               alignment: Alignment.center,
               child: Stack(
                 alignment: Alignment.center,
                 children: <Widget>[
+                  Container(
+                    width: 240,
+                    height: 240,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      gradient: RadialGradient(
+                        colors: <Color>[
+                          activeTheme.accent.withValues(
+                            alpha: activeTheme.isLight ? 0.14 : 0.22,
+                          ),
+                          activeTheme.secondaryAccent.withValues(
+                            alpha: activeTheme.isLight ? 0.08 : 0.12,
+                          ),
+                          Colors.transparent,
+                        ],
+                      ),
+                    ),
+                  ),
                   Transform.scale(
-                    scale: 0.75 + mergeT * 0.75,
+                    scale: 0.94 + 0.06 * mergeT,
                     child: Container(
-                      width: 260,
-                      height: 260,
+                      width: 232 + frameInset,
+                      height: 292 + frameInset,
                       decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        gradient: RadialGradient(
-                          colors: <Color>[
-                            AppTheme.accentRose.withValues(alpha: 0.36),
-                            AppTheme.accentGold.withValues(alpha: 0.22),
-                            Colors.transparent,
+                        borderRadius: BorderRadius.circular(activeTheme.cardRadius),
+                        color: activeTheme.paperFrameBg.withValues(alpha: 0.88),
+                        border: Border.all(
+                          color: activeTheme.accent.withValues(alpha: 0.34),
+                          width: 0.9,
+                        ),
+                        boxShadow: <BoxShadow>[
+                          BoxShadow(
+                            color: activeTheme.subtleShadowColor,
+                            blurRadius: 28,
+                            offset: const Offset(0, 12),
+                          ),
+                        ],
+                      ),
+                      padding: const EdgeInsets.all(14),
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(
+                            (activeTheme.photoRadius).clamp(6.0, 18.0),
+                          ),
+                          border: Border.all(
+                            color: activeTheme.cardBorderColor,
+                            width: 0.8,
+                          ),
+                        ),
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: <Widget>[
+                            SizedBox(
+                              width: 96,
+                              height: 36,
+                              child: Stack(
+                                alignment: Alignment.center,
+                                children: <Widget>[
+                                  Transform.translate(
+                                    offset: Offset(
+                                      -11 - (1.0 - mergeT) * 18.0,
+                                      0,
+                                    ),
+                                    child: _RitualChip(
+                                      label: initials.$1,
+                                      fill: activeTheme.paperFrameBg,
+                                      borderColor: activeTheme.accent,
+                                      textColor: activeTheme.accent,
+                                    ),
+                                  ),
+                                  Transform.translate(
+                                    offset: Offset(
+                                      11 + (1.0 - mergeT) * 18.0,
+                                      0,
+                                    ),
+                                    child: _RitualChip(
+                                      label: initials.$2,
+                                      fill: activeTheme.accent,
+                                      borderColor: activeTheme.paperFrameBg,
+                                      textColor: activeTheme.onAccent,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(height: 18),
+                            Opacity(
+                              opacity: textT,
+                              child: Transform.translate(
+                                offset: Offset(0, (1.0 - textT) * 8),
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    Text(
+                                      '与你同框',
+                                      style: ThemeTypography.titleStyle(
+                                        color: activeTheme.textPrimary,
+                                        fontSize: 26,
+                                        letterSpacing: 3.2,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 8),
+                                    Text(
+                                      '只属于两个人的光影画册',
+                                      textAlign: TextAlign.center,
+                                      style: ThemeTypography.metaStyle(
+                                        color: activeTheme.textSecondary,
+                                        fontSize: 12,
+                                        letterSpacing: 1.0,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
                           ],
                         ),
                       ),
                     ),
-                  ),
-                  Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      SizedBox(
-                        width: 120,
-                        height: 44,
-                        child: Stack(
-                          alignment: Alignment.center,
-                          children: <Widget>[
-                            Transform.translate(
-                              offset: Offset(-10 - gap, 0),
-                              child: _RitualCircle(
-                                label: initials.$1,
-                                fill: const Color(0xFF33262E),
-                                borderColor: AppTheme.accentGold,
-                                textColor: AppTheme.accentGold,
-                              ),
-                            ),
-                            Transform.translate(
-                              offset: Offset(10 + gap, 0),
-                              child: _RitualCircle(
-                                label: initials.$2,
-                                fill: AppTheme.accentRose,
-                                borderColor: AppTheme.textPrimary,
-                                textColor: AppTheme.onAccent,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(height: 20),
-                      Opacity(
-                        opacity: textT,
-                        child: Transform.translate(
-                          offset: Offset(0, (1.0 - textT) * 10),
-                          child: Column(
-                            children: <Widget>[
-                              Text(
-                                '与你同框',
-                                style: AppTheme.albumTitleStyle.copyWith(
-                                  fontSize: 28,
-                                  letterSpacing: 3.6,
-                                ),
-                              ),
-                              const SizedBox(height: 8),
-                              Text(
-                                '只属于两个人的光影画册',
-                                style: AppTheme.secondaryMetaStyle.copyWith(
-                                  letterSpacing: 1.4,
-                                  color: AppTheme.accentGold.withValues(
-                                    alpha: 0.85,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ],
                   ),
                 ],
               ),
@@ -195,12 +243,12 @@ class _IntroRitualOverlayState extends State<IntroRitualOverlay>
     if (parts.length >= 2) {
       return (parts[0].characters.last, parts[1].characters.last);
     }
-    return ('满', '泽');
+    return ('你', '我');
   }
 }
 
-class _RitualCircle extends StatelessWidget {
-  const _RitualCircle({
+class _RitualChip extends StatelessWidget {
+  const _RitualChip({
     required this.label,
     required this.fill,
     required this.borderColor,
@@ -215,30 +263,23 @@ class _RitualCircle extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      width: 38,
-      height: 38,
+      width: 34,
+      height: 34,
       decoration: BoxDecoration(
         color: fill,
         shape: BoxShape.circle,
         border: Border.all(
-          color: borderColor.withValues(alpha: 0.72),
-          width: 1.5,
+          color: borderColor.withValues(alpha: 0.78),
+          width: 1.2,
         ),
-        boxShadow: <BoxShadow>[
-          BoxShadow(
-            color: AppTheme.accentGold.withValues(alpha: 0.20),
-            blurRadius: 16,
-            offset: const Offset(0, 4),
-          ),
-        ],
       ),
       alignment: Alignment.center,
       child: Text(
         label,
-        style: TextStyle(
-          fontSize: 15,
-          fontWeight: FontWeight.w500,
+        style: ThemeTypography.bodyStyle(
           color: textColor,
+          fontSize: 14,
+          fontWeight: FontWeight.w500,
         ),
       ),
     );
