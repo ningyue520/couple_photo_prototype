@@ -298,10 +298,19 @@ class AdaptivePhotoTheme {
       ? pack.cardBorder
       : dividerColor;
 
+  Duration effectiveSwitchDuration(BuildContext context) =>
+      pack.effectiveSwitchDuration(context);
+
   Color get accentSoft => accent.withValues(alpha: isLight ? 0.14 : 0.22);
 
-  Color get onAccent =>
-      accent.computeLuminance() > 0.45 ? AppTheme.textInkDark : Colors.white;
+  Color get onAccent {
+    if (themePack != null && accent == themePack!.accent) {
+      return themePack!.onAccent;
+    }
+    return accent.computeLuminance() > 0.32
+        ? const Color(0xFF181614)
+        : Colors.white;
+  }
 
   Color get glassFill => Color.lerp(
     _darkRefPack.glassFill,
@@ -359,7 +368,7 @@ class AdaptivePhotoTheme {
   static const AdaptivePhotoTheme fallbackLight = AdaptivePhotoTheme(
     surfacePrimary: Color(0xFFEFE6D8),
     surfaceSecondary: Color(0xFFE4D8C7),
-    accent: Color(0xFFA97164),
+    accent: Color(0xFF8C5A4F),
     isLight: true,
     lightFactor: 1.0,
     themePack: GalleryThemePack.warmPaper,

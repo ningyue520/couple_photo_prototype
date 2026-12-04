@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import '../models/album_model.dart';
 import '../services/album_library_store.dart';
 import '../services/memory_interaction_store.dart';
+import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../utils/image_providers.dart';
@@ -356,15 +357,23 @@ class _HomeShellPageState extends State<HomeShellPage> {
   }
 
   Future<void> _handleCreateAlbum(AdaptivePhotoTheme theme) async {
+    final String? preselectedCategory =
+        _selectedCategory != '全部' &&
+                widget.libraryStore.categories.contains(_selectedCategory)
+            ? _selectedCategory
+            : null;
     final created = await showCreateOrEditAlbumSheet(
       context,
       libraryStore: widget.libraryStore,
       theme: theme,
+      initialCategory: preselectedCategory,
     );
     if (created != null && mounted) {
-      setState(() {
-        _activeTab = HomeTab.albums;
-      });
+      if (_activeTab != HomeTab.albums) {
+        setState(() {
+          _activeTab = HomeTab.albums;
+        });
+      }
       if (_selectedCategory != '全部' &&
           _selectedCategory != created.category) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1044,7 +1053,9 @@ class _HomeShellPageState extends State<HomeShellPage> {
                   ),
                 ),
                 AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 260),
+                  duration: AppMotion.reduceMotionOf(context)
+                      ? AppMotion.reducedMotionFade
+                      : const Duration(milliseconds: 260),
                   switchInCurve: Curves.easeOutCubic,
                   switchOutCurve: Curves.easeInCubic,
                   child: KeyedSubtree(
@@ -1469,6 +1480,8 @@ class _HomeAlbumsTabView extends StatefulWidget {
 
 class _HomeAlbumsTabViewState extends State<_HomeAlbumsTabView> {
   late final PageController _pageCtrl;
+  int? _programmaticTargetPage;
+  int _programmaticEpoch = 0;
 
   @override
   void initState() {
@@ -1497,23 +1510,39 @@ class _HomeAlbumsTabViewState extends State<_HomeAlbumsTabView> {
       final currentPage = _pageCtrl.position.haveDimensions
           ? (_pageCtrl.page ?? expectedIdx.toDouble()).round()
           : -1;
-      if (currentPage == expectedIdx) return;
+      if (currentPage == expectedIdx) {
+        _programmaticTargetPage = null;
+        _programmaticEpoch += 1;
+        return;
+      }
 
-      if (tabsChanged || MediaQuery.disableAnimationsOf(context)) {
+      if (tabsChanged || AppMotion.reduceMotionOf(context)) {
+        _programmaticTargetPage = null;
+        _programmaticEpoch += 1;
         _pageCtrl.jumpToPage(expectedIdx);
         widget.categoryPageValue.value = expectedIdx.toDouble();
       } else {
-        _pageCtrl.animateToPage(
-          expectedIdx,
-          duration: const Duration(milliseconds: 340),
-          curve: Curves.easeOutCubic,
-        );
+        final int epoch = ++_programmaticEpoch;
+        _programmaticTargetPage = expectedIdx;
+        _pageCtrl
+            .animateToPage(
+              expectedIdx,
+              duration: const Duration(milliseconds: 340),
+              curve: Curves.easeOutCubic,
+            )
+            .whenComplete(() {
+              if (mounted && _programmaticEpoch == epoch) {
+                _programmaticTargetPage = null;
+              }
+            });
       }
     });
   }
 
   @override
   void dispose() {
+    _programmaticTargetPage = null;
+    _programmaticEpoch += 1;
     _pageCtrl
       ..removeListener(_onPageScroll)
       ..dispose();
@@ -1531,7 +1560,7 @@ class _HomeAlbumsTabViewState extends State<_HomeAlbumsTabView> {
 
   @override
   Widget build(BuildContext context) {
-    final reduceMotion = MediaQuery.disableAnimationsOf(context);
+    final reduceMotion = AppMotion.reduceMotionOf(context);
     return Column(
       key: const ValueKey<String>('home_albums_tab'),
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1559,18 +1588,48 @@ class _HomeAlbumsTabViewState extends State<_HomeAlbumsTabView> {
         ),
         const SizedBox(height: 6),
         Expanded(
-          child: PageView.builder(
-            controller: _pageCtrl,
-            physics: const BouncingScrollPhysics(),
-            itemCount: widget.tabs.length,
-            onPageChanged: (idx) {
-              if (idx < 0 || idx >= widget.tabs.length) return;
-              final cat = widget.tabs[idx];
-              if (widget.selectedCategory != cat) {
-                V3HapticsBridge.trigger('glass_switch');
-                widget.onPageCategoryChanged(cat);
+          child: NotificationListener<ScrollNotification>(
+            onNotification: (notification) {
+              if (notification.depth != 0) return false;
+              if (notification is ScrollStartNotification &&
+                  notification.dragDetails != null) {
+                if (_programmaticTargetPage != null) {
+                  _programmaticTargetPage = null;
+                  _programmaticEpoch += 1;
+                }
+              } else if (notification is ScrollEndNotification &&
+                  _programmaticTargetPage == null &&
+                  _pageCtrl.hasClients &&
+                  _pageCtrl.position.haveDimensions &&
+                  widget.tabs.isNotEmpty) {
+                final int settledIdx = (_pageCtrl.page ?? 0.0)
+                    .round()
+                    .clamp(0, widget.tabs.length - 1);
+                final String settledCat = widget.tabs[settledIdx];
+                if (widget.selectedCategory != settledCat) {
+                  widget.onPageCategoryChanged(settledCat);
+                }
               }
+              return false;
             },
+            child: PageView.builder(
+              controller: _pageCtrl,
+              physics: const BouncingScrollPhysics(),
+              itemCount: widget.tabs.length,
+              onPageChanged: (idx) {
+                if (idx < 0 || idx >= widget.tabs.length) return;
+                if (_programmaticTargetPage != null) {
+                  if (idx != _programmaticTargetPage) {
+                    return;
+                  }
+                  _programmaticTargetPage = null;
+                }
+                final cat = widget.tabs[idx];
+                if (widget.selectedCategory != cat) {
+                  V3HapticsBridge.trigger('glass_switch');
+                  widget.onPageCategoryChanged(cat);
+                }
+              },
             itemBuilder: (context, index) {
               final category = widget.tabs[index];
               final pageChild = RepaintBoundary(
@@ -1606,6 +1665,7 @@ class _HomeAlbumsTabViewState extends State<_HomeAlbumsTabView> {
                 child: pageChild,
               );
             },
+            ),
           ),
         ),
       ],

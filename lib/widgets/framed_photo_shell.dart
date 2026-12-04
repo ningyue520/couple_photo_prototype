@@ -7,9 +7,10 @@ import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
 
 /// V7.1 五维深度主题实体装裱相框：
-/// 通过 [AnimatedContainer] 平滑插值五套截然不同的外框圆角、边框与底色，
-/// 配合静态 [RepaintBoundary] 隔离的轻量化装帧绘制（严禁 ClipPath 裁整卡、严禁遮挡左上角分类标签），
-/// 使五套主题光看轮廓便各具实体装裱骨骼。
+/// - [animateThemeTransition] 为 true（默认，适配首页主卡）时外框圆角与内窗裁剪圆角同频插值，
+///   消除从大圆角切微直角时的内角穿帮，并遵循系统减少动态效果设置；
+/// - 为 false（适配详情页长列表）时退化为无状态轻量 [Container]，零隐式动画开销；
+/// - 严禁 ClipPath 裁整卡、严禁遮挡左上角分类标签、避免内部微装饰碎片化离屏层。
 class FramedPhotoShell extends StatelessWidget {
   const FramedPhotoShell({
     super.key,
@@ -21,6 +22,7 @@ class FramedPhotoShell extends StatelessWidget {
     this.framePadding,
     this.frameIndexLabel,
     this.compact = false,
+    this.animateThemeTransition = true,
   });
 
   final AdaptivePhotoTheme theme;
@@ -31,11 +33,13 @@ class FramedPhotoShell extends StatelessWidget {
   final EdgeInsetsGeometry? framePadding;
   final String? frameIndexLabel;
   final bool compact;
+  final bool animateThemeTransition;
 
   @override
   Widget build(BuildContext context) {
     final pack = theme.pack;
     final style = pack.frameStyle;
+    final Duration switchDuration = pack.effectiveSwitchDuration(context);
 
     final double defaultOuterRadius = compact
         ? (pack.cardRadius <= 6.0
@@ -45,7 +49,7 @@ class FramedPhotoShell extends StatelessWidget {
     final double defaultInnerRadius = compact
         ? (pack.photoRadius <= 4.0
             ? pack.photoRadius
-            : (pack.photoRadius * 0.72).clamp(2.0, 14.0))
+            : (pack.photoRadius * 0.76).clamp(2.0, 12.0))
         : pack.photoRadius;
     final double outerRadius = borderRadius ?? defaultOuterRadius;
     final double innerRadius = photoRadius ?? defaultInnerRadius;
@@ -56,33 +60,45 @@ class FramedPhotoShell extends StatelessWidget {
     final EdgeInsetsGeometry effectivePadding =
         framePadding ?? _resolvePadding(style);
 
-    Widget photoWindow = ClipRRect(
-      borderRadius: BorderRadius.circular(innerRadius),
-      child: Stack(
-        fit: StackFit.passthrough,
-        children: <Widget>[
-          child,
-          if (style == GalleryFrameStyle.classicPaperBorder)
-            Positioned.fill(
-              child: IgnorePointer(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(innerRadius),
-                    border: Border.all(
-                      color: Colors.white.withValues(
-                        alpha: theme.isLight ? 0.58 : 0.14,
+    Widget buildClippedInner(double currentInnerRadius) {
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(currentInnerRadius),
+        child: Stack(
+          fit: StackFit.passthrough,
+          children: <Widget>[
+            child,
+            if (style == GalleryFrameStyle.classicPaperBorder)
+              Positioned.fill(
+                child: IgnorePointer(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(currentInnerRadius),
+                      border: Border.all(
+                        color: Colors.white.withValues(
+                          alpha: theme.isLight ? 0.58 : 0.14,
+                        ),
+                        width: 0.7,
                       ),
-                      width: 0.7,
                     ),
                   ),
                 ),
               ),
-            ),
-        ],
-      ),
-    );
+          ],
+        ),
+      );
+    }
 
-    // 海盐晴空：在照片四角边缘外贴合绘出纤细复古斜插相册卡口（不挡左上角分类角标）
+    Widget photoWindow = animateThemeTransition && switchDuration > Duration.zero
+        ? TweenAnimationBuilder<double>(
+            tween: Tween<double>(end: innerRadius),
+            duration: switchDuration,
+            curve: pack.switchCurve,
+            builder: (context, animatedRadius, _) =>
+                buildClippedInner(animatedRadius),
+          )
+        : buildClippedInner(innerRadius);
+
+    // 海盐晴空：四角复古斜插透明相册卡口，深度贴合 10px 相窗外角（绝不悬空、不挡左上角标）
     if (style == GalleryFrameStyle.postcardTape) {
       photoWindow = Stack(
         clipBehavior: Clip.none,
@@ -91,14 +107,12 @@ class FramedPhotoShell extends StatelessWidget {
           photoWindow,
           Positioned.fill(
             child: IgnorePointer(
-              child: RepaintBoundary(
-                child: CustomPaint(
-                  painter: _PostcardPhotoCornersPainter(
-                    accentColor: pack.accent,
-                    paperColor: pack.paperSurface,
-                    cornerRadius: innerRadius,
-                    compact: compact,
-                  ),
+              child: CustomPaint(
+                painter: _PostcardPhotoCornersPainter(
+                  accentColor: pack.accent,
+                  paperColor: pack.paperSurface,
+                  cornerRadius: innerRadius,
+                  compact: compact,
                 ),
               ),
             ),
@@ -107,7 +121,7 @@ class FramedPhotoShell extends StatelessWidget {
       );
     }
 
-    // 釉白画集：贴合照片窗口绘制宽幅卡纸 Passe-partout 斜切凹槽内线
+    // 釉白画集：宽幅卡纸 Passe-partout 斜切凹槽内线
     if (style == GalleryFrameStyle.galleryRecessedMat) {
       photoWindow = Container(
         padding: EdgeInsets.all(compact ? 2.0 : 2.5),
@@ -122,12 +136,10 @@ class FramedPhotoShell extends StatelessWidget {
               right: -2.0,
               bottom: -2.0,
               child: IgnorePointer(
-                child: RepaintBoundary(
-                  child: CustomPaint(
-                    painter: _RecessedMatBevelPainter(
-                      inkColor: pack.textPrimary,
-                      borderRadius: innerRadius,
-                    ),
+                child: CustomPaint(
+                  painter: _RecessedMatBevelPainter(
+                    inkColor: pack.textPrimary,
+                    borderRadius: innerRadius,
                   ),
                 ),
               ),
@@ -169,18 +181,27 @@ class FramedPhotoShell extends StatelessWidget {
       ),
     };
 
-    return AnimatedContainer(
-      duration: pack.switchDuration,
-      curve: pack.switchCurve,
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(outerRadius),
-        color: theme.paperFrameBg,
-        border: Border.all(
-          color: _resolveOuterBorderColor(pack),
-          width: pack.cardBorderWidth,
-        ),
-        boxShadow: _resolveShadows(pack),
+    final BoxDecoration shellDecoration = BoxDecoration(
+      borderRadius: BorderRadius.circular(outerRadius),
+      color: theme.paperFrameBg,
+      border: Border.all(
+        color: _resolveOuterBorderColor(pack),
+        width: pack.cardBorderWidth,
       ),
+      boxShadow: _resolveShadows(pack),
+    );
+
+    if (!animateThemeTransition || switchDuration == Duration.zero) {
+      return Container(
+        decoration: shellDecoration,
+        child: bodyContent,
+      );
+    }
+
+    return AnimatedContainer(
+      duration: switchDuration,
+      curve: pack.switchCurve,
+      decoration: shellDecoration,
       child: bodyContent,
     );
   }
@@ -190,10 +211,15 @@ class FramedPhotoShell extends StatelessWidget {
     switch (style) {
       case GalleryFrameStyle.classicPaperBorder:
         final double pad = compact ? 6.0 : 10.0;
-        return EdgeInsets.fromLTRB(pad, pad, pad, hasFooter ? 6.0 : (compact ? 7.0 : 9.0));
+        return EdgeInsets.fromLTRB(
+          pad,
+          pad,
+          pad,
+          hasFooter ? 6.0 : (compact ? 7.0 : 9.0),
+        );
       case GalleryFrameStyle.postcardTape:
         final double pad = compact ? 7.0 : 11.0;
-        return EdgeInsets.fromLTRB(pad, pad, pad, hasFooter ? 2.0 : (compact ? 11.0 : 14.0));
+        return EdgeInsets.fromLTRB(pad, pad, pad, compact ? 5.0 : 6.0);
       case GalleryFrameStyle.specimenDoubleLine:
         final double pad = compact ? 9.0 : 13.0;
         return EdgeInsets.fromLTRB(pad, pad, pad, hasFooter ? 4.0 : pad);
@@ -229,13 +255,17 @@ class FramedPhotoShell extends StatelessWidget {
     if (pack.frameStyle == GalleryFrameStyle.classicPaperBorder) {
       return <BoxShadow>[
         BoxShadow(
-          color: const Color(0xFF423121).withValues(alpha: (compact ? 0.10 : 0.13) * s),
+          color: const Color(0xFF423121).withValues(
+            alpha: (compact ? 0.10 : 0.13) * s,
+          ),
           blurRadius: compact ? 14 : 26,
           spreadRadius: compact ? 0 : -2,
           offset: Offset(0, compact ? 5 : 12),
         ),
         BoxShadow(
-          color: pack.secondaryAccent.withValues(alpha: (compact ? 0.12 : 0.18) * s),
+          color: pack.secondaryAccent.withValues(
+            alpha: (compact ? 0.12 : 0.18) * s,
+          ),
           blurRadius: compact ? 8 : 16,
           offset: Offset(0, compact ? 2 : 5),
         ),
@@ -266,13 +296,11 @@ class FramedPhotoShell extends StatelessWidget {
   }) {
     final Widget debossedRule = Padding(
       padding: EdgeInsets.symmetric(horizontal: compact ? 10 : 14),
-      child: RepaintBoundary(
-        child: CustomPaint(
-          size: const Size(double.infinity, 2.0),
-          painter: _DebossedCreasePainter(
-            shadowColor: pack.textPrimary.withValues(alpha: 0.11),
-            highlightColor: Colors.white.withValues(alpha: 0.88),
-          ),
+      child: CustomPaint(
+        size: const Size(double.infinity, 2.0),
+        painter: _DebossedCreasePainter(
+          shadowColor: pack.textPrimary.withValues(alpha: 0.11),
+          highlightColor: Colors.white.withValues(alpha: 0.88),
         ),
       ),
     );
@@ -311,37 +339,46 @@ class FramedPhotoShell extends StatelessWidget {
     );
   }
 
-  /// 2. 海盐晴空：24px 大圆角清透白卡 + 四角插角 + 卡片底边淡雅波纹邮戳章。
+  /// 2. 海盐晴空：24px 大圆角清透白卡 + 四角插角 + 独立留白带波纹邮戳章（绝不与 footer 文字重叠）。
   Widget _buildPostcardBody({
     required GalleryThemePack pack,
     required Widget photoWindow,
     required EdgeInsetsGeometry effectivePadding,
   }) {
-    return Stack(
-      clipBehavior: Clip.none,
+    final double hPad = compact ? 9.0 : 14.0;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        Positioned(
-          right: footer != null ? 58 : 10,
-          bottom: footer != null ? 6 : 3,
-          child: IgnorePointer(
-            child: RepaintBoundary(
-              child: CustomPaint(
-                size: Size(compact ? 42 : 58, compact ? 18 : 24),
-                painter: _PostcardWaveStampPainter(
-                  color: pack.accent.withValues(alpha: 0.24),
+        Padding(padding: effectivePadding, child: photoWindow),
+        Padding(
+          padding: EdgeInsets.fromLTRB(
+            hPad,
+            0,
+            hPad,
+            footer != null ? 0.0 : (compact ? 6.0 : 8.0),
+          ),
+          child: Row(
+            children: <Widget>[
+              Expanded(
+                child: Container(
+                  height: 0.6,
+                  color: pack.accent.withValues(alpha: 0.16),
                 ),
               ),
-            ),
+              const SizedBox(width: 8),
+              IgnorePointer(
+                child: CustomPaint(
+                  size: Size(compact ? 38 : 48, compact ? 13 : 16),
+                  painter: _PostcardWaveStampPainter(
+                    color: pack.accent.withValues(alpha: 0.34),
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
-        Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
-            Padding(padding: effectivePadding, child: photoWindow),
-            ?footer,
-          ],
-        ),
+        ?footer,
       ],
     );
   }
@@ -357,14 +394,12 @@ class FramedPhotoShell extends StatelessWidget {
       children: <Widget>[
         Positioned.fill(
           child: IgnorePointer(
-            child: RepaintBoundary(
-              child: CustomPaint(
-                painter: _SpecimenDoubleLinePainter(
-                  accentColor: pack.accent,
-                  outerRadius: outerRadius,
-                  inset: compact ? 3.5 : 4.5,
-                  cornerNotch: compact ? 4.5 : 6.0,
-                ),
+            child: CustomPaint(
+              painter: _SpecimenDoubleLinePainter(
+                accentColor: pack.accent,
+                outerRadius: outerRadius,
+                inset: compact ? 3.5 : 4.5,
+                cornerNotch: compact ? 4.5 : 6.0,
               ),
             ),
           ),
@@ -395,15 +430,13 @@ class FramedPhotoShell extends StatelessWidget {
       children: <Widget>[
         SizedBox(
           height: stripHeight,
-          child: RepaintBoundary(
-            child: CustomPaint(
-              painter: _CinemaSprocketStripPainter(
-                holeFill: const Color(0xFF12100E),
-                rimColor: pack.accent.withValues(alpha: 0.36),
-                railColor: pack.accent.withValues(alpha: 0.18),
-                isTop: true,
-                compact: compact,
-              ),
+          child: CustomPaint(
+            painter: _CinemaSprocketStripPainter(
+              holeFill: const Color(0xFF12100E),
+              rimColor: pack.accent.withValues(alpha: 0.36),
+              railColor: pack.accent.withValues(alpha: 0.18),
+              isTop: true,
+              compact: compact,
             ),
           ),
         ),
@@ -414,16 +447,14 @@ class FramedPhotoShell extends StatelessWidget {
             alignment: Alignment.center,
             children: <Widget>[
               Positioned.fill(
-                child: RepaintBoundary(
-                  child: CustomPaint(
-                    painter: _CinemaSprocketStripPainter(
-                      holeFill: const Color(0xFF12100E),
-                      rimColor: pack.accent.withValues(alpha: 0.36),
-                      railColor: pack.accent.withValues(alpha: 0.18),
-                      isTop: false,
-                      compact: compact,
-                      reserveRightWidth: compact ? 54.0 : 70.0,
-                    ),
+                child: CustomPaint(
+                  painter: _CinemaSprocketStripPainter(
+                    holeFill: const Color(0xFF12100E),
+                    rimColor: pack.accent.withValues(alpha: 0.36),
+                    railColor: pack.accent.withValues(alpha: 0.18),
+                    isTop: false,
+                    compact: compact,
+                    reserveRightWidth: compact ? 54.0 : 70.0,
                   ),
                 ),
               ),
@@ -536,8 +567,8 @@ class _DebossedCreasePainter extends CustomPainter {
     final bottomPaint = Paint()
       ..color = highlightColor
       ..strokeWidth = 0.85;
-    canvas.drawLine(Offset(0, 0.5), Offset(size.width, 0.5), topPaint);
-    canvas.drawLine(Offset(0, 1.4), Offset(size.width, 1.4), bottomPaint);
+    canvas.drawLine(const Offset(0, 0.5), Offset(size.width, 0.5), topPaint);
+    canvas.drawLine(const Offset(0, 1.4), Offset(size.width, 1.4), bottomPaint);
   }
 
   @override
@@ -546,7 +577,7 @@ class _DebossedCreasePainter extends CustomPainter {
       oldDelegate.highlightColor != highlightColor;
 }
 
-/// 海盐晴空：四角复古斜插透明相册卡口（纤细贴边，绝不遮挡左上角分类标签）。
+/// 海盐晴空：四角复古斜插透明相册卡口（严密插住 10px 相窗四角，零悬空且不遮挡左上角标）。
 class _PostcardPhotoCornersPainter extends CustomPainter {
   const _PostcardPhotoCornersPainter({
     required this.accentColor,
@@ -563,21 +594,23 @@ class _PostcardPhotoCornersPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     if (size.width < 32 || size.height < 32) return;
-    final double arm = compact ? 10.5 : 13.5;
-    final double outset = compact ? 2.5 : 3.2;
+    // 针对收敛后的 cornerRadius（<=10px）深化臂长，使斜插口真实咬入照片四角 ~4px 且与 (10,10) 角标留有安全间距
+    final double minOverlapArm = (cornerRadius * 0.72) + (compact ? 6.5 : 8.5);
+    final double arm = math.max(compact ? 12.5 : 16.0, minOverlapArm);
+    final double outset = compact ? 2.2 : 2.6;
 
     final fillPaint = Paint()
-      ..color = paperColor.withValues(alpha: 0.66)
+      ..color = paperColor.withValues(alpha: 0.72)
       ..style = PaintingStyle.fill;
     final strokePaint = Paint()
-      ..color = accentColor.withValues(alpha: 0.52)
+      ..color = accentColor.withValues(alpha: 0.56)
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 0.9
+      ..strokeWidth = 0.95
       ..strokeJoin = StrokeJoin.round;
-    final foldPaint = Paint()
-      ..color = accentColor.withValues(alpha: 0.24)
+    final slotPaint = Paint()
+      ..color = accentColor.withValues(alpha: 0.28)
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 0.6;
+      ..strokeWidth = 0.65;
 
     void drawCorner(Offset origin, double sx, double sy) {
       final p0 = Offset(origin.dx - sx * outset, origin.dy - sy * outset);
@@ -590,11 +623,11 @@ class _PostcardPhotoCornersPainter extends CustomPainter {
         ..close();
       canvas.drawPath(path, fillPaint);
       canvas.drawPath(path, strokePaint);
-      // 极细斜插卡口内折痕
+      // 模拟卡口斜插槽内折线，贴合真实插角厚度
       canvas.drawLine(
-        Offset(origin.dx + sx * (arm * 0.68), origin.dy - sy * (outset * 0.2)),
-        Offset(origin.dx - sx * (outset * 0.2), origin.dy + sy * (arm * 0.68)),
-        foldPaint,
+        Offset(origin.dx + sx * (arm * 0.74), origin.dy + sy * 0.5),
+        Offset(origin.dx + sx * 0.5, origin.dy + sy * (arm * 0.74)),
+        slotPaint,
       );
     }
 
@@ -612,7 +645,7 @@ class _PostcardPhotoCornersPainter extends CustomPainter {
       oldDelegate.compact != compact;
 }
 
-/// 海盐晴空：卡片底边淡雅波纹邮戳章。
+/// 海盐晴空：卡片底边独立留白带淡雅波纹邮戳章。
 class _PostcardWaveStampPainter extends CustomPainter {
   const _PostcardWaveStampPainter({required this.color});
 
@@ -627,26 +660,24 @@ class _PostcardWaveStampPainter extends CustomPainter {
       ..strokeWidth = 0.85
       ..strokeCap = StrokeCap.round;
 
-    // 左侧 3 道平行海浪波纹线
     final double waveEnd = size.width * 0.56;
     for (int i = 0; i < 3; i++) {
-      final double y = size.height * (0.28 + i * 0.22);
+      final double y = size.height * (0.26 + i * 0.24);
       final path = Path()..moveTo(0, y);
       for (double x = 0; x <= waveEnd; x += 3.0) {
-        final double dy = math.sin((x / waveEnd) * math.pi * 2.5) * 1.4;
+        final double dy = math.sin((x / waveEnd) * math.pi * 2.5) * 1.2;
         path.lineTo(x, y + dy);
       }
       canvas.drawPath(path, stroke);
     }
 
-    // 右侧轻盈双环圆邮戳印
-    final double r = math.min(size.height * 0.42, size.width * 0.18);
-    final center = Offset(size.width - r - 2.0, size.height * 0.5);
+    final double r = math.min(size.height * 0.44, size.width * 0.19);
+    final center = Offset(size.width - r - 1.5, size.height * 0.5);
     canvas.drawCircle(center, r, stroke);
-    canvas.drawCircle(center, r * 0.66, stroke..strokeWidth = 0.6);
+    canvas.drawCircle(center, r * 0.65, stroke..strokeWidth = 0.6);
     canvas.drawLine(
-      Offset(center.dx - r * 0.52, center.dy),
-      Offset(center.dx + r * 0.52, center.dy),
+      Offset(center.dx - r * 0.5, center.dy),
+      Offset(center.dx + r * 0.5, center.dy),
       stroke,
     );
   }
@@ -679,7 +710,6 @@ class _SpecimenDoubleLinePainter extends CustomPainter {
     final double b = size.height - inset;
     final double n = cornerNotch;
 
-    // 0.55px 内栏细线（四角内凹折角花窗路径）
     final innerPath = Path()
       ..moveTo(l + n, t)
       ..lineTo(r - n, t)
@@ -701,7 +731,6 @@ class _SpecimenDoubleLinePainter extends CustomPainter {
       ..strokeWidth = 0.65;
     canvas.drawPath(innerPath, innerPaint);
 
-    // 四角外侧回纹细小方格点缀，强化宋刻花窗辨识度
     final cornerAccent = Paint()
       ..color = accentColor.withValues(alpha: 0.34)
       ..style = PaintingStyle.stroke
@@ -797,7 +826,6 @@ class _RecessedMatBevelPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     if (size.width < 12 || size.height < 12) return;
     final rect = Offset.zero & size;
-    // 外层精准 0.75px 凹槽切线
     final outerOutline = Paint()
       ..color = inkColor.withValues(alpha: 0.24)
       ..style = PaintingStyle.stroke
@@ -807,23 +835,21 @@ class _RecessedMatBevelPainter extends CustomPainter {
       outerOutline,
     );
 
-    // 上与左内凹微阴影线（模拟 45° 卡纸切面厚度）
     final bevelShade = Paint()
       ..color = inkColor.withValues(alpha: 0.14)
       ..style = PaintingStyle.stroke
       ..strokeWidth = 1.2;
     canvas.drawLine(
-      Offset(1.0, 1.0),
+      const Offset(1.0, 1.0),
       Offset(size.width - 1.0, 1.0),
       bevelShade,
     );
     canvas.drawLine(
-      Offset(1.0, 1.0),
+      const Offset(1.0, 1.0),
       Offset(1.0, size.height - 1.0),
       bevelShade,
     );
 
-    // 四角 45° 斜切接缝微线
     final miterPaint = Paint()
       ..color = inkColor.withValues(alpha: 0.20)
       ..strokeWidth = 0.65;

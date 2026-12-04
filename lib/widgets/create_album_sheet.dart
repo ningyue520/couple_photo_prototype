@@ -21,6 +21,7 @@ Future<AlbumModel?> showCreateOrEditAlbumSheet(
   required AlbumLibraryStore libraryStore,
   required AdaptivePhotoTheme theme,
   AlbumModel? existingAlbum,
+  String? initialCategory,
 }) {
   V3HapticsBridge.trigger('light_tap');
   return showModalBottomSheet<AlbumModel>(
@@ -32,6 +33,7 @@ Future<AlbumModel?> showCreateOrEditAlbumSheet(
         libraryStore: libraryStore,
         initialTheme: theme,
         existingAlbum: existingAlbum,
+        initialCategory: initialCategory,
       );
     },
   );
@@ -42,11 +44,13 @@ class _CreateAlbumSheetContent extends StatefulWidget {
     required this.libraryStore,
     required this.initialTheme,
     this.existingAlbum,
+    this.initialCategory,
   });
 
   final AlbumLibraryStore libraryStore;
   final AdaptivePhotoTheme initialTheme;
   final AlbumModel? existingAlbum;
+  final String? initialCategory;
 
   @override
   State<_CreateAlbumSheetContent> createState() =>
@@ -83,7 +87,13 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
     _titleCtrl = TextEditingController(text: existing?.title ?? '');
     _subtitleCtrl = TextEditingController(text: existing?.subtitle ?? '');
     _dateCtrl = TextEditingController(text: existing?.date ?? today);
+    final String? validInitialCategory =
+        widget.initialCategory != null &&
+                widget.libraryStore.categories.contains(widget.initialCategory)
+            ? widget.initialCategory
+            : null;
     _selectedCategory = existing?.category ??
+        validInitialCategory ??
         (widget.libraryStore.categories.isNotEmpty
             ? widget.libraryStore.categories.first
             : '日常');

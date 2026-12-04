@@ -74,7 +74,7 @@ class _ThemePaletteSheetBody extends StatelessWidget {
               constraints: BoxConstraints(maxHeight: maxH),
               child: AnimatedContainer(
                 key: const Key('theme_palette_sheet'),
-                duration: pack.switchDuration,
+                duration: pack.effectiveSwitchDuration(context),
                 curve: pack.switchCurve,
                 padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
                 decoration: BoxDecoration(
@@ -316,7 +316,7 @@ class _ThemeSwatchCard extends StatelessWidget {
         pressedScale: 0.96,
         rippleColor: pack.accent,
         child: AnimatedContainer(
-          duration: const Duration(milliseconds: 220),
+          duration: pack.effectiveSwitchDuration(context),
           curve: Curves.easeOutCubic,
           width: cardWidth,
           padding: const EdgeInsets.all(8.5),
@@ -586,11 +586,14 @@ class _MiniScenePreviewPainter extends CustomPainter {
       const Radius.circular(8.0),
     );
 
+    // 轻量双层偏移柔影替代 MaskFilter.blur，避免抽屉滑动触发 GPU 离屏模糊
     canvas.drawRRect(
-      frameRRect.shift(const Offset(0, 2.5)),
-      Paint()
-        ..color = const Color(0xFF423121).withValues(alpha: 0.14)
-        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 3.0),
+      frameRRect.shift(const Offset(0, 3.0)),
+      Paint()..color = const Color(0xFF423121).withValues(alpha: 0.06),
+    );
+    canvas.drawRRect(
+      frameRRect.shift(const Offset(0, 1.5)),
+      Paint()..color = const Color(0xFF423121).withValues(alpha: 0.11),
     );
     canvas.drawRRect(frameRRect, Paint()..color = pack.paperSurface);
     canvas.drawRRect(
@@ -643,11 +646,14 @@ class _MiniScenePreviewPainter extends CustomPainter {
       frameRect,
       const Radius.circular(11.0),
     );
+    // 轻量双层偏移柔影替代 MaskFilter.blur
     canvas.drawRRect(
-      frameRRect.shift(const Offset(0, 2.0)),
-      Paint()
-        ..color = pack.accent.withValues(alpha: 0.12)
-        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 2.5),
+      frameRRect.shift(const Offset(0, 2.6)),
+      Paint()..color = pack.accent.withValues(alpha: 0.06),
+    );
+    canvas.drawRRect(
+      frameRRect.shift(const Offset(0, 1.3)),
+      Paint()..color = pack.accent.withValues(alpha: 0.10),
     );
     canvas.drawRRect(frameRRect, Paint()..color = pack.paperSurface);
     canvas.drawRRect(
@@ -892,6 +898,7 @@ class _MiniScenePreviewPainter extends CustomPainter {
       maxLines: 1,
     )..layout();
     tp.paint(canvas, offset);
+    tp.dispose();
   }
 
   @override

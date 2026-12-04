@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../../theme/app_motion.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/gallery_theme_pack.dart';
 import '../../widgets/spring_pressable.dart';
@@ -44,6 +45,15 @@ class HomeFloatingDock extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final pack = theme.pack;
+    final bool reduceMotion = AppMotion.reduceMotionOf(context);
+    final Duration switchDuration = pack.effectiveSwitchDuration(context);
+    final Duration scrollFadeDuration = reduceMotion
+        ? AppMotion.reducedMotionFade
+        : const Duration(milliseconds: 220);
+    final Duration scrollScaleDuration = reduceMotion
+        ? AppMotion.reducedMotionFade
+        : const Duration(milliseconds: 240);
+
     final bool isPorcelain = pack.usesHardEditorialOutline;
     final bool isTeaHerb = pack.id == GalleryThemeId.teaHerb;
     final bool isCinema = pack.id == GalleryThemeId.eveningCinema;
@@ -83,16 +93,16 @@ class HomeFloatingDock extends StatelessWidget {
 
     return Center(
       child: AnimatedOpacity(
-        duration: const Duration(milliseconds: 220),
+        duration: scrollFadeDuration,
         opacity: dimmed ? 0.34 : 1.0,
         child: AnimatedScale(
-          duration: const Duration(milliseconds: 240),
+          duration: scrollScaleDuration,
           curve: Curves.easeOutCubic,
           scale: dimmed ? 0.93 : 1.0,
           child: FittedBox(
             fit: BoxFit.scaleDown,
             child: AnimatedContainer(
-              duration: pack.switchDuration,
+              duration: switchDuration,
               curve: pack.switchCurve,
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(outerRadius),
@@ -108,12 +118,10 @@ class HomeFloatingDock extends StatelessWidget {
                   if (isTeaHerb)
                     Positioned.fill(
                       child: IgnorePointer(
-                        child: RepaintBoundary(
-                          child: CustomPaint(
-                            painter: _DockDoubleLinePainter(
-                              color: pack.accent.withValues(alpha: 0.34),
-                              outerRadius: outerRadius,
-                            ),
+                        child: CustomPaint(
+                          painter: _DockDoubleLinePainter(
+                            color: pack.accent.withValues(alpha: 0.34),
+                            outerRadius: outerRadius,
                           ),
                         ),
                       ),
@@ -133,6 +141,7 @@ class HomeFloatingDock extends StatelessWidget {
                           label: '相册',
                           theme: theme,
                           pillRadius: innerRadius,
+                          switchDuration: switchDuration,
                           onTap: () => onSelectTab(HomeTab.albums),
                         ),
                         const SizedBox(width: 4),
@@ -143,6 +152,7 @@ class HomeFloatingDock extends StatelessWidget {
                           label: '照片',
                           theme: theme,
                           pillRadius: innerRadius,
+                          switchDuration: switchDuration,
                           onTap: () => onSelectTab(HomeTab.timeline),
                         ),
                         Container(
@@ -159,7 +169,7 @@ class HomeFloatingDock extends StatelessWidget {
                             borderRadius: plusRadius,
                             rippleColor: theme.accent,
                             child: AnimatedContainer(
-                              duration: pack.switchDuration,
+                              duration: switchDuration,
                               curve: pack.switchCurve,
                               width: 38,
                               height: 38,
@@ -233,6 +243,7 @@ class _DockTabButton extends StatelessWidget {
     required this.label,
     required this.theme,
     required this.pillRadius,
+    required this.switchDuration,
     required this.onTap,
   });
 
@@ -242,46 +253,52 @@ class _DockTabButton extends StatelessWidget {
   final String label;
   final AdaptivePhotoTheme theme;
   final double pillRadius;
+  final Duration switchDuration;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final pack = theme.pack;
-    return SpringPressable(
-      onTap: () {
-        if (!active) {
-          V3HapticsBridge.trigger('light_tap');
-          onTap();
-        }
-      },
-      borderRadius: pillRadius,
-      rippleColor: theme.accent,
-      child: AnimatedContainer(
-        duration: pack.switchDuration,
-        curve: pack.switchCurve,
-        padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 8),
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(pillRadius),
-          color: active ? theme.controlActiveBg : Colors.transparent,
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            Icon(
-              active ? activeIcon : icon,
-              size: 17,
-              color: active ? theme.controlActiveFg : theme.textSecondary,
-            ),
-            const SizedBox(width: 6),
-            Text(
-              label,
-              style: AppTheme.secondaryMetaStyle.copyWith(
-                fontSize: 13,
-                fontWeight: active ? FontWeight.w600 : FontWeight.w400,
-                color: active ? theme.controlActiveFg : theme.textPrimary,
+    return Semantics(
+      button: true,
+      selected: active,
+      label: label,
+      child: SpringPressable(
+        onTap: () {
+          if (!active) {
+            V3HapticsBridge.trigger('light_tap');
+            onTap();
+          }
+        },
+        borderRadius: pillRadius,
+        rippleColor: theme.accent,
+        child: AnimatedContainer(
+          duration: switchDuration,
+          curve: pack.switchCurve,
+          padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 8),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(pillRadius),
+            color: active ? theme.controlActiveBg : Colors.transparent,
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(
+                active ? activeIcon : icon,
+                size: 17,
+                color: active ? theme.controlActiveFg : theme.textSecondary,
               ),
-            ),
-          ],
+              const SizedBox(width: 6),
+              Text(
+                label,
+                style: AppTheme.secondaryMetaStyle.copyWith(
+                  fontSize: 13,
+                  fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+                  color: active ? theme.controlActiveFg : theme.textPrimary,
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -308,6 +325,7 @@ class HomeTimelineSelectionBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final pack = theme.pack;
+    final Duration switchDuration = pack.effectiveSwitchDuration(context);
     final bool isPorcelain = pack.usesHardEditorialOutline;
     final double barRadius = pack.dockRadius;
     final double btnRadius = pack.controlPillRadius;
@@ -319,7 +337,7 @@ class HomeTimelineSelectionBar extends StatelessWidget {
     return MediaQuery.withClampedTextScaling(
       maxScaleFactor: 1.15,
       child: AnimatedContainer(
-        duration: pack.switchDuration,
+        duration: switchDuration,
         curve: pack.switchCurve,
         padding: EdgeInsets.symmetric(
           horizontal: compact ? 10 : 14,
