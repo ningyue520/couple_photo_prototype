@@ -334,6 +334,35 @@ internal class AudioImportController(private val activity: Activity) {
     private val busy = AtomicBoolean(false)
     @Volatile
     private var pendingResult: MethodChannel.Result? = null
+    @Volatile
+    private var pendingToken: String? = null
+    private var pendingResumeCheck: Runnable? = null
+
+    fun onHostPaused() {
+        pendingResumeCheck?.let { mainHandler.removeCallbacks(it) }
+        pendingResumeCheck = null
+    }
+
+    fun onHostResumed() {
+        val token = pendingToken ?: return
+        if (pendingResult == null) return
+        pendingResumeCheck?.let { mainHandler.removeCallbacks(it) }
+        val check = Runnable {
+            pendingResumeCheck = null
+            if (pendingToken == token) {
+                val callback = pendingResult
+                pendingResult = null
+                pendingToken = null
+                busy.set(false)
+                if (callback != null) {
+                    ErrorClassifier.DiagnosticRing.record("audio_import", "resume_recover", ErrorClassifier.CODE_CANCELLED)
+                    callback.success(mapOf("status" to "cancelled"))
+                }
+            }
+        }
+        pendingResumeCheck = check
+        mainHandler.postDelayed(check, 700L)
+    }
 
     fun pick(result: MethodChannel.Result) {
         if (!busy.compareAndSet(false, true)) {
@@ -357,11 +386,14 @@ internal class AudioImportController(private val activity: Activity) {
                 ),
             )
         }
+        val token = UUID.randomUUID().toString()
+        pendingToken = token
         pendingResult = result
         try {
             @Suppress("DEPRECATION")
             activity.startActivityForResult(intent, PICK_AUDIO_REQUEST)
         } catch (error: Exception) {
+            pendingToken = null
             pendingResult = null
             busy.set(false)
             val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
@@ -372,6 +404,8 @@ internal class AudioImportController(private val activity: Activity) {
 
     fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
         if (requestCode != PICK_AUDIO_REQUEST) return false
+        onHostPaused()
+        pendingToken = null
         val callback = pendingResult ?: return true
         pendingResult = null
 
@@ -432,8 +466,8 @@ internal class AudioImportController(private val activity: Activity) {
                 } catch (error: AudioImportEngine.AudioImportException) {
                     ErrorClassifier.DiagnosticRing.record("audio_import", "pick", error.errorCode)
                     postResult(callback, mapOf("status" to "failure", "errorCode" to error.errorCode))
-                } catch (error: Exception) {
-                    val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
+                } catch (t: Throwable) {
+                    val code = ErrorClassifier.classify(t, ErrorClassifier.CODE_IO_ERROR)
                     ErrorClassifier.DiagnosticRing.record("audio_import", "pick", code)
                     postResult(callback, mapOf("status" to "failure", "errorCode" to code))
                 } finally {
@@ -445,11 +479,18 @@ internal class AudioImportController(private val activity: Activity) {
             busy.set(false)
             ErrorClassifier.DiagnosticRing.record("audio_import", "pick", ErrorClassifier.CODE_BUSY)
             callback.success(mapOf("status" to "failure", "errorCode" to ErrorClassifier.CODE_BUSY))
+        } catch (t: Throwable) {
+            busy.set(false)
+            val code = ErrorClassifier.classify(t, ErrorClassifier.CODE_IO_ERROR)
+            ErrorClassifier.DiagnosticRing.record("audio_import", "pick_submit", code)
+            callback.success(mapOf("status" to "failure", "errorCode" to code))
         }
         return true
     }
 
     fun dispose() {
+        onHostPaused()
+        pendingToken = null
         val callback = pendingResult
         pendingResult = null
         if (callback != null) {

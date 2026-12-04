@@ -17,11 +17,14 @@ class PhotoZoomHandle {
     required this.initialProvider,
     required this.sourceRadius,
   })  : activePhoto = initialPhoto,
-        activeProvider = initialProvider;
+        activeProvider = initialProvider {
+    touchedPhotoIds.add(initialPhoto.id);
+  }
 
   final PhotoItem initialPhoto;
   final ImageProvider initialProvider;
   final double sourceRadius;
+  final Set<String> touchedPhotoIds = <String>{};
 
   PhotoItem activePhoto;
   ImageProvider activeProvider;
@@ -82,26 +85,58 @@ class PhotoZoomRoute extends PageRoute<void> {
   @override
   Duration get reverseTransitionDuration => AppMotion.zoomReverse;
 
+  bool get _isReduceMotion {
+    if (WidgetsBinding
+        .instance
+        .platformDispatcher
+        .accessibilityFeatures
+        .disableAnimations) {
+      return true;
+    }
+    final ctx = navigator?.context;
+    if (ctx == null) return false;
+    return AppMotion.reduceMotionOf(ctx);
+  }
+
   @override
   TickerFuture didPush() {
-    hiddenPhotoIdNotifier.value = handle.activePhoto.id;
-    _hideViewerPhoto.value = true;
+    if (_isReduceMotion) {
+      hiddenPhotoIdNotifier.value = null;
+      _hideViewerPhoto.value = false;
+    } else {
+      handle.touchedPhotoIds.add(handle.activePhoto.id);
+      hiddenPhotoIdNotifier.value = handle.activePhoto.id;
+      _hideViewerPhoto.value = true;
+    }
     return super.didPush();
   }
 
   @override
   bool didPop(void result) {
     _frozenDepartureRect = handle.departureVisualRect;
-    hiddenPhotoIdNotifier.value = handle.activePhoto.id;
-    _hideViewerPhoto.value = true;
+    if (_isReduceMotion) {
+      hiddenPhotoIdNotifier.value = null;
+      _hideViewerPhoto.value = false;
+    } else {
+      handle.touchedPhotoIds.add(handle.activePhoto.id);
+      hiddenPhotoIdNotifier.value = handle.activePhoto.id;
+      _hideViewerPhoto.value = true;
+    }
     return super.didPop(result);
   }
 
   @override
   void dispose() {
-    if (hiddenPhotoIdNotifier.value == handle.activePhoto.id ||
-        hiddenPhotoIdNotifier.value == handle.initialPhoto.id) {
-      hiddenPhotoIdNotifier.value = null;
+    try {
+      final currentHidden = hiddenPhotoIdNotifier.value;
+      if (currentHidden != null &&
+          (currentHidden == handle.activePhoto.id ||
+              currentHidden == handle.initialPhoto.id ||
+              handle.touchedPhotoIds.contains(currentHidden))) {
+        hiddenPhotoIdNotifier.value = null;
+      }
+    } catch (_) {
+      // 父组件提前销毁了 notifier 时安全忽略。
     }
     _hideViewerPhoto.dispose();
     super.dispose();
@@ -158,7 +193,16 @@ class PhotoZoomRoute extends PageRoute<void> {
     return provider;
   }
 
-  void _syncVisibilityFlags(AnimationStatus status) {
+  void _syncVisibilityFlags(AnimationStatus status, bool reduceMotion) {
+    if (reduceMotion) {
+      if (_hideViewerPhoto.value || hiddenPhotoIdNotifier.value != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          _hideViewerPhoto.value = false;
+          hiddenPhotoIdNotifier.value = null;
+        });
+      }
+      return;
+    }
     final bool isAnimating = status == AnimationStatus.forward ||
         status == AnimationStatus.reverse;
     if (_hideViewerPhoto.value != isAnimating) {
@@ -170,6 +214,7 @@ class PhotoZoomRoute extends PageRoute<void> {
           hiddenPhotoIdNotifier.value = null;
           _frozenDepartureRect = null;
         } else {
+          handle.touchedPhotoIds.add(handle.activePhoto.id);
           hiddenPhotoIdNotifier.value = handle.activePhoto.id;
         }
       });
@@ -197,11 +242,10 @@ class PhotoZoomRoute extends PageRoute<void> {
     Animation<double> secondaryAnimation,
     Widget child,
   ) {
-    _syncVisibilityFlags(animation.status);
-
     final media = MediaQuery.of(context);
     final screenSize = media.size;
     final reduceMotion = AppMotion.reduceMotionOf(context);
+    _syncVisibilityFlags(animation.status, reduceMotion);
 
     if (reduceMotion) {
       if (animation.status == AnimationStatus.completed) {

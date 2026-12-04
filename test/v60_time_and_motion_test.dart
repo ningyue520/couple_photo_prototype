@@ -1718,5 +1718,213 @@ void main() {
         await tester.pumpWidget(const SizedBox());
       },
     );
+
+    testWidgets(
+      '真机极速导入复现：progress(0/1)+delayed未pump帧挂载 -> progress(1/1)+complete 绝不残留 ModalBarrier(dismissible: false) 遮罩',
+      (tester) async {
+        final raceActivated = Completer<void>();
+        final raceCompleter = Completer<Map<String, Object?>>();
+        MockStreamHandlerEventSink? raceSink;
+
+        messenger.setMockMethodCallHandler(_storageChannel, (call) async {
+          return call.method == 'read' ? null : true;
+        });
+        messenger.setMockMethodCallHandler(_hapticsChannel, (_) async => null);
+        messenger.setMockStreamHandler(
+          _progressChannel,
+          MockStreamHandler.inline(
+            onListen: (_, events) {
+              raceSink = events;
+              if (!raceActivated.isCompleted) raceActivated.complete();
+            },
+          ),
+        );
+        messenger.setMockMethodCallHandler(_mediaChannel, (call) async {
+          if (call.method == 'listPendingImports') return <Object?>[];
+          if (call.method == 'pickPhotosDetailed') {
+            return raceCompleter.future;
+          }
+          return true;
+        });
+        addTearDown(() {
+          raceSink?.endOfStream();
+        });
+
+        final store = AlbumLibraryStore();
+        final targetAlbum = store.createAlbum(
+          title: '目标测试相册',
+          subtitle: '用于验证极速导入后零僵尸遮罩',
+          date: '2026.12.04',
+          category: '旅行',
+        );
+        addTearDown(store.dispose);
+
+        String? selectedAlbumId;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: Center(
+                  child: TextButton(
+                    onPressed: () async {
+                      final records = await showImportPhotosSheet(
+                        context,
+                        theme: AdaptivePhotoTheme.fallbackDark,
+                      );
+                      if (records.isEmpty || !context.mounted) return;
+                      final pickedId = await showMovePhotosSheet(
+                        context,
+                        libraryStore: store,
+                        theme: AdaptivePhotoTheme.fallbackDark,
+                      );
+                      selectedAlbumId = pickedId;
+                      if (pickedId != null) {
+                        await store.addPhotosToAlbum(pickedId, records);
+                      }
+                    },
+                    child: const Text('触发极速导入'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('触发极速导入'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('从手机相册选择（支持多选）'));
+        for (var i = 0; i < 5 && !raceActivated.isCompleted; i++) {
+          await tester.pump(const Duration(milliseconds: 20));
+        }
+        expect(raceActivated.isCompleted, isTrue);
+
+        // 精准复现真机序列：先派发 0/1 并等 microtask 让 overlay.insert 跑完但绝不 pump 帧（此时 entry.mounted == false）
+        raceSink!.success(<String, Object?>{
+          'operationId': 'op-zombie-repro',
+          'processed': 0,
+          'total': 1,
+          'succeeded': 0,
+          'failed': 0,
+        });
+        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+
+        // 不推进帧直接发 1/1 并完成 Future，随后立刻进入 showMovePhotosSheet
+        raceSink!.success(<String, Object?>{
+          'operationId': 'op-zombie-repro',
+          'processed': 1,
+          'total': 1,
+          'succeeded': 1,
+          'failed': 0,
+        });
+        raceCompleter.complete(<String, Object?>{
+          'operationId': 'op-zombie-repro',
+          'status': 'success',
+          'items': <Map<String, Object?>>[
+            <String, Object?>{
+              'index': 0,
+              'record': <String, Object?>{
+                'path': '/private/zombie_repro.photo',
+                'width': 120,
+                'height': 160,
+                'aspectHint': 'portrait',
+                'dateLabel': '2026.12.04',
+                'timeLabel': '21:00',
+                'createdAtMs': 1796389200000,
+              },
+            },
+          ],
+        });
+
+        await tester.pumpAndSettle();
+
+        expect(find.text('正在收录照片'), findsNothing);
+        expect(
+          find.byWidgetPredicate(
+            (w) =>
+                w is ModalBarrier &&
+                !w.dismissible &&
+                w.color == Colors.black54,
+          ),
+          findsNothing,
+        );
+        expect(find.text('目标测试相册').hitTestable(), findsOneWidget);
+
+        await tester.tap(find.text('目标测试相册'));
+        await tester.pumpAndSettle();
+
+        expect(selectedAlbumId, targetAlbum.albumId);
+        expect(store.albumById(targetAlbum.albumId)?.photos.length, 1);
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+
+    testWidgets(
+      '连续两次快速点击相册「加图」不叠弹多层导入弹窗也不触发并发 busy',
+      (tester) async {
+        final pendingListCompleter = Completer<List<Object?>>();
+        var listPendingCalls = 0;
+
+        messenger.setMockMethodCallHandler(_storageChannel, (call) async {
+          return call.method == 'read' ? null : true;
+        });
+        messenger.setMockMethodCallHandler(_hapticsChannel, (_) async => null);
+        messenger.setMockStreamHandler(
+          _tiltChannel,
+          MockStreamHandler.inline(onListen: (_, _) {}),
+        );
+        messenger.setMockMethodCallHandler(_mediaChannel, (call) async {
+          if (call.method == 'listPendingImports') {
+            listPendingCalls += 1;
+            return pendingListCompleter.future;
+          }
+          return true;
+        });
+
+        final library = AlbumLibraryStore();
+        final interactions = MemoryInteractionStore();
+        addTearDown(library.dispose);
+        addTearDown(interactions.dispose);
+        final album = AlbumModel(
+          albumId: 'reentry_a1',
+          title: '防重入相册',
+          date: '2026.12.04',
+          subtitle: '测试连点',
+          coupleLabel: '我 & 你',
+          coverPhotoId: '',
+          closingLine: '',
+          photos: const <PhotoItem>[],
+        );
+        await library.load(initialSeedAlbum: album);
+        await interactions.load();
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: AlbumPage(
+              albumId: album.albumId,
+              libraryStore: library,
+              interactionStore: interactions,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final addBtn = find.text('加图').first;
+        await tester.tap(addBtn);
+        await tester.pump();
+        await tester.tap(addBtn);
+        await tester.pump();
+
+        expect(listPendingCalls, 1);
+
+        pendingListCompleter.complete(const <Object?>[]);
+        await tester.pumpAndSettle();
+
+        expect(find.text('收录新照片'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
   });
 }

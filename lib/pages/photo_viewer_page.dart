@@ -178,6 +178,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   Timer? _motionAutoPlayTimer;
   Timer? _motionFadeDisposeTimer;
   int _motionSessionGen = 0;
+  late final int _motionOwnerToken;
   String? _autoPlayedLivePhotoId;
   _PullTransformState _pullResetStart = _PullTransformState.zero;
   bool _isPullResetting = false;
@@ -238,6 +239,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   @override
   void initState() {
     super.initState();
+    _motionOwnerToken = MotionPlayerService.instance.acquireOwnerToken();
     _currentIndex = widget.initialIndex.clamp(
       0,
       math.max(0, widget.entries.length - 1),
@@ -334,7 +336,12 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     _motionEventSub = null;
     widget.hideViewerPhotoNotifier?.removeListener(_onHideViewerPhotoChanged);
     WidgetsBinding.instance.removeObserver(this);
-    unawaited(MotionPlayerService.instance.disposeTexture());
+    unawaited(
+      MotionPlayerService.instance.disposeTexture(
+        _motionState.value.textureId,
+        _motionOwnerToken,
+      ),
+    );
     _precacheQueue.clear();
     TiltSensorService.instance.detach();
     _restoreSystemUi();
@@ -412,6 +419,43 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     } catch (_) {
       // 忽略异常
     }
+  }
+
+  void _reconcileEntriesAfterMutation() {
+    if (!mounted) return;
+    final remaining = _liveEntries;
+    if (remaining.isEmpty) {
+      widget.hiddenSourcePhotoIdNotifier?.value = null;
+      if (!_isPopping) {
+        _isPopping = true;
+        final route = ModalRoute.of(context);
+        if (route != null && route.isCurrent) {
+          Navigator.of(context).pop();
+        } else if (route != null && route.isActive) {
+          Navigator.of(context).removeRoute(route);
+        }
+      }
+      return;
+    }
+    final clamped = _currentIndex.clamp(0, remaining.length - 1);
+    _isZoomedNotifier.value = false;
+    _gestureKeys.clear();
+    if (widget.hiddenSourcePhotoIdNotifier?.value != null) {
+      widget.hiddenSourcePhotoIdNotifier!.value = null;
+    }
+    if (_currentIndex != clamped) {
+      setState(() {
+        _currentIndex = clamped;
+      });
+    } else {
+      setState(() {});
+    }
+    if (_pageController.hasClients &&
+        _pageController.page?.round() != clamped) {
+      _pageController.jumpToPage(clamped);
+    }
+    _syncZoomHandle(clamped);
+    _scheduleAutoPlayCurrentLivePhoto();
   }
 
   void _syncZoomHandle(int index) {
@@ -664,6 +708,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       photo.motionVideoPath!,
       muted: initialMuted,
       looping: false,
+      ownerToken: _motionOwnerToken,
     );
 
     if (!mounted ||
@@ -1178,8 +1223,9 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       if (totalDelta.dy > 0) {
         final entries = _liveEntries;
         if (entries.isNotEmpty && _currentIndex < entries.length) {
-          widget.hiddenSourcePhotoIdNotifier?.value =
-              entries[_currentIndex].photo.id;
+          final photoId = entries[_currentIndex].photo.id;
+          widget.zoomHandle?.touchedPhotoIds.add(photoId);
+          widget.hiddenSourcePhotoIdNotifier?.value = photoId;
         }
         _stopLivePhotoPlayback();
         _isPullingDown = true;
@@ -1333,7 +1379,14 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
         widget.zoomHandle!.departureVisualRect =
             _currentDisplayImageRect(activePhoto);
       }
-      widget.hiddenSourcePhotoIdNotifier?.value = activePhoto.id;
+      if (!AppMotion.reduceMotionOf(context)) {
+        widget.zoomHandle?.touchedPhotoIds.add(activePhoto.id);
+        widget.hiddenSourcePhotoIdNotifier?.value = activePhoto.id;
+      } else {
+        widget.hiddenSourcePhotoIdNotifier?.value = null;
+      }
+    } else {
+      widget.hiddenSourcePhotoIdNotifier?.value = null;
     }
 
     setState(() {
@@ -1493,8 +1546,17 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                       label: '移动到其他相册',
                       theme: theme,
                       onTap: () async {
+                        if (ModalRoute.of(sheetContext)?.isCurrent != true) {
+                          return;
+                        }
                         Navigator.of(sheetContext).pop();
+                        _stopLivePhotoPlayback(
+                          clearAutoPlayMark: true,
+                          resetAnimatedImagePause: true,
+                        );
                         await widget.onRequestMovePhoto!(context, entry);
+                        if (!mounted) return;
+                        _reconcileEntriesAfterMutation();
                       },
                     ),
                   ViewerSheetActionTile(
@@ -1503,13 +1565,15 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                     theme: theme,
                     isDestructive: true,
                     onTap: () async {
+                      if (ModalRoute.of(sheetContext)?.isCurrent != true) {
+                        return;
+                      }
                       Navigator.of(sheetContext).pop();
                       _stopLivePhotoPlayback(
                         clearAutoPlayMark: true,
                         resetAnimatedImagePause: true,
                       );
-                      final remainingCount = _liveEntries.length - 1;
-                      final removed = await performAlbumDeletion(
+                      await performAlbumDeletion(
                         context,
                         widget.libraryStore,
                         () => widget.libraryStore.deletePhotos(
@@ -1517,18 +1581,8 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                           photoIds: <String>[entry.photo.id],
                         ),
                       );
-                      if (!removed || !mounted) return;
-                      if (remainingCount <= 0) {
-                        Navigator.of(context).pop();
-                      } else {
-                        _isZoomedNotifier.value = false;
-                        setState(() {
-                          _currentIndex =
-                              _currentIndex.clamp(0, remainingCount - 1);
-                        });
-                        _syncZoomHandle(_currentIndex);
-                        _scheduleAutoPlayCurrentLivePhoto();
-                      }
+                      if (!mounted) return;
+                      _reconcileEntriesAfterMutation();
                     },
                     ),
                   ],
@@ -1562,9 +1616,23 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
         builder: (context, _) {
           final entries = _liveEntries;
           if (entries.isEmpty) {
+            if (!_isPopping) {
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (mounted && !_isPopping && _liveEntries.isEmpty) {
+                  _reconcileEntriesAfterMutation();
+                }
+              });
+            }
             return const SizedBox.shrink();
           }
           final safeIdx = _currentIndex.clamp(0, entries.length - 1);
+          if (safeIdx != _currentIndex) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted && _liveEntries.isNotEmpty) {
+                _reconcileEntriesAfterMutation();
+              }
+            });
+          }
           final currentEntry = entries[safeIdx];
           final currentPhoto = currentEntry.photo;
           final activeMotionPhotoId = _motionState.value.photoId;
@@ -1792,7 +1860,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                             _neverHideFallback,
                         builder: (context, hideMainPhoto, child) {
                           return Visibility(
-                            visible: !hideMainPhoto,
+                            visible: reduceMotion || !hideMainPhoto,
                             maintainState: true,
                             maintainAnimation: true,
                             maintainSize: true,
@@ -1951,6 +2019,16 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
               resetAnimatedImagePause: true,
             );
             _isZoomedNotifier.value = false;
+            if (_isPullingDown || _isPullResetting || !_pullState.value.isZero) {
+              _cancelPullReset();
+              _isPullingDown = false;
+              _isPullingDownNotifier.value = false;
+              _pullState.value = _PullTransformState.zero;
+            }
+            if (!_isPopping &&
+                widget.hiddenSourcePhotoIdNotifier?.value != null) {
+              widget.hiddenSourcePhotoIdNotifier!.value = null;
+            }
             setState(() {
               _currentIndex = index;
             });

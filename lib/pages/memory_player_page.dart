@@ -189,9 +189,18 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
     return '默认 · 海浪轻语';
   }
 
+  late final int _ambientSessionToken;
+  late final int _wakelockToken;
+  late final int _motionOwnerToken;
+  late final bool _wasMutedBeforeTheater;
+
   @override
   void initState() {
     super.initState();
+    _ambientSessionToken = SoundService.instance.acquireAmbientSession();
+    _wakelockToken = WakelockService.acquireSession();
+    _motionOwnerToken = MotionPlayerService.instance.acquireOwnerToken();
+    _wasMutedBeforeTheater = SoundService.instance.isMuted.value;
     WidgetsBinding.instance.addObserver(this);
     SoundService.instance.audioFocusLostNotifier.addListener(
       _onAudioFocusLostChanged,
@@ -206,9 +215,12 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
       onError: (_) {},
     );
     TiltSensorService.instance.attach();
-    unawaited(WakelockService.enable());
+    unawaited(WakelockService.enable(sessionToken: _wakelockToken));
     unawaited(
-      SoundService.instance.startAmbient(customAudioPath: _effectiveBgmPath),
+      SoundService.instance.startAmbient(
+        customAudioPath: _effectiveBgmPath,
+        sessionToken: _ambientSessionToken,
+      ),
     );
     _enterImmersiveMode();
 
@@ -253,7 +265,14 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
       _onCustomBgmFallback,
     );
     WidgetsBinding.instance.removeObserver(this);
-    unawaited(MotionPlayerService.instance.disposeTexture());
+    final isAmbientOwner =
+        SoundService.instance.isAmbientSessionActive(_ambientSessionToken);
+    unawaited(
+      MotionPlayerService.instance.disposeTexture(
+        _motionState.value.textureId,
+        _motionOwnerToken,
+      ),
+    );
     TiltSensorService.instance.detach();
     _ticker.dispose();
     _revealController.dispose();
@@ -261,8 +280,15 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
     _fadeElapsedMs.dispose();
     _motionState.dispose();
     GlassToast.dismiss();
-    unawaited(SoundService.instance.stopAmbient());
-    unawaited(WakelockService.disable());
+    if (isAmbientOwner &&
+        !_wasMutedBeforeTheater &&
+        SoundService.instance.isMuted.value) {
+      unawaited(SoundService.instance.setMuted(false));
+    }
+    unawaited(
+      SoundService.instance.stopAmbient(sessionToken: _ambientSessionToken),
+    );
+    unawaited(WakelockService.disable(sessionToken: _wakelockToken));
     _restoreSystemUi();
     super.dispose();
   }
@@ -843,6 +869,7 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
       photo.motionVideoPath!,
       muted: true,
       looping: false,
+      ownerToken: _motionOwnerToken,
     );
 
     if (!mounted ||

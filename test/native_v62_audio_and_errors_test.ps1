@@ -205,6 +205,11 @@ class Handler(val looper: Looper) {
         r.run()
         return true
     }
+    fun postDelayed(r: Runnable, delayMillis: Long): Boolean {
+        r.run()
+        return true
+    }
+    fun removeCallbacks(r: Runnable) {}
 }
 '@
         'StubFlutterPlugin.kt' = @'

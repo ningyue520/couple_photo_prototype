@@ -467,6 +467,14 @@ class _SearchAlbumRow extends StatelessWidget {
                             isAnimated: cover.isAnimatedImage,
                           ),
                           fit: BoxFit.cover,
+                          errorBuilder: (_, _, _) => ColoredBox(
+                            color: theme.accentSoft,
+                            child: Icon(
+                              Icons.photo_album_outlined,
+                              size: 20,
+                              color: theme.accent,
+                            ),
+                          ),
                         )
                       : ColoredBox(
                           color: theme.accentSoft,
@@ -567,6 +575,14 @@ class _SearchPhotoRow extends StatelessWidget {
                       isAnimated: photo.isAnimatedImage,
                     ),
                     fit: BoxFit.cover,
+                    errorBuilder: (_, _, _) => ColoredBox(
+                      color: theme.accentSoft,
+                      child: Icon(
+                        Icons.broken_image_outlined,
+                        size: 20,
+                        color: theme.textSecondary,
+                      ),
+                    ),
                   ),
                 ),
               ),

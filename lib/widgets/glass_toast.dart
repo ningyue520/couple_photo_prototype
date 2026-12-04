@@ -13,8 +13,16 @@ class GlassToast {
   static OverlayEntry? _activeEntry;
 
   static void dismiss() {
-    _activeEntry?.remove();
+    final entry = _activeEntry;
     _activeEntry = null;
+    if (entry != null) {
+      try {
+        entry.remove();
+      } catch (_) {}
+      try {
+        entry.dispose();
+      } catch (_) {}
+    }
   }
 
   static void show(
@@ -25,7 +33,7 @@ class GlassToast {
     Duration duration = const Duration(milliseconds: 1600),
   }) {
     final overlay = Overlay.maybeOf(context, rootOverlay: true);
-    if (overlay == null) return;
+    if (overlay == null || !overlay.mounted) return;
 
     dismiss();
 
@@ -38,9 +46,14 @@ class GlassToast {
         duration: duration,
         onFinished: () {
           if (identical(_activeEntry, entry)) {
-            _activeEntry?.remove();
             _activeEntry = null;
           }
+          try {
+            entry.remove();
+          } catch (_) {}
+          try {
+            entry.dispose();
+          } catch (_) {}
         },
       ),
     );

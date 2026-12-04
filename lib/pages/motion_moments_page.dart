@@ -271,6 +271,15 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
       initialDateLabel: selectedEntries.first.photo.dateLabel,
     );
     if (result == null || !mounted) return;
+    if (result.location == null && result.dateLabel == null) {
+      GlassToast.show(
+        context,
+        '未填写地点或日期，已保留当前选区',
+        theme: theme,
+        icon: Icons.info_outline_rounded,
+      );
+      return;
+    }
 
     final groupedByAlbum = <String, List<String>>{};
     for (final entry in selectedEntries) {
@@ -283,19 +292,26 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
       location: result.location,
       dateLabel: result.dateLabel,
     );
+    if (updated <= 0) {
+      GlassToast.show(
+        context,
+        '未修改任何字段，已保留当前选区',
+        theme: theme,
+        icon: Icons.info_outline_rounded,
+      );
+      return;
+    }
     setState(() {
       _selectedCompositeKeys.clear();
       _isSelecting = false;
     });
-    if (updated > 0) {
-      V3HapticsBridge.trigger('glass_switch');
-      GlassToast.show(
-        context,
-        '已更新 $updated 张动态照片信息',
-        theme: theme,
-        icon: Icons.check_circle_outline_rounded,
-      );
-    }
+    V3HapticsBridge.trigger('glass_switch');
+    GlassToast.show(
+      context,
+      '已更新 $updated 张动态照片信息',
+      theme: theme,
+      icon: Icons.check_circle_outline_rounded,
+    );
   }
 
   Future<void> _moveSelected(

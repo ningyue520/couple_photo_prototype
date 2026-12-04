@@ -9,6 +9,7 @@ import '../theme/app_theme.dart';
 import '../utils/image_providers.dart';
 import 'anniversary_date_picker.dart';
 import 'create_album_sheet.dart';
+import 'glass_toast.dart';
 import 'liquid_glass.dart';
 import 'spring_pressable.dart';
 
@@ -71,6 +72,13 @@ Future<List<ImportedPhotoRecord>> showImportPhotosSheet(
     isScrollControlled: true,
     backgroundColor: Colors.transparent,
     builder: (sheetCtx) {
+      var popped = false;
+      void popChoice(String value) {
+        if (popped || ModalRoute.of(sheetCtx)?.isCurrent != true) return;
+        popped = true;
+        Navigator.of(sheetCtx).pop(value);
+      }
+
       final maxSheetHeight =
           (MediaQuery.sizeOf(sheetCtx).height * 0.85).clamp(240.0, 520.0);
       return SafeArea(
@@ -111,19 +119,19 @@ Future<List<ImportedPhotoRecord>> showImportPhotosSheet(
                         icon: Icons.history_rounded,
                         title: '继续上次导入（${previousImport.photos.length} 张）',
                         theme: theme,
-                        onTap: () => Navigator.of(sheetCtx).pop('recover'),
+                        onTap: () => popChoice('recover'),
                       ),
                     _SheetOptionRow(
                       icon: Icons.photo_library_outlined,
                       title: '从手机相册选择（支持多选）',
                       theme: theme,
-                      onTap: () => Navigator.of(sheetCtx).pop('pick'),
+                      onTap: () => popChoice('pick'),
                     ),
                     _SheetOptionRow(
                       icon: Icons.photo_camera_outlined,
                       title: '拍一张立刻收录',
                       theme: theme,
-                      onTap: () => Navigator.of(sheetCtx).pop('camera'),
+                      onTap: () => popChoice('camera'),
                     ),
                   ],
                 ),
@@ -158,10 +166,14 @@ Future<List<ImportedPhotoRecord>> showImportPhotosSheet(
   if (result == null || !context.mounted) return const [];
   final message = formatImportStatusMessage(result);
   if (message != null) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(message),
-      ),
+    GlassToast.show(
+      context,
+      message,
+      theme: theme,
+      icon: result.status == MediaImportStatus.failure
+          ? Icons.error_outline_rounded
+          : Icons.info_outline_rounded,
+      duration: const Duration(milliseconds: 2400),
     );
   }
   return result.photos;
@@ -251,6 +263,12 @@ String _formatImportFailureMessage(MediaImportResult result) {
   if (reasons.contains('copy_failed') || reasons.contains('commit_failed')) {
     return '本地照片写入失败，请检查存储空间后重试。';
   }
+  if (reasons.contains('busy')) {
+    return '当前有照片正在导入处理中，请稍候再试。';
+  }
+  if (reasons.contains('unavailable') || reasons.contains('missing_data')) {
+    return '系统相册或相机暂不可用，请重试。';
+  }
   return '照片导入失败，请重试。';
 }
 
@@ -262,35 +280,58 @@ Future<MediaImportResult> _runImportWithProgress(
 }) async {
   MediaImportProgress? latestProgress;
   var finished = false;
+  var inserted = false;
+  var removed = false;
   OverlayEntry? overlayEntry;
   StreamSubscription<MediaImportProgress>? sub;
 
+  void removeOverlaySafely() {
+    if (!inserted || removed) return;
+    removed = true;
+    final entry = overlayEntry;
+    overlayEntry = null;
+    if (entry != null) {
+      try {
+        entry.remove();
+      } catch (_) {}
+      try {
+        entry.dispose();
+      } catch (_) {}
+    }
+  }
+
   sub = service.watchImportProgress().listen((progress) {
-    if (finished || !context.mounted) return;
+    if (finished || removed || !context.mounted) return;
     latestProgress = progress;
+    final isTerminal = progress.total > 0 && progress.processed >= progress.total;
     final currentEntry = overlayEntry;
     if (currentEntry == null) {
+      if (isTerminal) return;
       final overlay = Overlay.maybeOf(context, rootOverlay: true);
       if (overlay == null || !overlay.mounted) return;
       final newEntry = OverlayEntry(
-        builder: (_) => Stack(
-          children: <Widget>[
-            const Positioned.fill(
-              child: ModalBarrier(dismissible: false, color: Colors.black54),
-            ),
-            Material(
-              type: MaterialType.transparency,
-              child: Center(
-                child: _ImportProgressDialog(
-                  theme: theme,
-                  progress: latestProgress,
+        builder: (_) {
+          if (finished || removed) return const SizedBox.shrink();
+          return Stack(
+            children: <Widget>[
+              const Positioned.fill(
+                child: ModalBarrier(dismissible: false, color: Colors.black54),
+              ),
+              Material(
+                type: MaterialType.transparency,
+                child: Center(
+                  child: _ImportProgressDialog(
+                    theme: theme,
+                    progress: latestProgress,
+                  ),
                 ),
               ),
-            ),
-          ],
-        ),
+            ],
+          );
+        },
       );
       overlayEntry = newEntry;
+      inserted = true;
       overlay.insert(newEntry);
     } else if (currentEntry.mounted) {
       currentEntry.markNeedsBuild();
@@ -301,13 +342,10 @@ Future<MediaImportResult> _runImportWithProgress(
     return await action();
   } finally {
     finished = true;
-    final entry = overlayEntry;
-    overlayEntry = null;
-    if (entry != null && entry.mounted) {
-      entry.remove();
-    }
+    removeOverlaySafely();
+    final activeSub = sub;
     try {
-      unawaited(sub.cancel().catchError((Object _) {}));
+      unawaited(activeSub.cancel().catchError((Object _) {}));
     } catch (_) {}
   }
 }
@@ -376,8 +414,9 @@ class _ImportProgressDialog extends StatelessWidget {
 Future<bool> saveImportedPhotos(
   BuildContext context,
   AlbumLibraryStore store,
-  List<ImportedPhotoRecord> records,
-) async {
+  List<ImportedPhotoRecord> records, {
+  AdaptivePhotoTheme? theme,
+}) async {
   try {
     await store.flushChanges();
     if (!records.every((photo) => store.containsPhotoPath(photo.path))) {
@@ -385,8 +424,12 @@ Future<bool> saveImportedPhotos(
     }
   } catch (_) {
     if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('照片尚未保存，可从「继续上次导入」重试。')),
+      GlassToast.show(
+        context,
+        '照片尚未保存，可从「继续上次导入」重试。',
+        theme: theme ?? AdaptivePhotoTheme.fallbackDark,
+        icon: Icons.warning_amber_rounded,
+        duration: const Duration(milliseconds: 2200),
       );
     }
     return false;
@@ -686,7 +729,10 @@ class _EditPhotoMetaDialogState extends State<_EditPhotoMetaDialog> {
                 mainAxisAlignment: MainAxisAlignment.end,
                 children: <Widget>[
                   TextButton(
-                    onPressed: () => Navigator.of(context).pop(),
+                    onPressed: () {
+                      if (ModalRoute.of(context)?.isCurrent != true) return;
+                      Navigator.of(context).pop();
+                    },
                     child: Text(
                       '取消',
                       style: TextStyle(color: theme.textSecondary),
@@ -695,6 +741,7 @@ class _EditPhotoMetaDialogState extends State<_EditPhotoMetaDialog> {
                   const SizedBox(width: 8),
                   SpringPressable(
                     onTap: () {
+                      if (ModalRoute.of(context)?.isCurrent != true) return;
                       widget.libraryStore.updatePhotoMeta(
                         albumId: widget.entry.album.albumId,
                         photoId: widget.entry.photo.id,
@@ -953,7 +1000,10 @@ class _BatchEditPhotoMetaDialogState extends State<_BatchEditPhotoMetaDialog> {
                 mainAxisAlignment: MainAxisAlignment.end,
                 children: <Widget>[
                   TextButton(
-                    onPressed: () => Navigator.of(context).pop(),
+                    onPressed: () {
+                      if (ModalRoute.of(context)?.isCurrent != true) return;
+                      Navigator.of(context).pop();
+                    },
                     child: Text(
                       '取消',
                       style: TextStyle(color: theme.textSecondary),
@@ -962,6 +1012,7 @@ class _BatchEditPhotoMetaDialogState extends State<_BatchEditPhotoMetaDialog> {
                   const SizedBox(width: 8),
                   SpringPressable(
                     onTap: () {
+                      if (ModalRoute.of(context)?.isCurrent != true) return;
                       final loc = _locationCtrl.text.trim();
                       Navigator.of(context).pop((
                         location: loc.isEmpty ? null : loc,
@@ -1015,6 +1066,13 @@ Future<String?> showMovePhotosSheet(
     isScrollControlled: true,
     backgroundColor: Colors.transparent,
     builder: (sheetCtx) {
+      var popped = false;
+      void popTarget(String albumId) {
+        if (popped || ModalRoute.of(sheetCtx)?.isCurrent != true) return;
+        popped = true;
+        Navigator.of(sheetCtx).pop(albumId);
+      }
+
       final maxSheetHeight =
           (MediaQuery.sizeOf(sheetCtx).height * 0.85).clamp(240.0, 560.0);
       return SafeArea(
@@ -1047,13 +1105,17 @@ Future<String?> showMovePhotosSheet(
                         ),
                         TextButton.icon(
                           onPressed: () async {
+                            if (popped ||
+                                ModalRoute.of(sheetCtx)?.isCurrent != true) {
+                              return;
+                            }
                             final created = await showCreateOrEditAlbumSheet(
                               sheetCtx,
                               libraryStore: libraryStore,
                               theme: theme,
                             );
                             if (created != null && sheetCtx.mounted) {
-                              Navigator.of(sheetCtx).pop(created.albumId);
+                              popTarget(created.albumId);
                             }
                           },
                           icon: Icon(Icons.add_rounded,
@@ -1088,8 +1150,7 @@ Future<String?> showMovePhotosSheet(
                           final target = candidates[index];
                           final cover = target.coverPhotoOrNull;
                           return InkWell(
-                            onTap: () =>
-                                Navigator.of(sheetCtx).pop(target.albumId),
+                            onTap: () => popTarget(target.albumId),
                             child: Padding(
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 20,
@@ -1245,6 +1306,7 @@ class _CategoryNameDialogState extends State<_CategoryNameDialog> {
       setState(() => _errorText = '「$trimmed」分类已存在');
       return;
     }
+    if (ModalRoute.of(context)?.isCurrent != true) return;
     Navigator.of(context).pop(trimmed);
   }
 
@@ -1313,7 +1375,10 @@ class _CategoryNameDialogState extends State<_CategoryNameDialog> {
                 mainAxisAlignment: MainAxisAlignment.end,
                 children: <Widget>[
                   TextButton(
-                    onPressed: () => Navigator.of(context).pop(),
+                    onPressed: () {
+                      if (ModalRoute.of(context)?.isCurrent != true) return;
+                      Navigator.of(context).pop();
+                    },
                     child: Text('取消', style: TextStyle(color: theme.textSecondary)),
                   ),
                   const SizedBox(width: 8),
@@ -1434,7 +1499,9 @@ class _CoupleProfileDialogState extends State<_CoupleProfileDialog> {
         signature: _sigCtrl.text,
       );
       await store.flushChanges();
-      if (mounted) Navigator.of(context).pop();
+      if (mounted && ModalRoute.of(context)?.isCurrent == true) {
+        Navigator.of(context).pop();
+      }
     } on FormatException {
       if (mounted) setState(() => _saveError = '请选择有效的纪念日。');
     } catch (_) {
@@ -1623,7 +1690,14 @@ class _CoupleProfileDialogState extends State<_CoupleProfileDialog> {
                 mainAxisAlignment: MainAxisAlignment.end,
                 children: <Widget>[
                   TextButton(
-                    onPressed: _saving ? null : () => Navigator.of(context).pop(),
+                    onPressed: _saving
+                        ? null
+                        : () {
+                            if (ModalRoute.of(context)?.isCurrent != true) {
+                              return;
+                            }
+                            Navigator.of(context).pop();
+                          },
                     child: Text(
                       '取消',
                       style: TextStyle(color: theme.textSecondary),

@@ -7,8 +7,17 @@ class WakelockService {
   static const MethodChannel _channel = MethodChannel(
     'couple_photo_prototype/wakelock',
   );
+  static int _sessionSeq = 0;
+  static int? _activeSessionToken;
 
-  static Future<void> enable() async {
+  static int acquireSession() {
+    final token = ++_sessionSeq;
+    _activeSessionToken = token;
+    return token;
+  }
+
+  static Future<void> enable({int? sessionToken}) async {
+    _activeSessionToken = sessionToken ?? ++_sessionSeq;
     try {
       await _channel.invokeMethod<void>('enable');
     } on MissingPluginException {
@@ -18,7 +27,11 @@ class WakelockService {
     }
   }
 
-  static Future<void> disable() async {
+  static Future<void> disable({int? sessionToken}) async {
+    if (sessionToken != null && sessionToken != _activeSessionToken) {
+      return;
+    }
+    _activeSessionToken = null;
     try {
       await _channel.invokeMethod<void>('disable');
     } on MissingPluginException {

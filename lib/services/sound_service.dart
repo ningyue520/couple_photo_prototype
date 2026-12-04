@@ -34,6 +34,16 @@ class SoundService {
   );
 
   StreamSubscription<Object?>? _eventSubscription;
+  int _ambientSessionSeq = 0;
+  int? _activeAmbientSessionToken;
+
+  int acquireAmbientSession() {
+    final token = ++_ambientSessionSeq;
+    _activeAmbientSessionToken = token;
+    return token;
+  }
+
+  bool isAmbientSessionActive(int token) => _activeAmbientSessionToken == token;
 
   void acknowledgeAudioFocusLost() {
     audioFocusLostNotifier.value = false;
@@ -99,7 +109,9 @@ class SoundService {
   Future<void> startAmbient({
     int fadeInMs = 600,
     String? customAudioPath,
+    int? sessionToken,
   }) async {
+    _activeAmbientSessionToken = sessionToken ?? ++_ambientSessionSeq;
     audioFocusLostNotifier.value = false;
     _ensureEventSubscription();
     final trimmedPath = customAudioPath?.trim();
@@ -138,7 +150,11 @@ class SoundService {
     await _invoke('resumeAmbient', {'fadeInMs': fadeInMs});
   }
 
-  Future<void> stopAmbient({int fadeOutMs = 320}) async {
+  Future<void> stopAmbient({int fadeOutMs = 320, int? sessionToken}) async {
+    if (sessionToken != null && sessionToken != _activeAmbientSessionToken) {
+      return;
+    }
+    _activeAmbientSessionToken = null;
     await _cancelEventSubscription();
     await _invoke('stopAmbient', {'fadeOutMs': fadeOutMs});
   }

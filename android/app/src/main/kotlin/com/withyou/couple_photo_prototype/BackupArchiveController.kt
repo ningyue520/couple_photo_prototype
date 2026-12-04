@@ -416,7 +416,15 @@ internal object BackupArchiveEngine {
         onBeforeFinalizeSwap: (() -> Unit)? = null,
     ) {
         // 先复用全量包体、白名单路径、manifest 与空间校验。
-        inspectArchive(archiveFile, availableSpaceBytes)
+        inspectArchive(
+            archiveFile = archiveFile,
+            availableSpaceBytes = availableSpaceBytes,
+            onProgress = { p, t ->
+                if (t > 0) {
+                    onProgress((p * 10 / t).coerceIn(0, 10), 100)
+                }
+            },
+        )
 
         if (sandboxDir.exists()) sandboxDir.deleteRecursively()
         val sandboxPhotosDir = File(sandboxDir, "user_photos")
@@ -467,7 +475,10 @@ internal object BackupArchiveEngine {
                 var processed = 0
                 var totalExtractedBytes = 0L
                 val maxExtractableBytes = (availableSpaceBytes - SPACE_SAFETY_MARGIN_BYTES).coerceAtLeast(0L)
-                onProgress(0, totalSteps)
+                val emitRestoreStep = { step: Int ->
+                    onProgress((10 + (step * 90 / totalSteps)).coerceIn(10, 100), 100)
+                }
+                emitRestoreStep(0)
 
                 for (entry in dataEntries) {
                     val outFile = File(sandboxDir, entry.name)
@@ -497,7 +508,7 @@ internal object BackupArchiveEngine {
                     }
 
                     processed++
-                    onProgress(processed, totalSteps)
+                    emitRestoreStep(processed)
                 }
 
                 // 校验所有解压后的 JSON 与媒体文件可读性
@@ -557,7 +568,7 @@ internal object BackupArchiveEngine {
                     }
                 }
                 processed++
-                onProgress(processed, totalSteps)
+                emitRestoreStep(processed)
 
                 // 最终原子切换阶段：串行在 storageExecutor 上执行，任何失败立即完整回滚旧数据
                 runExclusiveSwap {
@@ -570,7 +581,7 @@ internal object BackupArchiveEngine {
                 }
 
                 processed++
-                onProgress(processed, totalSteps)
+                emitRestoreStep(processed)
             }
         } finally {
             sandboxDir.deleteRecursively()
@@ -736,11 +747,13 @@ internal object BackupArchiveEngine {
         source: InputStream,
         destFile: File,
         maxBytes: Long,
+        onBytesCopied: (copiedBytes: Long) -> Unit = {},
     ): Long {
         if (maxBytes <= 0L) {
             throw BackupException("insufficient_space", "Not enough cache space to stage archive")
         }
         var copiedBytes = 0L
+        var lastReportedBytes = 0L
         FileOutputStream(destFile).use { out ->
             val buffer = ByteArray(IO_BUFFER_SIZE)
             while (true) {
@@ -751,8 +764,15 @@ internal object BackupArchiveEngine {
                     throw BackupException("insufficient_space", "Backup archive exceeded available staging space budget")
                 }
                 out.write(buffer, 0, read)
+                if (copiedBytes - lastReportedBytes >= 128L * 1024L) {
+                    lastReportedBytes = copiedBytes
+                    onBytesCopied(copiedBytes)
+                }
             }
             out.flush()
+        }
+        if (copiedBytes != lastReportedBytes) {
+            onBytesCopied(copiedBytes)
         }
         return copiedBytes
     }
@@ -1177,10 +1197,55 @@ internal class BackupArchiveController(
     @Volatile
     private var pendingResult: MethodChannel.Result? = null
     @Volatile
+    private var pendingToken: String? = null
+    @Volatile
     private var progressSink: EventChannel.EventSink? = null
+    @Volatile
+    private var progressSinkToken: Any? = null
+    private var pendingResumeCheck: Runnable? = null
 
-    fun setProgressSink(sink: EventChannel.EventSink?) {
+    fun setProgressSink(sink: EventChannel.EventSink?, token: Any? = null) {
         progressSink = sink
+        progressSinkToken = token
+    }
+
+    fun clearProgressSink(sink: EventChannel.EventSink?, token: Any? = null) {
+        if (token != null) {
+            if (progressSinkToken == token) {
+                progressSink = null
+                progressSinkToken = null
+            }
+        } else if (sink == null || progressSink === sink) {
+            progressSink = null
+            progressSinkToken = null
+        }
+    }
+
+    fun onHostPaused() {
+        pendingResumeCheck?.let { mainHandler.removeCallbacks(it) }
+        pendingResumeCheck = null
+    }
+
+    fun onHostResumed() {
+        val token = pendingToken ?: return
+        if (pendingRequestCode == null || pendingResult == null) return
+        pendingResumeCheck?.let { mainHandler.removeCallbacks(it) }
+        val check = Runnable {
+            pendingResumeCheck = null
+            if (pendingToken == token) {
+                val callback = pendingResult
+                pendingResult = null
+                pendingRequestCode = null
+                pendingToken = null
+                busy.set(false)
+                if (callback != null) {
+                    ErrorClassifier.DiagnosticRing.record("backup", "resume_recover", ErrorClassifier.CODE_CANCELLED)
+                    callback.success(mapOf("status" to "cancelled"))
+                }
+            }
+        }
+        pendingResumeCheck = check
+        mainHandler.postDelayed(check, 700L)
     }
 
     fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
@@ -1195,11 +1260,13 @@ internal class BackupArchiveController(
 
     fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
         if (requestCode != EXPORT_REQUEST && requestCode != INSPECT_REQUEST) return false
+        onHostPaused()
         val expected = pendingRequestCode
         val callback = pendingResult
         if (expected != requestCode || callback == null) return true
         pendingRequestCode = null
         pendingResult = null
+        pendingToken = null
 
         val uri = data?.data
         if (resultCode != Activity.RESULT_OK || uri == null) {
@@ -1216,6 +1283,10 @@ internal class BackupArchiveController(
                     } else {
                         runInspectTask(uri, callback)
                     }
+                } catch (t: Throwable) {
+                    val code = ErrorClassifier.classify(t, ErrorClassifier.CODE_IO_ERROR)
+                    ErrorClassifier.DiagnosticRing.record("backup", "activity_task", code)
+                    postResult(callback, mapOf("status" to "failure", "errorCode" to code))
                 } finally {
                     busy.set(false)
                 }
@@ -1224,15 +1295,23 @@ internal class BackupArchiveController(
             busy.set(false)
             ErrorClassifier.DiagnosticRing.record("backup", "activity_result", ErrorClassifier.CODE_BUSY)
             callback.success(mapOf("status" to "failure", "errorCode" to "busy"))
+        } catch (t: Throwable) {
+            busy.set(false)
+            val code = ErrorClassifier.classify(t, ErrorClassifier.CODE_IO_ERROR)
+            ErrorClassifier.DiagnosticRing.record("backup", "activity_submit", code)
+            callback.success(mapOf("status" to "failure", "errorCode" to code))
         }
         return true
     }
 
     fun dispose() {
+        onHostPaused()
         progressSink = null
+        progressSinkToken = null
         val callback = pendingResult
         pendingResult = null
         pendingRequestCode = null
+        pendingToken = null
         if (callback != null) {
             busy.set(false)
             mainHandler.post {
@@ -1253,12 +1332,14 @@ internal class BackupArchiveController(
             type = "application/octet-stream"
             putExtra(Intent.EXTRA_TITLE, "withyou-backup-$dateStamp.withyou")
         }
+        pendingToken = UUID.randomUUID().toString()
         pendingRequestCode = EXPORT_REQUEST
         pendingResult = result
         try {
             @Suppress("DEPRECATION")
             activity.startActivityForResult(intent, EXPORT_REQUEST)
         } catch (error: Exception) {
+            pendingToken = null
             pendingRequestCode = null
             pendingResult = null
             busy.set(false)
@@ -1277,12 +1358,14 @@ internal class BackupArchiveController(
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "*/*"
         }
+        pendingToken = UUID.randomUUID().toString()
         pendingRequestCode = INSPECT_REQUEST
         pendingResult = result
         try {
             @Suppress("DEPRECATION")
             activity.startActivityForResult(intent, INSPECT_REQUEST)
         } catch (error: Exception) {
+            pendingToken = null
             pendingRequestCode = null
             pendingResult = null
             busy.set(false)
@@ -1336,12 +1419,12 @@ internal class BackupArchiveController(
                 } catch (error: BackupArchiveEngine.BackupException) {
                     ErrorClassifier.DiagnosticRing.record("backup", "commit_restore", error.errorCode)
                     postResult(result, mapOf("status" to "failure", "errorCode" to error.errorCode))
-                } catch (error: Exception) {
-                    val cause = error.cause
+                } catch (t: Throwable) {
+                    val cause = t.cause
                     val code = if (cause is BackupArchiveEngine.BackupException) {
                         cause.errorCode
                     } else {
-                        ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
+                        ErrorClassifier.classify(t, ErrorClassifier.CODE_IO_ERROR)
                     }
                     ErrorClassifier.DiagnosticRing.record("backup", "commit_restore", code)
                     postResult(result, mapOf("status" to "failure", "errorCode" to code))
@@ -1353,6 +1436,11 @@ internal class BackupArchiveController(
             busy.set(false)
             ErrorClassifier.DiagnosticRing.record("backup", "commit_restore", ErrorClassifier.CODE_BUSY)
             result.success(mapOf("status" to "failure", "errorCode" to "busy"))
+        } catch (t: Throwable) {
+            busy.set(false)
+            val code = ErrorClassifier.classify(t, ErrorClassifier.CODE_IO_ERROR)
+            ErrorClassifier.DiagnosticRing.record("backup", "commit_restore_submit", code)
+            result.success(mapOf("status" to "failure", "errorCode" to code))
         }
     }
 
@@ -1427,8 +1515,8 @@ internal class BackupArchiveController(
         } catch (error: BackupArchiveEngine.BackupException) {
             ErrorClassifier.DiagnosticRing.record("backup", "export", error.errorCode)
             postResult(result, mapOf("status" to "failure", "errorCode" to error.errorCode))
-        } catch (error: Exception) {
-            val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
+        } catch (t: Throwable) {
+            val code = ErrorClassifier.classify(t, ErrorClassifier.CODE_IO_ERROR)
             ErrorClassifier.DiagnosticRing.record("backup", "export", code)
             postResult(result, mapOf("status" to "failure", "errorCode" to code))
         }
@@ -1478,11 +1566,17 @@ internal class BackupArchiveController(
 
             val input = activity.contentResolver.openInputStream(uri)
                 ?: throw BackupArchiveEngine.BackupException("io_error", "Could not open selected backup file")
+            emitProgress("inspect", 0, 100)
             input.use { source ->
                 BackupArchiveEngine.copyStreamWithBudget(
                     source = source,
                     destFile = stagedFile,
                     maxBytes = maxStagingBytes,
+                    onBytesCopied = { copied ->
+                        if (declaredSize > 0L) {
+                            emitProgress("inspect", ((copied * 50L) / declaredSize).toInt().coerceIn(0, 50), 100)
+                        }
+                    },
                 )
             }
 
@@ -1490,7 +1584,10 @@ internal class BackupArchiveController(
                 archiveFile = stagedFile,
                 availableSpaceBytes = filesDir.usableSpace,
                 onProgress = { processed, total ->
-                    emitProgress("inspect", processed, total)
+                    val base = if (declaredSize > 0L) 50 else 0
+                    val span = 100 - base
+                    val step = if (total > 0) (processed * span / total).coerceIn(0, span) else 0
+                    emitProgress("inspect", (base + step).coerceIn(0, 100), 100)
                 },
             )
             postResult(
@@ -1512,9 +1609,9 @@ internal class BackupArchiveController(
             stagedFile.delete()
             ErrorClassifier.DiagnosticRing.record("backup", "inspect", error.errorCode)
             postResult(result, mapOf("status" to "failure", "errorCode" to error.errorCode))
-        } catch (error: Exception) {
+        } catch (t: Throwable) {
             stagedFile.delete()
-            val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
+            val code = ErrorClassifier.classify(t, ErrorClassifier.CODE_IO_ERROR)
             ErrorClassifier.DiagnosticRing.record("backup", "inspect", code)
             postResult(result, mapOf("status" to "failure", "errorCode" to code))
         }

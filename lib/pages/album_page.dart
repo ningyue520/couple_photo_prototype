@@ -62,6 +62,8 @@ class _AlbumPageState extends State<AlbumPage> {
   double _lastHeroHeight = 320.0;
   bool _isHeaderPinned = false;
   bool _isSelecting = false;
+  bool _importFlowBusy = false;
+  bool _pickingAudio = false;
   final Set<String> _selectedPhotoIds = <String>{};
 
   @override
@@ -104,6 +106,23 @@ class _AlbumPageState extends State<AlbumPage> {
     }
   }
 
+  void _syncHeaderPinnedFromPosition() {
+    if (!mounted) return;
+    final bool pinned = _scrollController.hasClients &&
+        _scrollController.position.pixels >= (_lastHeroHeight - 12.0);
+    if (pinned != _isHeaderPinned) {
+      setState(() {
+        _isHeaderPinned = pinned;
+      });
+    }
+  }
+
+  void _scheduleSyncHeaderPinned() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _syncHeaderPinnedFromPosition();
+    });
+  }
+
   GlobalKey _keyForPhoto(String photoId) {
     return _itemKeys.putIfAbsent(photoId, GlobalKey.new);
   }
@@ -122,16 +141,23 @@ class _AlbumPageState extends State<AlbumPage> {
     AlbumModel album,
     AdaptivePhotoTheme theme,
   ) async {
-    final records = await showImportPhotosSheet(
-      context,
-      theme: theme,
-      spaceSaver: widget.libraryStore.spaceSaverEnabled,
-    );
-    if (records.isEmpty || !mounted) return;
-    final store = widget.libraryStore;
-    await store.addPhotosToAlbum(album.albumId, records);
-    if (mounted && await saveImportedPhotos(context, store, records)) {
-      V3HapticsBridge.trigger('heart_bloom');
+    if (_importFlowBusy) return;
+    _importFlowBusy = true;
+    try {
+      final records = await showImportPhotosSheet(
+        context,
+        theme: theme,
+        spaceSaver: widget.libraryStore.spaceSaverEnabled,
+      );
+      if (records.isEmpty || !mounted) return;
+      final store = widget.libraryStore;
+      await store.addPhotosToAlbum(album.albumId, records);
+      if (mounted &&
+          await saveImportedPhotos(context, store, records, theme: theme)) {
+        V3HapticsBridge.trigger('heart_bloom');
+      }
+    } finally {
+      _importFlowBusy = false;
     }
   }
 
@@ -393,6 +419,15 @@ class _AlbumPageState extends State<AlbumPage> {
     AlbumModel album,
     AdaptivePhotoTheme theme,
   ) async {
+    if (_pickingAudio) {
+      GlassToast.show(
+        context,
+        '正在读取背景音乐，请稍候…',
+        theme: theme,
+        icon: Icons.music_note_rounded,
+      );
+      return;
+    }
     final currentTitle = album.hasCustomBgm
         ? (album.bgmTitle?.trim().isNotEmpty == true
             ? album.bgmTitle!.trim()
@@ -510,49 +545,59 @@ class _AlbumPageState extends State<AlbumPage> {
 
     if (!mounted || choice == null) return;
     if (choice == 'pick') {
-      final res = await MediaImportService.instance.pickAudio();
-      final pickedPath = res.path;
-      if (!mounted) {
-        if (res.status == AudioPickStatus.success &&
-            pickedPath != null &&
-            pickedPath.isNotEmpty &&
-            !widget.libraryStore.containsMediaPath(pickedPath)) {
-          unawaited(MediaImportService.instance.deleteLocalFile(pickedPath));
-        }
-        return;
-      }
-      if (res.status == AudioPickStatus.cancelled) return;
-      if (res.status == AudioPickStatus.success &&
-          pickedPath != null &&
-          pickedPath.isNotEmpty) {
-        if (widget.libraryStore.albumById(album.albumId) == null) {
-          if (!widget.libraryStore.containsMediaPath(pickedPath)) {
+      if (_pickingAudio) return;
+      setState(() => _pickingAudio = true);
+      try {
+        final res = await MediaImportService.instance.pickAudio();
+        final pickedPath = res.path;
+        if (!mounted) {
+          if (res.status == AudioPickStatus.success &&
+              pickedPath != null &&
+              pickedPath.isNotEmpty &&
+              !widget.libraryStore.containsMediaPath(pickedPath)) {
             unawaited(MediaImportService.instance.deleteLocalFile(pickedPath));
           }
           return;
         }
-        final title = res.title?.trim().isNotEmpty == true
-            ? res.title!.trim()
-            : '专属配乐';
-        widget.libraryStore.updateAlbum(
-          albumId: album.albumId,
-          bgmPath: pickedPath,
-          bgmTitle: title,
-        );
-        V3HapticsBridge.trigger('heart_bloom');
-        GlassToast.show(
-          context,
-          '已设置剧场配乐 · $title',
-          theme: theme,
-          icon: Icons.music_note_rounded,
-        );
-      } else {
-        GlassToast.show(
-          context,
-          DiagnosticLogService.describeStructuredError(res.errorCode),
-          theme: theme,
-          icon: Icons.error_outline_rounded,
-        );
+        if (res.status == AudioPickStatus.cancelled) return;
+        if (res.status == AudioPickStatus.success &&
+            pickedPath != null &&
+            pickedPath.isNotEmpty) {
+          if (widget.libraryStore.albumById(album.albumId) == null) {
+            if (!widget.libraryStore.containsMediaPath(pickedPath)) {
+              unawaited(MediaImportService.instance.deleteLocalFile(pickedPath));
+            }
+            return;
+          }
+          final title = res.title?.trim().isNotEmpty == true
+              ? res.title!.trim()
+              : '专属配乐';
+          widget.libraryStore.updateAlbum(
+            albumId: album.albumId,
+            bgmPath: pickedPath,
+            bgmTitle: title,
+          );
+          V3HapticsBridge.trigger('heart_bloom');
+          GlassToast.show(
+            context,
+            '已设置剧场配乐 · $title',
+            theme: theme,
+            icon: Icons.music_note_rounded,
+          );
+        } else {
+          GlassToast.show(
+            context,
+            DiagnosticLogService.describeStructuredError(res.errorCode),
+            theme: theme,
+            icon: Icons.error_outline_rounded,
+          );
+        }
+      } finally {
+        if (mounted) {
+          setState(() => _pickingAudio = false);
+        } else {
+          _pickingAudio = false;
+        }
       }
     } else if (choice == 'clear') {
       final latestAlbum = widget.libraryStore.albumById(album.albumId);
@@ -599,6 +644,7 @@ class _AlbumPageState extends State<AlbumPage> {
         _onlyMotionFilter = false;
       }
     });
+    _scheduleSyncHeaderPinned();
     V3HapticsBridge.trigger('heart_bloom');
   }
 
@@ -617,6 +663,15 @@ class _AlbumPageState extends State<AlbumPage> {
       initialDateLabel: firstSelected?.dateLabel,
     );
     if (result == null || !mounted) return;
+    if (result.location == null && result.dateLabel == null) {
+      GlassToast.show(
+        context,
+        '未填写地点或日期，已保留当前选区',
+        theme: theme,
+        icon: Icons.info_outline_rounded,
+      );
+      return;
+    }
     final updated = widget.libraryStore.batchUpdatePhotosMeta(
       albumPhotoIds: <String, List<String>>{
         album.albumId: _selectedPhotoIds.toList(growable: false),
@@ -624,19 +679,26 @@ class _AlbumPageState extends State<AlbumPage> {
       location: result.location,
       dateLabel: result.dateLabel,
     );
+    if (updated <= 0) {
+      GlassToast.show(
+        context,
+        '未修改任何字段，已保留当前选区',
+        theme: theme,
+        icon: Icons.info_outline_rounded,
+      );
+      return;
+    }
     setState(() {
       _selectedPhotoIds.clear();
       _isSelecting = false;
     });
-    if (updated > 0) {
-      V3HapticsBridge.trigger('glass_switch');
-      GlassToast.show(
-        context,
-        '已更新 $updated 张照片信息',
-        theme: theme,
-        icon: Icons.check_circle_outline_rounded,
-      );
-    }
+    V3HapticsBridge.trigger('glass_switch');
+    GlassToast.show(
+      context,
+      '已更新 $updated 张照片信息',
+      theme: theme,
+      icon: Icons.check_circle_outline_rounded,
+    );
   }
 
   Future<void> _deleteSelectedPhotos(
@@ -688,6 +750,7 @@ class _AlbumPageState extends State<AlbumPage> {
           _onlyMotionFilter = false;
         }
       });
+      _scheduleSyncHeaderPinned();
     }
   }
 
@@ -735,14 +798,35 @@ class _AlbumPageState extends State<AlbumPage> {
           });
         }
         final displayPhotos = effectiveOnlyMotion ? motionPhotos : album.photos;
+        if (displayPhotos.isEmpty && (_isSelecting || _isHeaderPinned)) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) return;
+            final latestAlbum = widget.libraryStore.albumById(widget.albumId);
+            final stillEmpty = latestAlbum == null || latestAlbum.photos.isEmpty;
+            if (stillEmpty) {
+              if (_isSelecting || _isHeaderPinned) {
+                setState(() {
+                  _isSelecting = false;
+                  _selectedPhotoIds.clear();
+                  _isHeaderPinned = false;
+                });
+              }
+            } else {
+              _syncHeaderPinnedFromPosition();
+            }
+          });
+        } else if (_isHeaderPinned) {
+          _scheduleSyncHeaderPinned();
+        }
         const tilt = Offset.zero;
         final safeBottom = MediaQuery.paddingOf(context).bottom;
         final screenSize = MediaQuery.sizeOf(context);
         final heroHeight = (screenSize.height * 0.45).clamp(245.0, 385.0);
         _lastHeroHeight = heroHeight;
 
+        final bool effectivePinned = displayPhotos.isNotEmpty && _isHeaderPinned;
         final bool useLightStatusBar =
-            !_isHeaderPinned && album.coverPhotoOrNull != null;
+            !effectivePinned && album.coverPhotoOrNull != null;
         return AnnotatedRegion<SystemUiOverlayStyle>(
           value: SystemUiOverlayStyle(
             statusBarColor: Colors.transparent,
@@ -785,7 +869,14 @@ class _AlbumPageState extends State<AlbumPage> {
                     ),
                   ),
                 ),
-                CustomScrollView(
+                NotificationListener<ScrollMetricsNotification>(
+                  onNotification: (notification) {
+                    if (notification.metrics.axis == Axis.vertical) {
+                      _scheduleSyncHeaderPinned();
+                    }
+                    return false;
+                  },
+                  child: CustomScrollView(
                   controller: _scrollController,
                   physics: const BouncingScrollPhysics(
                     parent: AlwaysScrollableScrollPhysics(),
@@ -809,20 +900,22 @@ class _AlbumPageState extends State<AlbumPage> {
                         album: album,
                         theme: theme,
                         topPadding: MediaQuery.paddingOf(context).top,
-                        isPinned: _isHeaderPinned,
-                        isSelecting: _isSelecting,
+                        isPinned: effectivePinned,
+                        isSelecting: _isSelecting && displayPhotos.isNotEmpty,
                         layoutMode: _layoutMode,
                         motionCount: motionCount,
                         onlyMotionFilter: effectiveOnlyMotion,
                         interactionStore: widget.interactionStore,
                         onBack: () => Navigator.of(context).pop(),
-                        onToggleSelecting: () {
-                          V3HapticsBridge.trigger('light_tap');
-                          setState(() {
-                            _isSelecting = !_isSelecting;
-                            if (!_isSelecting) _selectedPhotoIds.clear();
-                          });
-                        },
+                        onToggleSelecting: displayPhotos.isEmpty
+                            ? null
+                            : () {
+                                V3HapticsBridge.trigger('light_tap');
+                                setState(() {
+                                  _isSelecting = !_isSelecting;
+                                  if (!_isSelecting) _selectedPhotoIds.clear();
+                                });
+                              },
                         onMoreTap: () => _showAlbumMoreMenu(album, theme),
                         onModeChanged: (mode) {
                           if (_layoutMode != mode) {
@@ -837,6 +930,7 @@ class _AlbumPageState extends State<AlbumPage> {
                               _onlyMotionFilter = onlyMotion;
                               _selectedPhotoIds.clear();
                             });
+                            _scheduleSyncHeaderPinned();
                           }
                         },
                       ),
@@ -866,18 +960,24 @@ class _AlbumPageState extends State<AlbumPage> {
                     ],
                   ],
                 ),
+                ),
 
                 // 固定于安全区上方的悬浮导航栏（吸顶栏接管后由吸顶栏无缝承接操作入口，避免重复与遮挡）
-                if (!_isHeaderPinned)
+                if (!effectivePinned)
                   Positioned(
                     top: MediaQuery.paddingOf(context).top + 8,
                     left: 16,
                     right: 16,
-                    child: _buildTopFloatingNavBar(context, album, theme),
+                    child: _buildTopFloatingNavBar(
+                      context,
+                      album,
+                      theme,
+                      canManage: displayPhotos.isNotEmpty,
+                    ),
                   ),
 
                 // 多选批量操作底栏
-                if (_isSelecting)
+                if (_isSelecting && displayPhotos.isNotEmpty)
                   Positioned(
                     left: 16,
                     right: 16,
@@ -1106,8 +1206,9 @@ class _AlbumPageState extends State<AlbumPage> {
   Widget _buildTopFloatingNavBar(
     BuildContext context,
     AlbumModel album,
-    AdaptivePhotoTheme theme,
-  ) {
+    AdaptivePhotoTheme theme, {
+    bool canManage = true,
+  }) {
     return Row(
       children: <Widget>[
         _buildHeroCircleAction(
@@ -1153,32 +1254,37 @@ class _AlbumPageState extends State<AlbumPage> {
         ),
         const SizedBox(width: 8),
         SpringPressable(
-          onTap: () {
-            V3HapticsBridge.trigger('light_tap');
-            setState(() {
-              _isSelecting = !_isSelecting;
-              if (!_isSelecting) _selectedPhotoIds.clear();
-            });
-          },
+          onTap: canManage
+              ? () {
+                  V3HapticsBridge.trigger('light_tap');
+                  setState(() {
+                    _isSelecting = !_isSelecting;
+                    if (!_isSelecting) _selectedPhotoIds.clear();
+                  });
+                }
+              : null,
           borderRadius: 999,
           rippleColor: theme.accent,
-          child: LiquidGlassContainer(
-            theme: theme,
-            borderRadius: 999,
-            blurSigma: 0,
-            enableBlur: false,
-            fillColor: _isSelecting
-                ? theme.accent.withValues(alpha: 0.25)
-                : theme.glassFillElevated,
-            padding: const EdgeInsets.symmetric(
-              horizontal: 11,
-              vertical: 7,
-            ),
-            child: Text(
-              _isSelecting ? '完成' : '管理',
-              style: TextStyle(
-                fontSize: 12.5,
-                color: _isSelecting ? theme.accent : theme.textPrimary,
+          child: Opacity(
+            opacity: canManage ? 1.0 : 0.42,
+            child: LiquidGlassContainer(
+              theme: theme,
+              borderRadius: 999,
+              blurSigma: 0,
+              enableBlur: false,
+              fillColor: _isSelecting
+                  ? theme.accent.withValues(alpha: 0.25)
+                  : theme.glassFillElevated,
+              padding: const EdgeInsets.symmetric(
+                horizontal: 11,
+                vertical: 7,
+              ),
+              child: Text(
+                _isSelecting ? '完成' : '管理',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: _isSelecting ? theme.accent : theme.textPrimary,
+                ),
               ),
             ),
           ),
@@ -1681,7 +1787,7 @@ class _AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
   final bool onlyMotionFilter;
   final MemoryInteractionStore interactionStore;
   final VoidCallback onBack;
-  final VoidCallback onToggleSelecting;
+  final VoidCallback? onToggleSelecting;
   final VoidCallback onMoreTap;
   final ValueChanged<AlbumLayoutMode> onModeChanged;
   final ValueChanged<bool> onOnlyMotionChanged;

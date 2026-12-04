@@ -72,6 +72,33 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
   bool _includeWhispers = false;
   bool _exporting = false;
   bool _imageFailed = false;
+  bool _popped = false;
+
+  void _popSafely() {
+    if (_popped || _exporting || !mounted) return;
+    if (ModalRoute.of(context)?.isCurrent != true) return;
+    _popped = true;
+    Navigator.of(context).pop();
+  }
+
+  String _describeSaveError(String? errorCode) {
+    switch (errorCode) {
+      case 'permission_denied':
+      case 'permission_unavailable':
+        return '请先授予相册保存权限后再试';
+      case 'disk_full':
+      case 'insufficient_space':
+        return '设备存储空间不足，无法保存明信片';
+      case 'busy':
+        return '正在导出上一张明信片，请稍候';
+      case 'invalid_image':
+        return '明信片图像无效，请重试';
+      case 'unsupported':
+        return '当前环境不支持保存到系统相册';
+      default:
+        return '未能保存到系统相册，请稍后重试';
+    }
+  }
 
   Future<Uint8List?> _renderPngBytes() async {
     final media = MediaQuery.of(context);
@@ -103,10 +130,21 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
     await Future<void>.delayed(const Duration(milliseconds: 240));
     if (!mounted) return null;
     await WidgetsBinding.instance.endOfFrame;
-    final boundary =
+    if (!mounted) return null;
+    var boundary =
         _boundaryKey.currentContext?.findRenderObject()
             as RenderRepaintBoundary?;
     if (boundary == null) return null;
+    for (var attempt = 0; attempt < 2 && (boundary?.debugNeedsPaint ?? false); attempt++) {
+      WidgetsBinding.instance.scheduleFrame();
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted) return null;
+      boundary =
+          _boundaryKey.currentContext?.findRenderObject()
+              as RenderRepaintBoundary?;
+      if (boundary == null) return null;
+    }
+    if (boundary == null || boundary.debugNeedsPaint) return null;
     final ui.Image image = await boundary.toImage(pixelRatio: 3.0);
     try {
       final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
@@ -133,23 +171,24 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
         return;
       }
       final ts = DateTime.now().millisecondsSinceEpoch;
-      final saved = await MediaImportService.instance.savePostcardToGallery(
-        bytes,
-        fileName: 'withyou_postcard_$ts.png',
-      );
+      final savedResult = await MediaImportService.instance
+          .savePostcardToGalleryDetailed(
+            bytes,
+            fileName: 'withyou_postcard_$ts.png',
+          );
       if (!mounted) return;
-      if (saved != null) {
+      if (savedResult.label != null) {
         V3HapticsBridge.trigger('polaroid_drop');
         GlassToast.show(
           context,
-          '已保存明信片到 $saved',
+          '已保存明信片到 ${savedResult.label}',
           theme: widget.theme,
           icon: Icons.check_circle_outline_rounded,
         );
       } else {
         GlassToast.show(
           context,
-          '未能保存到系统相册，请检查存储空间',
+          _describeSaveError(savedResult.errorCode),
           theme: widget.theme,
           icon: Icons.error_outline_rounded,
         );
@@ -224,7 +263,9 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
     );
     final whispers = widget.interactionStore.whispersFor(widget.entry.photo);
 
-    return Padding(
+    return PopScope(
+      canPop: !_exporting,
+      child: Padding(
       padding: EdgeInsets.fromLTRB(10, 0, 10, media.padding.bottom + 10),
       child: ConstrainedBox(
         constraints: BoxConstraints(maxHeight: maxH),
@@ -261,8 +302,13 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
                     ),
                   ),
                   IconButton(
-                    onPressed: () => Navigator.of(context).pop(),
-                    icon: Icon(Icons.close_rounded, color: theme.textSecondary),
+                    onPressed: _exporting ? null : _popSafely,
+                    icon: Icon(
+                      Icons.close_rounded,
+                      color: _exporting
+                          ? theme.textSecondary.withValues(alpha: 0.35)
+                          : theme.textSecondary,
+                    ),
                   ),
                 ],
               ),
@@ -500,6 +546,7 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
             ],
           ),
         ),
+      ),
       ),
     );
   }

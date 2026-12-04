@@ -74,6 +74,14 @@ class _GallerySettingsSheetContentState
   int _versionTapCount = 0;
   DateTime? _lastVersionTapAt;
   bool _copyingDiagnostics = false;
+  bool _popped = false;
+
+  void _popSafely() {
+    if (_popped || _busy || !mounted) return;
+    if (ModalRoute.of(context)?.isCurrent != true) return;
+    _popped = true;
+    Navigator.of(context).pop();
+  }
 
   @override
   void dispose() {
@@ -185,11 +193,20 @@ class _GallerySettingsSheetContentState
     if (_busy) return;
     V3HapticsBridge.trigger('light_tap');
 
-    final info = await _runWithBackupProgress<BackupInspectResult>(
-      phase: 'inspect',
-      label: '正在校验备份包…',
-      action: widget.backupService.inspectBackup,
-    );
+    late final BackupInspectResult info;
+    try {
+      info = await _runWithBackupProgress<BackupInspectResult>(
+        phase: 'inspect',
+        label: '正在校验备份包…',
+        action: widget.backupService.inspectBackup,
+      );
+    } catch (_) {
+      _showToast(
+        '读取备份包时发生异常，请重试',
+        icon: Icons.error_outline_rounded,
+      );
+      return;
+    }
     if (!mounted) {
       if (info.status == BackupOpStatus.ready && info.sessionId != null) {
         unawaited(widget.backupService.cancelRestore(info.sessionId!));
@@ -216,11 +233,42 @@ class _GallerySettingsSheetContentState
       return;
     }
 
-    final restoreRes = await _runWithBackupProgress<BackupRestoreResult>(
-      phase: 'restore',
-      label: '正在原子恢复画廊…',
-      action: () => widget.backupService.commitRestore(sessionId),
-    );
+    late final ({BackupRestoreResult result, bool reloadFailed}) outcome;
+    try {
+      outcome = await _runWithBackupProgress<
+          ({BackupRestoreResult result, bool reloadFailed})>(
+        phase: 'restore',
+        label: '正在原子恢复画廊…',
+        action: () async {
+          final restoreRes = await widget.backupService.commitRestore(sessionId);
+          if (restoreRes.status != BackupOpStatus.success) {
+            return (result: restoreRes, reloadFailed: false);
+          }
+          if (mounted) {
+            setState(() {
+              _activePhaseLabel = '正在载入恢复后的画廊…';
+            });
+          }
+          try {
+            await Future.wait<void>(<Future<void>>[
+              widget.libraryStore.reloadFromDisk(),
+              widget.interactionStore.reloadFromDisk(),
+            ]);
+            return (result: restoreRes, reloadFailed: false);
+          } catch (_) {
+            return (result: restoreRes, reloadFailed: true);
+          }
+        },
+      );
+    } catch (_) {
+      _showToast(
+        '恢复过程中发生异常，原图库已完整保留',
+        icon: Icons.error_outline_rounded,
+      );
+      return;
+    }
+
+    final restoreRes = outcome.result;
     if (restoreRes.status == BackupOpStatus.cancelled) return;
     if (restoreRes.status != BackupOpStatus.success) {
       _showToast(
@@ -230,12 +278,7 @@ class _GallerySettingsSheetContentState
       return;
     }
 
-    try {
-      await Future.wait<void>(<Future<void>>[
-        widget.libraryStore.reloadFromDisk(),
-        widget.interactionStore.reloadFromDisk(),
-      ]);
-    } catch (_) {
+    if (outcome.reloadFailed) {
       _showToast(
         '备份已写入，重新载入画廊时遇到异常，请重启应用查看',
         icon: Icons.warning_amber_rounded,
@@ -245,9 +288,7 @@ class _GallerySettingsSheetContentState
 
     widget.onRestored?.call();
     V3HapticsBridge.trigger('heart_bloom');
-    if (mounted) {
-      Navigator.of(context).pop();
-    }
+    _popSafely();
     final audioSuffix = info.customAudioCount > 0
         ? ' · 含 ${info.customAudioCount} 首专属配乐'
         : '';
@@ -362,7 +403,10 @@ class _GallerySettingsSheetContentState
         ),
         actions: <Widget>[
           TextButton(
-            onPressed: () => Navigator.of(dCtx).pop(false),
+            onPressed: () {
+              if (ModalRoute.of(dCtx)?.isCurrent != true) return;
+              Navigator.of(dCtx).pop(false);
+            },
             child: Text(
               '取消',
               style: TextStyle(color: theme.textSecondary),
@@ -370,7 +414,10 @@ class _GallerySettingsSheetContentState
           ),
           TextButton(
             key: const Key('backup_restore_confirm_btn'),
-            onPressed: () => Navigator.of(dCtx).pop(true),
+            onPressed: () {
+              if (ModalRoute.of(dCtx)?.isCurrent != true) return;
+              Navigator.of(dCtx).pop(true);
+            },
             child: Text(
               '确认恢复',
               style: TextStyle(
@@ -393,7 +440,11 @@ class _GallerySettingsSheetContentState
 
     return PopScope(
       canPop: !_busy,
-      child: AnimatedBuilder(
+      child: GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onVerticalDragStart: _busy ? (_) {} : null,
+        onVerticalDragUpdate: _busy ? (_) {} : null,
+        child: AnimatedBuilder(
         animation: widget.libraryStore,
         builder: (context, _) {
           final spaceSaver = widget.libraryStore.spaceSaverEnabled;
@@ -443,9 +494,7 @@ class _GallerySettingsSheetContentState
                             button: true,
                             label: '关闭设置',
                             child: SpringPressable(
-                              onTap: _busy
-                                  ? () {}
-                                  : () => Navigator.of(context).pop(),
+                              onTap: _busy ? () {} : _popSafely,
                               borderRadius: 999,
                               rippleColor: theme.accent,
                               child: Container(
@@ -612,6 +661,7 @@ class _GallerySettingsSheetContentState
             ),
           );
         },
+      ),
       ),
     );
   }

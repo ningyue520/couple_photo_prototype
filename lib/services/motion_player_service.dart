@@ -166,12 +166,30 @@ class MotionPlayerService {
             error is PlatformException || error is MissingPluginException,
       );
 
+  int _ownerSeq = 0;
+  int? _activeOwnerToken;
+
+  int acquireOwnerToken() {
+    final token = ++_ownerSeq;
+    _activeOwnerToken = token;
+    return token;
+  }
+
   Future<MotionPlayerSession?> prepare(
     String path, {
     required bool muted,
     bool looping = false,
+    int? ownerToken,
   }) async {
     if (path.isEmpty || path.startsWith('assets/')) return null;
+    if (ownerToken != null &&
+        _activeOwnerToken != null &&
+        ownerToken != _activeOwnerToken) {
+      return null;
+    }
+    if (ownerToken == null) {
+      _activeOwnerToken = ++_ownerSeq;
+    }
     try {
       final raw = await _channel.invokeMethod<Object?>(
         'prepare',
@@ -217,10 +235,17 @@ class MotionPlayerService {
     },
   );
 
-  Future<bool> disposeTexture([int? textureId]) => _invokeBool(
-    'dispose',
-    <String, dynamic>{'textureId': ?textureId},
-  );
+  Future<bool> disposeTexture([int? textureId, int? ownerToken]) {
+    if (ownerToken != null &&
+        _activeOwnerToken != null &&
+        ownerToken != _activeOwnerToken) {
+      return Future<bool>.value(false);
+    }
+    return _invokeBool(
+      'dispose',
+      <String, dynamic>{'textureId': ?textureId},
+    );
+  }
 
   Future<bool> _invokeBool(
     String method,

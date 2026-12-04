@@ -24,6 +24,7 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -48,6 +49,7 @@ class MediaImportController(private val activity: Activity) {
         private val EXIF_DATE_REGEX = Regex("""^(\d{4}):(\d{2}):(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$""")
         private val EXIF_OFFSET_REGEX = Regex("""^(Z|[+-]\d{2}:?\d{2})$""")
         private val worker = ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, ArrayBlockingQueue(8))
+        private val queryWorker = Executors.newSingleThreadExecutor()
         private val main = Handler(Looper.getMainLooper())
         private val callbacks = mutableMapOf<String, Triple<MethodChannel.Result, Boolean, Boolean>>()
         private val running = mutableSetOf<String>()
@@ -69,9 +71,59 @@ class MediaImportController(private val activity: Activity) {
     private var activeId: String? = null
     @Volatile
     private var progressSink: EventChannel.EventSink? = null
+    @Volatile
+    private var progressSinkToken: Any? = null
+    private var pendingResumeCheck: Runnable? = null
 
-    fun setProgressSink(sink: EventChannel.EventSink?) {
+    fun setProgressSink(sink: EventChannel.EventSink?, token: Any? = null) {
         progressSink = sink
+        progressSinkToken = token
+    }
+
+    fun clearProgressSink(sink: EventChannel.EventSink?, token: Any? = null) {
+        if (token != null) {
+            if (progressSinkToken == token) {
+                progressSink = null
+                progressSinkToken = null
+            }
+        } else if (sink == null || progressSink === sink) {
+            progressSink = null
+            progressSinkToken = null
+        }
+    }
+
+    fun onHostPaused() {
+        pendingResumeCheck?.let { main.removeCallbacks(it) }
+        pendingResumeCheck = null
+    }
+
+    fun onHostResumed() {
+        val awaitingId = activeId ?: return
+        pendingResumeCheck?.let { main.removeCallbacks(it) }
+        val check = Runnable {
+            pendingResumeCheck = null
+            val current = activeId
+            if (current != null && current == awaitingId) {
+                activeId = null
+                File(photosDir, "$current.capture.part.jpg").delete()
+                ErrorClassifier.DiagnosticRing.record("media_import", "resume_recover", ErrorClassifier.CODE_CANCELLED)
+                finish(current, "cancelled", emptyList())
+            }
+        }
+        pendingResumeCheck = check
+        main.postDelayed(check, 700L)
+    }
+
+    fun dispose() {
+        onHostPaused()
+        progressSink = null
+        progressSinkToken = null
+        val current = activeId
+        activeId = null
+        if (current != null) {
+            File(photosDir, "$current.capture.part.jpg").delete()
+            finish(current, "cancelled", emptyList())
+        }
     }
 
     private fun emitProgress(
@@ -167,6 +219,7 @@ class MediaImportController(private val activity: Activity) {
 
     fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
         if (requestCode != PICK_REQUEST && requestCode != CAPTURE_REQUEST) return false
+        onHostPaused()
         val id = activeId ?: return true
         activeId = null
         val capture = requestCode == CAPTURE_REQUEST
@@ -215,7 +268,6 @@ class MediaImportController(private val activity: Activity) {
                             } else {
                                 itemError(index, "selection_limit").also {
                                     items.add(it)
-                                    checkpoint(id, items)
                                 }
                             }
                             processed++
@@ -225,8 +277,19 @@ class MediaImportController(private val activity: Activity) {
                     }
                     val successes = items.count { it.containsKey("record") }
                     finish(id, when { successes == items.size -> "success"; successes > 0 -> "partial"; else -> "failure" }, items)
-                } catch (_: Exception) {
-                    main.post { synchronized(lock) { callbacks.remove(id) }?.first?.error("journal_failed", "Could not save import result", null) }
+                } catch (t: Throwable) {
+                    val code = ErrorClassifier.classify(t, ErrorClassifier.CODE_IO_ERROR)
+                    ErrorClassifier.DiagnosticRing.record("media_import", "worker", code)
+                    captureFile.delete()
+                    deleteTempFilesForOperation(id)
+                    main.post {
+                        val callback = synchronized(lock) { callbacks.remove(id) } ?: return@post
+                        if (callback.second) {
+                            callback.first.success(envelope(id, "failure", listOf(itemError(0, code))))
+                        } else {
+                            callback.first.error("journal_failed", "Could not save import result", null)
+                        }
+                    }
                 } finally {
                     synchronized(lock) { running.remove(id) }
                 }
@@ -235,10 +298,19 @@ class MediaImportController(private val activity: Activity) {
             synchronized(lock) { running.remove(id) }
             captureFile.delete()
             finish(id, "failure", listOf(itemError(0, "busy")))
-        } catch (_: Exception) {
+        } catch (t: Throwable) {
             synchronized(lock) { running.remove(id) }
             captureFile.delete()
-            synchronized(lock) { callbacks.remove(id) }?.first?.error("journal_failed", "Could not save import result", null)
+            val code = ErrorClassifier.classify(t, ErrorClassifier.CODE_IO_ERROR)
+            ErrorClassifier.DiagnosticRing.record("media_import", "worker_submit", code)
+            val callback = synchronized(lock) { callbacks.remove(id) }
+            if (callback != null) {
+                if (callback.second) {
+                    callback.first.success(envelope(id, "failure", listOf(itemError(0, code))))
+                } else {
+                    callback.first.error("journal_failed", "Could not save import result", null)
+                }
+            }
         }
         return true
     }
@@ -881,10 +953,10 @@ class MediaImportController(private val activity: Activity) {
 
     private fun submit(result: MethodChannel.Result, operation: () -> Any?) {
         try {
-            worker.execute {
+            queryWorker.execute {
                 try { val value = operation(); main.post { result.success(value) } }
-                catch (error: Exception) {
-                    ErrorClassifier.DiagnosticRing.record("media_import", "worker", ErrorClassifier.classify(error))
+                catch (t: Throwable) {
+                    ErrorClassifier.DiagnosticRing.record("media_import", "worker", ErrorClassifier.classify(t))
                     main.post { result.error("media_error", "Media operation failed", null) }
                 }
             }

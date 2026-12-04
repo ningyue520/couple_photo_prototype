@@ -237,10 +237,11 @@ class BackupArchiveService {
 
   final MethodChannel _channel;
   final EventChannel _progressChannel;
+  int _progressStreamToken = 0;
 
   /// 订阅离线备份/校验/恢复实时进度，在无插件环境或出错时静默降级并保持取消畅通。
   Stream<BackupProgress> watchProgress() => _progressChannel
-      .receiveBroadcastStream()
+      .receiveBroadcastStream(++_progressStreamToken)
       .map(BackupProgress.fromEvent)
       .where((progress) => progress != null)
       .cast<BackupProgress>()

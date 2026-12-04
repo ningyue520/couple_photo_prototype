@@ -1471,6 +1471,20 @@ class AlbumLibraryStore extends ChangeNotifier {
     await _finishDeletion();
   }
 
+  /// 仅撤回尚未持久化成功的内存新建草稿相册，绝不清理本地导入文件。
+  void discardDraftAlbum(String albumId) {
+    final idx = _albums.indexWhere((a) => a.albumId == albumId);
+    if (idx < 0) return;
+    final removed = _albums.removeAt(idx);
+    if (_recentlyAddedAlbumId == albumId) {
+      _recentlyAddedAlbumId = null;
+    }
+    for (final p in removed.photos) {
+      _recentlyAddedPhotoIds.remove(p.id);
+    }
+    notifyListeners();
+  }
+
   Future<List<PhotoItem>> addPhotosToAlbum(
     String albumId,
     List<ImportedPhotoRecord> records,

@@ -224,11 +224,12 @@ class MediaImportService {
   static const EventChannel _progressChannel = EventChannel(
     'couple_photo_prototype/media_progress',
   );
+  int _progressStreamToken = 0;
 
   /// Watches optional progress without delaying import completion.
   // Keep cancellation attached to the channel, which remains open after import.
   Stream<MediaImportProgress> watchImportProgress() => _progressChannel
-      .receiveBroadcastStream()
+      .receiveBroadcastStream(++_progressStreamToken)
       .map(MediaImportProgress.fromEvent)
       .where((progress) => progress != null)
       .cast<MediaImportProgress>()
@@ -502,12 +503,14 @@ class MediaImportService {
     }
   }
 
-  /// 将生成的明信片 PNG 写入系统相册（Pictures/WithYou），返回保存位置描述，失败返回 null。
-  Future<String?> savePostcardToGallery(
+  /// 将生成的明信片 PNG 写入系统相册（Pictures/WithYou），返回保存位置或结构化错误码。
+  Future<({String? label, String? errorCode})> savePostcardToGalleryDetailed(
     Uint8List pngBytes, {
     required String fileName,
   }) async {
-    if (pngBytes.isEmpty) return null;
+    if (pngBytes.isEmpty) {
+      return (label: null, errorCode: 'invalid_image');
+    }
     try {
       final res = await _channel.invokeMethod<Map<Object?, Object?>>(
         'saveImageToGallery',
@@ -517,14 +520,38 @@ class MediaImportService {
         },
       );
       if (res != null && res['ok'] == true) {
-        return (res['label'] as String?) ?? '系统相册 Pictures/WithYou';
+        return (
+          label: (res['label'] as String?) ?? '系统相册 Pictures/WithYou',
+          errorCode: null,
+        );
       }
-      return null;
+      final rawCode = res?['errorCode'] as String?;
+      return (
+        label: null,
+        errorCode: (rawCode != null && rawCode.trim().isNotEmpty)
+            ? rawCode.trim()
+            : 'save_failed',
+      );
     } on MissingPluginException {
-      return null;
-    } on PlatformException {
-      return null;
+      return (label: null, errorCode: 'unsupported');
+    } on PlatformException catch (e) {
+      return (
+        label: null,
+        errorCode: e.code.trim().isNotEmpty ? e.code.trim() : 'save_failed',
+      );
     }
+  }
+
+  /// 将生成的明信片 PNG 写入系统相册（Pictures/WithYou），返回保存位置描述，失败返回 null。
+  Future<String?> savePostcardToGallery(
+    Uint8List pngBytes, {
+    required String fileName,
+  }) async {
+    final result = await savePostcardToGalleryDetailed(
+      pngBytes,
+      fileName: fileName,
+    );
+    return result.label;
   }
 
   /// 调起系统原生分享面板分享生成的明信片 PNG。

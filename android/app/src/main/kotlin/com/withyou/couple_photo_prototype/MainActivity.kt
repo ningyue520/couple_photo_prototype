@@ -224,7 +224,7 @@ class MainActivity : FlutterActivity() {
                                 result.success(outcome.content)
                             }
                         }
-                    } catch (error: Exception) {
+                    } catch (error: Throwable) {
                         val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
                         lastStorageError = code
                         ErrorClassifier.DiagnosticRing.record("storage", "read", code)
@@ -266,7 +266,7 @@ class MainActivity : FlutterActivity() {
                             Os.rename(temporary.absolutePath, file.absolutePath)
                             lastStorageError = null
                             true
-                        } catch (error: Exception) {
+                        } catch (error: Throwable) {
                             val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
                             lastStorageError = code
                             ErrorClassifier.DiagnosticRing.record("storage", "write", code)
@@ -281,11 +281,28 @@ class MainActivity : FlutterActivity() {
             }
         }
         EventChannel(messenger, "couple_photo_prototype/media_progress").setStreamHandler(object : EventChannel.StreamHandler {
+            private var activeSink: EventChannel.EventSink? = null
+            private var activeToken: Any? = null
+
             override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
-                mediaImport.setProgressSink(events)
+                activeSink = events
+                activeToken = arguments
+                mediaImport.setProgressSink(events, arguments)
             }
+
             override fun onCancel(arguments: Any?) {
-                mediaImport.setProgressSink(null)
+                if (arguments != null) {
+                    if (activeToken == arguments) {
+                        activeSink = null
+                        activeToken = null
+                    }
+                    mediaImport.clearProgressSink(null, arguments)
+                } else {
+                    val sink = activeSink
+                    activeSink = null
+                    activeToken = null
+                    mediaImport.clearProgressSink(sink, null)
+                }
             }
         })
         MethodChannel(messenger, "couple_photo_prototype/media").setMethodCallHandler { call, result ->
@@ -323,11 +340,28 @@ class MainActivity : FlutterActivity() {
             backupArchive.onMethodCall(call, result)
         }
         EventChannel(messenger, BackupArchiveController.EVENT_CHANNEL).setStreamHandler(object : EventChannel.StreamHandler {
+            private var activeSink: EventChannel.EventSink? = null
+            private var activeToken: Any? = null
+
             override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
-                backupArchive.setProgressSink(events)
+                activeSink = events
+                activeToken = arguments
+                backupArchive.setProgressSink(events, arguments)
             }
+
             override fun onCancel(arguments: Any?) {
-                backupArchive.setProgressSink(null)
+                if (arguments != null) {
+                    if (activeToken == arguments) {
+                        activeSink = null
+                        activeToken = null
+                    }
+                    backupArchive.clearProgressSink(null, arguments)
+                } else {
+                    val sink = activeSink
+                    activeSink = null
+                    activeToken = null
+                    backupArchive.clearProgressSink(sink, null)
+                }
             }
         })
         motionPlayer?.disposeAll()
@@ -733,16 +767,29 @@ class MainActivity : FlutterActivity() {
         window.decorView.performHapticFeedback(if (cue == "magnetic_snap" || cue == "polaroid_drop") HapticFeedbackConstants.LONG_PRESS else HapticFeedbackConstants.KEYBOARD_TAP)
     }
 
-    override fun onResume() { super.onResume(); resumed = true; registerTilt(); updatePlayback() }
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+        registerTilt()
+        updatePlayback()
+        mediaImport.onHostResumed()
+        audioImport.onHostResumed()
+        backupArchive.onHostResumed()
+        postcardExport.onHostResumed()
+    }
     override fun onPause() {
         resumed = false
         unregisterTilt()
         interruptPlayback()
         motionPlayer?.pauseActive()
+        mediaImport.onHostPaused()
+        audioImport.onHostPaused()
+        backupArchive.onHostPaused()
+        postcardExport.onHostPaused()
         super.onPause()
     }
     override fun onDestroy() {
-        mediaImport.setProgressSink(null)
+        mediaImport.dispose()
         audioImport.dispose()
         postcardExport.dispose()
         backupArchive.dispose()

@@ -86,25 +86,81 @@ class FloatingCrystalPostcard extends StatelessWidget {
                 compactViewport ? 16 : 22,
                 compactViewport ? 12 : 18,
               ),
-              child: Stack(
-                children: <Widget>[
-                  if (!compactViewport)
-                    Positioned(
-                      right: 4,
-                      top: 18,
-                      child: IgnorePointer(
-                        child: CustomPaint(
-                          size: const Size(52, 52),
-                          painter: _PostmarkStampPainter(
-                            color: theme.accent.withValues(alpha: 0.22),
-                            dateText: _shortMonthDay(photo.dateLabel),
+              child: LayoutBuilder(
+                builder: (context, cardConstraints) {
+                  final bool tightHeight = cardConstraints.maxHeight < 290;
+                  final Widget whisperBody = whispers.isEmpty
+                      ? Center(
+                          child: Text(
+                            '写下这一刻想告诉对方的话吧',
+                            style: AppTheme.secondaryMetaStyle.copyWith(
+                              fontStyle: FontStyle.italic,
+                              color: theme.textSecondary,
+                            ),
                           ),
-                        ),
-                      ),
-                    ),
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: <Widget>[
+                        )
+                      : ListView.separated(
+                          controller: scrollController,
+                          shrinkWrap: tightHeight,
+                          physics: disableListScroll
+                              ? const NeverScrollableScrollPhysics()
+                              : const BouncingScrollPhysics(),
+                          padding: const EdgeInsets.symmetric(vertical: 4),
+                          itemCount: whispers.length,
+                          separatorBuilder: (_, _) =>
+                              const SizedBox(height: 18),
+                          itemBuilder: (context, index) {
+                            final note = whispers[index];
+                            return IntrinsicHeight(
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: <Widget>[
+                                  Container(
+                                    width: 1.5,
+                                    color: index.isEven
+                                        ? theme.accent.withValues(alpha: 0.80)
+                                        : theme.textSecondary.withValues(
+                                            alpha: 0.55,
+                                          ),
+                                  ),
+                                  const SizedBox(width: 14),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: <Widget>[
+                                        Text(
+                                          note.text,
+                                          style: AppTheme.chapterQuoteStyle
+                                              .copyWith(
+                                                fontSize: 15,
+                                                height: 1.6,
+                                                color: theme.textPrimary,
+                                              ),
+                                        ),
+                                        const SizedBox(height: 6),
+                                        Align(
+                                          alignment: Alignment.centerRight,
+                                          child: Text(
+                                            '— ${note.author} · ${note.timeLabel}',
+                                            style: AppTheme.secondaryMetaStyle
+                                                .copyWith(
+                                                  fontSize: 11.5,
+                                                  color: theme.accent
+                                                      .withValues(alpha: 0.88),
+                                                ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
+                        );
+
+                  final List<Widget> columnChildren = <Widget>[
                   Center(
                     child: Semantics(
                       button: true,
@@ -242,77 +298,16 @@ class FloatingCrystalPostcard extends StatelessWidget {
                 SizedBox(height: compactViewport ? 10 : 16),
                 Container(height: 0.75, color: theme.dividerColor),
                 SizedBox(height: compactViewport ? 10 : 14),
-                Expanded(
-                  child: whispers.isEmpty
-                      ? Center(
-                          child: Text(
-                            '写下这一刻想告诉对方的话吧',
-                            style: AppTheme.secondaryMetaStyle.copyWith(
-                              fontStyle: FontStyle.italic,
-                              color: theme.textSecondary,
-                            ),
-                          ),
-                        )
-                      : ListView.separated(
-                          controller: scrollController,
-                          physics: disableListScroll
-                              ? const NeverScrollableScrollPhysics()
-                              : const BouncingScrollPhysics(),
-                          padding: const EdgeInsets.symmetric(vertical: 4),
-                          itemCount: whispers.length,
-                          separatorBuilder: (_, _) =>
-                              const SizedBox(height: 18),
-                          itemBuilder: (context, index) {
-                            final note = whispers[index];
-                            return IntrinsicHeight(
-                              child: Row(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: <Widget>[
-                                  Container(
-                                    width: 1.5,
-                                    color: index.isEven
-                                        ? theme.accent.withValues(alpha: 0.80)
-                                        : theme.textSecondary.withValues(
-                                            alpha: 0.55,
-                                          ),
-                                  ),
-                                  const SizedBox(width: 14),
-                                  Expanded(
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: <Widget>[
-                                        Text(
-                                          note.text,
-                                          style: AppTheme.chapterQuoteStyle
-                                              .copyWith(
-                                                fontSize: 15,
-                                                height: 1.6,
-                                                color: theme.textPrimary,
-                                              ),
-                                        ),
-                                        const SizedBox(height: 6),
-                                        Align(
-                                          alignment: Alignment.centerRight,
-                                          child: Text(
-                                            '— ${note.author} · ${note.timeLabel}',
-                                            style: AppTheme.secondaryMetaStyle
-                                                .copyWith(
-                                                  fontSize: 11.5,
-                                                  color: theme.accent
-                                                      .withValues(alpha: 0.88),
-                                                ),
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            );
-                          },
-                        ),
-                ),
+                if (tightHeight)
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(
+                      minHeight: 44,
+                      maxHeight: 120,
+                    ),
+                    child: whisperBody,
+                  )
+                else
+                  Expanded(child: whisperBody),
                 SizedBox(height: compactViewport ? 8 : 12),
                 Container(
                   padding: const EdgeInsets.only(bottom: 4),
@@ -406,10 +401,43 @@ class FloatingCrystalPostcard extends StatelessWidget {
                     ],
                   ),
                 ),
-              ],
-            ),
-          ],
-        ),
+                  ];
+
+                  return Stack(
+                    children: <Widget>[
+                      if (!compactViewport)
+                        Positioned(
+                          right: 4,
+                          top: 18,
+                          child: IgnorePointer(
+                            child: CustomPaint(
+                              size: const Size(52, 52),
+                              painter: _PostmarkStampPainter(
+                                color: theme.accent.withValues(alpha: 0.22),
+                                dateText: _shortMonthDay(photo.dateLabel),
+                              ),
+                            ),
+                          ),
+                        ),
+                      if (tightHeight)
+                        SingleChildScrollView(
+                          keyboardDismissBehavior:
+                              ScrollViewKeyboardDismissBehavior.onDrag,
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: columnChildren,
+                          ),
+                        )
+                      else
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: columnChildren,
+                        ),
+                    ],
+                  );
+                },
+              ),
       ),
     ),
     ),

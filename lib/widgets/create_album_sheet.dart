@@ -73,9 +73,23 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
   String? _bgmTitle;
   String? _createdAlbumId;
   bool _importing = false;
+  bool _preparingPhotos = false;
   bool _pickingAudio = false;
   bool _submitting = false;
   bool _committed = false;
+  bool _popped = false;
+
+  bool get _sheetBusy =>
+      _importing || _preparingPhotos || _pickingAudio || _submitting;
+
+  bool get _canDismissSheet => !_importing && !_preparingPhotos && !_submitting;
+
+  void _popSafely([AlbumModel? result]) {
+    if (_popped || !_canDismissSheet || !mounted) return;
+    if (ModalRoute.of(context)?.isCurrent != true) return;
+    _popped = true;
+    Navigator.of(context).pop(result);
+  }
 
   @override
   void initState() {
@@ -124,8 +138,8 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
   }
 
   Future<void> _pickInitialPhotos() async {
-    if (_importing || _submitting) return;
-    _importing = true;
+    if (_sheetBusy) return;
+    setState(() => _importing = true);
     try {
       final records = await showImportPhotosSheet(
         context,
@@ -135,64 +149,83 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
       if (!mounted || records.isEmpty) return;
       await _prepareDraftPhotos(records);
     } finally {
-      _importing = false;
+      if (mounted) {
+        setState(() => _importing = false);
+      } else {
+        _importing = false;
+      }
     }
   }
 
   Future<void> _prepareDraftPhotos(List<ImportedPhotoRecord> records) async {
-    final baseTs = DateTime.now().millisecondsSinceEpoch;
-    final List<PhotoItem> newItems = <PhotoItem>[];
-    for (int i = 0; i < records.length; i++) {
-      final r = records[i];
-      if (!_draftPaths.add(r.path) ||
-          (r.operationId != null &&
-              widget.libraryStore.containsPhotoPath(r.path))) {
-        continue;
-      }
-      final palette = await PhotoPaletteExtractor.extractFromPath(r.path);
-      if (!mounted) return;
-      newItems.add(
-        PhotoItem(
-          id: r.stablePhotoId ?? 'u_${baseTs}_$i',
-          assetPath: r.path,
-          timeLabel: r.timeLabel,
-          dateLabel: r.dateLabel,
-          caption: '此刻的光影碎片',
-          aspectHint: r.aspectHint,
-          location: '此刻所在',
-          weatherTag: '日常记录',
-          primaryAuraHex: palette.primaryHex,
-          secondaryAuraHex: palette.secondaryHex,
-          highlightAuraHex: palette.highlightHex,
-          isLightTone: palette.isFallback ? null : palette.isLight,
-          exifTag: '${r.width}×${r.height} · Digital',
-          initialHearts: 1,
-          createdAtMs: r.createdAtMs,
-          takenAtMs: r.takenAtMs,
-          takenTimeSource: r.takenTimeSource ?? 'unknown',
-          exifSummary: r.exifSummary,
-          mediaType: r.mediaType,
-          motionVideoPath: r.motionVideoPath,
-          motionDurationMs: r.motionDurationMs,
-          hasMotionAudio: r.hasMotionAudio,
-        ),
-      );
+    if (mounted) {
+      setState(() => _preparingPhotos = true);
+    } else {
+      _preparingPhotos = true;
     }
-    if (!mounted) return;
-    setState(() {
-      _pendingMedia.addAll(records);
-      _pickedPhotos.addAll(newItems);
-      if (_pickedPhotos.isNotEmpty) {
-        final ThemeAtmosphere lockedAtmosphere = widget.initialTheme.isLight
-            ? ThemeAtmosphere.morningLight
-            : ThemeAtmosphere.velvetDark;
-        _liveTheme = AdaptivePhotoTheme.fromPhoto(
-          _pickedPhotos.first,
-          atmosphere: lockedAtmosphere,
+    try {
+      final baseTs = DateTime.now().millisecondsSinceEpoch;
+      final List<PhotoItem> newItems = <PhotoItem>[];
+      final List<ImportedPhotoRecord> acceptedRecords = <ImportedPhotoRecord>[];
+      for (int i = 0; i < records.length; i++) {
+        final r = records[i];
+        if (!_draftPaths.add(r.path) ||
+            (r.operationId != null &&
+                widget.libraryStore.containsPhotoPath(r.path))) {
+          continue;
+        }
+        final palette = await PhotoPaletteExtractor.extractFromPath(r.path);
+        if (!mounted) return;
+        acceptedRecords.add(r);
+        newItems.add(
+          PhotoItem(
+            id: r.stablePhotoId ?? 'u_${baseTs}_$i',
+            assetPath: r.path,
+            timeLabel: r.timeLabel,
+            dateLabel: r.dateLabel,
+            caption: '此刻的光影碎片',
+            aspectHint: r.aspectHint,
+            location: '此刻所在',
+            weatherTag: '日常记录',
+            primaryAuraHex: palette.primaryHex,
+            secondaryAuraHex: palette.secondaryHex,
+            highlightAuraHex: palette.highlightHex,
+            isLightTone: palette.isFallback ? null : palette.isLight,
+            exifTag: '${r.width}×${r.height} · Digital',
+            initialHearts: 1,
+            createdAtMs: r.createdAtMs,
+            takenAtMs: r.takenAtMs,
+            takenTimeSource: r.takenTimeSource ?? 'unknown',
+            exifSummary: r.exifSummary,
+            mediaType: r.mediaType,
+            motionVideoPath: r.motionVideoPath,
+            motionDurationMs: r.motionDurationMs,
+            hasMotionAudio: r.hasMotionAudio,
+          ),
         );
       }
-    });
-    V3HapticsBridge.trigger('glass_switch');
+      if (!mounted) return;
+      setState(() {
+        _pendingMedia.addAll(acceptedRecords);
+        _pickedPhotos.addAll(newItems);
+        if (_pickedPhotos.isNotEmpty) {
+          final ThemeAtmosphere lockedAtmosphere = widget.initialTheme.isLight
+              ? ThemeAtmosphere.morningLight
+              : ThemeAtmosphere.velvetDark;
+          _liveTheme = AdaptivePhotoTheme.fromPhoto(
+            _pickedPhotos.first,
+            atmosphere: lockedAtmosphere,
+          );
+        }
+      });
+      V3HapticsBridge.trigger('glass_switch');
+    } finally {
+      if (mounted) {
+        setState(() => _preparingPhotos = false);
+      } else {
+        _preparingPhotos = false;
+      }
+    }
   }
 
   Future<void> _pickBgmAudio() async {
@@ -290,8 +323,26 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
   }
 
   Future<void> _submit() async {
-    if (_submitting || _importing || _pickingAudio) return;
-    _submitting = true;
+    if (_submitting) return;
+    if (_preparingPhotos || _importing) {
+      GlassToast.show(
+        context,
+        '正在处理所选照片，请稍候…',
+        theme: _liveTheme,
+        icon: Icons.hourglass_top_rounded,
+      );
+      return;
+    }
+    if (_pickingAudio) {
+      GlassToast.show(
+        context,
+        '正在读取背景音乐，请稍候…',
+        theme: _liveTheme,
+        icon: Icons.music_note_rounded,
+      );
+      return;
+    }
+    setState(() => _submitting = true);
     try {
       final store = widget.libraryStore;
       final title = _titleCtrl.text.trim();
@@ -309,6 +360,7 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
                 : '自定义配乐')
           : null;
       final String albumId;
+      final bool createdNow = existingId == null;
       if (existingId != null) {
         albumId = existingId;
         store.updateAlbum(
@@ -335,19 +387,57 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
         albumId = created.albumId;
         _createdAlbumId = albumId;
       }
+
+      if (_pendingMedia.isNotEmpty) {
+        final saved = await saveImportedPhotos(
+          context,
+          store,
+          _pendingMedia,
+          theme: _liveTheme,
+        );
+        if (!saved) {
+          if (createdNow && _createdAlbumId != null) {
+            store.discardDraftAlbum(_createdAlbumId!);
+            _createdAlbumId = null;
+          }
+          return;
+        }
+      } else {
+        try {
+          await store.flushChanges();
+        } catch (_) {
+          if (createdNow && _createdAlbumId != null) {
+            store.discardDraftAlbum(_createdAlbumId!);
+            _createdAlbumId = null;
+          }
+          if (mounted) {
+            GlassToast.show(
+              context,
+              '相册保存失败，请稍后重试',
+              theme: _liveTheme,
+              icon: Icons.error_outline_rounded,
+            );
+          }
+          return;
+        }
+      }
+
       if (normalizedBgmPath != null) {
         _stagedAudioPaths.remove(normalizedBgmPath);
       }
       _committed = true;
-      if (_pendingMedia.isNotEmpty &&
-          !await saveImportedPhotos(context, store, _pendingMedia)) {
-        return;
-      }
       if (!mounted) return;
       V3HapticsBridge.trigger('glass_switch');
-      Navigator.of(context).pop(store.albumById(albumId));
+      if (!_popped && ModalRoute.of(context)?.isCurrent == true) {
+        _popped = true;
+        Navigator.of(context).pop(store.albumById(albumId));
+      }
     } finally {
-      _submitting = false;
+      if (mounted) {
+        setState(() => _submitting = false);
+      } else {
+        _submitting = false;
+      }
     }
   }
 
@@ -364,7 +454,9 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
       ceilingHeight,
     );
 
-    return Padding(
+    return PopScope(
+      canPop: _canDismissSheet,
+      child: Padding(
       padding: EdgeInsets.fromLTRB(12, 0, 12, bottomInset + 12),
       child: ConstrainedBox(
         constraints: BoxConstraints(maxHeight: maxSheetHeight),
@@ -404,10 +496,12 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
                       ),
                     ),
                     IconButton(
-                      onPressed: () => Navigator.of(context).pop(),
+                      onPressed: _canDismissSheet ? () => _popSafely() : null,
                       icon: Icon(
                         Icons.close_rounded,
-                        color: _liveTheme.textSecondary,
+                        color: !_canDismissSheet
+                            ? _liveTheme.textSecondary.withValues(alpha: 0.35)
+                            : _liveTheme.textSecondary,
                       ),
                     ),
                   ],
@@ -659,9 +753,11 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
                               const SizedBox(width: 8),
                               Flexible(
                                 child: Text(
-                                  _pickedPhotos.isEmpty
-                                      ? (isEdit ? '追加照片' : '从手机挑照片并自动取色')
-                                      : '已挑 ${_pickedPhotos.length} 张（可继续追加）',
+                                  _preparingPhotos
+                                      ? '正在读取照片并提取色板…'
+                                      : (_pickedPhotos.isEmpty
+                                            ? (isEdit ? '追加照片' : '从手机挑照片并自动取色')
+                                            : '已挑 ${_pickedPhotos.length} 张（可继续追加）'),
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
@@ -670,6 +766,17 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
                                   ),
                                 ),
                               ),
+                              if (_preparingPhotos) ...<Widget>[
+                                const SizedBox(width: 8),
+                                SizedBox(
+                                  width: 14,
+                                  height: 14,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: _liveTheme.accent,
+                                  ),
+                                ),
+                              ],
                             ],
                           ),
                         ),
@@ -736,7 +843,11 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
                     ),
                     alignment: Alignment.center,
                     child: Text(
-                      isEdit ? '保存修改' : '创建相册',
+                      _submitting
+                          ? '正在保存…'
+                          : (_preparingPhotos
+                                ? '正在处理照片…'
+                                : (isEdit ? '保存修改' : '创建相册')),
                       style: TextStyle(
                         fontSize: 15,
                         fontWeight: FontWeight.w500,
@@ -750,6 +861,7 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
             ),
           ),
         ),
+      ),
       ),
     );
   }

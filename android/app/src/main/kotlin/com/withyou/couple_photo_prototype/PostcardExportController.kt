@@ -8,6 +8,8 @@ import android.content.pm.PackageManager
 import android.media.MediaScannerConnection
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
 import io.flutter.plugin.common.MethodChannel
@@ -17,6 +19,7 @@ import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal class PostcardExportController(private val activity: MainActivity) {
     companion object {
@@ -24,11 +27,37 @@ internal class PostcardExportController(private val activity: MainActivity) {
         private const val MAX_BYTES = 20 * 1024 * 1024
         private const val SHARE_GRACE_MS = 24 * 60 * 60 * 1000L
         private val worker = ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, ArrayBlockingQueue(2))
+        private val mainHandler = Handler(Looper.getMainLooper())
         private val pngSignature = byteArrayOf(-119, 80, 78, 71, 13, 10, 26, 10)
     }
 
-    private data class PendingSave(val bytes: ByteArray, val name: String, val result: MethodChannel.Result)
+    private data class PendingSave(
+        val token: String,
+        val bytes: ByteArray,
+        val name: String,
+        val result: MethodChannel.Result,
+    )
     private var pendingSave: PendingSave? = null
+    private var pendingResumeCheck: Runnable? = null
+
+    fun onHostPaused() {
+        pendingResumeCheck?.let { mainHandler.removeCallbacks(it) }
+        pendingResumeCheck = null
+    }
+
+    fun onHostResumed() {
+        val current = pendingSave ?: return
+        pendingResumeCheck?.let { mainHandler.removeCallbacks(it) }
+        val check = Runnable {
+            pendingResumeCheck = null
+            if (pendingSave === current) {
+                pendingSave = null
+                fail(current.result, "permission_denied")
+            }
+        }
+        pendingResumeCheck = check
+        mainHandler.postDelayed(check, 700L)
+    }
 
     private fun valid(bytes: ByteArray?): Boolean = bytes != null &&
         bytes.size in pngSignature.size..MAX_BYTES && pngSignature.indices.all { bytes[it] == pngSignature[it] }
@@ -46,7 +75,7 @@ internal class PostcardExportController(private val activity: MainActivity) {
 
     fun save(bytes: ByteArray?, rawName: String?, result: MethodChannel.Result) {
         if (!valid(bytes)) return fail(result, "invalid_image")
-        val save = PendingSave(bytes!!, fileName(rawName), result)
+        val save = PendingSave(UUID.randomUUID().toString(), bytes!!, fileName(rawName), result)
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
             activity.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -54,7 +83,7 @@ internal class PostcardExportController(private val activity: MainActivity) {
             pendingSave = save
             try {
                 activity.requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), REQUEST_WRITE)
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 pendingSave = null
                 fail(result, "permission_unavailable")
             }
@@ -65,6 +94,7 @@ internal class PostcardExportController(private val activity: MainActivity) {
 
     fun onRequestPermissionsResult(requestCode: Int, grants: IntArray) {
         if (requestCode != REQUEST_WRITE) return
+        onHostPaused()
         val save = pendingSave ?: return
         pendingSave = null
         if (grants.firstOrNull() == PackageManager.PERMISSION_GRANTED) enqueueSave(save)
@@ -72,6 +102,7 @@ internal class PostcardExportController(private val activity: MainActivity) {
     }
 
     fun dispose() {
+        onHostPaused()
         pendingSave?.let { fail(it.result, "permission_unavailable") }
         pendingSave = null
     }
@@ -83,13 +114,15 @@ internal class PostcardExportController(private val activity: MainActivity) {
             }
         } catch (_: RejectedExecutionException) {
             fail(save.result, "busy")
+        } catch (t: Throwable) {
+            fail(save.result, ErrorClassifier.classify(t, "save_failed"))
         }
     }
 
-    private fun complete(result: MethodChannel.Result, ok: Boolean) {
+    private fun complete(result: MethodChannel.Result, ok: Boolean, errorCode: String = "save_failed") {
         activity.runOnUiThread {
             if (ok) result.success(mapOf("ok" to true, "label" to "Pictures/WithYou"))
-            else fail(result, "save_failed")
+            else fail(result, errorCode)
         }
     }
 
@@ -103,6 +136,7 @@ internal class PostcardExportController(private val activity: MainActivity) {
         }
         var uri: android.net.Uri? = null
         var published = false
+        var failureCode = "save_failed"
         try {
             uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
             if (uri != null) {
@@ -111,19 +145,23 @@ internal class PostcardExportController(private val activity: MainActivity) {
                 values.clear()
                 values.put(MediaStore.Images.Media.IS_PENDING, 0)
                 published = resolver.update(uri, values, null, null) == 1
+            } else {
+                failureCode = ErrorClassifier.CODE_IO_ERROR
             }
-        } catch (error: Exception) {
-            ErrorClassifier.DiagnosticRing.record("postcard", "save_modern", ErrorClassifier.classify(error))
+        } catch (t: Throwable) {
+            failureCode = ErrorClassifier.classify(t, "save_failed")
+            ErrorClassifier.DiagnosticRing.record("postcard", "save_modern", failureCode)
             published = false
         } finally {
-            if (!published && uri != null) try { resolver.delete(uri, null, null) } catch (_: Exception) {}
+            if (!published && uri != null) try { resolver.delete(uri, null, null) } catch (_: Throwable) {}
         }
-        complete(save.result, published)
+        complete(save.result, published, failureCode)
     }
 
     @Suppress("DEPRECATION")
     private fun saveLegacy(save: PendingSave) {
         var file: File? = null
+        var failureCode = "save_failed"
         try {
             if (Environment.getExternalStorageState() != Environment.MEDIA_MOUNTED) throw java.io.IOException("Unavailable")
             val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "WithYou")
@@ -132,14 +170,25 @@ internal class PostcardExportController(private val activity: MainActivity) {
             if (!target.createNewFile()) throw java.io.IOException("Already exists")
             file = target
             target.outputStream().use { it.write(save.bytes); it.flush(); it.fd.sync() }
-            MediaScannerConnection.scanFile(activity.applicationContext, arrayOf(target.absolutePath), arrayOf("image/png")) { _, uri ->
-                if (uri == null) target.delete()
-                complete(save.result, uri != null)
+            val completed = AtomicBoolean(false)
+            val fallbackRunnable = Runnable {
+                if (completed.compareAndSet(false, true)) {
+                    complete(save.result, target.isFile && target.length() > 0L, "save_failed")
+                }
             }
-        } catch (error: Exception) {
-            ErrorClassifier.DiagnosticRing.record("postcard", "save_legacy", ErrorClassifier.classify(error))
+            mainHandler.postDelayed(fallbackRunnable, 4000L)
+            MediaScannerConnection.scanFile(activity.applicationContext, arrayOf(target.absolutePath), arrayOf("image/png")) { _, uri ->
+                mainHandler.removeCallbacks(fallbackRunnable)
+                if (completed.compareAndSet(false, true)) {
+                    if (uri == null) target.delete()
+                    complete(save.result, uri != null, "save_failed")
+                }
+            }
+        } catch (t: Throwable) {
+            failureCode = ErrorClassifier.classify(t, "save_failed")
+            ErrorClassifier.DiagnosticRing.record("postcard", "save_legacy", failureCode)
             file?.delete()
-            complete(save.result, false)
+            complete(save.result, false, failureCode)
         }
     }
 
@@ -168,17 +217,20 @@ internal class PostcardExportController(private val activity: MainActivity) {
                             }
                             activity.startActivity(Intent.createChooser(intent, "分享回忆明信片"))
                             true
-                        } catch (_: Exception) { target.delete(); false }
+                        } catch (_: Throwable) { target.delete(); false }
                         result.success(launched)
                     }
-                } catch (error: Exception) {
-                    ErrorClassifier.DiagnosticRing.record("postcard", "share", ErrorClassifier.classify(error))
+                } catch (t: Throwable) {
+                    ErrorClassifier.DiagnosticRing.record("postcard", "share", ErrorClassifier.classify(t))
                     file?.delete()
                     activity.runOnUiThread { result.success(false) }
                 }
             }
         } catch (_: RejectedExecutionException) {
             ErrorClassifier.DiagnosticRing.record("postcard", "share", ErrorClassifier.CODE_BUSY)
+            result.success(false)
+        } catch (t: Throwable) {
+            ErrorClassifier.DiagnosticRing.record("postcard", "share_submit", ErrorClassifier.classify(t))
             result.success(false)
         }
     }

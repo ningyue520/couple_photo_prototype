@@ -280,39 +280,50 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
                                 ),
                               ),
                               const SizedBox(width: 8),
-                              SpringPressable(
-                                onTap: () {
-                                  V3HapticsBridge.trigger('light_tap');
-                                  widget.onToggleSelecting();
-                                },
-                                borderRadius: 999,
-                                rippleColor: theme.accent,
-                                child: LiquidGlassContainer(
-                                  theme: theme,
-                                  borderRadius: 999,
-                                  blurSigma: 0,
-                                  enableBlur: false,
-                                  fillColor: isSelecting
-                                      ? theme.controlActiveBg
-                                      : theme.glassFillElevated,
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 12,
-                                    vertical: 7,
-                                  ),
-                                  child: Text(
-                                    isSelecting ? '完成' : '选择',
-                                    textScaler: MediaQuery.textScalerOf(
-                                      context,
-                                    ).clamp(maxScaleFactor: 1.2),
-                                    style: ThemeTypography.metaStyle(
-                                      fontSize: 12.5,
-                                      fontWeight: FontWeight.w500,
-                                      color: isSelecting
-                                          ? theme.controlActiveFg
-                                          : theme.textPrimary,
+                              Builder(
+                                builder: (context) {
+                                  final canSelect =
+                                      filteredEntries.isNotEmpty || isSelecting;
+                                  return SpringPressable(
+                                    onTap: canSelect
+                                        ? () {
+                                            V3HapticsBridge.trigger('light_tap');
+                                            widget.onToggleSelecting();
+                                          }
+                                        : null,
+                                    borderRadius: 999,
+                                    rippleColor: theme.accent,
+                                    child: Opacity(
+                                      opacity: canSelect ? 1.0 : 0.42,
+                                      child: LiquidGlassContainer(
+                                        theme: theme,
+                                        borderRadius: 999,
+                                        blurSigma: 0,
+                                        enableBlur: false,
+                                        fillColor: isSelecting
+                                            ? theme.controlActiveBg
+                                            : theme.glassFillElevated,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 12,
+                                          vertical: 7,
+                                        ),
+                                        child: Text(
+                                          isSelecting ? '完成' : '选择',
+                                          textScaler: MediaQuery.textScalerOf(
+                                            context,
+                                          ).clamp(maxScaleFactor: 1.2),
+                                          style: ThemeTypography.metaStyle(
+                                            fontSize: 12.5,
+                                            fontWeight: FontWeight.w500,
+                                            color: isSelecting
+                                                ? theme.controlActiveFg
+                                                : theme.textPrimary,
+                                          ),
+                                        ),
+                                      ),
                                     ),
-                                  ),
-                                ),
+                                  );
+                                },
                               ),
                             ],
                           ),

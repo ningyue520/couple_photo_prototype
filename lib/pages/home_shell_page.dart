@@ -66,6 +66,7 @@ class _HomeShellPageState extends State<HomeShellPage> {
   int _gridColumns = 3;
 
   bool _isTimelineSelecting = false;
+  bool _importFlowBusy = false;
   final Set<String> _selectedCompositeKeys = <String>{};
 
   Timer? _dockRestoreTimer;
@@ -430,6 +431,16 @@ class _HomeShellPageState extends State<HomeShellPage> {
   }
 
   Future<void> _handleQuickImportFromTimeline(AdaptivePhotoTheme theme) async {
+    if (_importFlowBusy) return;
+    _importFlowBusy = true;
+    try {
+      await _runQuickImportFlow(theme);
+    } finally {
+      _importFlowBusy = false;
+    }
+  }
+
+  Future<void> _runQuickImportFlow(AdaptivePhotoTheme theme) async {
     final records = await showImportPhotosSheet(
       context,
       theme: theme,
@@ -441,106 +452,129 @@ class _HomeShellPageState extends State<HomeShellPage> {
       libraryStore: widget.libraryStore,
       theme: theme,
     );
-    if (targetAlbumId == null || !mounted) return;
+    if (!mounted) return;
+    if (targetAlbumId == null) {
+      GlassToast.show(
+        context,
+        '已导入 ${records.length} 张照片，暂存至「继续上次导入」',
+        theme: theme,
+        icon: Icons.history_rounded,
+        duration: const Duration(milliseconds: 2200),
+      );
+      return;
+    }
     final store = widget.libraryStore;
     await store.addPhotosToAlbum(targetAlbumId, records);
-    if (mounted && await saveImportedPhotos(context, store, records)) {
+    if (mounted &&
+        await saveImportedPhotos(context, store, records, theme: theme)) {
       V3HapticsBridge.trigger('heart_bloom');
     }
   }
 
   Future<void> _handleDockPlusPressed(AdaptivePhotoTheme theme) async {
+    if (_importFlowBusy) return;
     if (_activeTab == HomeTab.timeline) {
       await _handleQuickImportFromTimeline(theme);
       return;
     }
-    V3HapticsBridge.trigger('light_tap');
-    final action = await showModalBottomSheet<String>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (sheetCtx) {
-        final maxSheetHeight =
-            (MediaQuery.sizeOf(sheetCtx).height * 0.85).clamp(240.0, 520.0);
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxHeight: maxSheetHeight),
-              child: LiquidGlassContainer(
-                theme: theme,
-                fillColor: theme.glassFillElevated,
-                borderRadius: 24,
-                blurSigma: 12,
-                padding: const EdgeInsets.symmetric(vertical: 8),
-                child: SingleChildScrollView(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      ListTile(
-                        leading: Icon(Icons.add_photo_alternate_outlined,
-                            color: theme.accent),
-                        title: Text(
-                          '新建一本相册',
-                          style: AppTheme.bodyStyle.copyWith(
-                            color: theme.textPrimary,
+    _importFlowBusy = true;
+    try {
+      V3HapticsBridge.trigger('light_tap');
+      final action = await showModalBottomSheet<String>(
+        context: context,
+        isScrollControlled: true,
+        backgroundColor: Colors.transparent,
+        builder: (sheetCtx) {
+          var popped = false;
+          void popChoice(String value) {
+            if (popped || ModalRoute.of(sheetCtx)?.isCurrent != true) return;
+            popped = true;
+            Navigator.of(sheetCtx).pop(value);
+          }
+
+          final maxSheetHeight =
+              (MediaQuery.sizeOf(sheetCtx).height * 0.85).clamp(240.0, 520.0);
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: maxSheetHeight),
+                child: LiquidGlassContainer(
+                  theme: theme,
+                  fillColor: theme.glassFillElevated,
+                  borderRadius: 24,
+                  blurSigma: 12,
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        ListTile(
+                          leading: Icon(Icons.add_photo_alternate_outlined,
+                              color: theme.accent),
+                          title: Text(
+                            '新建一本相册',
+                            style: AppTheme.bodyStyle.copyWith(
+                              color: theme.textPrimary,
+                            ),
                           ),
-                        ),
-                        subtitle: Text(
-                          '可命名、选分类并立刻导入照片',
-                          style: AppTheme.secondaryMetaStyle.copyWith(
-                            fontSize: 12,
-                            color: theme.textSecondary,
+                          subtitle: Text(
+                            '可命名、选分类并立刻导入照片',
+                            style: AppTheme.secondaryMetaStyle.copyWith(
+                              fontSize: 12,
+                              color: theme.textSecondary,
+                            ),
                           ),
+                          onTap: () => popChoice('new_album'),
                         ),
-                        onTap: () => Navigator.of(sheetCtx).pop('new_album'),
-                      ),
-                      Divider(height: 1, color: theme.dividerColor),
-                      ListTile(
-                        leading: Icon(Icons.photo_library_outlined,
-                            color: theme.accent),
-                        title: Text(
-                          '导入照片并归类',
-                          style: AppTheme.bodyStyle.copyWith(
-                            color: theme.textPrimary,
+                        Divider(height: 1, color: theme.dividerColor),
+                        ListTile(
+                          leading: Icon(Icons.photo_library_outlined,
+                              color: theme.accent),
+                          title: Text(
+                            '导入照片并归类',
+                            style: AppTheme.bodyStyle.copyWith(
+                              color: theme.textPrimary,
+                            ),
                           ),
+                          onTap: () => popChoice('import_photos'),
                         ),
-                        onTap: () =>
-                            Navigator.of(sheetCtx).pop('import_photos'),
-                      ),
-                      Divider(height: 1, color: theme.dividerColor),
-                      ListTile(
-                        leading: Icon(Icons.sell_outlined, color: theme.accent),
-                        title: Text(
-                          '新建相册分类',
-                          style: AppTheme.bodyStyle.copyWith(
-                            color: theme.textPrimary,
+                        Divider(height: 1, color: theme.dividerColor),
+                        ListTile(
+                          leading: Icon(Icons.sell_outlined, color: theme.accent),
+                          title: Text(
+                            '新建相册分类',
+                            style: AppTheme.bodyStyle.copyWith(
+                              color: theme.textPrimary,
+                            ),
                           ),
+                          onTap: () => popChoice('new_category'),
                         ),
-                        onTap: () => Navigator.of(sheetCtx).pop('new_category'),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
               ),
             ),
-          ),
-        );
-      },
-    );
+          );
+        },
+      );
 
-    if (!mounted) return;
-    if (action == 'new_album') {
-      await _handleCreateAlbum(theme);
-    } else if (action == 'import_photos') {
-      await _handleQuickImportFromTimeline(theme);
-    } else if (action == 'new_category') {
-      final name = await showCategoryNameDialog(context, theme: theme);
-      if (name != null && widget.libraryStore.addCategory(name)) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) _selectCategoryTab(name);
-        });
+      if (!mounted) return;
+      if (action == 'new_album') {
+        await _handleCreateAlbum(theme);
+      } else if (action == 'import_photos') {
+        await _runQuickImportFlow(theme);
+      } else if (action == 'new_category') {
+        final name = await showCategoryNameDialog(context, theme: theme);
+        if (name != null && widget.libraryStore.addCategory(name)) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _selectCategoryTab(name);
+          });
+        }
       }
+    } finally {
+      _importFlowBusy = false;
     }
   }
 
@@ -770,15 +804,23 @@ class _HomeShellPageState extends State<HomeShellPage> {
         existingAlbum: album,
       );
     } else if (action == 'add_photos') {
-      final records = await showImportPhotosSheet(
-        context,
-        theme: theme,
-        spaceSaver: widget.libraryStore.spaceSaverEnabled,
-      );
-      if (records.isNotEmpty && mounted) {
-        final store = widget.libraryStore;
-        await store.addPhotosToAlbum(album.albumId, records);
-        if (mounted) await saveImportedPhotos(context, store, records);
+      if (_importFlowBusy) return;
+      _importFlowBusy = true;
+      try {
+        final records = await showImportPhotosSheet(
+          context,
+          theme: theme,
+          spaceSaver: widget.libraryStore.spaceSaverEnabled,
+        );
+        if (records.isNotEmpty && mounted) {
+          final store = widget.libraryStore;
+          await store.addPhotosToAlbum(album.albumId, records);
+          if (mounted) {
+            await saveImportedPhotos(context, store, records, theme: theme);
+          }
+        }
+      } finally {
+        _importFlowBusy = false;
       }
     } else if (action == 'delete') {
       final confirm = await showDialog<bool>(
@@ -947,6 +989,15 @@ class _HomeShellPageState extends State<HomeShellPage> {
       initialDateLabel: selectedEntries.first.photo.dateLabel,
     );
     if (result == null || !mounted) return;
+    if (result.location == null && result.dateLabel == null) {
+      GlassToast.show(
+        context,
+        '未填写地点或日期，已保留当前选区',
+        theme: theme,
+        icon: Icons.info_outline_rounded,
+      );
+      return;
+    }
 
     final groupedByAlbum = <String, List<String>>{};
     for (final entry in selectedEntries) {
@@ -959,19 +1010,26 @@ class _HomeShellPageState extends State<HomeShellPage> {
       location: result.location,
       dateLabel: result.dateLabel,
     );
+    if (updated <= 0) {
+      GlassToast.show(
+        context,
+        '未修改任何字段，已保留当前选区',
+        theme: theme,
+        icon: Icons.info_outline_rounded,
+      );
+      return;
+    }
     setState(() {
       _selectedCompositeKeys.clear();
       _isTimelineSelecting = false;
     });
-    if (updated > 0) {
-      V3HapticsBridge.trigger('glass_switch');
-      GlassToast.show(
-        context,
-        '已更新 $updated 张照片信息',
-        theme: theme,
-        icon: Icons.check_circle_outline_rounded,
-      );
-    }
+    V3HapticsBridge.trigger('glass_switch');
+    GlassToast.show(
+      context,
+      '已更新 $updated 张照片信息',
+      theme: theme,
+      icon: Icons.check_circle_outline_rounded,
+    );
   }
 
   Future<void> _deleteSelectedTimelinePhotos(
@@ -1040,11 +1098,36 @@ class _HomeShellPageState extends State<HomeShellPage> {
 
         final allEntries = store.allPhotoEntries();
         final filteredTimeline = _filteredTimelineEntries(allEntries);
+        final bool effectiveTimelineSelecting =
+            _isTimelineSelecting && filteredTimeline.isNotEmpty;
+        if (_isTimelineSelecting && filteredTimeline.isEmpty) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) return;
+            if (_isTimelineSelecting) {
+              setState(() {
+                _isTimelineSelecting = false;
+                _selectedCompositeKeys.clear();
+              });
+            }
+          });
+        }
         final theme = _resolveCurrentTheme(filteredTimeline);
         const tilt = Offset.zero;
         final safeBottom = MediaQuery.paddingOf(context).bottom;
 
-        return AnnotatedRegion<SystemUiOverlayStyle>(
+        return PopScope(
+          canPop: !(_activeTab == HomeTab.timeline && effectiveTimelineSelecting),
+          onPopInvokedWithResult: (didPop, _) {
+            if (!didPop &&
+                _activeTab == HomeTab.timeline &&
+                _isTimelineSelecting) {
+              setState(() {
+                _isTimelineSelecting = false;
+                _selectedCompositeKeys.clear();
+              });
+            }
+          },
+          child: AnnotatedRegion<SystemUiOverlayStyle>(
           value: SystemUiOverlayStyle(
             statusBarColor: Colors.transparent,
             statusBarIconBrightness: theme.statusBarIconBrightness,
@@ -1164,7 +1247,7 @@ class _HomeShellPageState extends State<HomeShellPage> {
                             filteredEntries: filteredTimeline,
                             gridColumns: _gridColumns,
                             timelineFilter: _timelineFilter,
-                            isSelecting: _isTimelineSelecting,
+                            isSelecting: effectiveTimelineSelecting,
                             selectedCompositeKeys: _selectedCompositeKeys,
                             hiddenSourcePhotoId: _hiddenSourcePhotoId,
                             safeBottom: safeBottom,
@@ -1173,6 +1256,10 @@ class _HomeShellPageState extends State<HomeShellPage> {
                             onGridColumnsChanged: (cols) =>
                                 setState(() => _gridColumns = cols),
                             onToggleSelecting: () => setState(() {
+                              if (!_isTimelineSelecting &&
+                                  filteredTimeline.isEmpty) {
+                                return;
+                              }
                               _isTimelineSelecting = !_isTimelineSelecting;
                               if (!_isTimelineSelecting) {
                                 _selectedCompositeKeys.clear();
@@ -1181,14 +1268,25 @@ class _HomeShellPageState extends State<HomeShellPage> {
                             onFilterChanged: (filter) => setState(() {
                               _timelineFilter = filter;
                               _selectedCompositeKeys.clear();
+                              if (_filteredTimelineEntries(allEntries).isEmpty) {
+                                _isTimelineSelecting = false;
+                              }
                             }),
                             onEmptyActionTap: () {
                               if (_timelineFilter == TimelineFilter.all) {
+                                if (_isTimelineSelecting) {
+                                  setState(() {
+                                    _isTimelineSelecting = false;
+                                    _selectedCompositeKeys.clear();
+                                  });
+                                }
                                 _handleQuickImportFromTimeline(theme);
                               } else {
-                                setState(
-                                  () => _timelineFilter = TimelineFilter.all,
-                                );
+                                setState(() {
+                                  _timelineFilter = TimelineFilter.all;
+                                  _isTimelineSelecting = false;
+                                  _selectedCompositeKeys.clear();
+                                });
                               }
                             },
                             onToggleSelectEntry: (cKey, selected) => setState(() {
@@ -1217,7 +1315,7 @@ class _HomeShellPageState extends State<HomeShellPage> {
                   right: 18,
                   bottom: safeBottom + 14,
                   child: RepaintBoundary(
-                    child: _isTimelineSelecting &&
+                    child: effectiveTimelineSelecting &&
                             _activeTab == HomeTab.timeline
                         ? HomeTimelineSelectionBar(
                             theme: theme,
@@ -1265,6 +1363,7 @@ class _HomeShellPageState extends State<HomeShellPage> {
               ],
             ),
           ),
+        ),
         );
       },
     );
