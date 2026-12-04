@@ -210,8 +210,8 @@ class _SparkleBurstOverlayState extends State<SparkleBurstOverlay>
             tilt: (_rng.nextDouble() - 0.5) * 0.44,
             primaryColor: Color.lerp(
               baseColor,
-              const Color(0xFFFF5C8A),
-              0.55,
+              AppTheme.accentRoseGlow,
+              0.45,
             )!,
             secondaryColor: AppTheme.accentMoonlight,
           ),

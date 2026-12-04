@@ -8,15 +8,16 @@ import '../../services/album_library_store.dart';
 import '../../services/memory_interaction_store.dart';
 import '../../theme/app_motion.dart';
 import '../../theme/app_theme.dart';
+import '../../theme/gallery_theme_pack.dart';
 import '../../theme/theme_typography.dart';
 import '../../utils/image_providers.dart';
 import '../../widgets/framed_photo_shell.dart';
 import '../../widgets/gallery_photo_card.dart';
 
 /// 分支 E（`ui-v7-desk`）相册详情页专属错落相纸流：
-/// 模拟「摊开整叠相纸在桌上慢慢翻」的质感——每张相纸带有 `-1.2° ~ +1.2°` 的
-/// 确定性微弱自然角度（随索引与照片 ID 固定，build 间零抖动），
-/// 严守 `SliverList.builder` 懒加载与零 `BackdropFilter` 性能铁律。
+/// 模拟「摊开整叠实体相纸在桌上慢慢翻」的质感——每张相纸顶部带半透明桌面纸胶带意象、
+/// 底部为实体银盐宽底边签名区（含等宽序号、端正时间地点标与 4–6 行完整图注），
+/// 整体以 `-1.2° ~ +1.2°` 确定性自然角度微倾摊开，严守 `SliverList.builder` 懒加载与零多余阴影。
 class DeskAlbumSpreadSliver extends StatelessWidget {
   const DeskAlbumSpreadSliver({
     super.key,
@@ -51,15 +52,13 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
 
   /// 确定性自然角度（`-1.2° ~ +1.2°`）：基于 `photoId` 与索引固定分布，绝不在 build 间抖动。
   static double deterministicTiltRadians(String photoId, int index) {
-    // FNV-1a 32-bit hash 混合索引，确保同一张照片任何时候渲染角度完全一致
     int hash = 0x811c9dc5 ^ (index * 31);
     for (final unit in photoId.codeUnits) {
       hash ^= unit;
       hash = (hash * 0x01000193) & 0x7fffffff;
     }
     final double unit = (hash % 1000) / 999.0; // [0.0, 1.0]
-    // 为保证相邻相纸摊开时呈现自然左右微错落感，结合奇偶微弱倾向
-    final double magnitude = 0.25 + 0.75 * unit; // [0.25, 1.0] -> 0.3° ~ 1.2°
+    final double magnitude = 0.25 + 0.75 * unit; // 0.3° ~ 1.2°
     final bool tiltLeft = index.isEven ? (hash % 5 != 0) : (hash % 5 == 0);
     final double signed = tiltLeft ? -magnitude : magnitude;
     return (signed * maxTiltRadians).clamp(-maxTiltRadians, maxTiltRadians);
@@ -125,130 +124,141 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
           isAnimated: photo.isAnimatedImage,
         );
 
-        Widget printCard = Transform.rotate(
-          angle: tiltAngle,
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(theme.cardRadius),
-              boxShadow: <BoxShadow>[
-                // 桌面摊开相纸的柔和接触底影
-                BoxShadow(
-                  color: theme.isLight
-                      ? const Color(0x16221C16)
-                      : Colors.black.withValues(alpha: 0.34),
-                  blurRadius: 16,
-                  spreadRadius: -3,
-                  offset: const Offset(3, 8),
+        final String metaLine = photo.dateLabel.isNotEmpty
+            ? '${photo.dateLabel} · ${photo.timeLabel}${photo.location.isNotEmpty ? ' · ${photo.location}' : ''}'
+            : '${photo.timeLabel}${photo.location.isNotEmpty ? ' · ${photo.location}' : ''}';
+
+        // 实体相纸宽底边签名区（纳入 FramedPhotoShell 纸面内部，与桌面摊开拍立得相纸统一质感）
+        final Widget printFooter = Padding(
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 13),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Row(
+                children: <Widget>[
+                  Text(
+                    frameIndexStr,
+                    style: ThemeTypography.numeralStyle(
+                      color: theme.accent,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      metaLine,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.metaStyle(
+                        color: theme.textSecondary,
+                        fontSize: 11.5,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  ValueListenableBuilder<int>(
+                    valueListenable:
+                        interactionStore.extraHeartListenableFor(photo.id),
+                    builder: (context, extra, _) {
+                      final total = photo.initialHearts + extra;
+                      return Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Icon(
+                            Icons.favorite_rounded,
+                            size: 12,
+                            color: theme.accent,
+                          ),
+                          const SizedBox(width: 3),
+                          Text(
+                            '$total',
+                            style: ThemeTypography.metaStyle(
+                              color: theme.textSecondary,
+                              fontSize: 11.5,
+                            ),
+                          ),
+                        ],
+                      );
+                    },
+                  ),
+                ],
+              ),
+              if (photo.caption.isNotEmpty) ...<Widget>[
+                const SizedBox(height: 6),
+                Text(
+                  photo.caption,
+                  maxLines: 5,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.bodyStyle(
+                    color: theme.textPrimary,
+                    fontSize: 14,
+                    height: 1.5,
+                  ),
                 ),
               ],
-            ),
-            child: FramedPhotoShell(
-              theme: theme,
-              compact: true,
-              borderRadius: theme.cardRadius,
-              photoRadius: theme.photoRadius,
-              frameIndexLabel: frameIndexStr,
-              child: GalleryPhotoCard(
-                photo: photo,
-                provider: provider,
+            ],
+          ),
+        );
+
+        // 仅使用 FramedPhotoShell 自带阴影（剥离外层多余 BoxShadow 避免 3 层叠影），
+        // 顶部叠加极轻半透明和纸贴条意象强化实体桌面摊开感。
+        final Widget printCard = Transform.rotate(
+          angle: tiltAngle,
+          child: Stack(
+            clipBehavior: Clip.none,
+            alignment: Alignment.topCenter,
+            children: <Widget>[
+              FramedPhotoShell(
                 theme: theme,
-                sourceKey: keyForPhoto(photo.id),
-                hiddenPhotoIdListenable: hiddenSourcePhotoId,
-                borderRadius: theme.photoRadius,
-                aspectRatio: ratio,
-                selectionMode: isSelecting,
-                isSelected: selectedPhotoIds.contains(photo.id),
-                badgeText: isCover ? '封面' : null,
-                onTap: () => onPhotoTap(i),
-                onLongPress: () => onPhotoLongPress(photo),
+                compact: false,
+                borderRadius: theme.cardRadius,
+                photoRadius: theme.photoRadius,
+                framePadding: const EdgeInsets.fromLTRB(9, 9, 9, 0),
+                frameIndexLabel: frameIndexStr,
+                footer: printFooter,
+                child: GalleryPhotoCard(
+                  photo: photo,
+                  provider: provider,
+                  theme: theme,
+                  lightweight: true,
+                  sourceKey: keyForPhoto(photo.id),
+                  hiddenPhotoIdListenable: hiddenSourcePhotoId,
+                  borderRadius: theme.photoRadius,
+                  aspectRatio: ratio,
+                  selectionMode: isSelecting,
+                  isSelected: selectedPhotoIds.contains(photo.id),
+                  badgeText: isCover ? '封面' : null,
+                  onTap: () => onPhotoTap(i),
+                  onLongPress: () => onPhotoLongPress(photo),
+                ),
               ),
-            ),
+              Positioned(
+                top: -4,
+                child: IgnorePointer(
+                  child: _DeskWashiTapeStrip(
+                    theme: theme,
+                    tiltSign: tiltAngle >= 0 ? -1.0 : 1.0,
+                  ),
+                ),
+              ),
+            ],
           ),
         );
 
         Widget itemBlock = Padding(
           padding: EdgeInsets.fromLTRB(
             horizontalPad,
-            0,
+            6,
             horizontalPad,
-            30,
+            26,
           ),
           child: Align(
             alignment: alignLeft ? Alignment.centerLeft : Alignment.centerRight,
             child: FractionallySizedBox(
               widthFactor: widthFraction,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  printCard,
-                  const SizedBox(height: 11),
-                  Row(
-                    children: <Widget>[
-                      Text(
-                        frameIndexStr,
-                        style: ThemeTypography.numeralStyle(
-                          color: theme.accent,
-                          fontSize: 15,
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          '${photo.timeLabel} · ${photo.location}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: AppTheme.secondaryMetaStyle.copyWith(
-                            fontSize: 12,
-                            color: theme.textSecondary,
-                            fontFeatures: ThemeTypography.tabularFigures,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      ValueListenableBuilder<int>(
-                        valueListenable: interactionStore
-                            .extraHeartListenableFor(photo.id),
-                        builder: (context, extra, _) {
-                          final total = photo.initialHearts + extra;
-                          return Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: <Widget>[
-                              Icon(
-                                Icons.favorite_rounded,
-                                size: 12,
-                                color: theme.accent,
-                              ),
-                              const SizedBox(width: 3),
-                              Text(
-                                '$total',
-                                style: AppTheme.secondaryMetaStyle.copyWith(
-                                  fontSize: 11.5,
-                                  color: theme.textSecondary,
-                                  fontFeatures: ThemeTypography.tabularFigures,
-                                ),
-                              ),
-                            ],
-                          );
-                        },
-                      ),
-                    ],
-                  ),
-                  if (photo.caption.isNotEmpty) ...<Widget>[
-                    const SizedBox(height: 5),
-                    Text(
-                      photo.caption,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: AppTheme.bodyStyle.copyWith(
-                        fontSize: 14.5,
-                        height: 1.5,
-                        color: theme.textPrimary,
-                      ),
-                    ),
-                  ],
-                ],
-              ),
+              child: printCard,
             ),
           ),
         );
@@ -273,7 +283,7 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
           children: <Widget>[
             if (chapterStarts.contains(i))
               Padding(
-                padding: EdgeInsets.fromLTRB(20, i == 0 ? 18 : 34, 20, 14),
+                padding: EdgeInsets.fromLTRB(20, i == 0 ? 18 : 32, 20, 12),
                 child: _DeskChapterHeading(
                   eyebrow: photo.chapterTag,
                   quote: photo.chapterNote.isNotEmpty
@@ -299,6 +309,44 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
         }
         return column;
       },
+    );
+  }
+}
+
+/// 桌面实体相纸顶部轻量半透明和纸贴条（低饱和、15% 克制存在感，随 5 套主题调和）。
+class _DeskWashiTapeStrip extends StatelessWidget {
+  const _DeskWashiTapeStrip({
+    required this.theme,
+    required this.tiltSign,
+  });
+
+  final AdaptivePhotoTheme theme;
+  final double tiltSign;
+
+  @override
+  Widget build(BuildContext context) {
+    final pack = theme.pack;
+    final Color tapeColor = switch (pack.id) {
+      GalleryThemeId.warmPaper => const Color(0xCCEDE2D2),
+      GalleryThemeId.seaSalt => const Color(0xCCE3ECF0),
+      GalleryThemeId.teaHerb => const Color(0xCCE5ECE2),
+      GalleryThemeId.eveningCinema => const Color(0x99352F29),
+      GalleryThemeId.porcelain => const Color(0xCCF0EFEA),
+    };
+    return Transform.rotate(
+      angle: tiltSign * 0.045,
+      child: Container(
+        width: 30,
+        height: 9,
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(2),
+          color: tapeColor,
+          border: Border.all(
+            color: pack.accent.withValues(alpha: theme.isLight ? 0.22 : 0.28),
+            width: 0.5,
+          ),
+        ),
+      ),
     );
   }
 }
@@ -332,10 +380,10 @@ class _DeskChapterHeading extends StatelessWidget {
                 eyebrow,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: AppTheme.secondaryMetaStyle.copyWith(
+                style: ThemeTypography.metaStyle(
+                  color: theme.accent,
                   fontSize: 12,
                   letterSpacing: 1.4,
-                  color: theme.accent,
                   fontWeight: FontWeight.w500,
                 ),
               ),
@@ -348,9 +396,10 @@ class _DeskChapterHeading extends StatelessWidget {
             quote,
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
-            style: AppTheme.chapterQuoteStyle.copyWith(
-              fontSize: 17,
+            style: ThemeTypography.sectionHeadingStyle(
               color: theme.textPrimary,
+              fontSize: 17,
+              fontWeight: FontWeight.w400,
             ),
           ),
         ],

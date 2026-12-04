@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -52,13 +53,11 @@ class HomeShellPage extends StatefulWidget {
 }
 
 class _HomeShellPageState extends State<HomeShellPage> {
-  final ScrollController _timelineScrollCtrl = ScrollController();
-  late final PageController _categoryPageCtrl;
   final ValueNotifier<String?> _hiddenSourcePhotoId = ValueNotifier<String?>(null);
-  final Map<String, GlobalKey> _timelineKeys = <String, GlobalKey>{};
-  final Map<String, GlobalKey> _categoryTabKeys = <String, GlobalKey>{};
+  final ValueNotifier<bool> _dockDimmed = ValueNotifier<bool>(false);
 
   HomeTab _activeTab = HomeTab.albums;
+  int _tabSwitchEpoch = 0;
   TimelineFilter _timelineFilter = TimelineFilter.all;
   String _selectedCategory = '全部';
   final ValueNotifier<double> _categoryPageValue = ValueNotifier<double>(0.0);
@@ -67,64 +66,32 @@ class _HomeShellPageState extends State<HomeShellPage> {
   bool _isTimelineSelecting = false;
   final Set<String> _selectedCompositeKeys = <String>{};
 
-  bool _dockDimmed = false;
-  double _lastTimelinePixels = 0.0;
   Timer? _dockRestoreTimer;
-
-  @override
-  void initState() {
-    super.initState();
-    _categoryPageCtrl = PageController(initialPage: 0);
-    _categoryPageCtrl.addListener(_onCategoryPageScroll);
-    _timelineScrollCtrl.addListener(_onTimelineScroll);
-  }
 
   @override
   void dispose() {
     _dockRestoreTimer?.cancel();
-    _categoryPageCtrl
-      ..removeListener(_onCategoryPageScroll)
-      ..dispose();
     _categoryPageValue.dispose();
-    _timelineScrollCtrl
-      ..removeListener(_onTimelineScroll)
-      ..dispose();
     _hiddenSourcePhotoId.dispose();
+    _dockDimmed.dispose();
     super.dispose();
   }
 
   List<String> _categoryTabs(AlbumLibraryStore store) =>
       <String>['全部', ...store.categories];
 
-  void _onCategoryPageScroll() {
-    if (!_categoryPageCtrl.hasClients || !mounted) return;
-    final page = _categoryPageCtrl.page;
-    if (page == null) return;
-    if ((page - _categoryPageValue.value).abs() > 0.002) {
-      _categoryPageValue.value = page;
-    }
-  }
-
-  void _onTimelineScroll() {
-    if (!_timelineScrollCtrl.hasClients) return;
-    final pixels = _timelineScrollCtrl.position.pixels;
-    final delta = pixels - _lastTimelinePixels;
-    _lastTimelinePixels = pixels;
-    _handleScrollDelta(delta, pixels);
-  }
-
   void _handleScrollDelta(double delta, double pixels) {
     if (delta > 6 && pixels > 40) {
-      if (!_dockDimmed && mounted) {
-        setState(() => _dockDimmed = true);
+      if (!_dockDimmed.value && mounted) {
+        _dockDimmed.value = true;
       }
       _scheduleDockRestore();
     } else if (delta < -6) {
-      if (_dockDimmed && mounted) {
-        setState(() => _dockDimmed = false);
+      if (_dockDimmed.value && mounted) {
+        _dockDimmed.value = false;
       }
       _dockRestoreTimer?.cancel();
-    } else if (_dockDimmed) {
+    } else if (_dockDimmed.value) {
       _scheduleDockRestore();
     }
   }
@@ -132,25 +99,13 @@ class _HomeShellPageState extends State<HomeShellPage> {
   void _scheduleDockRestore() {
     _dockRestoreTimer?.cancel();
     _dockRestoreTimer = Timer(const Duration(milliseconds: 280), () {
-      if (mounted && _dockDimmed) {
-        setState(() => _dockDimmed = false);
+      if (mounted && _dockDimmed.value) {
+        _dockDimmed.value = false;
       }
     });
   }
 
-  void _scrollCategoryTabIntoView(String category) {
-    final key = _categoryTabKeys[category];
-    final ctx = key?.currentContext;
-    if (ctx == null) return;
-    Scrollable.ensureVisible(
-      ctx,
-      alignment: 0.45,
-      duration: const Duration(milliseconds: 280),
-      curve: Curves.easeOutCubic,
-    );
-  }
-
-  void _selectCategoryTab(String category, {bool animate = true}) {
+  void _selectCategoryTab(String category) {
     final tabs = _categoryTabs(widget.libraryStore);
     final idx = tabs.indexOf(category);
     if (idx < 0) return;
@@ -158,41 +113,10 @@ class _HomeShellPageState extends State<HomeShellPage> {
     if (_selectedCategory != category) {
       setState(() => _selectedCategory = category);
     }
-    _scrollCategoryTabIntoView(category);
-
-    if (_categoryPageCtrl.hasClients) {
-      final current = (_categoryPageCtrl.page ?? idx.toDouble()).round();
-      if (current != idx) {
-        if (animate && !MediaQuery.disableAnimationsOf(context)) {
-          _categoryPageCtrl.animateToPage(
-            idx,
-            duration: const Duration(milliseconds: 340),
-            curve: Curves.easeOutCubic,
-          );
-        } else {
-          _categoryPageCtrl.jumpToPage(idx);
-          _categoryPageValue.value = idx.toDouble();
-        }
-      }
-    }
   }
 
   String _compositeKey(LibraryPhotoEntry entry) =>
       '${entry.album.albumId}::${entry.photo.id}';
-
-  GlobalKey _keyForTimelinePhoto(String photoId) {
-    return _timelineKeys.putIfAbsent(photoId, GlobalKey.new);
-  }
-
-  Rect? _resolveTimelineRect(String photoId) {
-    final key = _timelineKeys[photoId];
-    final ctx = key?.currentContext;
-    if (ctx == null) return null;
-    final renderObj = ctx.findRenderObject();
-    if (renderObj is! RenderBox || !renderObj.hasSize) return null;
-    final topLeft = renderObj.localToGlobal(Offset.zero);
-    return topLeft & renderObj.size;
-  }
 
   GalleryThemeId _effectiveThemeId(AlbumLibraryStore store) {
     if (store.themeAtmosphere == ThemeAtmosphere.velvetDark) {
@@ -372,11 +296,6 @@ class _HomeShellPageState extends State<HomeShellPage> {
           _selectedCategory = '全部';
         });
         _categoryPageValue.value = 0.0;
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted && _categoryPageCtrl.hasClients) {
-            _categoryPageCtrl.jumpToPage(0);
-          }
-        });
       },
     );
   }
@@ -450,7 +369,7 @@ class _HomeShellPageState extends State<HomeShellPage> {
           _selectedCategory != created.category) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) {
-            _selectCategoryTab(created.category, animate: true);
+            _selectCategoryTab(created.category);
           }
         });
       }
@@ -566,7 +485,7 @@ class _HomeShellPageState extends State<HomeShellPage> {
       final name = await showCategoryNameDialog(context, theme: theme);
       if (name != null && widget.libraryStore.addCategory(name)) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) _selectCategoryTab(name, animate: true);
+          if (mounted) _selectCategoryTab(name);
         });
       }
     }
@@ -673,7 +592,7 @@ class _HomeShellPageState extends State<HomeShellPage> {
       widget.libraryStore.deleteCategory(category);
       if (_selectedCategory == category) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) _selectCategoryTab('全部', animate: true);
+          if (mounted) _selectCategoryTab('全部');
         });
       }
     }
@@ -832,17 +751,6 @@ class _HomeShellPageState extends State<HomeShellPage> {
         );
       }
     }
-  }
-
-  Future<void> _openTimelineViewer(
-    List<LibraryPhotoEntry> entries,
-    int index,
-  ) {
-    return _openPhotoEntriesViewer(
-      entries,
-      index,
-      resolveRect: _resolveTimelineRect,
-    );
   }
 
   Future<void> _openPhotoEntriesViewer(
@@ -1069,11 +977,11 @@ class _HomeShellPageState extends State<HomeShellPage> {
         if (!tabs.contains(_selectedCategory)) {
           _selectedCategory = '全部';
           _categoryPageValue.value = 0.0;
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (mounted && _categoryPageCtrl.hasClients) {
-              _categoryPageCtrl.jumpToPage(0);
-            }
-          });
+        } else if (_activeTab != HomeTab.albums) {
+          final expectedIdx = tabs.indexOf(_selectedCategory);
+          if (expectedIdx >= 0) {
+            _categoryPageValue.value = expectedIdx.toDouble();
+          }
         }
 
         final allEntries = store.allPhotoEntries();
@@ -1141,55 +1049,113 @@ class _HomeShellPageState extends State<HomeShellPage> {
                   duration: const Duration(milliseconds: 260),
                   switchInCurve: Curves.easeOutCubic,
                   switchOutCurve: Curves.easeInCubic,
-                  child: _activeTab == HomeTab.albums
-                      ? _buildAlbumsView(context, theme, tilt, safeBottom, tabs)
-                      : HomeTimelineView(
-                          scrollController: _timelineScrollCtrl,
-                          theme: theme,
-                          interactionStore: widget.interactionStore,
-                          filteredEntries: filteredTimeline,
-                          gridColumns: _gridColumns,
-                          timelineFilter: _timelineFilter,
-                          isSelecting: _isTimelineSelecting,
-                          selectedCompositeKeys: _selectedCompositeKeys,
-                          hiddenSourcePhotoId: _hiddenSourcePhotoId,
-                          safeBottom: safeBottom,
-                          compositeKeyFor: _compositeKey,
-                          keyForPhotoId: _keyForTimelinePhoto,
-                          onGridColumnsChanged: (cols) =>
-                              setState(() => _gridColumns = cols),
-                          onToggleSelecting: () => setState(() {
-                            _isTimelineSelecting = !_isTimelineSelecting;
-                            if (!_isTimelineSelecting) {
-                              _selectedCompositeKeys.clear();
-                            }
-                          }),
-                          onFilterChanged: (filter) => setState(() {
-                            _timelineFilter = filter;
-                            _selectedCompositeKeys.clear();
-                          }),
-                          onEmptyActionTap: () {
-                            if (_timelineFilter == TimelineFilter.all) {
-                              _handleQuickImportFromTimeline(theme);
-                            } else {
-                              setState(
-                                () => _timelineFilter = TimelineFilter.all,
+                  child: KeyedSubtree(
+                    key: ValueKey<String>(
+                      'home_tab_${_activeTab.name}_$_tabSwitchEpoch',
+                    ),
+                    child: _activeTab == HomeTab.albums
+                        ? _HomeAlbumsTabView(
+                            tabs: tabs,
+                            selectedCategory: _selectedCategory,
+                            categoryPageValue: _categoryPageValue,
+                            theme: theme,
+                            atmosphere: store.themeAtmosphere,
+                            coupleLabel: store.coupleLabel,
+                            togetherDays: store.togetherDays,
+                            albumCount: store.albums.length,
+                            totalPhotoCount: allEntries.length,
+                            onSearchTap: () => _openSearchSheet(theme),
+                            onAtmosphereTap: () =>
+                                _openThemePaletteSheet(theme),
+                            onSettingsTap: () => _openSettingsSheet(theme),
+                            onCoupleProfileTap: () => showCoupleLabelDialog(
+                              context,
+                              libraryStore: store,
+                              theme: theme,
+                            ),
+                            onSelectCategory: (cat) => _selectCategoryTab(cat),
+                            onLongPressCategory: (cat) =>
+                                _showCategoryContextMenu(cat, theme),
+                            onAddCategoryTap: () async {
+                              final name = await showCategoryNameDialog(
+                                context,
+                                theme: theme,
                               );
-                            }
-                          },
-                          onToggleSelectEntry: (cKey, selected) => setState(() {
-                            if (selected) {
-                              _selectedCompositeKeys.remove(cKey);
-                            } else {
+                              if (name != null && store.addCategory(name)) {
+                                WidgetsBinding.instance.addPostFrameCallback((
+                                  _,
+                                ) {
+                                  if (mounted) _selectCategoryTab(name);
+                                });
+                              }
+                            },
+                            onPageCategoryChanged: (cat) {
+                              if (_selectedCategory != cat) {
+                                setState(() => _selectedCategory = cat);
+                              }
+                            },
+                            pageBuilder: (ctx, category) =>
+                                _buildCategoryGalleryPage(
+                              ctx,
+                              category: category,
+                              theme: theme,
+                              tilt: tilt,
+                              safeBottom: safeBottom,
+                            ),
+                          )
+                        : HomeTimelineView(
+                            theme: theme,
+                            interactionStore: widget.interactionStore,
+                            filteredEntries: filteredTimeline,
+                            gridColumns: _gridColumns,
+                            timelineFilter: _timelineFilter,
+                            isSelecting: _isTimelineSelecting,
+                            selectedCompositeKeys: _selectedCompositeKeys,
+                            hiddenSourcePhotoId: _hiddenSourcePhotoId,
+                            safeBottom: safeBottom,
+                            compositeKeyFor: _compositeKey,
+                            onScrollMetricsChanged: _handleScrollDelta,
+                            onGridColumnsChanged: (cols) =>
+                                setState(() => _gridColumns = cols),
+                            onToggleSelecting: () => setState(() {
+                              _isTimelineSelecting = !_isTimelineSelecting;
+                              if (!_isTimelineSelecting) {
+                                _selectedCompositeKeys.clear();
+                              }
+                            }),
+                            onFilterChanged: (filter) => setState(() {
+                              _timelineFilter = filter;
+                              _selectedCompositeKeys.clear();
+                            }),
+                            onEmptyActionTap: () {
+                              if (_timelineFilter == TimelineFilter.all) {
+                                _handleQuickImportFromTimeline(theme);
+                              } else {
+                                setState(
+                                  () => _timelineFilter = TimelineFilter.all,
+                                );
+                              }
+                            },
+                            onToggleSelectEntry: (cKey, selected) => setState(() {
+                              if (selected) {
+                                _selectedCompositeKeys.remove(cKey);
+                              } else {
+                                _selectedCompositeKeys.add(cKey);
+                              }
+                            }),
+                            onStartSelectEntry: (cKey) => setState(() {
+                              _isTimelineSelecting = true;
                               _selectedCompositeKeys.add(cKey);
-                            }
-                          }),
-                          onStartSelectEntry: (cKey) => setState(() {
-                            _isTimelineSelecting = true;
-                            _selectedCompositeKeys.add(cKey);
-                          }),
-                          onOpenPhoto: _openTimelineViewer,
-                        ),
+                            }),
+                            onOpenPhotoWithRect:
+                                (entries, index, resolveRect) =>
+                                    _openPhotoEntriesViewer(
+                              entries,
+                              index,
+                              resolveRect: resolveRect,
+                            ),
+                          ),
+                  ),
                 ),
                 Positioned(
                   left: 18,
@@ -1214,38 +1180,29 @@ class _HomeShellPageState extends State<HomeShellPage> {
                                   theme,
                                 ),
                           )
-                        : HomeFloatingDock(
-                            theme: theme,
-                            tilt: tilt,
-                            activeTab: _activeTab,
-                            dimmed: _dockDimmed,
-                            onPlusPressed: () => _handleDockPlusPressed(theme),
-                            onSelectTab: (tab) {
-                              setState(() {
-                                _activeTab = tab;
-                                _dockDimmed = false;
-                                if (tab != HomeTab.timeline) {
-                                  _isTimelineSelecting = false;
-                                  _selectedCompositeKeys.clear();
-                                }
-                              });
-                              if (tab == HomeTab.albums) {
-                                WidgetsBinding.instance.addPostFrameCallback((
-                                  _,
-                                ) {
-                                  if (!mounted) return;
-                                  final currentTabs = _categoryTabs(
-                                    widget.libraryStore,
-                                  );
-                                  final idx = currentTabs
-                                      .indexOf(_selectedCategory)
-                                      .clamp(0, currentTabs.length - 1);
-                                  if (_categoryPageCtrl.hasClients) {
-                                    _categoryPageCtrl.jumpToPage(idx);
-                                  }
-                                  _categoryPageValue.value = idx.toDouble();
-                                });
-                              }
+                        : ValueListenableBuilder<bool>(
+                            valueListenable: _dockDimmed,
+                            builder: (context, dimmed, _) {
+                              return HomeFloatingDock(
+                                theme: theme,
+                                tilt: tilt,
+                                activeTab: _activeTab,
+                                dimmed: dimmed,
+                                onPlusPressed: () =>
+                                    _handleDockPlusPressed(theme),
+                                onSelectTab: (tab) {
+                                  if (_activeTab == tab) return;
+                                  _dockDimmed.value = false;
+                                  setState(() {
+                                    _activeTab = tab;
+                                    _tabSwitchEpoch += 1;
+                                    if (tab != HomeTab.timeline) {
+                                      _isTimelineSelecting = false;
+                                      _selectedCompositeKeys.clear();
+                                    }
+                                  });
+                                },
+                              );
                             },
                           ),
                   ),
@@ -1255,111 +1212,6 @@ class _HomeShellPageState extends State<HomeShellPage> {
           ),
         );
       },
-    );
-  }
-
-  Widget _buildAlbumsView(
-    BuildContext context,
-    AdaptivePhotoTheme theme,
-    Offset tilt,
-    double safeBottom,
-    List<String> tabs,
-  ) {
-    final store = widget.libraryStore;
-    final totalPhotoCount = store.allPhotoEntries().length;
-    final reduceMotion = MediaQuery.disableAnimationsOf(context);
-
-    return Column(
-      key: const ValueKey<String>('home_albums_tab'),
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: <Widget>[
-        HomeMagazineHeader(
-          theme: theme,
-          atmosphere: store.themeAtmosphere,
-          coupleLabel: store.coupleLabel,
-          togetherDays: store.togetherDays,
-          albumCount: store.albums.length,
-          totalPhotoCount: totalPhotoCount,
-          onSearchTap: () => _openSearchSheet(theme),
-          onAtmosphereTap: () => _openThemePaletteSheet(theme),
-          onSettingsTap: () => _openSettingsSheet(theme),
-          onCoupleProfileTap: () => showCoupleLabelDialog(
-            context,
-            libraryStore: store,
-            theme: theme,
-          ),
-        ),
-        HomeCategoryTabBar(
-          tabs: tabs,
-          categoryPageValue: _categoryPageValue,
-          categoryTabKeys: _categoryTabKeys,
-          theme: theme,
-          onSelectCategory: (cat) => _selectCategoryTab(cat, animate: true),
-          onLongPressCategory: (cat) => _showCategoryContextMenu(cat, theme),
-          onAddCategoryTap: () async {
-            final name = await showCategoryNameDialog(context, theme: theme);
-            if (name != null && store.addCategory(name)) {
-              WidgetsBinding.instance.addPostFrameCallback((_) {
-                if (mounted) _selectCategoryTab(name, animate: true);
-              });
-            }
-          },
-        ),
-        const SizedBox(height: 6),
-        Expanded(
-          child: PageView.builder(
-            controller: _categoryPageCtrl,
-            physics: const BouncingScrollPhysics(),
-            itemCount: tabs.length,
-            onPageChanged: (idx) {
-              if (idx < 0 || idx >= tabs.length) return;
-              final cat = tabs[idx];
-              if (_selectedCategory != cat) {
-                V3HapticsBridge.trigger('glass_switch');
-                setState(() => _selectedCategory = cat);
-              }
-              _scrollCategoryTabIntoView(cat);
-            },
-            itemBuilder: (context, index) {
-              final category = tabs[index];
-              final pageChild = RepaintBoundary(
-                child: _buildCategoryGalleryPage(
-                  context,
-                  category: category,
-                  theme: theme,
-                  tilt: tilt,
-                  safeBottom: safeBottom,
-                ),
-              );
-
-              return AnimatedBuilder(
-                animation: _categoryPageCtrl,
-                builder: (context, child) {
-                  final double current = (!reduceMotion &&
-                          _categoryPageCtrl.hasClients &&
-                          _categoryPageCtrl.position.haveDimensions)
-                      ? (_categoryPageCtrl.page ?? _categoryPageValue.value)
-                      : _categoryPageValue.value;
-                  final double delta = reduceMotion ? 0.0 : (index - current);
-                  final double absDelta = delta.abs().clamp(0.0, 1.0);
-                  final double scale = reduceMotion ? 1.0 : (1.0 - absDelta * 0.038);
-                  final double parallaxX = reduceMotion ? 0.0 : (-delta * 18.0);
-
-                  return Transform.translate(
-                    offset: Offset(parallaxX, 0),
-                    child: Transform.scale(
-                      scale: scale,
-                      alignment: Alignment.center,
-                      child: child,
-                    ),
-                  );
-                },
-                child: pageChild,
-              );
-            },
-          ),
-        ),
-      ],
     );
   }
 
@@ -1468,6 +1320,196 @@ class _HomeShellPageState extends State<HomeShellPage> {
         }
       },
       onScrollDelta: _handleScrollDelta,
+    );
+  }
+}
+
+/// 独立持有一份 [PageController] 与分类导航作用域的「相册」Tab 内容视图，
+/// 避免 260ms `AnimatedSwitcher` 淡入淡出重叠期内出现重复 Key 或双 PageView 抢占同一控制器。
+class _HomeAlbumsTabView extends StatefulWidget {
+  const _HomeAlbumsTabView({
+    required this.tabs,
+    required this.selectedCategory,
+    required this.categoryPageValue,
+    required this.theme,
+    required this.atmosphere,
+    required this.coupleLabel,
+    required this.togetherDays,
+    required this.albumCount,
+    required this.totalPhotoCount,
+    required this.onSearchTap,
+    required this.onAtmosphereTap,
+    required this.onSettingsTap,
+    required this.onCoupleProfileTap,
+    required this.onSelectCategory,
+    required this.onLongPressCategory,
+    required this.onAddCategoryTap,
+    required this.onPageCategoryChanged,
+    required this.pageBuilder,
+  });
+
+  final List<String> tabs;
+  final String selectedCategory;
+  final ValueNotifier<double> categoryPageValue;
+  final AdaptivePhotoTheme theme;
+  final ThemeAtmosphere atmosphere;
+  final String coupleLabel;
+  final int? togetherDays;
+  final int albumCount;
+  final int totalPhotoCount;
+  final VoidCallback onSearchTap;
+  final VoidCallback onAtmosphereTap;
+  final VoidCallback onSettingsTap;
+  final VoidCallback onCoupleProfileTap;
+  final ValueChanged<String> onSelectCategory;
+  final ValueChanged<String> onLongPressCategory;
+  final VoidCallback onAddCategoryTap;
+  final ValueChanged<String> onPageCategoryChanged;
+  final Widget Function(BuildContext context, String category) pageBuilder;
+
+  @override
+  State<_HomeAlbumsTabView> createState() => _HomeAlbumsTabViewState();
+}
+
+class _HomeAlbumsTabViewState extends State<_HomeAlbumsTabView> {
+  late final PageController _pageCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    final initial = widget.tabs
+        .indexOf(widget.selectedCategory)
+        .clamp(0, widget.tabs.isEmpty ? 0 : widget.tabs.length - 1);
+    widget.categoryPageValue.value = initial.toDouble();
+    _pageCtrl = PageController(initialPage: initial);
+    _pageCtrl.addListener(_onPageScroll);
+  }
+
+  @override
+  void didUpdateWidget(covariant _HomeAlbumsTabView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final tabsChanged = !listEquals(oldWidget.tabs, widget.tabs);
+    final categoryChanged =
+        oldWidget.selectedCategory != widget.selectedCategory;
+    if (!tabsChanged && !categoryChanged) return;
+
+    final expectedIdx = widget.tabs.indexOf(widget.selectedCategory);
+    if (expectedIdx < 0) return;
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_pageCtrl.hasClients) return;
+      final currentPage = _pageCtrl.position.haveDimensions
+          ? (_pageCtrl.page ?? expectedIdx.toDouble()).round()
+          : -1;
+      if (currentPage == expectedIdx) return;
+
+      if (tabsChanged || MediaQuery.disableAnimationsOf(context)) {
+        _pageCtrl.jumpToPage(expectedIdx);
+        widget.categoryPageValue.value = expectedIdx.toDouble();
+      } else {
+        _pageCtrl.animateToPage(
+          expectedIdx,
+          duration: const Duration(milliseconds: 340),
+          curve: Curves.easeOutCubic,
+        );
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _pageCtrl
+      ..removeListener(_onPageScroll)
+      ..dispose();
+    super.dispose();
+  }
+
+  void _onPageScroll() {
+    if (!_pageCtrl.hasClients || !mounted) return;
+    final page = _pageCtrl.page;
+    if (page == null) return;
+    if ((page - widget.categoryPageValue.value).abs() > 0.002) {
+      widget.categoryPageValue.value = page;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final reduceMotion = MediaQuery.disableAnimationsOf(context);
+    return Column(
+      key: const ValueKey<String>('home_albums_tab'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        HomeMagazineHeader(
+          theme: widget.theme,
+          atmosphere: widget.atmosphere,
+          coupleLabel: widget.coupleLabel,
+          togetherDays: widget.togetherDays,
+          albumCount: widget.albumCount,
+          totalPhotoCount: widget.totalPhotoCount,
+          onSearchTap: widget.onSearchTap,
+          onAtmosphereTap: widget.onAtmosphereTap,
+          onSettingsTap: widget.onSettingsTap,
+          onCoupleProfileTap: widget.onCoupleProfileTap,
+        ),
+        HomeCategoryTabBar(
+          tabs: widget.tabs,
+          categoryPageValue: widget.categoryPageValue,
+          selectedCategory: widget.selectedCategory,
+          theme: widget.theme,
+          onSelectCategory: widget.onSelectCategory,
+          onLongPressCategory: widget.onLongPressCategory,
+          onAddCategoryTap: widget.onAddCategoryTap,
+        ),
+        const SizedBox(height: 6),
+        Expanded(
+          child: PageView.builder(
+            controller: _pageCtrl,
+            physics: const BouncingScrollPhysics(),
+            itemCount: widget.tabs.length,
+            onPageChanged: (idx) {
+              if (idx < 0 || idx >= widget.tabs.length) return;
+              final cat = widget.tabs[idx];
+              if (widget.selectedCategory != cat) {
+                V3HapticsBridge.trigger('glass_switch');
+                widget.onPageCategoryChanged(cat);
+              }
+            },
+            itemBuilder: (context, index) {
+              final category = widget.tabs[index];
+              final pageChild = RepaintBoundary(
+                key: ValueKey<String>('cat_page_$category'),
+                child: widget.pageBuilder(context, category),
+              );
+
+              return AnimatedBuilder(
+                animation: _pageCtrl,
+                builder: (context, child) {
+                  final double current = (!reduceMotion &&
+                          _pageCtrl.hasClients &&
+                          _pageCtrl.position.haveDimensions)
+                      ? (_pageCtrl.page ?? widget.categoryPageValue.value)
+                      : widget.categoryPageValue.value;
+                  final double delta = reduceMotion ? 0.0 : (index - current);
+                  final double absDelta = delta.abs().clamp(0.0, 1.0);
+                  final double scale = reduceMotion ? 1.0 : (1.0 - absDelta * 0.038);
+                  final double parallaxX = reduceMotion ? 0.0 : (-delta * 18.0);
+
+                  return Transform.translate(
+                    offset: Offset(parallaxX, 0),
+                    child: Transform.scale(
+                      scale: scale,
+                      alignment: Alignment.center,
+                      child: child,
+                    ),
+                  );
+                },
+                child: pageChild,
+              );
+            },
+          ),
+        ),
+      ],
     );
   }
 }

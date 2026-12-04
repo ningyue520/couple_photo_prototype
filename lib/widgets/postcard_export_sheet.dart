@@ -535,10 +535,10 @@ class _PolaroidPostcardCanvas extends StatelessWidget {
       decoration: BoxDecoration(
         color: const Color(0xFFFCF9F4),
         borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: const Color(0x141A171C)),
+        border: Border.all(color: const Color(0x14241F1B)),
         boxShadow: const <BoxShadow>[
           BoxShadow(
-            color: Color(0x261A171C),
+            color: Color(0x26241F1B),
             blurRadius: 22,
             offset: Offset(0, 10),
           ),
@@ -580,7 +580,7 @@ class _PolaroidPostcardCanvas extends StatelessWidget {
                         ),
                         decoration: BoxDecoration(
                           borderRadius: BorderRadius.circular(999),
-                          color: const Color(0x991A171C),
+                          color: const Color(0x99241F1B),
                         ),
                         child: Text(
                           '${photo.location} · ${photo.weatherTag}',
@@ -607,7 +607,7 @@ class _PolaroidPostcardCanvas extends StatelessWidget {
             style: AppTheme.chapterQuoteStyle.copyWith(
               fontSize: 14.5,
               height: 1.4,
-              color: const Color(0xFF1A171C),
+              color: const Color(0xFF241F1B),
             ),
           ),
           if (featuredWhisper != null) ...<Widget>[
@@ -619,7 +619,7 @@ class _PolaroidPostcardCanvas extends StatelessWidget {
               style: const TextStyle(
                 fontSize: 10.5,
                 height: 1.38,
-                color: Color(0xFF5D5560),
+                color: Color(0xFF6B6158),
                 fontStyle: FontStyle.italic,
               ),
             ),
@@ -632,14 +632,14 @@ class _PolaroidPostcardCanvas extends StatelessWidget {
                 style: const TextStyle(
                   fontSize: 9.5,
                   height: 1.25,
-                  color: Color(0xFF8B828E),
+                  color: Color(0xFF8C8177),
                   letterSpacing: 0.3,
                 ),
               ),
             ],
           ],
           const Spacer(),
-          Container(height: 0.6, color: const Color(0x181A171C)),
+          Container(height: 0.6, color: const Color(0x18241F1B)),
           const SizedBox(height: 7),
           Row(
             children: <Widget>[
@@ -654,14 +654,14 @@ class _PolaroidPostcardCanvas extends StatelessWidget {
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
                     fontSize: 10.5,
-                    color: Color(0xFF4A424D),
+                    color: Color(0xFF524940),
                     letterSpacing: 0.4,
                   ),
                 ),
               ),
               Text(
                 photo.dateLabel,
-                style: const TextStyle(fontSize: 10, color: Color(0xFF7B727D)),
+                style: const TextStyle(fontSize: 10, color: Color(0xFF786E65)),
               ),
             ],
           ),
@@ -698,7 +698,7 @@ class _EditorialFilmPostcardCanvas extends StatelessWidget {
 
     return Container(
       decoration: BoxDecoration(
-        color: const Color(0xFF141118),
+        color: const Color(0xFF161513),
         borderRadius: BorderRadius.circular(18),
         border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
         boxShadow: const <BoxShadow>[
@@ -737,7 +737,7 @@ class _EditorialFilmPostcardCanvas extends StatelessWidget {
                   textAlign: TextAlign.right,
                   style: const TextStyle(
                     fontSize: 9,
-                    color: Color(0xFFA99FA6),
+                    color: Color(0xFFA89E93),
                     letterSpacing: 0.4,
                   ),
                 ),
@@ -811,7 +811,7 @@ class _EditorialFilmPostcardCanvas extends StatelessWidget {
                 style: const TextStyle(
                   fontSize: 10.5,
                   height: 1.38,
-                  color: Color(0xFFD5CBD1),
+                  color: Color(0xFFD8D0C6),
                 ),
               ),
             ),
@@ -826,7 +826,7 @@ class _EditorialFilmPostcardCanvas extends StatelessWidget {
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
                     fontSize: 10,
-                    color: Color(0xFFA99FA6),
+                    color: Color(0xFFA89E93),
                   ),
                 ),
               ),

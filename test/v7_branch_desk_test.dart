@@ -4,6 +4,8 @@ import 'dart:math' as math;
 import 'package:couple_photo_prototype/models/album_model.dart';
 import 'package:couple_photo_prototype/pages/album/desk_album_layout.dart';
 import 'package:couple_photo_prototype/pages/album_page.dart';
+import 'package:couple_photo_prototype/pages/home/home_album_cards.dart';
+import 'package:couple_photo_prototype/pages/home/home_floating_dock.dart';
 import 'package:couple_photo_prototype/pages/home/layouts/desk_home_view.dart';
 import 'package:couple_photo_prototype/pages/home_shell_page.dart';
 import 'package:couple_photo_prototype/pages/motion_moments_page.dart';
@@ -43,8 +45,12 @@ Future<void> _runZeroError(
   Future<void> Function() body,
 ) async {
   final errors = <FlutterErrorDetails>[];
+  final errorLogs = <String>[];
   final prev = FlutterError.onError;
-  FlutterError.onError = errors.add;
+  FlutterError.onError = (details) {
+    errors.add(details);
+    errorLogs.add(details.toString());
+  };
   try {
     await body();
   } finally {
@@ -54,7 +60,7 @@ Future<void> _runZeroError(
   expect(
     errors,
     isEmpty,
-    reason: '$label 捕获到 FlutterError: ${errors.map((e) => e.exceptionAsString()).join('; ')}',
+    reason: '$label 捕获到 FlutterError:\n${errorLogs.join('\n---\n')}',
   );
   expect(uncaught, isNull, reason: '$label 发生未捕获异常: $uncaught');
 }
@@ -540,6 +546,214 @@ void main() {
         expect(find.byType(DeskSunlightOverlay), findsOneWidget);
         expect(find.byKey(const Key('desk_main_frame_stage')), findsOneWidget);
       }
+    });
+  });
+
+  testWidgets('6. 320x568 @1.5x 滚到底部末卡完全露在浮动 Dock 之上可点击，且台历无障碍放大零溢出', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(320, 568);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await _runZeroError(tester, 'DeskBottomClearance320', () async {
+      final stores = await createDeskStores(albumCount: 2, withCapsule: false);
+      addTearDown(stores.lib.dispose);
+      addTearDown(stores.mem.dispose);
+
+      await tester.pumpWidget(
+        _wrapViewport(
+          size: const Size(320, 568),
+          textScale: 1.5,
+          child: HomeShellPage(
+            libraryStore: stores.lib,
+            interactionStore: stores.mem,
+          ),
+        ),
+      );
+      await _pumpFrames(tester, 400);
+
+      // 校验台历便签卡确实按 1.5x 无障碍缩放渲染（未剥夺缩放）
+      final memoCard = find.byKey(const Key('desk_calendar_memo_card'));
+      expect(
+        MediaQuery.textScalerOf(tester.element(memoCard)).scale(14.0),
+        greaterThan(14.0),
+      );
+
+      // 滚到 CustomScrollView 最底部，确认末尾「收录下一本专属影集」卡片完全露在 Dock 之上
+      final scrollable = find
+          .descendant(
+            of: find.byType(CustomScrollView).first,
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      final scrollState = tester.state<ScrollableState>(scrollable);
+      scrollState.position.jumpTo(scrollState.position.maxScrollExtent);
+      await _pumpFrames(tester, 200);
+
+      final inlineTile = find.byType(HomeCreateAlbumInlineTile);
+      expect(inlineTile.hitTestable(), findsOneWidget);
+      final dockRect = tester.getRect(find.byType(HomeFloatingDock));
+      final tileRect = tester.getRect(inlineTile);
+      expect(
+        tileRect.bottom,
+        lessThanOrEqualTo(dockRect.top + 1.0),
+        reason: '末尾卡片不得被底部浮动 Dock 遮挡',
+      );
+    });
+  });
+
+  testWidgets('7. 抽牌切册不丢第 1 本、外部 createAlbum 自动入框，及详情页长图注完整展示', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await _runZeroError(tester, 'DeskDrawerSyncAndCreate', () async {
+      final stores = await createDeskStores(
+        albumCount: 3,
+        withCapsule: false,
+        withMotion: false,
+      );
+      addTearDown(stores.lib.dispose);
+      addTearDown(stores.mem.dispose);
+
+      await tester.pumpWidget(
+        _wrapViewport(
+          size: const Size(390, 844),
+          textScale: 1.0,
+          child: HomeShellPage(
+            libraryStore: stores.lib,
+            interactionStore: stores.mem,
+          ),
+        ),
+      );
+      await _pumpFrames(tester, 400);
+
+      final mainStage = find.byKey(const Key('desk_main_frame_stage'));
+      expect(
+        find.descendant(of: mainStage, matching: find.text('海边日落相框')),
+        findsOneWidget,
+      );
+
+      // 抽牌切到第 2 本「山野茶屋午后」
+      await tester.tap(find.byKey(const Key('desk_album_deck')));
+      await _pumpFrames(tester, 450);
+
+      expect(
+        find.descendant(of: mainStage, matching: find.text('山野茶屋午后')),
+        findsOneWidget,
+      );
+      // 下方抽屉必须包含第 1 本「海边日落相框」且不重复展示当前桌立册「山野茶屋午后」
+      final scrollable = find
+          .descendant(
+            of: find.byType(CustomScrollView).first,
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      await tester.scrollUntilVisible(
+        find.text('海边日落相框'),
+        150,
+        scrollable: scrollable,
+      );
+      await _pumpFrames(tester, 180);
+      expect(find.text('海边日落相框'), findsOneWidget);
+      expect(find.text('山野茶屋午后'), findsOneWidget);
+
+      // 滚回顶部后，外部调用 createAlbum 新建「夜色星空露营」并包含超长 60 字图注
+      tester.state<ScrollableState>(scrollable).position.jumpTo(0.0);
+      await _pumpFrames(tester, 180);
+
+      const longCaption =
+          '夜晚露营时抬头看到满天星斗铺满整个山谷，营地旁的小橘灯在风里轻轻摇晃，我们把热茶端在手里聊到深夜两点依然舍不得睡去';
+      final created = stores.lib.createAlbum(
+        title: '夜色星空露营',
+        category: '旅行',
+        isPinned: false,
+        initialPhotos: <PhotoItem>[
+          PhotoItem(
+            id: 'desk_new_p_0',
+            assetPath: photoPath,
+            timeLabel: '23:40',
+            dateLabel: '2026.06.01',
+            caption: longCaption,
+            aspectHint: 'landscape',
+            location: '山顶露营台',
+            isLightTone: false,
+          ),
+        ],
+      );
+      await _pumpFrames(tester, 420);
+
+      // 中央桌立主相框自动切换为新建的「夜色星空露营」
+      expect(
+        find.descendant(of: mainStage, matching: find.text('夜色星空露营')),
+        findsOneWidget,
+      );
+
+      // 点开详情页验证 5 行宽容图注展示
+      await tester.tap(find.descendant(of: mainStage, matching: find.text('夜色星空露营')));
+      await _pumpFrames(tester, 450);
+      expect(find.byType(DeskAlbumSpreadSliver), findsOneWidget);
+      final captionText = tester.widget<Text>(find.text(longCaption));
+      expect(captionText.maxLines, greaterThanOrEqualTo(4));
+      expect(created.albumId, isNotEmpty);
+    });
+  });
+
+  testWidgets('8. 260ms 内连切 Dock Tab 零重复 GlobalKey + 靠后分类删靠前分类精准校准', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await _runZeroError(tester, 'DeskDockRapidSwitchAndCatDelete', () async {
+      final stores = await createDeskStores(albumCount: 2, withCapsule: false);
+      addTearDown(stores.lib.dispose);
+      addTearDown(stores.mem.dispose);
+
+      await tester.pumpWidget(
+        _wrapViewport(
+          size: const Size(390, 844),
+          textScale: 1.0,
+          child: HomeShellPage(
+            libraryStore: stores.lib,
+            interactionStore: stores.mem,
+          ),
+        ),
+      );
+      await _pumpFrames(tester, 400);
+
+      // 1) 260ms 内连点 Dock 切换：相册 -> 照片 -> 相册
+      await tester.tap(find.text('照片'));
+      await tester.pump(const Duration(milliseconds: 60));
+      await tester.tap(find.text('相册'));
+      await _pumpFrames(tester, 420);
+
+      // 2) 停留在靠后分类「纪念日」并长按删除靠前分类「日常」
+      await tester.tap(find.text('纪念日'));
+      await _pumpFrames(tester, 420);
+      expect(
+        find.byKey(const PageStorageKey<String>('cat_scroll_纪念日')),
+        findsOneWidget,
+      );
+
+      await tester.longPress(find.text('日常'));
+      await _pumpFrames(tester, 360);
+      await tester.tap(find.text('删除此分类'));
+      await _pumpFrames(tester, 420);
+
+      // 「纪念日」页码必须准确校准，保持可见且在视口 x=0 位置
+      final annivPage = find.byKey(
+        const PageStorageKey<String>('cat_scroll_纪念日'),
+      );
+      expect(annivPage, findsOneWidget);
+      expect(tester.getTopLeft(annivPage).dx.abs(), lessThan(5.0));
     });
   });
 }
