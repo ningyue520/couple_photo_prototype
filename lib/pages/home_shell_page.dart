@@ -93,6 +93,12 @@ class _HomeShellPageState extends State<HomeShellPage> {
     final tabs = _categoryTabs(widget.libraryStore);
     if (!listEquals(tabs, _syncedTabs)) {
       _syncedTabs = tabs;
+      final renamed = widget.libraryStore.lastRenamedCategory;
+      if (renamed != null &&
+          _selectedCategory == renamed.oldName &&
+          tabs.contains(renamed.newName)) {
+        _selectedCategory = renamed.newName;
+      }
       if (!tabs.contains(_selectedCategory)) {
         _selectedCategory = '全部';
         _categoryPageValue.value = 0.0;
@@ -628,9 +634,12 @@ class _HomeShellPageState extends State<HomeShellPage> {
         existingNames: widget.libraryStore.categories,
       );
       if (renamed != null) {
-        if (widget.libraryStore.renameCategory(category, renamed)) {
-          if (_selectedCategory == category) {
-            setState(() => _selectedCategory = renamed);
+        final trimmed = renamed.trim();
+        final prevSelected = _selectedCategory;
+        if (widget.libraryStore.renameCategory(category, trimmed)) {
+          if ((prevSelected == category || _selectedCategory == trimmed) &&
+              mounted) {
+            setState(() => _selectedCategory = trimmed);
           }
         } else if (mounted) {
           GlassToast.show(
@@ -1127,7 +1136,9 @@ class _HomeShellPageState extends State<HomeShellPage> {
                                 libraryStore: store,
                                 theme: theme,
                                 onCategoryRenamed: (oldName, newName) {
-                                  if (_selectedCategory == oldName && mounted) {
+                                  if ((_selectedCategory == oldName ||
+                                          _selectedCategory == newName) &&
+                                      mounted) {
                                     setState(() => _selectedCategory = newName);
                                   }
                                 },

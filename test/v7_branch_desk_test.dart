@@ -1415,4 +1415,140 @@ void main() {
       await sheetFuture;
     });
   });
+
+  testWidgets('16. 停留在当前分类时经管理面板与长按菜单重命名，绝不弹回全部且指示线同步留在新分类页', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await _runZeroError(tester, 'DeskRenameActiveCategoryStayOnPage', () async {
+      final stores = await createDeskStores(
+        albumCount: 3,
+        withCapsule: false,
+        withMotion: false,
+      );
+      addTearDown(stores.lib.dispose);
+      addTearDown(stores.mem.dispose);
+
+      await tester.pumpWidget(
+        _wrapViewport(
+          size: const Size(390, 844),
+          textScale: 1.0,
+          child: HomeShellPage(
+            libraryStore: stores.lib,
+            interactionStore: stores.mem,
+          ),
+        ),
+      );
+      await _pumpFrames(tester, 400);
+
+      // 先切换并停留在「纪念日」
+      await tester.tap(find.text('纪念日'));
+      await _pumpFrames(tester, 450);
+      final initialBar = tester.widget<HomeCategoryTabBar>(
+        find.byType(HomeCategoryTabBar),
+      );
+      final targetIdx = initialBar.tabs.indexOf('纪念日');
+      expect(initialBar.selectedCategory, '纪念日');
+      expect(initialBar.categoryPageValue.value, targetIdx.toDouble());
+
+      // 路径 A：通过首页「管理」面板重命名当前正在查看的「纪念日」->「周年日记」
+      await tester.tap(find.byKey(const Key('category_manage_btn')));
+      await _pumpFrames(tester, 400);
+      await tester.ensureVisible(find.byKey(const Key('category_rename_纪念日')));
+      await tester.tap(find.byKey(const Key('category_rename_纪念日')));
+      await _pumpFrames(tester, 360);
+      await tester.enterText(find.byType(TextField).last, '周年日记');
+      await tester.tap(find.text('确定'));
+      await _pumpFrames(tester, 360);
+      await tester.tap(find.byKey(const Key('category_manager_close_btn')));
+      await _pumpFrames(tester, 400);
+
+      final barAfterManager = tester.widget<HomeCategoryTabBar>(
+        find.byType(HomeCategoryTabBar),
+      );
+      expect(barAfterManager.selectedCategory, '周年日记');
+      expect(barAfterManager.categoryPageValue.value, targetIdx.toDouble());
+      expect(
+        tester.getTopLeft(find.byKey(const PageStorageKey<String>('cat_scroll_周年日记'))).dx.abs(),
+        lessThan(5.0),
+      );
+      expect(
+        tester
+            .widget<Text>(
+              find.descendant(
+                of: find.byType(HomeCategoryTabBar),
+                matching: find.text('周年日记'),
+              ),
+            )
+            .style
+            ?.color,
+        barAfterManager.theme.textPrimary,
+      );
+      expect(
+        tester
+            .widget<Text>(
+              find.descendant(
+                of: find.byType(HomeCategoryTabBar),
+                matching: find.text('全部'),
+              ),
+            )
+            .style
+            ?.color,
+        barAfterManager.theme.textSecondary,
+      );
+
+      // 路径 B：继续停留在「周年日记」，长按顶栏该分类重命名为「岁月胶片」（带前后空格校验 trim 安全）
+      await tester.longPress(
+        find.descendant(
+          of: find.byType(HomeCategoryTabBar),
+          matching: find.text('周年日记'),
+        ),
+      );
+      await _pumpFrames(tester, 360);
+      expect(find.text('重命名分类'), findsOneWidget);
+      await tester.tap(find.text('重命名分类'));
+      await _pumpFrames(tester, 360);
+      await tester.enterText(find.byType(TextField).last, ' 岁月胶片 ');
+      await tester.tap(find.text('确定'));
+      await _pumpFrames(tester, 400);
+
+      final barAfterLongPress = tester.widget<HomeCategoryTabBar>(
+        find.byType(HomeCategoryTabBar),
+      );
+      expect(barAfterLongPress.selectedCategory, '岁月胶片');
+      expect(barAfterLongPress.categoryPageValue.value, targetIdx.toDouble());
+      expect(
+        tester.getTopLeft(find.byKey(const PageStorageKey<String>('cat_scroll_岁月胶片'))).dx.abs(),
+        lessThan(5.0),
+      );
+      expect(
+        tester
+            .widget<Text>(
+              find.descendant(
+                of: find.byType(HomeCategoryTabBar),
+                matching: find.text('岁月胶片'),
+              ),
+            )
+            .style
+            ?.color,
+        barAfterLongPress.theme.textPrimary,
+      );
+      expect(
+        tester
+            .widget<Text>(
+              find.descendant(
+                of: find.byType(HomeCategoryTabBar),
+                matching: find.text('全部'),
+              ),
+            )
+            .style
+            ?.color,
+        barAfterLongPress.theme.textSecondary,
+      );
+    });
+  });
 }

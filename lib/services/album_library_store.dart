@@ -112,6 +112,12 @@ class AlbumLibraryStore extends ChangeNotifier {
   ];
 
   final List<String> _categories = List<String>.from(defaultCategories);
+  ({String oldName, String newName})? _lastRenamedCategory;
+
+  /// 仅在 `renameCategory` 同步派发 `notifyListeners()` 期间携带 `oldName -> newName`，
+  /// 供 UI 监听器无缝迁移当前选中的分类而不误退回「全部」。
+  ({String oldName, String newName})? get lastRenamedCategory =>
+      _lastRenamedCategory;
   final List<AlbumModel> _albums = <AlbumModel>[];
   List<LibraryPhotoEntry>? _orderedPhotoEntries;
   List<LibraryPhotoEntry>? _motionPhotoEntriesCache;
@@ -1265,7 +1271,12 @@ class AlbumLibraryStore extends ChangeNotifier {
       }
     }
     _invalidateDerivedCaches();
-    notifyListeners();
+    _lastRenamedCategory = (oldName: oldName, newName: trimmed);
+    try {
+      notifyListeners();
+    } finally {
+      _lastRenamedCategory = null;
+    }
     _scheduleWrite();
     return true;
   }
