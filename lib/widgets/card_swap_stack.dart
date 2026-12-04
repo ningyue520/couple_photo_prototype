@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../models/album_model.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
+import '../theme/gallery_theme_pack.dart';
 import '../utils/image_providers.dart';
 
 /// Bencho 风格 3D 纵深斜切叠牌预览舞台：
@@ -58,6 +59,7 @@ class _CardSwapStackState extends State<CardSwapStack>
   List<PhotoItem> _visiblePhotos = const <PhotoItem>[];
   List<Widget> _cachedCardSlabs = const <Widget>[];
   bool? _cachedIsLight;
+  GalleryThemeId? _cachedThemeId;
   double? _cachedScreenWidth;
   double? _cachedDpr;
 
@@ -116,16 +118,25 @@ class _CardSwapStackState extends State<CardSwapStack>
     required Color slabBg,
     required Color hairlineBorder,
     required bool isLight,
+    required GalleryThemePack pack,
   }) {
     final bool needsRebuild = _cachedCardSlabs.length != _visiblePhotos.length ||
         _cachedIsLight != isLight ||
+        _cachedThemeId != pack.id ||
         _cachedScreenWidth != widget.screenWidth ||
         _cachedDpr != widget.devicePixelRatio;
     if (!needsRebuild) return;
 
     _cachedIsLight = isLight;
+    _cachedThemeId = pack.id;
     _cachedScreenWidth = widget.screenWidth;
     _cachedDpr = widget.devicePixelRatio;
+    final double slabOuterRadius = pack.usesHardEditorialOutline
+        ? pack.cardRadius
+        : (pack.cardRadius * 0.68).clamp(5.5, 16.0);
+    final double slabInnerRadius = (slabOuterRadius - 2.0).clamp(1.5, 13.5);
+    final bool hardOutline = pack.usesHardEditorialOutline;
+
     _cachedCardSlabs = List<Widget>.generate(_visiblePhotos.length, (idx) {
       final photo = _visiblePhotos[idx];
       final Widget imageWidget = Image(
@@ -143,6 +154,9 @@ class _CardSwapStackState extends State<CardSwapStack>
         child: _SlabFrame(
           slabBg: slabBg,
           hairlineBorder: hairlineBorder,
+          outerRadius: slabOuterRadius,
+          innerRadius: slabInnerRadius,
+          hardOutline: hardOutline,
           isFront: true,
           child: photo.isMotion
               ? Stack(
@@ -394,13 +408,17 @@ class _CardSwapStackState extends State<CardSwapStack>
 
   @override
   Widget build(BuildContext context) {
+    final pack = widget.theme.pack;
     final bool isLight = widget.theme.isLight;
-    final Color slabBg = isLight
-        ? const Color(0xFFFFFCF8)
-        : const Color(0xFF221E1B);
-    final Color hairlineBorder = isLight
-        ? const Color(0x1F211C18)
-        : const Color(0x24F5EFE8);
+    final Color slabBg = pack.paperSurface;
+    final Color hairlineBorder = pack.usesHardEditorialOutline
+        ? pack.cardBorder
+        : (isLight ? const Color(0x1F211C18) : const Color(0x28F0EAE1));
+    final double slabOuterRadius = pack.usesHardEditorialOutline
+        ? pack.cardRadius
+        : (pack.cardRadius * 0.68).clamp(5.5, 16.0);
+    final double slabInnerRadius = (slabOuterRadius - 2.0).clamp(1.5, 13.5);
+    final bool hardOutline = pack.usesHardEditorialOutline;
 
     if (_visiblePhotos.isEmpty) {
       return Semantics(
@@ -426,6 +444,9 @@ class _CardSwapStackState extends State<CardSwapStack>
                     child: _SlabFrame(
                       slabBg: slabBg.withValues(alpha: 0.72),
                       hairlineBorder: hairlineBorder,
+                      outerRadius: slabOuterRadius,
+                      innerRadius: slabInnerRadius,
+                      hardOutline: hardOutline,
                       isFront: false,
                       child: DecoratedBox(
                         decoration: BoxDecoration(
@@ -448,6 +469,9 @@ class _CardSwapStackState extends State<CardSwapStack>
                     child: _SlabFrame(
                       slabBg: slabBg,
                       hairlineBorder: hairlineBorder,
+                      outerRadius: slabOuterRadius,
+                      innerRadius: slabInnerRadius,
+                      hardOutline: hardOutline,
                       isFront: true,
                       child: DecoratedBox(
                         decoration: BoxDecoration(
@@ -485,6 +509,7 @@ class _CardSwapStackState extends State<CardSwapStack>
       slabBg: slabBg,
       hairlineBorder: hairlineBorder,
       isLight: isLight,
+      pack: pack,
     );
 
     return RepaintBoundary(
@@ -523,6 +548,9 @@ class _CardSwapStackState extends State<CardSwapStack>
                         child: _SlabFrame(
                           slabBg: slabBg.withValues(alpha: 0.76),
                           hairlineBorder: hairlineBorder,
+                          outerRadius: slabOuterRadius,
+                          innerRadius: slabInnerRadius,
+                          hardOutline: hardOutline,
                           isFront: false,
                           child: DecoratedBox(
                             decoration: BoxDecoration(
@@ -590,12 +618,18 @@ class _SlabFrame extends StatelessWidget {
   const _SlabFrame({
     required this.slabBg,
     required this.hairlineBorder,
+    required this.outerRadius,
+    required this.innerRadius,
+    required this.hardOutline,
     required this.isFront,
     required this.child,
   });
 
   final Color slabBg;
   final Color hairlineBorder;
+  final double outerRadius;
+  final double innerRadius;
+  final bool hardOutline;
   final bool isFront;
   final Widget child;
 
@@ -605,9 +639,9 @@ class _SlabFrame extends StatelessWidget {
       padding: const EdgeInsets.all(2.5),
       decoration: BoxDecoration(
         color: slabBg,
-        borderRadius: BorderRadius.circular(15.0),
+        borderRadius: BorderRadius.circular(outerRadius),
         border: Border.all(color: hairlineBorder, width: 1.0),
-        boxShadow: isFront
+        boxShadow: isFront && !hardOutline
             ? <BoxShadow>[
                 BoxShadow(
                   color: Colors.black.withValues(alpha: 0.07),
@@ -618,7 +652,7 @@ class _SlabFrame extends StatelessWidget {
             : null,
       ),
       child: ClipRRect(
-        borderRadius: BorderRadius.circular(12.5),
+        borderRadius: BorderRadius.circular(innerRadius),
         child: child,
       ),
     );

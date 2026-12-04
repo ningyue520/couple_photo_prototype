@@ -247,11 +247,17 @@ class AdaptivePhotoTheme {
     lightFactor,
   )!;
 
-  Color get subtleShadowColor => Color.lerp(
-    const Color(0x52000000),
-    const Color(0x16211C18),
-    lightFactor,
-  )!;
+  Color get subtleShadowColor {
+    if (shadowStrength <= 0.01) {
+      return Colors.transparent;
+    }
+    final base = Color.lerp(
+      const Color(0x58000000),
+      const Color(0x1C211C18),
+      lightFactor,
+    )!;
+    return base.withValues(alpha: (base.a * shadowStrength).clamp(0.0, 0.72));
+  }
 
   Color get textPrimary => Color.lerp(
     _darkRefPack.textPrimary,
@@ -279,6 +285,18 @@ class AdaptivePhotoTheme {
 
   double get cardRadius => pack.cardRadius;
   double get photoRadius => pack.photoRadius;
+  double get dockRadius => pack.dockRadius;
+  double get controlPillRadius => pack.controlPillRadius;
+  bool get usesHardEditorialOutline => pack.usesHardEditorialOutline;
+  double get shadowStrength => pack.shadowStrength;
+  double get cardBorderWidth => pack.cardBorderWidth;
+  bool get showHeaderSeal => pack.showHeaderSeal;
+  bool get showHeaderEditorialRule => pack.showHeaderEditorialRule;
+  GalleryCategoryIndicatorStyle get categoryIndicatorStyle =>
+      pack.categoryIndicatorStyle;
+  Color get editorialRuleColor => pack.usesHardEditorialOutline
+      ? pack.cardBorder
+      : dividerColor;
 
   Color get accentSoft => accent.withValues(alpha: isLight ? 0.14 : 0.22);
 
@@ -297,17 +315,25 @@ class AdaptivePhotoTheme {
     lightFactor,
   )!;
 
-  Color get dividerColor => isLight
-      ? AppTheme.textInkDark.withValues(alpha: 0.09)
-      : Colors.white.withValues(alpha: 0.12);
+  Color get dividerColor => usesHardEditorialOutline
+      ? pack.cardBorder.withValues(alpha: 0.45)
+      : (isLight
+          ? AppTheme.textInkDark.withValues(alpha: 0.10)
+          : Colors.white.withValues(alpha: 0.14));
 
-  Color get photoShadowColor => isLight
-      ? const Color(0x20211C18)
-      : Colors.black.withValues(alpha: 0.50);
+  Color get photoShadowColor => shadowStrength <= 0.01
+      ? Colors.transparent
+      : (isLight
+          ? const Color(0x22211C18).withValues(
+              alpha: (0.14 * shadowStrength).clamp(0.0, 0.36),
+            )
+          : Colors.black.withValues(alpha: 0.50));
 
-  Color get photoAmbientGlowColor => surfacePrimary.withValues(
-    alpha: isLight ? 0.14 : 0.24,
-  );
+  Color get photoAmbientGlowColor => shadowStrength <= 0.01
+      ? Colors.transparent
+      : surfacePrimary.withValues(
+          alpha: (isLight ? 0.14 : 0.24) * shadowStrength.clamp(0.0, 1.0),
+        );
 
   Color get innerHighlightColor =>
       Colors.white.withValues(alpha: isLight ? 0.72 : 0.24);
@@ -322,24 +348,24 @@ class AdaptivePhotoTheme {
   );
 
   static const AdaptivePhotoTheme fallbackDark = AdaptivePhotoTheme(
-    surfacePrimary: Color(0xFF151311),
-    surfaceSecondary: Color(0xFF211E1B),
-    accent: Color(0xFFB8986E),
+    surfacePrimary: Color(0xFF181614),
+    surfaceSecondary: Color(0xFF2E2924),
+    accent: Color(0xFFC6A272),
     isLight: false,
     lightFactor: 0.0,
     themePack: GalleryThemePack.eveningCinema,
   );
 
   static const AdaptivePhotoTheme fallbackLight = AdaptivePhotoTheme(
-    surfacePrimary: Color(0xFFFAF6F0),
-    surfaceSecondary: Color(0xFFF1E9DF),
-    accent: Color(0xFFB0786D),
+    surfacePrimary: Color(0xFFEFE6D8),
+    surfaceSecondary: Color(0xFFE4D8C7),
+    accent: Color(0xFFA97164),
     isLight: true,
     lightFactor: 1.0,
     themePack: GalleryThemePack.warmPaper,
   );
 
-  /// V7.0 主题底座派生：以五维深度主题为纯净基底，按开关决定是否叠加 ≤8% 极轻封面余韵微光。
+  /// V7.1 主题底座派生：以五维深度主题莫兰迪自然色为纯净基底，按开关叠加极轻封面余韵微光。
   factory AdaptivePhotoTheme.fromGalleryTheme({
     required GalleryThemeId themeId,
     PhotoItem? photo,
@@ -368,14 +394,14 @@ class AdaptivePhotoTheme {
     final Color safePrimary = _adjustSurface(rawPrimary, isLight: isLight);
     final Color safeSecondary = _adjustSurface(rawSecondary, isLight: isLight);
 
-    // 极轻封面余韵微光：浅色最多混入 8%，暗色最多混入 14%，绝不破坏主题基底色温
-    final double tintWeight = isLight ? 0.08 : 0.14;
+    // 极轻封面余韵微光：浅色最多混入 6%，暗色最多混入 12%，严格守护 5 套画布独立色阶层次
+    final double tintWeight = isLight ? 0.06 : 0.12;
     return AdaptivePhotoTheme(
       surfacePrimary: Color.lerp(pack.canvasBase, safePrimary, tintWeight)!,
       surfaceSecondary: Color.lerp(
         pack.surfaceSecondary,
         safeSecondary,
-        tintWeight + 0.04,
+        tintWeight + 0.03,
       )!,
       accent: pack.accent,
       isLight: isLight,
