@@ -273,6 +273,31 @@ String _formatImportFailureMessage(MediaImportResult result) {
   return '照片导入失败，请重试。';
 }
 
+class _ImportProgressPopEntry implements PopEntry<Object?> {
+  _ImportProgressPopEntry({required this.onBlockedPop})
+    : canPopNotifier = ValueNotifier<bool>(false);
+
+  final VoidCallback onBlockedPop;
+
+  @override
+  final ValueNotifier<bool> canPopNotifier;
+
+  @override
+  // ignore: deprecated_member_use
+  void onPopInvoked(bool didPop) {}
+
+  @override
+  void onPopInvokedWithResult(bool didPop, Object? result) {
+    if (!didPop) {
+      onBlockedPop();
+    }
+  }
+
+  void dispose() {
+    canPopNotifier.dispose();
+  }
+}
+
 Future<MediaImportResult> _runImportWithProgress(
   BuildContext context, {
   required AdaptivePhotoTheme theme,
@@ -283,10 +308,25 @@ Future<MediaImportResult> _runImportWithProgress(
   var finished = false;
   var inserted = false;
   var removed = false;
+  var lastBlockedToastMs = 0;
   OverlayEntry? overlayEntry;
+  ModalRoute<dynamic>? lockedRoute;
+  _ImportProgressPopEntry? popEntry;
   StreamSubscription<MediaImportProgress>? sub;
 
   void removeOverlaySafely() {
+    final activePopEntry = popEntry;
+    final activeRoute = lockedRoute;
+    popEntry = null;
+    lockedRoute = null;
+    if (activePopEntry != null) {
+      try {
+        activeRoute?.unregisterPopEntry(activePopEntry);
+      } catch (_) {}
+      try {
+        activePopEntry.dispose();
+      } catch (_) {}
+    }
     if (!inserted || removed) return;
     removed = true;
     final entry = overlayEntry;
@@ -334,6 +374,33 @@ Future<MediaImportResult> _runImportWithProgress(
       overlayEntry = newEntry;
       inserted = true;
       overlay.insert(newEntry);
+      // 仅在进度遮罩实际挂载期间拦截宿主路由返回键，防止穿透退页导致遮罩冻结或吞图
+      final route = ModalRoute.of(context);
+      if (route != null) {
+        final guard = _ImportProgressPopEntry(
+          onBlockedPop: () {
+            if (!context.mounted) return;
+            final nowMs = DateTime.now().millisecondsSinceEpoch;
+            if (nowMs - lastBlockedToastMs < 1200) return;
+            lastBlockedToastMs = nowMs;
+            GlassToast.show(
+              context,
+              '正在收录照片，请稍候',
+              theme: theme,
+              icon: Icons.hourglass_top_rounded,
+            );
+          },
+        );
+        lockedRoute = route;
+        popEntry = guard;
+        try {
+          route.registerPopEntry(guard);
+        } catch (_) {
+          popEntry = null;
+          lockedRoute = null;
+          guard.dispose();
+        }
+      }
     } else if (currentEntry.mounted) {
       currentEntry.markNeedsBuild();
     }
@@ -420,7 +487,11 @@ Future<bool> saveImportedPhotos(
 }) async {
   try {
     await store.flushChanges();
-    if (!records.every((photo) => store.containsPhotoPath(photo.path))) {
+    final activeRecords = records
+        .where((photo) => !store.isPhotoPathDeletedOrPending(photo.path))
+        .toList(growable: false);
+    if (activeRecords.isNotEmpty &&
+        !activeRecords.every((photo) => store.containsPhotoPath(photo.path))) {
       throw StateError('Missing an imported photo reference');
     }
   } catch (_) {

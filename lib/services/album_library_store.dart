@@ -133,6 +133,9 @@ class AlbumLibraryStore extends ChangeNotifier {
   String? _capsuleCacheDateKey;
   bool _hasCapsuleCache = false;
   MemoriesCapsulePayload? _capsuleCache;
+  String? _nearestAnniversaryCacheDateKey;
+  bool _hasNearestAnniversaryCache = false;
+  ResolvedAnniversary? _nearestAnniversaryCache;
   final Set<String> _recentlyAddedPhotoIds = <String>{};
   String? _recentlyAddedAlbumId;
 
@@ -147,6 +150,9 @@ class AlbumLibraryStore extends ChangeNotifier {
     _capsuleCacheDateKey = null;
     _hasCapsuleCache = false;
     _capsuleCache = null;
+    _nearestAnniversaryCacheDateKey = null;
+    _hasNearestAnniversaryCache = false;
+    _nearestAnniversaryCache = null;
   }
 
   void _invalidateDerivedCaches() => _invalidateQueryCaches();
@@ -183,8 +189,19 @@ class AlbumLibraryStore extends ChangeNotifier {
   String get anniversaryDate => _anniversaryDate;
   List<AnniversaryItem> get anniversaries =>
       List<AnniversaryItem>.unmodifiable(_anniversaries);
-  ResolvedAnniversary? get nearestAnniversary =>
-      resolveNearestAnniversaryOn(DateTime.now());
+  ResolvedAnniversary? get nearestAnniversary {
+    final now = DateTime.now();
+    final key = _formatDate(now);
+    if (_hasNearestAnniversaryCache &&
+        _nearestAnniversaryCacheDateKey == key) {
+      return _nearestAnniversaryCache;
+    }
+    final resolved = resolveNearestAnniversaryOn(now);
+    _nearestAnniversaryCacheDateKey = key;
+    _nearestAnniversaryCache = resolved;
+    _hasNearestAnniversaryCache = true;
+    return resolved;
+  }
   String get coupleSignature => _coupleSignature;
   ThemeAtmosphere get themeAtmosphere => _themeAtmosphere;
   GalleryThemeId get galleryTheme => _galleryTheme;
@@ -267,29 +284,32 @@ class AlbumLibraryStore extends ChangeNotifier {
     return '$y.$m.$d';
   }
 
-  /// 按「离 `now` 最近」规则计算并排序全部纪念日：
-  /// 1. 未到期（`daysUntil >= 0`）永远排在已过期（`daysUntil < 0`）之前；
-  /// 2. 未到期按 `daysUntil` 升序（`0` = 今天最优先），同天并列优先 `isPrimary`，再保序；
-  /// 3. 已过期按 `daysUntil` 降序（刚过 1 天排在刚过 30 天前面），同天并列优先 `isPrimary`，再保序。
-  List<ResolvedAnniversary> resolveAnniversariesOn(DateTime now) {
-    if (_anniversaries.isEmpty) return const <ResolvedAnniversary>[];
-    final today = DateTime(now.year, now.month, now.day);
-    final todayUtc = DateTime.utc(today.year, today.month, today.day);
+  ResolvedAnniversary? _resolveSingleAnniversary(
+    AnniversaryItem item,
+    DateTime today,
+    DateTime todayUtc,
+  ) {
+    final originUtc = _parseDate(item.date);
+    if (originUtc == null) return null;
 
-    final scored = <({ResolvedAnniversary resolved, int originalIndex})>[];
-    for (var i = 0; i < _anniversaries.length; i++) {
-      final item = _anniversaries[i];
-      final originUtc = _parseDate(item.date);
-      if (originUtc == null) continue;
+    final elapsedDiff = todayUtc.difference(originUtc).inDays;
+    final int? elapsedDays = elapsedDiff >= 0 ? elapsedDiff + 1 : null;
 
-      final elapsedDiff = todayUtc.difference(originUtc).inDays;
-      final int? elapsedDays = elapsedDiff >= 0 ? elapsedDiff + 1 : null;
+    DateTime nextOccurrence;
+    int daysUntil;
+    int? anniversaryNumber;
 
-      DateTime nextOccurrence;
-      int daysUntil;
-      int? anniversaryNumber;
-
-      if (item.repeatYearly) {
+    if (item.repeatYearly) {
+      if (originUtc.isAfter(todayUtc)) {
+        // 未来年份的每年循环纪念日以起始日为下界，严禁时空倒流提前 1 年触发
+        nextOccurrence = DateTime(
+          originUtc.year,
+          originUtc.month,
+          originUtc.day,
+        );
+        daysUntil = originUtc.difference(todayUtc).inDays;
+        anniversaryNumber = null;
+      } else {
         DateTime occurrenceForYear(int year) {
           final lastDay = DateTime.utc(year, originUtc.month + 1, 0).day;
           return DateTime(year, originUtc.month, originUtc.day.clamp(1, lastDay));
@@ -314,53 +334,104 @@ class AlbumLibraryStore extends ChangeNotifier {
         anniversaryNumber = nextOccurrence.year > originUtc.year
             ? (nextOccurrence.year - originUtc.year)
             : null;
-      } else {
-        nextOccurrence = DateTime(
-          originUtc.year,
-          originUtc.month,
-          originUtc.day,
-        );
-        daysUntil = originUtc.difference(todayUtc).inDays;
-        anniversaryNumber = null;
       }
-
-      scored.add((
-        resolved: ResolvedAnniversary(
-          item: item,
-          nextOccurrence: nextOccurrence,
-          daysUntil: daysUntil,
-          anniversaryNumber: anniversaryNumber,
-          elapsedDays: elapsedDays,
-        ),
-        originalIndex: i,
-      ));
+    } else {
+      nextOccurrence = DateTime(
+        originUtc.year,
+        originUtc.month,
+        originUtc.day,
+      );
+      daysUntil = originUtc.difference(todayUtc).inDays;
+      anniversaryNumber = null;
     }
 
-    scored.sort((a, b) {
-      final aUpcoming = a.resolved.daysUntil >= 0;
-      final bUpcoming = b.resolved.daysUntil >= 0;
-      if (aUpcoming != bUpcoming) {
-        return aUpcoming ? -1 : 1;
+    return ResolvedAnniversary(
+      item: item,
+      nextOccurrence: nextOccurrence,
+      daysUntil: daysUntil,
+      anniversaryNumber: anniversaryNumber,
+      elapsedDays: elapsedDays,
+    );
+  }
+
+  static int _compareResolvedAnniversary(
+    ResolvedAnniversary a,
+    int aIndex,
+    ResolvedAnniversary b,
+    int bIndex,
+  ) {
+    final aUpcoming = a.daysUntil >= 0;
+    final bUpcoming = b.daysUntil >= 0;
+    if (aUpcoming != bUpcoming) {
+      return aUpcoming ? -1 : 1;
+    }
+    final daysCmp = aUpcoming
+        ? a.daysUntil.compareTo(b.daysUntil)
+        : b.daysUntil.compareTo(a.daysUntil);
+    if (daysCmp != 0) return daysCmp;
+    if (a.item.isPrimary != b.item.isPrimary) {
+      return a.item.isPrimary ? -1 : 1;
+    }
+    return aIndex.compareTo(bIndex);
+  }
+
+  /// 按「离 `now` 最近」规则计算并排序全部纪念日：
+  /// 1. 未到期（`daysUntil >= 0`）永远排在已过期（`daysUntil < 0`）之前；
+  /// 2. 未到期按 `daysUntil` 升序（`0` = 今天最优先），同天并列优先 `isPrimary`，再保序；
+  /// 3. 已过期按 `daysUntil` 降序（刚过 1 天排在刚过 30 天前面），同天并列优先 `isPrimary`，再保序。
+  List<ResolvedAnniversary> resolveAnniversariesOn(DateTime now) {
+    if (_anniversaries.isEmpty) return const <ResolvedAnniversary>[];
+    final today = DateTime(now.year, now.month, now.day);
+    final todayUtc = DateTime.utc(today.year, today.month, today.day);
+
+    final scored = <({ResolvedAnniversary resolved, int originalIndex})>[];
+    for (var i = 0; i < _anniversaries.length; i++) {
+      final resolved = _resolveSingleAnniversary(
+        _anniversaries[i],
+        today,
+        todayUtc,
+      );
+      if (resolved != null) {
+        scored.add((resolved: resolved, originalIndex: i));
       }
-      final daysCmp = aUpcoming
-          ? a.resolved.daysUntil.compareTo(b.resolved.daysUntil)
-          : b.resolved.daysUntil.compareTo(a.resolved.daysUntil);
-      if (daysCmp != 0) return daysCmp;
-      if (a.resolved.item.isPrimary != b.resolved.item.isPrimary) {
-        return a.resolved.item.isPrimary ? -1 : 1;
-      }
-      return a.originalIndex.compareTo(b.originalIndex);
-    });
+    }
+
+    scored.sort(
+      (a, b) => _compareResolvedAnniversary(
+        a.resolved,
+        a.originalIndex,
+        b.resolved,
+        b.originalIndex,
+      ),
+    );
 
     return List<ResolvedAnniversary>.unmodifiable(
       scored.map((e) => e.resolved),
     );
   }
 
-  /// 返回相对于 `now` 最近的一条纪念日；若无纪念日则返回 `null`。
+  /// O(K) 单遍扫描返回相对于 `now` 最近的一条纪念日；若无纪念日则返回 `null`。
   ResolvedAnniversary? resolveNearestAnniversaryOn(DateTime now) {
-    final resolved = resolveAnniversariesOn(now);
-    return resolved.isEmpty ? null : resolved.first;
+    if (_anniversaries.isEmpty) return null;
+    final today = DateTime(now.year, now.month, now.day);
+    final todayUtc = DateTime.utc(today.year, today.month, today.day);
+
+    ResolvedAnniversary? best;
+    var bestIndex = -1;
+    for (var i = 0; i < _anniversaries.length; i++) {
+      final resolved = _resolveSingleAnniversary(
+        _anniversaries[i],
+        today,
+        todayUtc,
+      );
+      if (resolved == null) continue;
+      if (best == null ||
+          _compareResolvedAnniversary(resolved, i, best, bestIndex) < 0) {
+        best = resolved;
+        bestIndex = i;
+      }
+    }
+    return best;
   }
 
   List<String> get categories => List<String>.unmodifiable(_categories);
@@ -596,7 +667,7 @@ class AlbumLibraryStore extends ChangeNotifier {
           trimmedLegacyAnniversary,
         );
         if (normalizedLegacy != null) {
-          _anniversaryDate = trimmedLegacyAnniversary;
+          _anniversaryDate = normalizedLegacy;
           _anniversaries.add(
             AnniversaryItem(
               id: 'primary_together',
@@ -607,7 +678,8 @@ class AlbumLibraryStore extends ChangeNotifier {
             ),
           );
         } else {
-          _anniversaryDate = trimmedLegacyAnniversary;
+          // 清理老版本非法脏串，避免阻塞后续主纪念日逻辑
+          _anniversaryDate = '';
         }
       }
       final savedSignature = decoded['coupleSignature'];
@@ -805,6 +877,13 @@ class AlbumLibraryStore extends ChangeNotifier {
   bool containsMediaPath(String path) {
     final cache = _mediaPathCache ??= _buildMediaPathCache();
     return cache.contains(path);
+  }
+
+  /// 判断指定路径是否已进入待删除或已清理集合（供「继续上次导入」跳过僵尸路径）。
+  bool isPhotoPathDeletedOrPending(String path) {
+    return _pendingFileDeletions.containsKey(path) ||
+        _deletedLocalPhotoPaths.contains(path) ||
+        _interactionCleanupPaths.contains(path);
   }
 
   Set<String> _buildPhotoPathCache() {
@@ -1315,8 +1394,8 @@ class AlbumLibraryStore extends ChangeNotifier {
         }
       } else {
         final normalized = normalizeAnniversaryDate(trimmed)!;
-        if (trimmed != _anniversaryDate) {
-          _anniversaryDate = trimmed;
+        if (normalized != _anniversaryDate) {
+          _anniversaryDate = normalized;
           changed = true;
         }
         final primaryIdx = _anniversaries.indexWhere((e) => e.isPrimary);
@@ -1356,7 +1435,41 @@ class AlbumLibraryStore extends ChangeNotifier {
     _scheduleWrite();
   }
 
-  /// 新增一条纪念日记录并自动持久化；若设为主纪念日或首条「在一起」循环日，同步顶栏相伴天数。
+  /// 捕获当前纪念日列表与主日期快照，用于在落盘失败时原子回滚内存状态。
+  ({
+    List<AnniversaryItem> items,
+    String primaryDate,
+    int version,
+  }) captureAnniversarySnapshot() {
+    return (
+      items: List<AnniversaryItem>.unmodifiable(_anniversaries),
+      primaryDate: _anniversaryDate,
+      version: _version,
+    );
+  }
+
+  /// 写盘失败时恢复纪念日快照，确保不残留未落盘脏条目且不阻塞后续合法持久化。
+  void restoreAnniversarySnapshot(
+    ({
+      List<AnniversaryItem> items,
+      String primaryDate,
+      int version,
+    }) snapshot,
+  ) {
+    _anniversaries
+      ..clear()
+      ..addAll(snapshot.items);
+    _anniversaryDate = snapshot.primaryDate;
+    if (_version == snapshot.version + 1 &&
+        _persistedVersion == snapshot.version) {
+      _debounce?.cancel();
+      _debounce = null;
+      _version = snapshot.version;
+    }
+    notifyListeners();
+  }
+
+  /// 新增一条纪念日记录并自动持久化；严格尊重调用方显式传入的 `isPrimary`。
   AnniversaryItem addAnniversary({
     required String title,
     required String date,
@@ -1371,14 +1484,7 @@ class AlbumLibraryStore extends ChangeNotifier {
     if (normalizedDate == null) {
       throw const FormatException('Invalid anniversary date');
     }
-    final hasAnyPrimary = _anniversaries.any((e) => e.isPrimary);
-    final effectivePrimary =
-        isPrimary ||
-        (!hasAnyPrimary &&
-            _anniversaryDate.isEmpty &&
-            cleanTitle == '在一起' &&
-            repeatYearly);
-    if (effectivePrimary) {
+    if (isPrimary) {
       for (var i = 0; i < _anniversaries.length; i++) {
         if (_anniversaries[i].isPrimary) {
           _anniversaries[i] = _anniversaries[i].copyWith(isPrimary: false);
@@ -1391,7 +1497,7 @@ class AlbumLibraryStore extends ChangeNotifier {
       title: cleanTitle,
       date: normalizedDate,
       repeatYearly: repeatYearly,
-      isPrimary: effectivePrimary,
+      isPrimary: isPrimary,
     );
     _anniversaries.add(item);
     notifyListeners();

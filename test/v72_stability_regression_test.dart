@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -11,6 +12,7 @@ import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/memory_interaction_store.dart';
 import 'package:couple_photo_prototype/services/sound_service.dart';
 import 'package:couple_photo_prototype/theme/app_theme.dart';
+import 'package:couple_photo_prototype/widgets/album_action_sheets.dart';
 import 'package:couple_photo_prototype/widgets/create_album_sheet.dart';
 import 'package:couple_photo_prototype/widgets/gallery_photo_card.dart';
 import 'package:couple_photo_prototype/widgets/memory_search_sheet.dart';
@@ -1185,4 +1187,267 @@ void main() {
       },
     );
   }
+
+  testWidgets(
+    '导入进度遮罩 OverlayEntry 期间系统返回键被拦截不穿透退页，结束后自动解锁可正常返回',
+    (tester) async {
+      const progressEventChannel = EventChannel(
+        'couple_photo_prototype/media_progress',
+      );
+      final importCompleter = Completer<Map<String, Object?>>();
+      EventChannel? boundChannel;
+      void Function(Object?)? emitProgress;
+
+      messenger.setMockMethodCallHandler(_mediaChannel, (call) async {
+        if (call.method == 'listPendingImports') return <Object?>[];
+        if (call.method == 'pickPhotosDetailed') {
+          return importCompleter.future;
+        }
+        return null;
+      });
+      messenger.setMockStreamHandler(
+        progressEventChannel,
+        MockStreamHandler.inline(
+          onListen: (_, events) {
+            boundChannel = progressEventChannel;
+            emitProgress = events.success;
+          },
+          onCancel: (_) {
+            emitProgress = null;
+          },
+        ),
+      );
+      addTearDown(() {
+        messenger.setMockStreamHandler(progressEventChannel, null);
+      });
+
+      late NavigatorState nav;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (rootCtx) => Scaffold(
+              body: Center(
+                child: TextButton(
+                  onPressed: () {
+                    nav = Navigator.of(rootCtx);
+                    nav.push<void>(
+                      MaterialPageRoute<void>(
+                        builder: (pageCtx) => Scaffold(
+                          body: Center(
+                            child: TextButton(
+                              onPressed: () {
+                                unawaited(
+                                  showImportPhotosSheet(
+                                    pageCtx,
+                                    theme: AdaptivePhotoTheme.fallbackLight,
+                                  ),
+                                );
+                              },
+                              child: const Text('开始导入'),
+                            ),
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                  child: const Text('进入相册'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('进入相册'));
+      await _pumpFrames(tester, 350);
+      expect(find.text('开始导入'), findsOneWidget);
+
+      await tester.tap(find.text('开始导入'));
+      await _pumpFrames(tester, 350);
+      await tester.tap(find.text('从手机相册选择（支持多选）'));
+      await _pumpFrames(tester, 200);
+      expect(boundChannel, isNotNull);
+
+      // 发射进行中进度事件，触发 OverlayEntry 进度遮罩并注册 PopEntry 返回拦截
+      emitProgress?.call(<String, Object>{
+        'operationId': 'op_pop_guard',
+        'processed': 1,
+        'total': 5,
+        'succeeded': 1,
+        'failed': 0,
+      });
+      await _pumpFrames(tester, 200);
+      expect(find.text('正在收录照片'), findsOneWidget);
+
+      // 进度遮罩期间触发系统返回 maybePop -> 应被 PopEntry 拦截停留在当前页并弹出提示，绝不穿透退页
+      await nav.maybePop();
+      await _pumpFrames(tester, 250);
+      expect(find.text('开始导入'), findsOneWidget);
+      expect(find.text('正在收录照片'), findsOneWidget);
+      expect(find.text('正在收录照片，请稍候'), findsOneWidget);
+
+      // 导入结束 -> 进度遮罩移除并注销 PopEntry，此后 maybePop 恢复正常退页
+      importCompleter.complete(<String, Object?>{
+        'status': 'cancelled',
+        'items': <Object?>[],
+      });
+      await _pumpFrames(tester, 350);
+      expect(find.text('正在收录照片'), findsNothing);
+
+      await nav.maybePop();
+      await _pumpFrames(tester, 600);
+      expect(find.text('开始导入'), findsNothing);
+      expect(find.text('进入相册'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 2));
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'PhotoViewerPage 3D 翻面中途下拉打断不误退看图页，且背面外部删非末页照片按 photo.id 对齐不串页',
+    (tester) async {
+      messenger.setMockMethodCallHandler(_storageChannel, (call) async {
+        return call.method == 'read' ? null : true;
+      });
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final dir = await tester.runAsync(
+        () => Directory.systemTemp.createTemp('v73_viewer_edge_'),
+      );
+      addTearDown(() async {
+        PaintingBinding.instance.imageCache.clear();
+        await tester.runAsync(() async {
+          if (dir != null && dir.existsSync()) {
+            await dir.delete(recursive: true);
+          }
+        });
+      });
+
+      final files = <File>[];
+      for (var i = 1; i <= 3; i++) {
+        files.add((await tester.runAsync(() => _writePng(dir!, 'e$i.png')))!);
+      }
+      final photos = <PhotoItem>[
+        for (var i = 0; i < 3; i++)
+          PhotoItem(
+            id: 'edge_p_${i + 1}',
+            assetPath: files[i].path,
+            timeLabel: '12:0$i',
+            caption: '边缘图${i + 1}',
+            aspectHint: 'portrait',
+            isLightTone: false,
+          ),
+      ];
+      final album = AlbumModel(
+        albumId: 'edge_album',
+        title: '边缘验证相册',
+        date: '2026.12.05',
+        subtitle: '',
+        coupleLabel: '我 & 你',
+        coverPhotoId: photos.first.id,
+        closingLine: '',
+        photos: photos,
+      );
+      final library = AlbumLibraryStore();
+      final interactions = MemoryInteractionStore();
+      addTearDown(library.dispose);
+      addTearDown(interactions.dispose);
+      await library.load(initialSeedAlbum: album);
+      await interactions.load();
+
+      final entries = photos
+          .map((p) => LibraryPhotoEntry(album: album, photo: p))
+          .toList(growable: false);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.buildTheme(),
+          home: Builder(
+            builder: (rootCtx) => Scaffold(
+              body: Center(
+                child: TextButton(
+                  onPressed: () {
+                    Navigator.of(rootCtx).push<void>(
+                      MaterialPageRoute<void>(
+                        builder: (_) => PhotoViewerPage(
+                          entries: entries,
+                          initialIndex: 1, // edge_p_2
+                          interactionStore: interactions,
+                          libraryStore: library,
+                          thumbnailProviders: const <String, ImageProvider>{},
+                        ),
+                      ),
+                    );
+                  },
+                  child: const Text('打开边缘看图页'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('打开边缘看图页'));
+      await _pumpFrames(tester, 400);
+      expect(find.byType(PhotoViewerPage), findsOneWidget);
+      expect(find.text('02 / 03'), findsOneWidget);
+
+      // 1) 点击翻面并真实推进 80ms（3D 动画起势中途），立即快速向下大幅拖动 -> 绝不误触下拉退出看图页，且顺滑回到正面！
+      await tester.tap(find.bySemanticsLabel('上滑翻面查看悄悄话'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 80));
+      await tester.fling(
+        find.byType(PhotoViewerPage),
+        const Offset(0, 260),
+        1200,
+      );
+      await _pumpFrames(tester, 700);
+      expect(
+        find.byType(PhotoViewerPage),
+        findsOneWidget,
+        reason: '翻面动画中途快速下滑绝不可误触发退出看图页',
+      );
+      expect(find.byType(FloatingCrystalPostcard), findsNothing);
+      expect(find.text('02 / 03'), findsOneWidget);
+
+      // 2) 完整翻至背面，输入未发送草稿，然后外部删除当前非末页照片 edge_p_2 ->
+      // 剩余 [edge_p_1, edge_p_3]，安全停在 02 / 02（edge_p_3），草稿已清空不串到 edge_p_3
+      await tester.tap(find.bySemanticsLabel('上滑翻面查看悄悄话'));
+      await _pumpFrames(tester, 900);
+      expect(find.byType(FloatingCrystalPostcard), findsOneWidget);
+      await tester.enterText(find.byType(TextField).first, '仅属于图2的草稿');
+      await _pumpFrames(tester, 100);
+
+      await library.deletePhotos(
+        albumId: album.albumId,
+        photoIds: const <String>['edge_p_2'],
+        deleteLocalFiles: false,
+      );
+      await _pumpFrames(tester, 400);
+
+      expect(find.byType(FloatingCrystalPostcard), findsOneWidget);
+      expect(
+        tester
+            .widget<FloatingCrystalPostcard>(
+              find.byType(FloatingCrystalPostcard),
+            )
+            .photo
+            .id,
+        'edge_p_3',
+      );
+      expect(find.text('仅属于图2的草稿'), findsNothing);
+
+      // 翻回正面确认稳居 02 / 02（边缘图3）
+      await tester.tap(find.text('下拉翻回正面'));
+      await _pumpFrames(tester, 900);
+      expect(find.text('02 / 02'), findsOneWidget);
+      expect(find.textContaining('边缘图3'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 }

@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:couple_photo_prototype/models/album_model.dart';
+import 'package:couple_photo_prototype/pages/home/layouts/desk_home_view.dart';
 import 'package:couple_photo_prototype/pages/home_shell_page.dart';
 import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/memory_interaction_store.dart';
@@ -15,14 +16,30 @@ const MethodChannel _storageChannel = MethodChannel(
   'couple_photo_prototype/storage',
 );
 
+Color _quantize8Bit(Color c) {
+  final a = (c.a * 255.0).round().clamp(0, 255);
+  final r = (c.r * 255.0).round().clamp(0, 255);
+  final g = (c.g * 255.0).round().clamp(0, 255);
+  final b = (c.b * 255.0).round().clamp(0, 255);
+  return Color.fromARGB(a, r, g, b);
+}
+
 double _wcagContrast(Color fg, Color bg) {
-  final Color effectiveFg =
-      fg.a < 1.0 ? Color.alphaBlend(fg, bg) : fg;
-  final double l1 = effectiveFg.computeLuminance();
-  final double l2 = bg.computeLuminance();
+  final Color qBg = _quantize8Bit(bg);
+  final Color qFg = fg.a < 1.0
+      ? _quantize8Bit(Color.alphaBlend(fg, qBg))
+      : _quantize8Bit(fg);
+  final double l1 = qFg.computeLuminance();
+  final double l2 = qBg.computeLuminance();
   final double lighter = math.max(l1, l2);
   final double darker = math.min(l1, l2);
   return (lighter + 0.05) / (darker + 0.05);
+}
+
+DateTime _minusOneYearSafe(DateTime dt) {
+  final targetYear = dt.year - 1;
+  final lastDay = DateTime.utc(targetYear, dt.month + 1, 0).day;
+  return DateTime(targetYear, dt.month, dt.day.clamp(1, lastDay));
 }
 
 Future<void> _pumpFrames(WidgetTester tester, int ms) async {
@@ -176,6 +193,54 @@ void main() {
       expect(onLeapYear.daysUntil, 9);
       expect(onLeapYear.anniversaryNumber, 4);
     });
+
+    test('未来年份每年循环不时空倒流，不误报「就是今天」，且支持跨闰年366天精确天数', () {
+      final store = AlbumLibraryStore();
+      addTearDown(store.dispose);
+
+      final futureLater = store.addAnniversary(
+        title: '明年约定',
+        date: '2027.12.20',
+        repeatYearly: true,
+      );
+      final futureSameDay = store.addAnniversary(
+        title: '一年后的今天',
+        date: '2027.12.05',
+        repeatYearly: true,
+      );
+
+      final resolved = store.resolveAnniversariesOn(DateTime(2026, 12, 5));
+      expect(resolved.length, 2);
+
+      // 2027.12.05 距 2026.12.05 应为 365 天，绝不可误报为 0 天「就是今天」
+      expect(resolved[0].item.id, futureSameDay.id);
+      expect(resolved[0].nextOccurrence, DateTime(2027, 12, 5));
+      expect(resolved[0].daysUntil, 365);
+      expect(resolved[0].isToday, isFalse);
+      expect(resolved[0].anniversaryNumber, isNull);
+      expect(resolved[0].elapsedDays, isNull);
+
+      // 2027.12.20 距 2026.12.05 应为 380 天，绝不可倒流到 2026.12.20
+      expect(resolved[1].item.id, futureLater.id);
+      expect(resolved[1].nextOccurrence, DateTime(2027, 12, 20));
+      expect(resolved[1].daysUntil, 380);
+      expect(resolved[1].anniversaryNumber, isNull);
+      expect(resolved[1].elapsedDays, isNull);
+
+      // 跨闰年 2028 年 366 天精确验证
+      final leapSpanStore = AlbumLibraryStore();
+      addTearDown(leapSpanStore.dispose);
+      leapSpanStore.addAnniversary(
+        title: '跨越闰年',
+        date: '2027.03.01',
+        repeatYearly: true,
+      );
+      final span = leapSpanStore.resolveNearestAnniversaryOn(
+        DateTime(2027, 3, 2),
+      )!;
+      expect(span.nextOccurrence, DateTime(2028, 3, 1));
+      expect(span.daysUntil, 365); // 2027-03-02 -> 2028-03-01 含 2028-02-29 共 365 天
+    });
   });
 
   group('持久化、向后兼容迁移与删至 0 条不复活', () {
@@ -247,6 +312,46 @@ void main() {
       expect(store2.anniversaries, isEmpty);
       expect(store2.anniversaryDate, isEmpty);
       expect(store2.nearestAnniversary, isNull);
+    });
+
+    test('老版脏串自动清理、updateCoupleProfile 双向规范化同步且尊重显式 isPrimary: false', () async {
+      final dirtyDisk = jsonEncode(<String, dynamic>{
+        'schemaVersion': 2,
+        'albums': const <Map<String, dynamic>>[],
+        'anniversaryDate': 'not-a-date',
+      });
+      messenger.setMockMethodCallHandler(_storageChannel, (call) async {
+        if (call.method == 'read') return dirtyDisk;
+        return true;
+      });
+
+      final store = AlbumLibraryStore();
+      addTearDown(store.dispose);
+      await store.load();
+      expect(store.anniversaryDate, isEmpty);
+      expect(store.anniversaries, isEmpty);
+
+      // 显式传 isPrimary: false 即使标题为「在一起」也不强制升级为主纪念日
+      final nonPrimary = store.addAnniversary(
+        title: '在一起',
+        date: '2025-5-20',
+        repeatYearly: true,
+        isPrimary: false,
+      );
+      expect(nonPrimary.isPrimary, isFalse);
+      expect(nonPrimary.date, '2025.05.20');
+      expect(store.anniversaryDate, isEmpty);
+
+      // updateCoupleProfile 规范化格式并双向同步主纪念日
+      store.updateCoupleProfile(anniversaryDate: '2024-5-20');
+      expect(store.anniversaryDate, '2024.05.20');
+      expect(
+        store.anniversaries.where((e) => e.isPrimary).single.date,
+        '2024.05.20',
+      );
+      store.updateCoupleProfile(anniversaryDate: '');
+      expect(store.anniversaryDate, isEmpty);
+      expect(store.anniversaries.where((e) => e.isPrimary), isEmpty);
     });
   });
 
@@ -324,7 +429,7 @@ void main() {
 
       lib.addAnniversary(
         title: '远期看海',
-        date: _ymd(DateTime(farDate.year - 1, farDate.month, farDate.day)),
+        date: _ymd(_minusOneYearSafe(farDate)),
         repeatYearly: true,
       );
       lib.addAnniversary(
@@ -333,6 +438,19 @@ void main() {
         repeatYearly: false,
       );
       await _pumpFrames(tester, 200);
+
+      // 验证瘦身版 B 顶行「+ 添加」贴右对齐（不再紧贴分段胶囊左侧）
+      final sheetRect = tester.getRect(
+        find.byKey(const Key('couple_anniversary_sheet')),
+      );
+      final addBtnRect = tester.getRect(
+        find.byKey(const Key('anniversary_add_btn')),
+      );
+      expect(
+        (sheetRect.right - addBtnRect.right),
+        closeTo(22.0, 2.0),
+        reason: '+ 添加按钮应恒定紧贴半屏面板右缘（hPad=22）',
+      );
 
       // 再通过面板 UI「+ 添加」新增一条更近的「在一起」纪念日（默认今天=0天，最近！）
       await tester.tap(find.byKey(const Key('anniversary_add_btn')));
@@ -347,13 +465,13 @@ void main() {
       expect(find.byKey(const Key('anniversary_nearest_indicator')), findsOneWidget);
       expect(find.text('首页自动展示最近的一个'), findsOneWidget);
 
-      // 把刚才加的「在一起」日期改为 7 天后（跨年/往年），确认方案 2 卡片展示精确月日与倒计时
+      // 把刚才加的「在一起」日期改为 7 天后（安全减一年），确认方案 2 卡片展示精确月日与倒计时
       final primaryItem = lib.anniversaries.firstWhere(
         (e) => e.title == '在一起',
       );
       lib.updateAnniversary(
         primaryItem.id,
-        date: _ymd(DateTime(nearDate.year - 1, nearDate.month, nearDate.day)),
+        date: _ymd(_minusOneYearSafe(nearDate)),
       );
       await _pumpFrames(tester, 200);
 
@@ -435,17 +553,82 @@ void main() {
       expect(find.text('初遇纪念'), findsNothing);
     });
 
-    test('5 套极净纯色主题下方案 2 徽章与瘦身版 B 面板全部色对满足 WCAG AA >= 4.5:1', () {
+    testWidgets('纪念日新增与删除写盘失败自动回滚快照，重试不产生重复幽灵条目', (
+      tester,
+    ) async {
+      var allowWrite = false;
+      messenger.setMockMethodCallHandler(_storageChannel, (call) async {
+        if (call.method == 'read') return null;
+        if (call.method == 'write') return allowWrite;
+        return null;
+      });
+
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final lib = AlbumLibraryStore();
+      final mem = MemoryInteractionStore();
+      addTearDown(lib.dispose);
+      addTearDown(mem.dispose);
+      await lib.load();
+      await mem.load();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.buildTheme(),
+          home: HomeShellPage(libraryStore: lib, interactionStore: mem),
+        ),
+      );
+      await _pumpFrames(tester, 350);
+
+      await tester.tap(find.byKey(const Key('desk_calendar_memo_card')));
+      await _pumpFrames(tester, 350);
+      await tester.tap(find.byKey(const Key('anniversary_add_btn')));
+      await _pumpFrames(tester, 350);
+      await tester.enterText(
+        find.byKey(const Key('anniversary_title_input')),
+        '看星星',
+      );
+      await _pumpFrames(tester, 120);
+
+      // 首次保存写盘失败 -> 弹窗不关闭、提示错误、且内存回滚为 0 条不残留脏数据
+      await tester.tap(find.byKey(const Key('anniversary_editor_save_btn')));
+      await _pumpFrames(tester, 350);
+      expect(find.text('保存失败，请重试'), findsOneWidget);
+      expect(lib.anniversaries, isEmpty);
+
+      // 恢复写盘成功 -> 再次点击保存，仅精确创建 1 条（绝无重复幽灵条目）
+      allowWrite = true;
+      await tester.tap(find.byKey(const Key('anniversary_editor_save_btn')));
+      await _pumpFrames(tester, 400);
+      expect(find.byKey(const Key('anniversary_editor_sheet')), findsNothing);
+      expect(lib.anniversaries.length, 1);
+      expect(lib.anniversaries.single.title, '看星星');
+
+      // 模拟删除写盘失败 -> 内存回滚保留该条目，不会静默丢失
+      allowWrite = false;
+      final savedId = lib.anniversaries.single.id;
+      await tester.tap(
+        find.byKey(ValueKey<String>('anniversary_row_$savedId')),
+      );
+      await _pumpFrames(tester, 350);
+      await tester.ensureVisible(find.byKey(const Key('anniversary_delete_btn')));
+      await tester.tap(find.byKey(const Key('anniversary_delete_btn')));
+      await _pumpFrames(tester, 350);
+      expect(find.text('删除失败，请重试'), findsOneWidget);
+      expect(lib.anniversaries.length, 1);
+    });
+
+    test('5 套极净纯色主题下方案 2 徽章与瘦身版 B 面板全部 8-bit 色对满足 WCAG AA >= 4.5:1', () {
       for (final pack in GalleryThemePack.all) {
         final theme = AdaptivePhotoTheme.fromGalleryTheme(
           themeId: pack.id,
           ambientTintEnabled: false,
         );
         final Color sheetBg = theme.paperFrameBg;
-        final Color badgeBg = Color.alphaBlend(
-          theme.accent.withValues(alpha: theme.isLight ? 0.10 : 0.16),
-          theme.paperFrameBg,
-        );
+        final Color badgeBg = DeskCalendarMemoCard.resolveBadgeBackground(theme);
         final Color segmentTrackBg =
             theme.isLight ? theme.surfaceSecondary : theme.canvasBase;
         final Color segmentActiveBg =
@@ -577,7 +760,7 @@ void main() {
       await _pumpFrames(tester, 400);
       expect(errors, isEmpty, reason: '首页 320×568 @1.5x 应零溢出零异常');
 
-      // 滚动并点击方案 2 卡片打开半屏面板
+      // 滚动并校验 320×568 @1.5x 下方案 2 卡片与左侧 90px 相纸叠严密等高对齐
       final memoCard = find.byKey(const Key('desk_calendar_memo_card'));
       await tester.scrollUntilVisible(
         memoCard,
@@ -590,29 +773,48 @@ void main() {
             .first,
       );
       await _pumpFrames(tester, 200);
+      final deckRect = tester.getRect(find.byKey(const Key('desk_album_deck')));
+      final memoRect = tester.getRect(memoCard);
+      expect(
+        memoRect.height,
+        closeTo(deckRect.height, 1.0),
+        reason: '紧凑屏下方案 2 卡片应与左侧 90px 相纸叠严密等高对齐',
+      );
       await tester.tap(memoCard);
       await _pumpFrames(tester, 350);
       expect(find.byKey(const Key('couple_anniversary_sheet')), findsOneWidget);
       expect(errors, isEmpty, reason: '瘦身版 B 面板纪念日 Tab 320×568 @1.5x 零溢出');
 
-      // 切到「双人档案」Tab 并模拟软键盘弹起 (220dp)
+      // 切到「双人档案」Tab 并模拟 280dp 与 340dp 高软键盘弹起
       await tester.tap(find.byKey(const Key('couple_tab_profile')));
       await _pumpFrames(tester, 250);
-      keyboardInset.value = 220.0;
-      await _pumpFrames(tester, 300);
-      expect(errors, isEmpty, reason: '双人档案 Tab 弹软键盘 320×568 @1.5x 零溢出');
+      for (final inset in const <double>[280.0, 340.0]) {
+        keyboardInset.value = inset;
+        await _pumpFrames(tester, 250);
+        expect(
+          errors,
+          isEmpty,
+          reason: '双人档案 Tab 弹 ${inset.round()}dp 软键盘 320×568 @1.5x 零溢出',
+        );
+      }
 
-      // 切回纪念日 Tab，收起键盘再打开二级添加弹层并模拟软键盘弹起
+      // 切回纪念日 Tab，收起键盘再打开二级添加弹层并模拟 280dp / 340dp 高软键盘弹起
       keyboardInset.value = 0.0;
       await _pumpFrames(tester, 250);
       await tester.tap(find.byKey(const Key('couple_tab_anniversaries')));
       await _pumpFrames(tester, 250);
       await tester.tap(find.byKey(const Key('anniversary_add_btn')));
       await _pumpFrames(tester, 350);
-      keyboardInset.value = 220.0;
-      await _pumpFrames(tester, 300);
-      expect(find.byKey(const Key('anniversary_editor_sheet')), findsOneWidget);
-      expect(errors, isEmpty, reason: '二级纪念日编辑器弹软键盘 320×568 @1.5x 零溢出');
+      for (final inset in const <double>[280.0, 340.0]) {
+        keyboardInset.value = inset;
+        await _pumpFrames(tester, 250);
+        expect(find.byKey(const Key('anniversary_editor_sheet')), findsOneWidget);
+        expect(
+          errors,
+          isEmpty,
+          reason: '二级纪念日编辑器弹 ${inset.round()}dp 软键盘 320×568 @1.5x 零溢出',
+        );
+      }
     });
   });
 }

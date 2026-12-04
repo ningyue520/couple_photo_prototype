@@ -1,7 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../services/album_library_store.dart';
-import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
 import 'anniversary_date_picker.dart';
@@ -52,6 +51,7 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
   late final TextEditingController _nameCtrl;
   late final TextEditingController _sigCtrl;
   bool _savingProfile = false;
+  bool _editorOpen = false;
   bool _popped = false;
   String? _profileError;
 
@@ -78,32 +78,38 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
   }
 
   Future<void> _openEditor({AnniversaryItem? existing}) async {
+    if (_editorOpen) return;
+    _editorOpen = true;
     V3HapticsBridge.trigger('light_tap');
-    final result = await showModalBottomSheet<_AnniversaryEditorOutcome>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      barrierColor: const Color(0x521C1917),
-      builder: (editorCtx) => _AnniversaryEditorSheet(
-        libraryStore: widget.libraryStore,
+    try {
+      final result = await showModalBottomSheet<_AnniversaryEditorOutcome>(
+        context: context,
+        isScrollControlled: true,
+        backgroundColor: Colors.transparent,
+        barrierColor: const Color(0x521C1917),
+        builder: (editorCtx) => _AnniversaryEditorSheet(
+          libraryStore: widget.libraryStore,
+          theme: widget.theme,
+          existing: existing,
+        ),
+      );
+      if (!mounted || result == null) return;
+      final String message = switch (result) {
+        _AnniversaryEditorOutcome.added => '已添加纪念日',
+        _AnniversaryEditorOutcome.updated => '已更新纪念日',
+        _AnniversaryEditorOutcome.deleted => '已删除纪念日',
+      };
+      GlassToast.show(
+        context,
+        message,
         theme: widget.theme,
-        existing: existing,
-      ),
-    );
-    if (!mounted || result == null) return;
-    final String message = switch (result) {
-      _AnniversaryEditorOutcome.added => '已添加纪念日',
-      _AnniversaryEditorOutcome.updated => '已更新纪念日',
-      _AnniversaryEditorOutcome.deleted => '已删除纪念日',
-    };
-    GlassToast.show(
-      context,
-      message,
-      theme: widget.theme,
-      icon: result == _AnniversaryEditorOutcome.deleted
-          ? Icons.delete_outline_rounded
-          : Icons.check_circle_outline_rounded,
-    );
+        icon: result == _AnniversaryEditorOutcome.deleted
+            ? Icons.delete_outline_rounded
+            : Icons.check_circle_outline_rounded,
+      );
+    } finally {
+      _editorOpen = false;
+    }
   }
 
   Future<void> _saveProfile() async {
@@ -136,9 +142,14 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
   Widget build(BuildContext context) {
     final theme = widget.theme;
     final isLight = theme.isLight;
-    final viewInsets = MediaQuery.viewInsetsOf(context);
+    final bool isTopRoute = ModalRoute.of(context)?.isCurrent ?? true;
+    final double effectiveInset = isTopRoute
+        ? MediaQuery.viewInsetsOf(context).bottom
+        : 0.0;
     final screenSize = MediaQuery.sizeOf(context);
-    final safeBottom = MediaQuery.paddingOf(context).bottom;
+    final padding = MediaQuery.paddingOf(context);
+    final safeTop = padding.top;
+    final safeBottom = padding.bottom;
     final bool isNarrow = screenSize.width <= 340;
     final double hPad = isNarrow ? 16.0 : 22.0;
 
@@ -153,17 +164,16 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
     final Color handleColor = theme.textSecondary.withValues(
       alpha: isLight ? 0.28 : 0.34,
     );
-    final double maxHeight =
-        (screenSize.height - viewInsets.bottom) * 0.82;
+    final Color shadowInk =
+        isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
+    final double avail =
+        (screenSize.height - effectiveInset - safeTop).clamp(120.0, 560.0);
+    final double maxHeight = effectiveInset > 0 ? avail : (avail * 0.86);
 
-    return AnimatedPadding(
-      duration: const Duration(milliseconds: 180),
-      curve: Curves.easeOutCubic,
-      padding: EdgeInsets.only(bottom: viewInsets.bottom),
+    return Padding(
+      padding: EdgeInsets.only(bottom: effectiveInset),
       child: ConstrainedBox(
-        constraints: BoxConstraints(
-          maxHeight: maxHeight.clamp(220.0, 560.0),
-        ),
+        constraints: BoxConstraints(maxHeight: maxHeight),
         child: Container(
           key: const Key('couple_anniversary_sheet'),
           decoration: BoxDecoration(
@@ -179,7 +189,7 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
             ),
             boxShadow: <BoxShadow>[
               BoxShadow(
-                color: Colors.black.withValues(alpha: isLight ? 0.10 : 0.36),
+                color: shadowInk.withValues(alpha: isLight ? 0.10 : 0.36),
                 blurRadius: 28,
                 offset: const Offset(0, -6),
               ),
@@ -203,60 +213,73 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
                   ),
                 ),
               ),
-              // 顶部控制行：左轻分段胶囊 + 右极简「+ 添加」胶囊
+              // 顶部控制行：左轻分段胶囊贴左 + 右极简「+ 添加」贴右缘
               Padding(
                 padding: EdgeInsets.symmetric(horizontal: hPad),
                 child: Row(
                   children: <Widget>[
-                    Flexible(
-                      child: Container(
-                        padding: const EdgeInsets.all(3.5),
-                        decoration: BoxDecoration(
-                          color: segmentTrackBg,
-                          borderRadius: BorderRadius.circular(999),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: <Widget>[
-                            _SegmentPillButton(
-                              buttonKey: const Key('couple_tab_anniversaries'),
-                              label: '纪念日',
-                              selected:
-                                  _activeTab == CoupleHubTab.anniversaries,
-                              activeBg: segmentActiveBg,
-                              theme: theme,
-                              compact: isNarrow,
-                              onTap: () {
-                                if (_activeTab == CoupleHubTab.anniversaries) {
-                                  return;
-                                }
-                                V3HapticsBridge.trigger('glass_switch');
-                                setState(
-                                  () => _activeTab = CoupleHubTab.anniversaries,
-                                );
-                              },
+                    Expanded(
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          alignment: Alignment.centerLeft,
+                          child: Container(
+                            padding: const EdgeInsets.all(3.5),
+                            decoration: BoxDecoration(
+                              color: segmentTrackBg,
+                              borderRadius: BorderRadius.circular(999),
                             ),
-                            _SegmentPillButton(
-                              buttonKey: const Key('couple_tab_profile'),
-                              label: '双人档案',
-                              selected: _activeTab == CoupleHubTab.profile,
-                              activeBg: segmentActiveBg,
-                              theme: theme,
-                              compact: isNarrow,
-                              onTap: () {
-                                if (_activeTab == CoupleHubTab.profile) return;
-                                V3HapticsBridge.trigger('glass_switch');
-                                setState(
-                                  () => _activeTab = CoupleHubTab.profile,
-                                );
-                              },
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                _SegmentPillButton(
+                                  buttonKey: const Key(
+                                    'couple_tab_anniversaries',
+                                  ),
+                                  label: '纪念日',
+                                  selected: _activeTab ==
+                                      CoupleHubTab.anniversaries,
+                                  activeBg: segmentActiveBg,
+                                  theme: theme,
+                                  compact: isNarrow,
+                                  onTap: () {
+                                    if (_activeTab ==
+                                        CoupleHubTab.anniversaries) {
+                                      return;
+                                    }
+                                    V3HapticsBridge.trigger('glass_switch');
+                                    setState(
+                                      () => _activeTab =
+                                          CoupleHubTab.anniversaries,
+                                    );
+                                  },
+                                ),
+                                _SegmentPillButton(
+                                  buttonKey: const Key('couple_tab_profile'),
+                                  label: '双人档案',
+                                  selected: _activeTab == CoupleHubTab.profile,
+                                  activeBg: segmentActiveBg,
+                                  theme: theme,
+                                  compact: isNarrow,
+                                  onTap: () {
+                                    if (_activeTab == CoupleHubTab.profile) {
+                                      return;
+                                    }
+                                    V3HapticsBridge.trigger('glass_switch');
+                                    setState(
+                                      () => _activeTab = CoupleHubTab.profile,
+                                    );
+                                  },
+                                ),
+                              ],
                             ),
-                          ],
+                          ),
                         ),
                       ),
                     ),
-                    const SizedBox(width: 8),
-                    if (_activeTab == CoupleHubTab.anniversaries)
+                    if (_activeTab == CoupleHubTab.anniversaries) ...<Widget>[
+                      const SizedBox(width: 10),
                       SpringPressable(
                         key: const Key('anniversary_add_btn'),
                         onTap: () => _openEditor(),
@@ -295,6 +318,7 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
                           ),
                         ),
                       ),
+                    ],
                   ],
                 ),
               ),
@@ -614,48 +638,42 @@ class _SegmentPillButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final Duration duration = AppMotion.reduceMotionOf(context)
-        ? Duration.zero
-        : const Duration(milliseconds: 180);
+    final pack = theme.pack;
+    final Duration duration = pack.effectiveSwitchDuration(context);
 
-    return Flexible(
-      child: GestureDetector(
-        key: buttonKey,
-        behavior: HitTestBehavior.opaque,
-        onTap: onTap,
-        child: AnimatedContainer(
-          duration: duration,
-          curve: Curves.easeOutCubic,
-          padding: EdgeInsets.symmetric(
-            horizontal: compact ? 12 : 18,
-            vertical: 7.5,
-          ),
-          decoration: BoxDecoration(
-            color: selected ? activeBg : Colors.transparent,
-            borderRadius: BorderRadius.circular(999),
-            boxShadow: selected && theme.isLight
-                ? <BoxShadow>[
-                    BoxShadow(
-                      color: const Color(0xFF2F2A26).withValues(alpha: 0.06),
-                      blurRadius: 8,
-                      offset: const Offset(0, 2),
-                    ),
-                  ]
-                : const <BoxShadow>[],
-          ),
-          child: FittedBox(
-            fit: BoxFit.scaleDown,
-            child: Text(
-              label,
-              maxLines: 1,
-              softWrap: false,
-              style: ThemeTypography.bodyStyle(
-                color: selected ? theme.textPrimary : theme.textSecondary,
-                fontSize: 13.5,
-                height: 1.15,
-                fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-              ),
-            ),
+    return GestureDetector(
+      key: buttonKey,
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: duration,
+        curve: pack.switchCurve,
+        padding: EdgeInsets.symmetric(
+          horizontal: compact ? 14 : 18,
+          vertical: 7.5,
+        ),
+        decoration: BoxDecoration(
+          color: selected ? activeBg : Colors.transparent,
+          borderRadius: BorderRadius.circular(999),
+          boxShadow: selected && theme.isLight
+              ? <BoxShadow>[
+                  BoxShadow(
+                    color: const Color(0xFF2F2A26).withValues(alpha: 0.06),
+                    blurRadius: 8,
+                    offset: const Offset(0, 2),
+                  ),
+                ]
+              : const <BoxShadow>[],
+        ),
+        child: Text(
+          label,
+          maxLines: 1,
+          softWrap: false,
+          style: ThemeTypography.bodyStyle(
+            color: selected ? theme.textPrimary : theme.textSecondary,
+            fontSize: 13.5,
+            height: 1.15,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
           ),
         ),
       ),
@@ -739,15 +757,19 @@ class _AnniversaryListRow extends StatelessWidget {
             const SizedBox(width: 10),
             ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 112),
-              child: Text(
-                resolved.panelCountdownLabel,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.right,
-                style: ThemeTypography.numeralStyle(
-                  color: isNearest ? theme.accent : theme.textSecondary,
-                  fontSize: 14.5,
-                  fontWeight: isNearest ? FontWeight.w600 : FontWeight.w500,
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerRight,
+                child: Text(
+                  resolved.panelCountdownLabel,
+                  maxLines: 1,
+                  softWrap: false,
+                  textAlign: TextAlign.right,
+                  style: ThemeTypography.numeralStyle(
+                    color: isNearest ? theme.accent : theme.textSecondary,
+                    fontSize: 14.5,
+                    fontWeight: isNearest ? FontWeight.w600 : FontWeight.w500,
+                  ),
                 ),
               ),
             ),
@@ -892,10 +914,12 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
       _busy = true;
       _errorText = null;
     });
+    final store = widget.libraryStore;
+    final snapshot = store.captureAnniversarySnapshot();
+    var mutated = false;
     try {
-      final store = widget.libraryStore;
       if (_isEditing) {
-        store.updateAnniversary(
+        mutated = store.updateAnniversary(
           widget.existing!.id,
           title: cleanTitle,
           date: _dateText,
@@ -909,6 +933,7 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
           repeatYearly: _repeatYearly,
           isPrimary: _isPrimary,
         );
+        mutated = true;
       }
       await store.flushChanges();
       if (!mounted) return;
@@ -918,8 +943,10 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
             : _AnniversaryEditorOutcome.added,
       );
     } on FormatException {
+      if (mutated) store.restoreAnniversarySnapshot(snapshot);
       if (mounted) setState(() => _errorText = '请选择有效日期');
     } catch (_) {
+      if (mutated) store.restoreAnniversarySnapshot(snapshot);
       if (mounted) setState(() => _errorText = '保存失败，请重试');
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -933,12 +960,16 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
       _busy = true;
       _errorText = null;
     });
+    final store = widget.libraryStore;
+    final snapshot = store.captureAnniversarySnapshot();
+    var deleted = false;
     try {
-      widget.libraryStore.deleteAnniversary(existing.id);
-      await widget.libraryStore.flushChanges();
+      deleted = store.deleteAnniversary(existing.id);
+      await store.flushChanges();
       if (!mounted) return;
       _safePop(_AnniversaryEditorOutcome.deleted);
     } catch (_) {
+      if (deleted) store.restoreAnniversarySnapshot(snapshot);
       if (mounted) setState(() => _errorText = '删除失败，请重试');
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -949,24 +980,28 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
   Widget build(BuildContext context) {
     final theme = widget.theme;
     final isLight = theme.isLight;
-    final viewInsets = MediaQuery.viewInsetsOf(context);
+    final bool isTopRoute = ModalRoute.of(context)?.isCurrent ?? true;
+    final double effectiveInset = isTopRoute
+        ? MediaQuery.viewInsetsOf(context).bottom
+        : 0.0;
     final screenSize = MediaQuery.sizeOf(context);
-    final safeBottom = MediaQuery.paddingOf(context).bottom;
+    final padding = MediaQuery.paddingOf(context);
+    final safeTop = padding.top;
+    final safeBottom = padding.bottom;
     final double hPad = screenSize.width <= 340 ? 16.0 : 22.0;
     final Color fieldBg = isLight
         ? theme.surfaceSecondary.withValues(alpha: 0.55)
         : theme.surfaceSecondary.withValues(alpha: 0.85);
-    final double maxHeight =
-        (screenSize.height - viewInsets.bottom) * 0.86;
+    final Color shadowInk =
+        isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
+    final double avail =
+        (screenSize.height - effectiveInset - safeTop).clamp(120.0, 560.0);
+    final double maxHeight = effectiveInset > 0 ? avail : (avail * 0.90);
 
-    return AnimatedPadding(
-      duration: const Duration(milliseconds: 180),
-      curve: Curves.easeOutCubic,
-      padding: EdgeInsets.only(bottom: viewInsets.bottom),
+    return Padding(
+      padding: EdgeInsets.only(bottom: effectiveInset),
       child: ConstrainedBox(
-        constraints: BoxConstraints(
-          maxHeight: maxHeight.clamp(240.0, 560.0),
-        ),
+        constraints: BoxConstraints(maxHeight: maxHeight),
         child: Container(
           key: const Key('anniversary_editor_sheet'),
           decoration: BoxDecoration(
@@ -977,6 +1012,13 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
             border: Border(
               top: BorderSide(color: theme.cardBorderColor, width: 0.6),
             ),
+            boxShadow: <BoxShadow>[
+              BoxShadow(
+                color: shadowInk.withValues(alpha: isLight ? 0.10 : 0.36),
+                blurRadius: 28,
+                offset: const Offset(0, -6),
+              ),
+            ],
           ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -1060,6 +1102,7 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
                       TextField(
                         key: const Key('anniversary_title_input'),
                         controller: _titleCtrl,
+                        enabled: !_busy,
                         maxLength: 18,
                         style: ThemeTypography.bodyStyle(
                           color: theme.textPrimary,
@@ -1106,24 +1149,25 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
                         children: <Widget>[
                           for (final preset in _presetTitles)
                             SpringPressable(
-                              onTap: () {
-                                V3HapticsBridge.trigger('light_tap');
-                                setState(() {
-                                  _titleCtrl.text = preset;
-                                  _titleCtrl.selection =
-                                      TextSelection.collapsed(
-                                    offset: preset.length,
-                                  );
-                                  _errorText = null;
-                                  if (!_isEditing &&
-                                      preset == '在一起' &&
-                                      !widget.libraryStore.anniversaries.any(
-                                        (e) => e.isPrimary,
-                                      )) {
-                                    _isPrimary = true;
-                                  }
-                                });
-                              },
+                              onTap: _busy
+                                  ? null
+                                  : () {
+                                      V3HapticsBridge.trigger('light_tap');
+                                      setState(() {
+                                        _titleCtrl.text = preset;
+                                        _titleCtrl.selection =
+                                            TextSelection.collapsed(
+                                          offset: preset.length,
+                                        );
+                                        _errorText = null;
+                                        if (!_isEditing &&
+                                            preset == '在一起' &&
+                                            !widget.libraryStore.anniversaries
+                                                .any((e) => e.isPrimary)) {
+                                          _isPrimary = true;
+                                        }
+                                      });
+                                    },
                               borderRadius: 999,
                               rippleColor: theme.accent,
                               child: Container(
@@ -1150,7 +1194,7 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
                       // 日期选择行
                       InkWell(
                         key: const Key('anniversary_date_picker_row'),
-                        onTap: _pickDate,
+                        onTap: _busy ? null : _pickDate,
                         borderRadius: BorderRadius.circular(12),
                         child: Padding(
                           padding: const EdgeInsets.symmetric(vertical: 12),
@@ -1200,7 +1244,9 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
                         subtitle: '开启每年循环提醒，关闭为单次倒数',
                         value: _repeatYearly,
                         theme: theme,
-                        onChanged: (v) => setState(() => _repeatYearly = v),
+                        onChanged: _busy
+                            ? null
+                            : (v) => setState(() => _repeatYearly = v),
                       ),
                       Divider(
                         height: 0.6,
@@ -1214,7 +1260,9 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
                         subtitle: '设为在一起主纪念日，显示在首页顶栏',
                         value: _isPrimary,
                         theme: theme,
-                        onChanged: (v) => setState(() => _isPrimary = v),
+                        onChanged: _busy
+                            ? null
+                            : (v) => setState(() => _isPrimary = v),
                       ),
                       if (_errorText case final err?) ...<Widget>[
                         const SizedBox(height: 8),
@@ -1280,7 +1328,7 @@ class _EditorToggleRow extends StatelessWidget {
   final String subtitle;
   final bool value;
   final AdaptivePhotoTheme theme;
-  final ValueChanged<bool> onChanged;
+  final ValueChanged<bool>? onChanged;
 
   @override
   Widget build(BuildContext context) {
@@ -1324,6 +1372,12 @@ class _EditorToggleRow extends StatelessWidget {
             value: value,
             activeTrackColor: theme.accent,
             activeThumbColor: theme.onAccent,
+            inactiveTrackColor: theme.surfaceSecondary,
+            inactiveThumbColor:
+                theme.isLight ? theme.paperFrameBg : theme.textSecondary,
+            trackOutlineColor: WidgetStatePropertyAll<Color>(
+              theme.cardBorderColor,
+            ),
             onChanged: onChanged,
           ),
         ],

@@ -158,8 +158,8 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     with TickerProviderStateMixin, WidgetsBindingObserver {
   static final ValueNotifier<bool> _neverHideFallback = ValueNotifier<bool>(false);
   late final ExtendedPageController _pageController;
-  final Map<int, GlobalKey<ExtendedImageGestureState>> _gestureKeys =
-      <int, GlobalKey<ExtendedImageGestureState>>{};
+  final Map<String, GlobalKey<ExtendedImageGestureState>> _gestureKeys =
+      <String, GlobalKey<ExtendedImageGestureState>>{};
   final Map<String, double> _resolvedAspects = <String, double>{};
 
   late final AnimationController _flipController;
@@ -199,13 +199,19 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       <({int epoch, ImageProvider provider})>[];
   bool _showOverlay = true;
   bool _isPopping = false;
+  bool _deletingPhoto = false;
   bool _isFlipped = false;
+  String? _lastActivePhotoId;
   late String _activeAuthor;
 
   // 单指向下跟手拉回 / 向上 3D 掀卡翻面 / 背面下拉翻回指针状态
   int _activePointers = 0;
   int? _trackingPointer;
   Offset? _pointerStartPos;
+  Offset? _flipDragAnchorPos;
+  double _flipDragStartValue = 0.0;
+  bool _flipDragStartedOnBack = false;
+  bool _pointerInterruptedFlip = false;
   VelocityTracker? _velocityTracker;
   bool _isDraggingFlipUp = false;
   bool _isDraggingFlipDown = false;
@@ -438,8 +444,16 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       return;
     }
     final clamped = _currentIndex.clamp(0, remaining.length - 1);
-    _isZoomedNotifier.value = false;
-    _gestureKeys.clear();
+    final aliveIds = remaining.map((e) => e.photo.id).toSet();
+    _gestureKeys.removeWhere((id, _) => !aliveIds.contains(id));
+    final currentPhotoId = remaining[clamped].photo.id;
+    final bool photoReplaced =
+        _lastActivePhotoId != null && _lastActivePhotoId != currentPhotoId;
+    if (photoReplaced && !aliveIds.contains(_lastActivePhotoId)) {
+      _whisperController.clear();
+    }
+    _lastActivePhotoId = currentPhotoId;
+    _isZoomedNotifier.value = _currentImageScale() > 1.04;
     if (widget.hiddenSourcePhotoIdNotifier?.value != null) {
       widget.hiddenSourcePhotoIdNotifier!.value = null;
     }
@@ -565,7 +579,9 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   }
 
   double _currentImageScale() {
-    final state = _gestureKeys[_currentIndex]?.currentState;
+    final photoId = _currentPhotoOrNull()?.id;
+    if (photoId == null) return 1.0;
+    final state = _gestureKeys[photoId]?.currentState;
     return state?.gestureDetails?.totalScale ?? 1.0;
   }
 
@@ -872,8 +888,8 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     }
   }
 
-  void _handleGestureDetailsChanged(int index, GestureDetails? details) {
-    if (!mounted || index != _currentIndex) return;
+  void _handleGestureDetailsChanged(String photoId, GestureDetails? details) {
+    if (!mounted || photoId != _currentPhotoOrNull()?.id) return;
     final bool zoomed = (details?.totalScale ?? 1.0) > 1.04;
     if (zoomed) {
       _stopLivePhotoPlayback();
@@ -908,7 +924,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       } else {
         if (!photo.hasLocalMotionVideo) return;
         if (_currentImageScale() > 1.04 || _isZoomedNotifier.value) {
-          _gestureKeys[_currentIndex]?.currentState?.reset();
+          _gestureKeys[photo.id]?.currentState?.reset();
           _isZoomedNotifier.value = false;
         }
         unawaited(_startLivePhotoPlayback(photo, isManualReplay: true));
@@ -935,7 +951,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
         );
       } else {
         if (_currentImageScale() > 1.04 || _isZoomedNotifier.value) {
-          _gestureKeys[_currentIndex]?.currentState?.reset();
+          _gestureKeys[photo.id]?.currentState?.reset();
           _isZoomedNotifier.value = false;
         }
         _motionState.value = _motionState.value.copyWith(
@@ -1055,9 +1071,17 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
 
   void _onPointerDown(PointerDownEvent event) {
     _activePointers += 1;
-    if (_activePointers == 1 && !_isFlipped && !_isPopping) {
+    if (_activePointers == 1 && !_isPopping) {
       _cancelPullReset();
-      if (_currentImageScale() > 1.04) {
+      final bool midFlip =
+          _flipController.isAnimating ||
+          (_flipController.value > 0.02 && _flipController.value < 0.98);
+      if (midFlip) {
+        _flipController.stop();
+      }
+      final double liveFlipVal = _flipController.value.clamp(0.0, 1.0);
+      final bool effectiveOnBack = midFlip ? liveFlipVal > 0.5 : _isFlipped;
+      if (!effectiveOnBack && !midFlip && _currentImageScale() > 1.04) {
         _trackingPointer = null;
         _isDraggingFlipUp = false;
         _isDraggingFlipDown = false;
@@ -1069,6 +1093,10 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       }
       _trackingPointer = event.pointer;
       _pointerStartPos = event.position;
+      _flipDragAnchorPos = event.position;
+      _flipDragStartValue = liveFlipVal;
+      _flipDragStartedOnBack = effectiveOnBack;
+      _pointerInterruptedFlip = midFlip;
       _velocityTracker = VelocityTracker.withKind(event.kind)
         ..addPosition(event.timeStamp, event.position);
       _isDraggingFlipUp = false;
@@ -1077,15 +1105,6 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       _magneticSnapFired = false;
       _pinchStartedUnzoomed = false;
       _pinchMinScaleReached = 1.0;
-    } else if (_activePointers == 1 && _isFlipped && !_isPopping) {
-      _trackingPointer = event.pointer;
-      _pointerStartPos = event.position;
-      _velocityTracker = VelocityTracker.withKind(event.kind)
-        ..addPosition(event.timeStamp, event.position);
-      _isDraggingFlipUp = false;
-      _isDraggingFlipDown = false;
-      _isPullingDown = false;
-      _magneticSnapFired = false;
     } else if (_activePointers == 2 && !_isFlipped && !_isPopping) {
       final bool wasPulling =
           _isPullingDown ||
@@ -1132,7 +1151,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   }
 
   void _onPointerMove(PointerMoveEvent event) {
-    if (_isFlipped) {
+    if (_flipDragStartedOnBack) {
       if (_activePointers != 1 ||
           event.pointer != _trackingPointer ||
           _pointerStartPos == null ||
@@ -1149,6 +1168,8 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
             totalDelta.dy.abs() > totalDelta.dx.abs() * 1.35 &&
             listAtTop) {
           FocusManager.instance.primaryFocus?.unfocus();
+          _flipDragAnchorPos = event.position;
+          _flipDragStartValue = _flipController.value.clamp(0.0, 1.0);
           setState(() => _isDraggingFlipDown = true);
         } else {
           return;
@@ -1156,9 +1177,11 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       }
 
       final screenH = MediaQuery.sizeOf(context).height.clamp(420.0, 1400.0);
-      final pullProgress =
-          ((totalDelta.dy - 12.0) / (screenH * 0.38)).clamp(0.0, 1.0);
-      _flipController.value = (1.0 - pullProgress).clamp(0.0, 1.0);
+      final double dragDy =
+          event.position.dy - (_flipDragAnchorPos ?? _pointerStartPos!).dy;
+      final nextVal =
+          (_flipDragStartValue - dragDy / (screenH * 0.38)).clamp(0.0, 1.0);
+      _flipController.value = nextVal;
       if (!_magneticSnapFired && _flipController.value <= 0.58) {
         _magneticSnapFired = true;
         V3HapticsBridge.trigger('magnetic_snap');
@@ -1185,7 +1208,9 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
         _pointerStartPos == null ||
         _isPopping ||
         _sparkleController.isWandActive ||
-        _currentImageScale() > 1.04) {
+        (!_isDraggingFlipUp &&
+            _flipController.value <= 0.02 &&
+            _currentImageScale() > 1.04)) {
       return;
     }
 
@@ -1205,10 +1230,13 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       return;
     }
 
-    // 2. 上推 3D 掀卡翻面判定
+    // 2. 上推 3D 掀卡翻面（支持翻面中途无缝顺滑反推回正，零角度跳变）
     if (_isDraggingFlipUp) {
       final screenH = MediaQuery.sizeOf(context).height.clamp(420.0, 1400.0);
-      final v = ((-totalDelta.dy - 12.0) / (screenH * 0.38)).clamp(0.0, 1.0);
+      final double dragUpDy =
+          (_flipDragAnchorPos ?? _pointerStartPos!).dy - event.position.dy;
+      final v =
+          (_flipDragStartValue + dragUpDy / (screenH * 0.38)).clamp(0.0, 1.0);
       _flipController.value = v;
       if (!_magneticSnapFired && v >= 0.42) {
         _magneticSnapFired = true;
@@ -1217,10 +1245,12 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       return;
     }
 
-    // 初次进入单向手势分流（提高竖向斜率门槛至 1.35，减少左右高速切图误触）
+    // 初次进入单向手势分流（翻面未归零 value > 0.02 或刚打断翻面动画时严禁误入下拉退场）
     if (totalDelta.dy.abs() > 10.0 &&
         totalDelta.dy.abs() > totalDelta.dx.abs() * 1.35) {
-      if (totalDelta.dy > 0) {
+      if (totalDelta.dy > 0 &&
+          !_pointerInterruptedFlip &&
+          _flipController.value <= 0.02) {
         final entries = _liveEntries;
         if (entries.isNotEmpty && _currentIndex < entries.length) {
           final photoId = entries[_currentIndex].photo.id;
@@ -1232,6 +1262,8 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
         _isPullingDownNotifier.value = true;
       } else {
         _stopLivePhotoPlayback();
+        _flipDragAnchorPos = event.position;
+        _flipDragStartValue = _flipController.value.clamp(0.0, 1.0);
         setState(() {
           _isDraggingFlipUp = true;
         });
@@ -1573,14 +1605,19 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                         clearAutoPlayMark: true,
                         resetAnimatedImagePause: true,
                       );
-                      await performAlbumDeletion(
-                        context,
-                        widget.libraryStore,
-                        () => widget.libraryStore.deletePhotos(
-                          albumId: entry.album.albumId,
-                          photoIds: <String>[entry.photo.id],
-                        ),
-                      );
+                      _deletingPhoto = true;
+                      try {
+                        await performAlbumDeletion(
+                          context,
+                          widget.libraryStore,
+                          () => widget.libraryStore.deletePhotos(
+                            albumId: entry.album.albumId,
+                            photoIds: <String>[entry.photo.id],
+                          ),
+                        );
+                      } finally {
+                        _deletingPhoto = false;
+                      }
                       if (!mounted) return;
                       _reconcileEntriesAfterMutation();
                     },
@@ -1598,7 +1635,8 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
 
   @override
   Widget build(BuildContext context) {
-    final media = MediaQuery.of(context);
+    final Size screenSize = MediaQuery.sizeOf(context);
+    final double devicePixelRatio = MediaQuery.devicePixelRatioOf(context);
     final reduceMotion = AppMotion.reduceMotionOf(context);
 
     return PopScope(
@@ -1616,9 +1654,12 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
         builder: (context, _) {
           final entries = _liveEntries;
           if (entries.isEmpty) {
-            if (!_isPopping) {
+            if (!_isPopping && !_deletingPhoto) {
               WidgetsBinding.instance.addPostFrameCallback((_) {
-                if (mounted && !_isPopping && _liveEntries.isEmpty) {
+                if (mounted &&
+                    !_isPopping &&
+                    !_deletingPhoto &&
+                    _liveEntries.isEmpty) {
                   _reconcileEntriesAfterMutation();
                 }
               });
@@ -1635,6 +1676,27 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
           }
           final currentEntry = entries[safeIdx];
           final currentPhoto = currentEntry.photo;
+          final previousPhotoId = _lastActivePhotoId;
+          if (previousPhotoId != null && previousPhotoId != currentPhoto.id) {
+            final bool removedFromEntries = !entries.any(
+              (e) => e.photo.id == previousPhotoId,
+            );
+            _lastActivePhotoId = currentPhoto.id;
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted) return;
+              final latestEntries = _liveEntries;
+              if (latestEntries.isEmpty) return;
+              final aliveIds = latestEntries.map((e) => e.photo.id).toSet();
+              _gestureKeys.removeWhere((id, _) => !aliveIds.contains(id));
+              if (removedFromEntries) {
+                _whisperController.clear();
+              }
+              _isZoomedNotifier.value = _currentImageScale() > 1.04;
+              _syncZoomHandle(_currentIndex.clamp(0, latestEntries.length - 1));
+            });
+          } else {
+            _lastActivePhotoId = currentPhoto.id;
+          }
           final activeMotionPhotoId = _motionState.value.photoId;
           if (activeMotionPhotoId != null &&
               activeMotionPhotoId != currentPhoto.id) {
@@ -1666,46 +1728,62 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
           );
 
           Widget buildBackPostcard() {
-            return ValueListenableBuilder<Offset>(
-              valueListenable: TiltSensorService.instance.tilt,
-              builder: (context, tilt, _) {
-                return FloatingCrystalPostcard(
-                  photo: currentPhoto,
-                  whispers: whispers,
-                  activeAuthor: _activeAuthor,
-                  authorOptions: _authorOptions(),
-                  theme: theme,
-                  tilt: reduceMotion ? Offset.zero : tilt,
-                  textController: _whisperController,
-                  scrollController: _whisperScrollController,
-                  disableListScroll: _isDraggingFlipDown,
-                  onAuthorChanged: (author) {
-                    V3HapticsBridge.trigger('glass_switch');
-                    setState(() => _activeAuthor = author);
-                  },
-                  onSubmit: () => _submitWhisper(currentPhoto),
-                  onFlipBack: () => _snapFlipTo(false),
-                  onExportPostcard: () => showPostcardExportSheet(
-                    context,
-                    entry: currentEntry,
-                    libraryStore: widget.libraryStore,
-                    interactionStore: widget.interactionStore,
+            return RepaintBoundary(
+              child: Builder(
+                builder: (backCtx) {
+                  final double keyboardBottom =
+                      MediaQuery.viewInsetsOf(backCtx).bottom;
+                  Widget postcard = FloatingCrystalPostcard(
+                    photo: currentPhoto,
+                    whispers: whispers,
+                    activeAuthor: _activeAuthor,
+                    authorOptions: _authorOptions(),
                     theme: theme,
-                  ),
-                );
-              },
+                    tilt: Offset.zero,
+                    textController: _whisperController,
+                    scrollController: _whisperScrollController,
+                    disableListScroll: _isDraggingFlipDown,
+                    onAuthorChanged: (author) {
+                      V3HapticsBridge.trigger('glass_switch');
+                      setState(() => _activeAuthor = author);
+                    },
+                    onSubmit: () => _submitWhisper(currentPhoto),
+                    onFlipBack: () => _snapFlipTo(false),
+                    onExportPostcard: () => showPostcardExportSheet(
+                      context,
+                      entry: currentEntry,
+                      libraryStore: widget.libraryStore,
+                      interactionStore: widget.interactionStore,
+                      theme: theme,
+                    ),
+                  );
+                  if (keyboardBottom > 0) {
+                    postcard = MediaQuery.removePadding(
+                      context: backCtx,
+                      removeBottom: true,
+                      child: Padding(
+                        padding: EdgeInsets.only(bottom: keyboardBottom),
+                        child: postcard,
+                      ),
+                    );
+                  }
+                  return postcard;
+                },
+              ),
             );
           }
 
           // 常驻保活正面 PageView 子树，避免翻至背面卸载后再切回正面时
           // ScrollPosition 误按旧 initialPage 复位跳回最初打开的那一张。
           final Widget frontPhotoLayer = _buildFrontPhotoPageView(
-            media,
+            screenSize,
+            devicePixelRatio,
             reduceMotion,
             entries,
             currentPhoto,
             theme,
           );
+          Widget? cachedBackCard;
 
           final Widget viewerCardLayer = reduceMotion
               ? Stack(
@@ -1807,7 +1885,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                             ),
                           ),
                           if (showBack)
-                            Transform(
+                            cachedBackCard ??= Transform(
                               alignment: Alignment.center,
                               transform: Matrix4.rotationX(math.pi),
                               child: buildBackPostcard(),
@@ -1829,7 +1907,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                     builder: (context, pull, bgChild) {
                       final double pullFade = pull.offset.dy <= 0.5
                           ? 1.0
-                          : (1.0 - pull.offset.dy / (media.size.height * 0.45))
+                          : (1.0 - pull.offset.dy / (screenSize.height * 0.45))
                               .clamp(0.0, 1.0);
                       return Opacity(opacity: pullFade, child: bgChild);
                     },
@@ -1879,7 +1957,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                 onPointerCancel: _onPointerUpOrCancel,
                 child: Scaffold(
                   backgroundColor: Colors.transparent,
-                  resizeToAvoidBottomInset: true,
+                  resizeToAvoidBottomInset: false,
                   body: Stack(
                     fit: StackFit.expand,
                     children: <Widget>[
@@ -2010,7 +2088,8 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   }
 
   Widget _buildFrontPhotoPageView(
-    MediaQueryData media,
+    Size screenSize,
+    double devicePixelRatio,
     bool reduceMotion,
     List<LibraryPhotoEntry> entries,
     PhotoItem currentPhoto,
@@ -2070,12 +2149,13 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
             final photo = entries[index].photo;
             final thumbProvider = widget.thumbnailProviders[photo.id];
             final gestureKey = _gestureKeys.putIfAbsent(
-              index,
+              photo.id,
               () => GlobalKey<ExtendedImageGestureState>(),
             );
 
             Widget buildExtendedImage(ImageProvider imageProvider) {
               return ExtendedImage(
+                key: ValueKey<String>('viewer_img_${photo.id}'),
                 extendedImageGestureKey: gestureKey,
                 image: imageProvider,
                 fit: BoxFit.contain,
@@ -2095,7 +2175,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                     inPageView: true,
                     initialAlignment: InitialAlignment.center,
                     gestureDetailsIsChanged: (details) =>
-                        _handleGestureDetailsChanged(index, details),
+                        _handleGestureDetailsChanged(photo.id, details),
                   );
                 },
                 loadStateChanged: (state) {
@@ -2155,13 +2235,13 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                   final provider = shouldAnimate
                       ? PhotoImageProviders.fullScreen(
                           photo.assetPath,
-                          logicalScreenWidth: media.size.width,
-                          devicePixelRatio: media.devicePixelRatio,
+                          logicalScreenWidth: screenSize.width,
+                          devicePixelRatio: devicePixelRatio,
                         )
                       : PhotoImageProviders.stillFullScreen(
                           photo.assetPath,
-                          logicalScreenWidth: media.size.width,
-                          devicePixelRatio: media.devicePixelRatio,
+                          logicalScreenWidth: screenSize.width,
+                          devicePixelRatio: devicePixelRatio,
                         );
                   return buildExtendedImage(provider);
                 },
@@ -2169,8 +2249,8 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
             } else {
               final fullProvider = PhotoImageProviders.fullScreen(
                 photo.assetPath,
-                logicalScreenWidth: media.size.width,
-                devicePixelRatio: media.devicePixelRatio,
+                logicalScreenWidth: screenSize.width,
+                devicePixelRatio: devicePixelRatio,
               );
               final baseImage = buildExtendedImage(fullProvider);
               if (photo.isLivePhoto && photo.hasLocalMotionVideo) {
@@ -2211,11 +2291,16 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
             }
 
             if (reduceMotion) {
-              return imageWidget;
+              return KeyedSubtree(
+                key: ValueKey<String>(photo.id),
+                child: imageWidget,
+              );
             }
 
-            return ClipRect(
-              child: AnimatedBuilder(
+            return KeyedSubtree(
+              key: ValueKey<String>(photo.id),
+              child: ClipRect(
+                child: AnimatedBuilder(
                 animation: _pageController,
                 builder: (context, child) {
                   final double page = (_pageController.hasClients &&
@@ -2226,7 +2311,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                   if (delta >= 0.0 || delta <= -1.0) {
                     return child!;
                   }
-                  final double lagDx = -delta * media.size.width * 0.40;
+                  final double lagDx = -delta * screenSize.width * 0.40;
                   final double scale = (1.0 + delta * 0.06).clamp(0.92, 1.0);
                   return Transform.translate(
                     offset: Offset(lagDx, 0),
@@ -2238,6 +2323,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                 },
                 child: imageWidget,
               ),
+            ),
             );
           },
         ),

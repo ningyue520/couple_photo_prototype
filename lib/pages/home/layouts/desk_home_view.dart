@@ -399,14 +399,33 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
               ),
             ),
 
-            // 2. 桌面下半区「双把玩小物」：左 3D 可抽拉相纸叠 + 右实体台历便签卡
+            // 2. 桌面下半区「双把玩小物」：左 3D 可抽拉相纸叠 + 右方案 2 轻日历徽章分栏卡
+            // 右卡通过 ValueListenableBuilder.child 复用，拨动左叠切册零重建右卡
             SliverToBoxAdapter(
               child: constrainStage(
                 Padding(
                   padding: EdgeInsets.fromLTRB(hPad, 0, hPad, sectionGap),
                   child: ValueListenableBuilder<String?>(
                     valueListenable: _focusedAlbumId,
-                    builder: (context, focusedId, _) {
+                    child: DeskCalendarMemoCard(
+                      theme: theme,
+                      screenWidth: screenWidth,
+                      coupleLabel: widget.coupleLabel,
+                      coupleSignature: widget.coupleSignature,
+                      togetherDays: widget.togetherDays,
+                      nextMilestoneSummary: widget.nextMilestoneSummary,
+                      nearestAnniversary: widget.nearestAnniversary,
+                      anniversaryCount: widget.anniversaryCount,
+                      capsule: widget.capsule,
+                      capsuleDismissed: widget.capsuleDismissed,
+                      motionCount: widget.motionEntries.length,
+                      albumCount: albums.length,
+                      compactHeight: isCompactHeight,
+                      onCoupleProfileTap: widget.onCoupleProfileTap,
+                      onOpenMotionMoments: widget.onOpenMotionMoments,
+                      onCapsuleQuickTap: widget.onCapsuleQuickTap,
+                    ),
+                    builder: (context, focusedId, memoCardChild) {
                       final focusIdx = _resolveSafeFocusIndex(albums, focusedId);
                       return _DeskInteractivePropsRow(
                         albums: albums,
@@ -415,20 +434,9 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
                         screenWidth: screenWidth,
                         dpr: dpr,
                         compactHeight: isCompactHeight,
-                        coupleLabel: widget.coupleLabel,
-                        coupleSignature: widget.coupleSignature,
-                        togetherDays: widget.togetherDays,
-                        nextMilestoneSummary: widget.nextMilestoneSummary,
-                        nearestAnniversary: widget.nearestAnniversary,
-                        anniversaryCount: widget.anniversaryCount,
-                        capsule: widget.capsule,
-                        capsuleDismissed: widget.capsuleDismissed,
-                        motionCount: widget.motionEntries.length,
+                        memoCardChild: memoCardChild!,
                         onFocusChanged: _selectFocusedIndex,
                         onOpenAlbum: widget.onOpenAlbum,
-                        onCoupleProfileTap: widget.onCoupleProfileTap,
-                        onOpenMotionMoments: widget.onOpenMotionMoments,
-                        onCapsuleQuickTap: widget.onCapsuleQuickTap,
                       );
                     },
                   ),
@@ -823,7 +831,7 @@ class DeskEmptyGalleryStage extends StatelessWidget {
     final bool ultraNarrow = screenWidth <= 340;
     final double deckWidth = screenWidth >= 520
         ? 146.0
-        : (ultraNarrow ? 104.0 : 120.0);
+        : (ultraNarrow ? 96.0 : 120.0);
     final double deckHeight = compactHeight ? 90.0 : 112.0;
     final double gap = ultraNarrow ? 10.0 : 14.0;
     final double topGap = compactHeight ? 2.0 : 8.0;
@@ -856,6 +864,7 @@ class DeskEmptyGalleryStage extends StatelessWidget {
               Expanded(
                 child: DeskCalendarMemoCard(
                   theme: theme,
+                  screenWidth: screenWidth,
                   coupleLabel: coupleLabel,
                   coupleSignature: coupleSignature,
                   togetherDays: togetherDays,
@@ -1128,7 +1137,7 @@ class _DeskEmptyPrintStack extends StatelessWidget {
 }
 
 /// 桌面下半区双把玩小物排布：
-/// 左：3D 可抽拉相册相纸叠；右：实体桌面台历便签卡。
+/// 左：3D 可抽拉相册相纸叠；右：方案 2 轻日历徽章分栏卡（由父级复用避免抽牌重建）。
 class _DeskInteractivePropsRow extends StatelessWidget {
   const _DeskInteractivePropsRow({
     required this.albums,
@@ -1137,20 +1146,9 @@ class _DeskInteractivePropsRow extends StatelessWidget {
     required this.screenWidth,
     required this.dpr,
     required this.compactHeight,
-    required this.coupleLabel,
-    required this.coupleSignature,
-    required this.togetherDays,
-    required this.nextMilestoneSummary,
-    this.nearestAnniversary,
-    this.anniversaryCount = 0,
-    required this.capsule,
-    required this.capsuleDismissed,
-    required this.motionCount,
+    required this.memoCardChild,
     required this.onFocusChanged,
     required this.onOpenAlbum,
-    required this.onCoupleProfileTap,
-    required this.onOpenMotionMoments,
-    required this.onCapsuleQuickTap,
   });
 
   final List<AlbumModel> albums;
@@ -1159,27 +1157,16 @@ class _DeskInteractivePropsRow extends StatelessWidget {
   final double screenWidth;
   final double dpr;
   final bool compactHeight;
-  final String coupleLabel;
-  final String coupleSignature;
-  final int? togetherDays;
-  final String? nextMilestoneSummary;
-  final ResolvedAnniversary? nearestAnniversary;
-  final int anniversaryCount;
-  final MemoriesCapsulePayload? capsule;
-  final bool capsuleDismissed;
-  final int motionCount;
+  final Widget memoCardChild;
   final ValueChanged<int> onFocusChanged;
   final ValueChanged<AlbumModel> onOpenAlbum;
-  final VoidCallback onCoupleProfileTap;
-  final VoidCallback onOpenMotionMoments;
-  final VoidCallback onCapsuleQuickTap;
 
   @override
   Widget build(BuildContext context) {
     final bool ultraNarrow = screenWidth <= 340;
     final double deckWidth = screenWidth >= 520
         ? 146.0
-        : (ultraNarrow ? 104.0 : 120.0);
+        : (ultraNarrow ? 96.0 : 120.0);
     final double deckHeight = compactHeight ? 90.0 : 112.0;
     final double gap = ultraNarrow ? 10.0 : 14.0;
 
@@ -1198,25 +1185,7 @@ class _DeskInteractivePropsRow extends StatelessWidget {
           onOpenAlbum: onOpenAlbum,
         ),
         SizedBox(width: gap),
-        Expanded(
-          child: DeskCalendarMemoCard(
-            theme: theme,
-            coupleLabel: coupleLabel,
-            coupleSignature: coupleSignature,
-            togetherDays: togetherDays,
-            nextMilestoneSummary: nextMilestoneSummary,
-            nearestAnniversary: nearestAnniversary,
-            anniversaryCount: anniversaryCount,
-            capsule: capsule,
-            capsuleDismissed: capsuleDismissed,
-            motionCount: motionCount,
-            albumCount: albums.length,
-            compactHeight: compactHeight,
-            onCoupleProfileTap: onCoupleProfileTap,
-            onOpenMotionMoments: onOpenMotionMoments,
-            onCapsuleQuickTap: onCapsuleQuickTap,
-          ),
-        ),
+        Expanded(child: memoCardChild),
       ],
     );
   }
@@ -1851,6 +1820,7 @@ class DeskCalendarMemoCard extends StatelessWidget {
   const DeskCalendarMemoCard({
     super.key,
     required this.theme,
+    this.screenWidth,
     required this.coupleLabel,
     required this.coupleSignature,
     required this.togetherDays,
@@ -1867,7 +1837,16 @@ class DeskCalendarMemoCard extends StatelessWidget {
     required this.onCapsuleQuickTap,
   });
 
+  /// 方案 2 轻日历徽章柔和底色（暗色混色 0.11 确保 8-bit 月份小字 WCAG AA >= 5.0:1）。
+  static Color resolveBadgeBackground(AdaptivePhotoTheme theme) {
+    return Color.alphaBlend(
+      theme.accent.withValues(alpha: theme.isLight ? 0.10 : 0.11),
+      theme.paperFrameBg,
+    );
+  }
+
   final AdaptivePhotoTheme theme;
+  final double? screenWidth;
   final String coupleLabel;
   final String coupleSignature;
   final int? togetherDays;
@@ -1888,14 +1867,11 @@ class DeskCalendarMemoCard extends StatelessWidget {
     final pack = theme.pack;
     final double cardRadius = pack.cardRadius;
     final double targetHeight = compactHeight ? 90.0 : 112.0;
-    final double screenWidth = MediaQuery.sizeOf(context).width;
-    final bool ultraNarrow = screenWidth <= 340;
+    final double effectiveWidth = screenWidth ?? MediaQuery.sizeOf(context).width;
+    final bool ultraNarrow = effectiveWidth <= 340;
     final Color shadowInk =
         theme.isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
-    final Color badgeBg = Color.alphaBlend(
-      theme.accent.withValues(alpha: theme.isLight ? 0.10 : 0.16),
-      theme.paperFrameBg,
-    );
+    final Color badgeBg = resolveBadgeBackground(theme);
 
     final List<BoxShadow> cardShadows = pack.shadowStrength <= 0.01
         ? const <BoxShadow>[]
@@ -1918,12 +1894,12 @@ class DeskCalendarMemoCard extends StatelessWidget {
 
     final nearest = nearestAnniversary;
     final double badgeWidth = ultraNarrow
-        ? (compactHeight ? 44.0 : 50.0)
+        ? (compactHeight ? 42.0 : 48.0)
         : (compactHeight ? 50.0 : 58.0);
     final double badgeHeight = compactHeight ? 62.0 : 80.0;
-    final double dividerGap = ultraNarrow ? 8.0 : 12.0;
-    final double hPad = ultraNarrow ? 10.0 : 13.0;
-    final double vPad = compactHeight ? 8.0 : 12.0;
+    final double dividerGap = ultraNarrow ? 6.0 : 12.0;
+    final double hPad = ultraNarrow ? 8.0 : 13.0;
+    final double vPad = compactHeight ? 6.0 : 12.0;
 
     return SpringPressable(
       onTap: onCoupleProfileTap,
@@ -1934,7 +1910,10 @@ class DeskCalendarMemoCard extends StatelessWidget {
         key: const Key('desk_calendar_memo_card'),
         duration: pack.effectiveSwitchDuration(context),
         curve: pack.switchCurve,
-        constraints: BoxConstraints(minHeight: targetHeight),
+        constraints: BoxConstraints(
+          minHeight: targetHeight,
+          maxHeight: compactHeight ? targetHeight : double.infinity,
+        ),
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(cardRadius),
           color: theme.paperFrameBg,
@@ -2008,7 +1987,7 @@ class DeskCalendarMemoCard extends StatelessWidget {
                 color: theme.dividerColor,
               ),
               SizedBox(width: dividerGap),
-              // 右侧：居中紧凑信息区（绝不使用 spaceBetween 产生死白）
+              // 右侧：居中紧凑信息区（名称保留 ellipsis 不缩成蚂蚁字；倒计时/副标/空态 FittedBox 防裁字）
               Expanded(
                 child: nearest != null
                     ? Column(
@@ -2022,34 +2001,42 @@ class DeskCalendarMemoCard extends StatelessWidget {
                             overflow: TextOverflow.ellipsis,
                             style: ThemeTypography.sectionHeadingStyle(
                               color: theme.textPrimary,
-                              fontSize: compactHeight ? 13.5 : 15.0,
-                              height: 1.2,
+                              fontSize: compactHeight ? 12.5 : 15.0,
+                              height: 1.15,
                               fontWeight: FontWeight.w600,
                             ),
                           ),
-                          SizedBox(height: compactHeight ? 3.0 : 4.5),
-                          Text(
-                            nearest.cardCountdownLabel,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: ThemeTypography.numeralStyle(
-                              color: theme.accent,
-                              fontSize: compactHeight ? 12.5 : 13.8,
-                              height: 1.2,
-                              fontWeight: FontWeight.w600,
+                          SizedBox(height: compactHeight ? 2.0 : 4.5),
+                          FittedBox(
+                            fit: BoxFit.scaleDown,
+                            alignment: Alignment.centerLeft,
+                            child: Text(
+                              nearest.cardCountdownLabel,
+                              maxLines: 1,
+                              softWrap: false,
+                              style: ThemeTypography.numeralStyle(
+                                color: theme.accent,
+                                fontSize: compactHeight ? 12.0 : 13.8,
+                                height: 1.15,
+                                fontWeight: FontWeight.w600,
+                              ),
                             ),
                           ),
-                          SizedBox(height: compactHeight ? 3.0 : 5.5),
-                          Text(
-                            anniversaryCount > 1
-                                ? '共 $anniversaryCount 个纪念日 ›'
-                                : '管理纪念日 ›',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: ThemeTypography.metaStyle(
-                              color: theme.textSecondary,
-                              fontSize: compactHeight ? 10.5 : 11.5,
-                              height: 1.2,
+                          SizedBox(height: compactHeight ? 2.0 : 5.5),
+                          FittedBox(
+                            fit: BoxFit.scaleDown,
+                            alignment: Alignment.centerLeft,
+                            child: Text(
+                              anniversaryCount > 1
+                                  ? '共 $anniversaryCount 个纪念日 ›'
+                                  : '管理纪念日 ›',
+                              maxLines: 1,
+                              softWrap: false,
+                              style: ThemeTypography.metaStyle(
+                                color: theme.textSecondary,
+                                fontSize: compactHeight ? 10.0 : 11.5,
+                                height: 1.15,
+                              ),
                             ),
                           ),
                         ],
@@ -2059,26 +2046,34 @@ class DeskCalendarMemoCard extends StatelessWidget {
                         mainAxisAlignment: MainAxisAlignment.center,
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: <Widget>[
-                          Text(
-                            '记录重要纪念日',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: ThemeTypography.sectionHeadingStyle(
-                              color: theme.textPrimary,
-                              fontSize: compactHeight ? 13.0 : 14.5,
-                              height: 1.25,
-                              fontWeight: FontWeight.w600,
+                          FittedBox(
+                            fit: BoxFit.scaleDown,
+                            alignment: Alignment.centerLeft,
+                            child: Text(
+                              '记录重要纪念日',
+                              maxLines: 1,
+                              softWrap: false,
+                              style: ThemeTypography.sectionHeadingStyle(
+                                color: theme.textPrimary,
+                                fontSize: compactHeight ? 12.8 : 14.5,
+                                height: 1.2,
+                                fontWeight: FontWeight.w600,
+                              ),
                             ),
                           ),
                           SizedBox(height: compactHeight ? 3.0 : 5.0),
-                          Text(
-                            '添加专属日子 ›',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: ThemeTypography.metaStyle(
-                              color: theme.textSecondary,
-                              fontSize: compactHeight ? 11.0 : 12.0,
-                              height: 1.25,
+                          FittedBox(
+                            fit: BoxFit.scaleDown,
+                            alignment: Alignment.centerLeft,
+                            child: Text(
+                              '添加专属日子 ›',
+                              maxLines: 1,
+                              softWrap: false,
+                              style: ThemeTypography.metaStyle(
+                                color: theme.textSecondary,
+                                fontSize: compactHeight ? 10.8 : 12.0,
+                                height: 1.2,
+                              ),
                             ),
                           ),
                         ],

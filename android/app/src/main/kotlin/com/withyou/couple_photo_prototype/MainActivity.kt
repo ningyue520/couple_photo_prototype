@@ -777,6 +777,19 @@ class MainActivity : FlutterActivity() {
         backupArchive.onHostResumed()
         postcardExport.onHostResumed()
     }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && resumed) {
+            mediaImport.onHostWindowFocusGained()
+            audioImport.onHostWindowFocusGained()
+            backupArchive.onHostWindowFocusGained()
+        } else if (!hasFocus) {
+            mediaImport.onHostPaused()
+            audioImport.onHostPaused()
+            backupArchive.onHostPaused()
+        }
+    }
     override fun onPause() {
         resumed = false
         unregisterTilt()

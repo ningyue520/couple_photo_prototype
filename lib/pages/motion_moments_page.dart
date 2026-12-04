@@ -373,11 +373,17 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
         ),
         actions: <Widget>[
           TextButton(
-            onPressed: () => Navigator.of(dCtx).pop(false),
+            onPressed: () {
+              if (ModalRoute.of(dCtx)?.isCurrent != true) return;
+              Navigator.of(dCtx).pop(false);
+            },
             child: Text('取消', style: TextStyle(color: theme.textSecondary)),
           ),
           TextButton(
-            onPressed: () => Navigator.of(dCtx).pop(true),
+            onPressed: () {
+              if (ModalRoute.of(dCtx)?.isCurrent != true) return;
+              Navigator.of(dCtx).pop(true);
+            },
             child: Text(
               '确认删除',
               style: TextStyle(color: theme.dangerColor),
@@ -440,8 +446,30 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
         }
         final validSelectedKeys =
             _selectedCompositeKeys.intersection(validFilterKeys);
+        final bool effectiveSelecting =
+            _isSelecting && filteredEntries.isNotEmpty;
+        if (_isSelecting && filteredEntries.isEmpty) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted && _isSelecting) {
+              setState(() {
+                _isSelecting = false;
+                _selectedCompositeKeys.clear();
+              });
+            }
+          });
+        }
 
-        return AnnotatedRegion<SystemUiOverlayStyle>(
+        return PopScope(
+          canPop: !effectiveSelecting,
+          onPopInvokedWithResult: (didPop, _) {
+            if (!didPop && _isSelecting) {
+              setState(() {
+                _isSelecting = false;
+                _selectedCompositeKeys.clear();
+              });
+            }
+          },
+          child: AnnotatedRegion<SystemUiOverlayStyle>(
           value: SystemUiOverlayStyle(
             statusBarColor: Colors.transparent,
             statusBarIconBrightness: theme.statusBarIconBrightness,
@@ -740,6 +768,10 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                                   SpringPressable(
                                     key: const Key('motion_select_toggle'),
                                     onTap: () {
+                                      if (!_isSelecting &&
+                                          filteredEntries.isEmpty) {
+                                        return;
+                                      }
                                       V3HapticsBridge.trigger('light_tap');
                                       setState(() {
                                         _isSelecting = !_isSelecting;
@@ -939,13 +971,13 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                       ],
                       SliverToBoxAdapter(
                         child: SizedBox(
-                          height: safeBottom + (_isSelecting ? 104 : 40),
+                          height: safeBottom + (effectiveSelecting ? 104 : 40),
                         ),
                       ),
                     ],
                   ],
                 ),
-                if (_isSelecting)
+                if (effectiveSelecting)
                   Positioned(
                     left: 18,
                     right: 18,
@@ -975,6 +1007,7 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
               ],
             ),
           ),
+        ),
         );
       },
     );

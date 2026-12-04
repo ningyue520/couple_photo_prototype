@@ -6,6 +6,7 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
@@ -333,22 +334,35 @@ internal class AudioImportController(private val activity: Activity) {
     private val audioDir: File by lazy { File(activity.filesDir, "user_audio").apply { mkdirs() } }
     private val busy = AtomicBoolean(false)
     @Volatile
+    private var runningInBackground = false
+    @Volatile
     private var pendingResult: MethodChannel.Result? = null
     @Volatile
     private var pendingToken: String? = null
     private var pendingResumeCheck: Runnable? = null
+
+    private fun isFullscreenHostFocused(): Boolean {
+        val inMultiWindow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+            activity.isInMultiWindowMode
+        return !inMultiWindow && activity.hasWindowFocus()
+    }
 
     fun onHostPaused() {
         pendingResumeCheck?.let { mainHandler.removeCallbacks(it) }
         pendingResumeCheck = null
     }
 
-    fun onHostResumed() {
+    fun onHostResumed() = scheduleResumeRecoveryIfEligible()
+
+    fun onHostWindowFocusGained() = scheduleResumeRecoveryIfEligible()
+
+    private fun scheduleResumeRecoveryIfEligible() {
         val token = pendingToken ?: return
-        if (pendingResult == null) return
+        if (pendingResult == null || !isFullscreenHostFocused()) return
         pendingResumeCheck?.let { mainHandler.removeCallbacks(it) }
         val check = Runnable {
             pendingResumeCheck = null
+            if (!isFullscreenHostFocused()) return@Runnable
             if (pendingToken == token) {
                 val callback = pendingResult
                 pendingResult = null
@@ -361,10 +375,25 @@ internal class AudioImportController(private val activity: Activity) {
             }
         }
         pendingResumeCheck = check
-        mainHandler.postDelayed(check, 700L)
+        mainHandler.postDelayed(check, 1200L)
+    }
+
+    private fun reclaimStaleAwaitingIfPossible() {
+        if (!busy.get() || runningInBackground || pendingToken == null) return
+        if (!activity.hasWindowFocus()) return
+        onHostPaused()
+        val callback = pendingResult
+        pendingResult = null
+        pendingToken = null
+        busy.set(false)
+        if (callback != null) {
+            ErrorClassifier.DiagnosticRing.record("audio_import", "stale_reclaim", ErrorClassifier.CODE_CANCELLED)
+            callback.success(mapOf("status" to "cancelled"))
+        }
     }
 
     fun pick(result: MethodChannel.Result) {
+        reclaimStaleAwaitingIfPossible()
         if (!busy.compareAndSet(false, true)) {
             ErrorClassifier.DiagnosticRing.record("audio_import", "pick", ErrorClassifier.CODE_BUSY)
             result.success(mapOf("status" to "failure", "errorCode" to ErrorClassifier.CODE_BUSY))
@@ -377,12 +406,19 @@ internal class AudioImportController(private val activity: Activity) {
                 Intent.EXTRA_MIME_TYPES,
                 arrayOf(
                     "audio/mpeg",
+                    "audio/mp3",
                     "audio/mp4",
-                    "audio/ogg",
-                    "audio/aac",
+                    "audio/m4a",
                     "audio/x-m4a",
+                    "audio/aac",
+                    "audio/aacp",
+                    "audio/ogg",
+                    "application/ogg",
+                    "audio/opus",
                     "audio/flac",
+                    "audio/x-flac",
                     "audio/wav",
+                    "audio/x-wav",
                 ),
             )
         }
@@ -416,6 +452,7 @@ internal class AudioImportController(private val activity: Activity) {
             return true
         }
 
+        runningInBackground = true
         try {
             audioExecutor.execute {
                 try {
@@ -472,14 +509,17 @@ internal class AudioImportController(private val activity: Activity) {
                     postResult(callback, mapOf("status" to "failure", "errorCode" to code))
                 } finally {
                     activeTempFileName = null
+                    runningInBackground = false
                     busy.set(false)
                 }
             }
         } catch (_: RejectedExecutionException) {
+            runningInBackground = false
             busy.set(false)
             ErrorClassifier.DiagnosticRing.record("audio_import", "pick", ErrorClassifier.CODE_BUSY)
             callback.success(mapOf("status" to "failure", "errorCode" to ErrorClassifier.CODE_BUSY))
         } catch (t: Throwable) {
+            runningInBackground = false
             busy.set(false)
             val code = ErrorClassifier.classify(t, ErrorClassifier.CODE_IO_ERROR)
             ErrorClassifier.DiagnosticRing.record("audio_import", "pick_submit", code)

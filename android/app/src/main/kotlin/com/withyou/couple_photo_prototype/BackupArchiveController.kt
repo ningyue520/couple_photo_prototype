@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import io.flutter.plugin.common.EventChannel
@@ -1193,6 +1194,8 @@ internal class BackupArchiveController(
 
     private val busy = AtomicBoolean(false)
     @Volatile
+    private var runningInBackground = false
+    @Volatile
     private var pendingRequestCode: Int? = null
     @Volatile
     private var pendingResult: MethodChannel.Result? = null
@@ -1221,17 +1224,28 @@ internal class BackupArchiveController(
         }
     }
 
+    private fun isFullscreenHostFocused(): Boolean {
+        val inMultiWindow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+            activity.isInMultiWindowMode
+        return !inMultiWindow && activity.hasWindowFocus()
+    }
+
     fun onHostPaused() {
         pendingResumeCheck?.let { mainHandler.removeCallbacks(it) }
         pendingResumeCheck = null
     }
 
-    fun onHostResumed() {
+    fun onHostResumed() = scheduleResumeRecoveryIfEligible()
+
+    fun onHostWindowFocusGained() = scheduleResumeRecoveryIfEligible()
+
+    private fun scheduleResumeRecoveryIfEligible() {
         val token = pendingToken ?: return
-        if (pendingRequestCode == null || pendingResult == null) return
+        if (pendingRequestCode == null || pendingResult == null || !isFullscreenHostFocused()) return
         pendingResumeCheck?.let { mainHandler.removeCallbacks(it) }
         val check = Runnable {
             pendingResumeCheck = null
+            if (!isFullscreenHostFocused()) return@Runnable
             if (pendingToken == token) {
                 val callback = pendingResult
                 pendingResult = null
@@ -1245,7 +1259,22 @@ internal class BackupArchiveController(
             }
         }
         pendingResumeCheck = check
-        mainHandler.postDelayed(check, 700L)
+        mainHandler.postDelayed(check, 1200L)
+    }
+
+    private fun reclaimStaleAwaitingIfPossible() {
+        if (!busy.get() || runningInBackground || pendingToken == null) return
+        if (!activity.hasWindowFocus()) return
+        onHostPaused()
+        val callback = pendingResult
+        pendingResult = null
+        pendingRequestCode = null
+        pendingToken = null
+        busy.set(false)
+        if (callback != null) {
+            ErrorClassifier.DiagnosticRing.record("backup", "stale_reclaim", ErrorClassifier.CODE_CANCELLED)
+            callback.success(mapOf("status" to "cancelled"))
+        }
     }
 
     fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
@@ -1275,6 +1304,7 @@ internal class BackupArchiveController(
             return true
         }
 
+        runningInBackground = true
         try {
             backupExecutor.execute {
                 try {
@@ -1288,14 +1318,17 @@ internal class BackupArchiveController(
                     ErrorClassifier.DiagnosticRing.record("backup", "activity_task", code)
                     postResult(callback, mapOf("status" to "failure", "errorCode" to code))
                 } finally {
+                    runningInBackground = false
                     busy.set(false)
                 }
             }
         } catch (_: RejectedExecutionException) {
+            runningInBackground = false
             busy.set(false)
             ErrorClassifier.DiagnosticRing.record("backup", "activity_result", ErrorClassifier.CODE_BUSY)
             callback.success(mapOf("status" to "failure", "errorCode" to "busy"))
         } catch (t: Throwable) {
+            runningInBackground = false
             busy.set(false)
             val code = ErrorClassifier.classify(t, ErrorClassifier.CODE_IO_ERROR)
             ErrorClassifier.DiagnosticRing.record("backup", "activity_submit", code)
@@ -1321,6 +1354,7 @@ internal class BackupArchiveController(
     }
 
     private fun launchExport(result: MethodChannel.Result) {
+        reclaimStaleAwaitingIfPossible()
         if (!busy.compareAndSet(false, true)) {
             ErrorClassifier.DiagnosticRing.record("backup", "export", ErrorClassifier.CODE_BUSY)
             result.success(mapOf("status" to "failure", "errorCode" to "busy"))
@@ -1349,6 +1383,7 @@ internal class BackupArchiveController(
     }
 
     private fun launchInspect(result: MethodChannel.Result) {
+        reclaimStaleAwaitingIfPossible()
         if (!busy.compareAndSet(false, true)) {
             ErrorClassifier.DiagnosticRing.record("backup", "inspect", ErrorClassifier.CODE_BUSY)
             result.success(mapOf("status" to "failure", "errorCode" to "busy"))

@@ -256,20 +256,15 @@ class _AnniversaryDatePickerDialogState
     final theme = widget.theme;
     final isLight = theme.isLight;
     final viewInsets = MediaQuery.viewInsetsOf(context);
-    final Color surfaceBg =
-        isLight ? const Color(0xFFFFFCF8) : const Color(0xFF1C1A18);
-    final Color primaryInk =
-        isLight ? const Color(0xFF1F1C19) : const Color(0xFFF5EFE8);
-    final Color mutedInk =
-        isLight ? const Color(0xFF6B635C) : const Color(0xFFABA298);
-    final Color borderSubtle =
-        isLight ? const Color(0xFFEFE8DF) : Colors.white.withValues(alpha: 0.10);
-    final Color primaryBtnBg =
-        isLight ? const Color(0xFF221E1B) : const Color(0xFFF5EFE8);
-    final Color primaryBtnFg =
-        isLight ? const Color(0xFFFAF7F2) : const Color(0xFF161412);
-    final Color pillHoverBg =
-        isLight ? const Color(0xFFF3ECE2) : Colors.white.withValues(alpha: 0.08);
+    final Color surfaceBg = theme.paperFrameBg;
+    final Color primaryInk = theme.textPrimary;
+    final Color mutedInk = theme.textSecondary;
+    final Color borderSubtle = theme.dividerColor;
+    final Color primaryBtnBg = theme.controlActiveBg;
+    final Color primaryBtnFg = theme.controlActiveFg;
+    final Color pillHoverBg = theme.surfaceSecondary;
+    final Color shadowInk =
+        isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
 
     return SafeArea(
       child: AnimatedPadding(
@@ -291,13 +286,11 @@ class _AnniversaryDatePickerDialogState
                   color: surfaceBg,
                   borderRadius: BorderRadius.circular(28),
                   border: Border.all(
-                    color: isLight
-                        ? const Color(0x141C1917)
-                        : Colors.white.withValues(alpha: 0.12),
+                    color: theme.cardBorderColor,
                   ),
                   boxShadow: <BoxShadow>[
                     BoxShadow(
-                      color: Colors.black.withValues(alpha: isLight ? 0.18 : 0.45),
+                      color: shadowInk.withValues(alpha: isLight ? 0.16 : 0.45),
                       blurRadius: 36,
                       offset: const Offset(0, 16),
                     ),
@@ -449,9 +442,7 @@ class _AnniversaryDatePickerDialogState
                                 _inputError!,
                                 style: TextStyle(
                                   fontSize: 12,
-                                  color: isLight
-                                      ? const Color(0xFFB56576)
-                                      : const Color(0xFFDDA8B3),
+                                  color: theme.dangerColor,
                                 ),
                               ),
                             ],
@@ -726,28 +717,22 @@ class _AnniversaryDatePickerState extends State<AnniversaryDatePicker> {
     final isLight = widget.theme.isLight;
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
 
-    final Color primaryInk =
-        isLight ? const Color(0xFF1F1C19) : const Color(0xFFF5EFE8);
-    final Color secondaryInk =
-        isLight ? const Color(0xFF564F49) : const Color(0xFFABA298);
-    final Color mutedInk =
-        isLight ? const Color(0xFF8C8278) : const Color(0xFF847B72);
-    final Color chipBg =
-        isLight ? const Color(0xFFF3ECE2) : Colors.white.withValues(alpha: 0.08);
-    final Color softCellBg =
-        isLight ? const Color(0xFFF8F4EE) : Colors.white.withValues(alpha: 0.05);
-    final Color activeBg =
-        isLight ? const Color(0xFF221E1B) : const Color(0xFFF5EFE8);
-    final Color activeFg =
-        isLight ? const Color(0xFFFAF7F2) : const Color(0xFF161412);
-    final Color weekendRose =
-        isLight ? const Color(0xFFC97B8A) : const Color(0xFFDDA8B3);
-    final Color todayFg =
-        isLight ? const Color(0xFFB56576) : const Color(0xFFDDA8B3);
-    final Color todayBg =
-        isLight ? const Color(0xFFF7ECEE) : const Color(0x28DDA8B3);
-    final Color disabledInk =
-        isLight ? const Color(0xFFD8D0C6) : Colors.white.withValues(alpha: 0.22);
+    final theme = widget.theme;
+    final Color primaryInk = theme.textPrimary;
+    final Color secondaryInk = theme.textSecondary;
+    final Color mutedInk = theme.textSecondary;
+    final Color chipBg = theme.surfaceSecondary;
+    final Color softCellBg = theme.surfaceSecondary.withValues(
+      alpha: isLight ? 0.55 : 0.65,
+    );
+    final Color activeBg = theme.controlActiveBg;
+    final Color activeFg = theme.controlActiveFg;
+    final Color weekendRose = theme.accent;
+    final Color todayFg = theme.accent;
+    final Color todayBg = theme.accentSoft;
+    final Color disabledInk = theme.textSecondary.withValues(
+      alpha: isLight ? 0.36 : 0.30,
+    );
 
     return Column(
       mainAxisSize: MainAxisSize.min,

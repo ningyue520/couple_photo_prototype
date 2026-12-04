@@ -111,11 +111,11 @@ class FloatingCrystalPostcard extends StatelessWidget {
                               const SizedBox(height: 18),
                           itemBuilder: (context, index) {
                             final note = whispers[index];
-                            return IntrinsicHeight(
-                              child: Row(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: <Widget>[
-                                  Container(
+                            return Container(
+                              padding: const EdgeInsets.only(left: 14),
+                              decoration: BoxDecoration(
+                                border: Border(
+                                  left: BorderSide(
                                     width: 1.5,
                                     color: index.isEven
                                         ? theme.accent.withValues(alpha: 0.80)
@@ -123,35 +123,31 @@ class FloatingCrystalPostcard extends StatelessWidget {
                                             alpha: 0.55,
                                           ),
                                   ),
-                                  const SizedBox(width: 14),
-                                  Expanded(
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: <Widget>[
-                                        Text(
-                                          note.text,
-                                          style: AppTheme.chapterQuoteStyle
-                                              .copyWith(
-                                                fontSize: 15,
-                                                height: 1.6,
-                                                color: theme.textPrimary,
-                                              ),
-                                        ),
-                                        const SizedBox(height: 6),
-                                        Align(
-                                          alignment: Alignment.centerRight,
-                                          child: Text(
-                                            '— ${note.author} · ${note.timeLabel}',
-                                            style: AppTheme.secondaryMetaStyle
-                                                .copyWith(
-                                                  fontSize: 11.5,
-                                                  color: theme.accent
-                                                      .withValues(alpha: 0.88),
-                                                ),
+                                ),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: <Widget>[
+                                  Text(
+                                    note.text,
+                                    style: AppTheme.chapterQuoteStyle.copyWith(
+                                      fontSize: 15,
+                                      height: 1.6,
+                                      color: theme.textPrimary,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 6),
+                                  Align(
+                                    alignment: Alignment.centerRight,
+                                    child: Text(
+                                      '— ${note.author} · ${note.timeLabel}',
+                                      style: AppTheme.secondaryMetaStyle
+                                          .copyWith(
+                                            fontSize: 11.5,
+                                            color: theme.accent.withValues(
+                                              alpha: 0.88,
+                                            ),
                                           ),
-                                        ),
-                                      ],
                                     ),
                                   ),
                                 ],

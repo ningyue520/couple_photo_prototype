@@ -341,6 +341,9 @@ open class Activity {
     val contentResolver: ContentResolver = ContentResolver()
     @Suppress("UNUSED_PARAMETER")
     fun startActivityForResult(intent: Intent, requestCode: Int) {}
+    open val isInMultiWindowMode: Boolean
+        get() = false
+    open fun hasWindowFocus(): Boolean = true
 }
 '@
         'StubContent.kt' = @'
@@ -425,6 +428,15 @@ class Uri
 '@
         'StubOs.kt' = @'
 package android.os
+
+object Build {
+    object VERSION {
+        const val SDK_INT = 31
+    }
+    object VERSION_CODES {
+        const val N = 24
+    }
+}
 
 class Looper {
     companion object {

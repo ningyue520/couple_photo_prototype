@@ -92,16 +92,28 @@ class MediaImportController(private val activity: Activity) {
         }
     }
 
+    private fun isFullscreenHostFocused(): Boolean {
+        val inMultiWindow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+            activity.isInMultiWindowMode
+        return !inMultiWindow && activity.hasWindowFocus()
+    }
+
     fun onHostPaused() {
         pendingResumeCheck?.let { main.removeCallbacks(it) }
         pendingResumeCheck = null
     }
 
-    fun onHostResumed() {
+    fun onHostResumed() = scheduleResumeRecoveryIfEligible()
+
+    fun onHostWindowFocusGained() = scheduleResumeRecoveryIfEligible()
+
+    private fun scheduleResumeRecoveryIfEligible() {
         val awaitingId = activeId ?: return
+        if (!isFullscreenHostFocused()) return
         pendingResumeCheck?.let { main.removeCallbacks(it) }
         val check = Runnable {
             pendingResumeCheck = null
+            if (!isFullscreenHostFocused()) return@Runnable
             val current = activeId
             if (current != null && current == awaitingId) {
                 activeId = null
@@ -111,7 +123,7 @@ class MediaImportController(private val activity: Activity) {
             }
         }
         pendingResumeCheck = check
-        main.postDelayed(check, 700L)
+        main.postDelayed(check, 1200L)
     }
 
     fun dispose() {
@@ -163,10 +175,20 @@ class MediaImportController(private val activity: Activity) {
         capture: Boolean,
         spaceSaver: Boolean,
     ) {
-        if (activeId != null) {
-            if (detailed) result.success(envelope(null, "failure", listOf(itemError(0, "busy"))))
-            else result.error("busy", "A media operation is already in progress.", null)
-            return
+        val staleId = activeId
+        if (staleId != null) {
+            val hasRunning = synchronized(lock) { running.isNotEmpty() }
+            if (!hasRunning && activity.hasWindowFocus()) {
+                onHostPaused()
+                activeId = null
+                File(photosDir, "$staleId.capture.part.jpg").delete()
+                ErrorClassifier.DiagnosticRing.record("media_import", "stale_reclaim", ErrorClassifier.CODE_CANCELLED)
+                finish(staleId, "cancelled", emptyList())
+            } else {
+                if (detailed) result.success(envelope(null, "failure", listOf(itemError(0, "busy"))))
+                else result.error("busy", "A media operation is already in progress.", null)
+                return
+            }
         }
         val id = UUID.randomUUID().toString()
         val file = File(photosDir, "$id.capture.part.jpg")

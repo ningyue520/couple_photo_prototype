@@ -391,11 +391,17 @@ class _AlbumPageState extends State<AlbumPage> {
           ),
           actions: <Widget>[
             TextButton(
-              onPressed: () => Navigator.of(dCtx).pop(false),
+              onPressed: () {
+                if (ModalRoute.of(dCtx)?.isCurrent != true) return;
+                Navigator.of(dCtx).pop(false);
+              },
               child: Text('取消', style: TextStyle(color: theme.textSecondary)),
             ),
             TextButton(
-              onPressed: () => Navigator.of(dCtx).pop(true),
+              onPressed: () {
+                if (ModalRoute.of(dCtx)?.isCurrent != true) return;
+                Navigator.of(dCtx).pop(true);
+              },
               child: Text('删除',
                   style: TextStyle(color: theme.dangerColor)),
             ),
@@ -719,11 +725,17 @@ class _AlbumPageState extends State<AlbumPage> {
         ),
         actions: <Widget>[
           TextButton(
-            onPressed: () => Navigator.of(dCtx).pop(false),
+            onPressed: () {
+              if (ModalRoute.of(dCtx)?.isCurrent != true) return;
+              Navigator.of(dCtx).pop(false);
+            },
             child: Text('取消', style: TextStyle(color: theme.textSecondary)),
           ),
           TextButton(
-            onPressed: () => Navigator.of(dCtx).pop(true),
+            onPressed: () {
+              if (ModalRoute.of(dCtx)?.isCurrent != true) return;
+              Navigator.of(dCtx).pop(true);
+            },
             child:
                 Text('确认删除', style: TextStyle(color: theme.dangerColor)),
           ),
