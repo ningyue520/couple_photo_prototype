@@ -1028,15 +1028,12 @@ class _HomeShellPageState extends State<HomeShellPage> {
                             SilkShaderCanvas(
                               theme: liveBgTheme,
                               animate: false,
-                              tyndallIntensity: 0.28,
+                              tyndallIntensity:
+                                  _activeTab == HomeTab.albums ? 0.0 : 0.28,
                             ),
                             AnimatedSwitcher(
-                              duration: Duration(
-                                milliseconds:
-                                    MediaQuery.disableAnimationsOf(context)
-                                    ? 120
-                                    : 420,
-                              ),
+                              duration: liveBgTheme.pack
+                                  .effectiveSwitchDuration(context),
                               switchInCurve: Curves.easeOutCubic,
                               switchOutCurve: Curves.easeInCubic,
                               child: SurfaceTextureLayer(
@@ -1047,7 +1044,16 @@ class _HomeShellPageState extends State<HomeShellPage> {
                               ),
                             ),
                             if (_activeTab == HomeTab.albums)
-                              DeskSunlightOverlay(theme: liveBgTheme),
+                              Align(
+                                alignment: Alignment.topCenter,
+                                child: FractionallySizedBox(
+                                  widthFactor: 1.0,
+                                  heightFactor: 0.62,
+                                  child: DeskSunlightOverlay(
+                                    theme: liveBgTheme,
+                                  ),
+                                ),
+                              ),
                           ],
                         );
                       },

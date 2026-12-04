@@ -230,6 +230,7 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
               FramedPhotoShell(
                 theme: theme,
                 compact: false,
+                animateThemeTransition: false,
                 borderRadius: pack.cardRadius,
                 photoRadius: pack.photoRadius,
                 frameIndexLabel: frameIndexStr,
@@ -239,6 +240,7 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
                   provider: provider,
                   theme: theme,
                   lightweight: true,
+                  suppressShadow: true,
                   sourceKey: keyForPhoto(photo.id),
                   hiddenPhotoIdListenable: hiddenSourcePhotoId,
                   borderRadius: pack.photoRadius,
@@ -419,13 +421,11 @@ class _DeskWashiTapeStrip extends StatelessWidget {
           color: tapeColor,
           border: Border.all(color: borderColor, width: 0.55),
         ),
-        child: RepaintBoundary(
-          child: CustomPaint(
-            painter: _DeskTapeCreasePainter(
-              themeId: pack.id,
-              accent: pack.accent,
-              isLight: theme.isLight,
-            ),
+        child: CustomPaint(
+          painter: _DeskTapeCreasePainter(
+            themeId: pack.id,
+            accent: pack.accent,
+            isLight: theme.isLight,
           ),
         ),
       ),

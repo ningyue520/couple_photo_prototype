@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:math' as math;
 import 'dart:ui';
 
@@ -121,26 +122,26 @@ class _DeskSunlightPainter extends CustomPainter {
 
     drawSoftSlat(
       cx: 0.14,
-      cy: 0.11,
-      widthFactor: 0.96,
-      heightFactor: 0.30,
-      alpha: 0.17,
+      cy: 0.16,
+      widthFactor: 0.94,
+      heightFactor: 0.44,
+      alpha: 0.16,
       tint: warmCream,
     );
     drawSoftSlat(
       cx: 0.25,
-      cy: 0.24,
-      widthFactor: 0.84,
-      heightFactor: 0.20,
-      alpha: 0.125,
+      cy: 0.36,
+      widthFactor: 0.82,
+      heightFactor: 0.30,
+      alpha: 0.12,
       tint: warmHoney,
     );
     drawSoftSlat(
-      cx: 0.36,
-      cy: 0.37,
-      widthFactor: 0.68,
-      heightFactor: 0.15,
-      alpha: 0.085,
+      cx: 0.35,
+      cy: 0.56,
+      widthFactor: 0.66,
+      heightFactor: 0.22,
+      alpha: 0.08,
       tint: warmCream,
     );
   }
@@ -152,12 +153,12 @@ class _DeskSunlightPainter extends CustomPainter {
     final double factor = isLight ? 1.0 : 0.45;
 
     canvas.save();
-    canvas.translate(size.width * 0.10, size.height * 0.12);
+    canvas.translate(size.width * 0.10, size.height * 0.18);
     canvas.rotate(0.58);
     final Rect mainRect = Rect.fromCenter(
       center: Offset.zero,
-      width: size.width * 1.05,
-      height: size.height * 0.38,
+      width: size.width * 1.02,
+      height: size.height * 0.54,
     );
     canvas.drawOval(
       mainRect,
@@ -166,8 +167,8 @@ class _DeskSunlightPainter extends CustomPainter {
           center: const Alignment(-0.30, -0.20),
           radius: 0.88,
           colors: <Color>[
-            crispWhite.withValues(alpha: 0.22 * factor),
-            seaMistGlow.withValues(alpha: 0.10 * factor),
+            crispWhite.withValues(alpha: 0.20 * factor),
+            seaMistGlow.withValues(alpha: 0.09 * factor),
             crispWhite.withValues(alpha: 0.0),
           ],
           stops: const <double>[0.0, 0.52, 1.0],
@@ -176,12 +177,12 @@ class _DeskSunlightPainter extends CustomPainter {
     canvas.restore();
 
     canvas.save();
-    canvas.translate(size.width * 0.32, size.height * 0.27);
+    canvas.translate(size.width * 0.32, size.height * 0.42);
     canvas.rotate(0.58);
     final Rect mistRect = Rect.fromCenter(
       center: Offset.zero,
-      width: size.width * 0.72,
-      height: size.height * 0.22,
+      width: size.width * 0.70,
+      height: size.height * 0.32,
     );
     canvas.drawOval(
       mistRect,
@@ -190,8 +191,8 @@ class _DeskSunlightPainter extends CustomPainter {
           center: const Alignment(-0.15, -0.10),
           radius: 0.84,
           colors: <Color>[
-            crispWhite.withValues(alpha: 0.13 * factor),
-            accent.withValues(alpha: 0.025 * factor),
+            crispWhite.withValues(alpha: 0.12 * factor),
+            accent.withValues(alpha: 0.024 * factor),
             crispWhite.withValues(alpha: 0.0),
           ],
           stops: const <double>[0.0, 0.50, 1.0],
@@ -208,16 +209,16 @@ class _DeskSunlightPainter extends CustomPainter {
 
     // 左上整体自然采光柔底
     final Rect ambientRect = Rect.fromCircle(
-      center: Offset(size.width * 0.16, size.height * 0.14),
-      radius: size.width * 0.68,
+      center: Offset(size.width * 0.16, size.height * 0.22),
+      radius: size.width * 0.66,
     );
     canvas.drawOval(
       ambientRect,
       Paint()
         ..shader = RadialGradient(
           colors: <Color>[
-            teaSun.withValues(alpha: 0.15 * factor),
-            teaSun.withValues(alpha: 0.05 * factor),
+            teaSun.withValues(alpha: 0.14 * factor),
+            teaSun.withValues(alpha: 0.045 * factor),
             teaSun.withValues(alpha: 0.0),
           ],
           stops: const <double>[0.0, 0.55, 1.0],
@@ -227,11 +228,11 @@ class _DeskSunlightPainter extends CustomPainter {
     // 错落分布的柔和斑驳叶隙光点（全部大羽化径向渐变，绝无硬圆斑）
     final List<({double x, double y, double rx, double ry, double angle, double a})>
         dapples = <({double x, double y, double rx, double ry, double angle, double a})>[
-      (x: 0.12, y: 0.09, rx: 0.22, ry: 0.11, angle: 0.42, a: 0.14),
-      (x: 0.30, y: 0.16, rx: 0.18, ry: 0.09, angle: 0.36, a: 0.11),
-      (x: 0.18, y: 0.26, rx: 0.24, ry: 0.10, angle: 0.50, a: 0.10),
-      (x: 0.44, y: 0.24, rx: 0.16, ry: 0.08, angle: 0.32, a: 0.08),
-      (x: 0.28, y: 0.38, rx: 0.19, ry: 0.085, angle: 0.46, a: 0.075),
+      (x: 0.12, y: 0.14, rx: 0.22, ry: 0.11, angle: 0.42, a: 0.13),
+      (x: 0.30, y: 0.25, rx: 0.18, ry: 0.09, angle: 0.36, a: 0.105),
+      (x: 0.18, y: 0.40, rx: 0.24, ry: 0.10, angle: 0.50, a: 0.095),
+      (x: 0.44, y: 0.38, rx: 0.16, ry: 0.08, angle: 0.32, a: 0.075),
+      (x: 0.28, y: 0.58, rx: 0.19, ry: 0.085, angle: 0.46, a: 0.07),
     ];
 
     for (final d in dapples) {
@@ -260,7 +261,7 @@ class _DeskSunlightPainter extends CustomPainter {
 
     // 极克制的两缕浅叶影（给斑驳感增加层次，存在感极轻）
     canvas.save();
-    canvas.translate(size.width * 0.05, size.height * 0.20);
+    canvas.translate(size.width * 0.05, size.height * 0.30);
     canvas.rotate(0.55);
     final Rect shadeRect = Rect.fromCenter(
       center: Offset.zero,
@@ -286,11 +287,11 @@ class _DeskSunlightPainter extends CustomPainter {
     final Color tungstenWarm = Color.lerp(secondaryAccent, accent, 0.55)!;
 
     // 台灯灯罩在左上桌角形成的柔和主光晕
-    final Offset lampOrigin = Offset(size.width * 0.18, size.height * 0.08);
+    final Offset lampOrigin = Offset(size.width * 0.18, size.height * 0.12);
     final Rect haloRect = Rect.fromCenter(
       center: lampOrigin,
       width: size.width * 0.92,
-      height: size.height * 0.54,
+      height: size.height * 0.78,
     );
     canvas.drawOval(
       haloRect,
@@ -309,12 +310,12 @@ class _DeskSunlightPainter extends CustomPainter {
 
     // 暖钨丝向桌中主相框轻落的第二层柔漫射光池
     canvas.save();
-    canvas.translate(size.width * 0.34, size.height * 0.28);
+    canvas.translate(size.width * 0.34, size.height * 0.44);
     canvas.rotate(0.28);
     final Rect spillRect = Rect.fromCenter(
       center: Offset.zero,
       width: size.width * 0.86,
-      height: size.height * 0.36,
+      height: size.height * 0.54,
     );
     canvas.drawOval(
       spillRect,
@@ -339,9 +340,9 @@ class _DeskSunlightPainter extends CustomPainter {
     final double factor = isLight ? 1.0 : 0.42;
 
     final Rect skylightRect = Rect.fromCenter(
-      center: Offset(size.width * 0.50, size.height * 0.06),
-      width: size.width * 1.16,
-      height: size.height * 0.42,
+      center: Offset(size.width * 0.50, size.height * 0.10),
+      width: size.width * 1.14,
+      height: size.height * 0.64,
     );
     canvas.drawOval(
       skylightRect,
@@ -350,8 +351,8 @@ class _DeskSunlightPainter extends CustomPainter {
           center: const Alignment(0.0, -0.45),
           radius: 0.92,
           colors: <Color>[
-            galleryWhite.withValues(alpha: 0.20 * factor),
-            galleryWhite.withValues(alpha: 0.075 * factor),
+            galleryWhite.withValues(alpha: 0.18 * factor),
+            galleryWhite.withValues(alpha: 0.065 * factor),
             galleryWhite.withValues(alpha: 0.0),
           ],
           stops: const <double>[0.0, 0.50, 1.0],
@@ -960,84 +961,65 @@ class _DeskMainFrameStage extends StatelessWidget {
       milliseconds: reduceMotion ? 120 : 280,
     );
 
-    final List<BoxShadow> stageShadows =
-        isPorcelain || pack.shadowStrength <= 0.01
-            ? const <BoxShadow>[]
-            : <BoxShadow>[
-                // 左上自然窗光投向右下方的克制桌立着地影（配合 FramedPhotoShell 内部单层柔影，杜绝 3 层糊影）
-                BoxShadow(
-                  color: pageTheme.isLight
-                      ? const Color(0x1E221B15)
-                          .withValues(alpha: 0.14 * pack.shadowStrength)
-                      : Colors.black
-                          .withValues(alpha: 0.34 * pack.shadowStrength),
-                  blurRadius: 18,
-                  spreadRadius: -3,
-                  offset: const Offset(6, 12),
-                ),
-              ];
-
-    return Padding(
-      padding: EdgeInsets.symmetric(horizontal: compactHeight ? 38 : 0),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: <Widget>[
-          RepaintBoundary(
-            child: AnimatedContainer(
-              key: const Key('desk_main_frame_stage'),
-              duration: pack.switchDuration,
-              curve: pack.switchCurve,
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(
-                  isPorcelain ? pack.cardRadius : pack.cardRadius + 1,
-                ),
-                boxShadow: stageShadows,
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        RepaintBoundary(
+          child: AnimatedContainer(
+            key: const Key('desk_main_frame_stage'),
+            duration: pack.effectiveSwitchDuration(context),
+            curve: pack.switchCurve,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(
+                isPorcelain ? pack.cardRadius : pack.cardRadius + 1,
               ),
-              child: AnimatedSwitcher(
-                duration: switchDuration,
-                switchInCurve: Curves.easeOutCubic,
-                switchOutCurve: Curves.easeInCubic,
-                transitionBuilder: (child, animation) {
-                  if (reduceMotion) {
-                    return FadeTransition(opacity: animation, child: child);
-                  }
-                  return FadeTransition(
-                    opacity: animation,
-                    child: ScaleTransition(
-                      scale: Tween<double>(begin: 0.985, end: 1.0).animate(
-                        animation,
-                      ),
-                      child: child,
+              boxShadow: const <BoxShadow>[],
+            ),
+            child: AnimatedSwitcher(
+              duration: switchDuration,
+              switchInCurve: Curves.easeOutCubic,
+              switchOutCurve: Curves.easeInCubic,
+              transitionBuilder: (child, animation) {
+                if (reduceMotion) {
+                  return FadeTransition(opacity: animation, child: child);
+                }
+                return FadeTransition(
+                  opacity: animation,
+                  child: ScaleTransition(
+                    scale: Tween<double>(begin: 0.985, end: 1.0).animate(
+                      animation,
                     ),
-                  );
-                },
-                child: KeyedSubtree(
-                  key: ValueKey<String>('desk_frame_${album.albumId}'),
-                  child: HomeFeaturedAlbumCard(
-                    album: album,
-                    albumTheme: albumTheme,
-                    screenWidth: screenWidth,
-                    dpr: dpr,
-                    tilt: tilt,
-                    highlightNew: highlightNew,
-                    onOpenAlbum: onOpenAlbum,
-                    onLongPress: onLongPress,
-                    onPlayAlbum: onPlayAlbum,
+                    child: child,
                   ),
+                );
+              },
+              child: KeyedSubtree(
+                key: ValueKey<String>('desk_frame_${album.albumId}'),
+                child: HomeFeaturedAlbumCard(
+                  album: album,
+                  albumTheme: albumTheme,
+                  screenWidth: screenWidth,
+                  dpr: dpr,
+                  tilt: tilt,
+                  highlightNew: highlightNew,
+                  coverAspectRatio: compactHeight ? 2.20 : null,
+                  onOpenAlbum: onOpenAlbum,
+                  onLongPress: onLongPress,
+                  onPlayAlbum: onPlayAlbum,
                 ),
               ),
             ),
           ),
-          // 随五套主题切换材质的立体相框托座 / 桌沿落影
-          DeskFramePlinthBase(
-            theme: pageTheme,
-            compact: compactHeight,
-            captionLabel: (!compactHeight && deckTotal >= 2)
-                ? '桌立 ${(deckIndex + 1).toString().padLeft(2, '0')} / ${deckTotal.toString().padLeft(2, '0')}'
-                : null,
-          ),
-        ],
-      ),
+        ),
+        // 随五套主题切换材质的立体相框托座 / 桌沿落影
+        DeskFramePlinthBase(
+          theme: pageTheme,
+          compact: compactHeight,
+          captionLabel: (!compactHeight && deckTotal >= 2)
+              ? '桌立 ${(deckIndex + 1).toString().padLeft(2, '0')} / ${deckTotal.toString().padLeft(2, '0')}'
+              : null,
+        ),
+      ],
     );
   }
 }
@@ -1064,7 +1046,7 @@ class DeskFramePlinthBase extends StatelessWidget {
   Widget build(BuildContext context) {
     final pack = theme.pack;
     final bool isPorcelain = pack.usesHardEditorialOutline;
-    final double barHeight = isPorcelain ? 2.0 : (compact ? 5.0 : 9.0);
+    final double barHeight = isPorcelain ? 2.0 : (compact ? 5.5 : 9.0);
     final double hInset = compact ? 18.0 : 22.0;
 
     Widget plinthBar;
@@ -1128,7 +1110,7 @@ class DeskFramePlinthBase extends StatelessWidget {
       plinthBar = Padding(
         padding: EdgeInsets.symmetric(horizontal: hInset),
         child: AnimatedContainer(
-          duration: pack.switchDuration,
+          duration: pack.effectiveSwitchDuration(context),
           curve: pack.switchCurve,
           height: barHeight,
           decoration: BoxDecoration(
@@ -1141,16 +1123,19 @@ class DeskFramePlinthBase extends StatelessWidget {
               end: Alignment.bottomCenter,
               colors: <Color>[topColor, bottomColor],
             ),
-            border: Border.all(color: borderColor, width: 0.7),
+            border: Border.all(
+              color: borderColor,
+              width: compact ? 0.85 : 0.7,
+            ),
             boxShadow: <BoxShadow>[
               BoxShadow(
                 color: theme.isLight
                     ? const Color(0x22231B13)
                         .withValues(alpha: 0.16 * pack.shadowStrength)
                     : Colors.black.withValues(alpha: 0.42),
-                blurRadius: compact ? 6 : 10,
+                blurRadius: compact ? 5 : 10,
                 spreadRadius: -1,
-                offset: Offset(2, compact ? 3 : 5),
+                offset: Offset(1.5, compact ? 2.5 : 5),
               ),
             ],
           ),
@@ -1158,11 +1143,13 @@ class DeskFramePlinthBase extends StatelessWidget {
             children: <Widget>[
               // 托座顶沿受光高光 / 暗房拉丝黄铜细嵌条
               Positioned(
-                left: 6,
-                right: 6,
-                top: 0.6,
+                left: 5,
+                right: 5,
+                top: 0.5,
                 child: Container(
-                  height: pack.id == GalleryThemeId.eveningCinema ? 1.1 : 0.9,
+                  height: pack.id == GalleryThemeId.eveningCinema
+                      ? 1.15
+                      : (compact ? 1.1 : 0.95),
                   decoration: BoxDecoration(
                     borderRadius: BorderRadius.circular(99),
                     color: topRim,
@@ -1173,9 +1160,9 @@ class DeskFramePlinthBase extends StatelessWidget {
               Positioned(
                 left: 22,
                 right: 22,
-                top: 0,
+                top: compact ? 1.5 : 0,
                 child: Container(
-                  height: 1.5,
+                  height: compact ? 1.1 : 1.5,
                   color: Colors.black.withValues(
                     alpha: theme.isLight ? 0.10 : 0.36,
                   ),
@@ -1380,6 +1367,7 @@ class _DeskEmptyMainFrame extends StatelessWidget {
     final pack = theme.pack;
     final bool isPorcelain = pack.usesHardEditorialOutline;
     final double ctaRadius = pack.controlPillRadius;
+    final Duration switchDuration = pack.effectiveSwitchDuration(context);
     final String heading =
         category == '全部' ? '私人画廊还是空的' : '「$category」里还没有相册';
     final String subtitle = category == '全部'
@@ -1388,28 +1376,12 @@ class _DeskEmptyMainFrame extends StatelessWidget {
     final String ctaLabel =
         category == '全部' ? '创建第一本相册' : '创建「$category」相册';
 
-    final List<BoxShadow> stageShadows =
-        isPorcelain || pack.shadowStrength <= 0.01
-            ? const <BoxShadow>[]
-            : <BoxShadow>[
-                BoxShadow(
-                  color: theme.isLight
-                      ? const Color(0x1E221B15)
-                          .withValues(alpha: 0.13 * pack.shadowStrength)
-                      : Colors.black
-                          .withValues(alpha: 0.34 * pack.shadowStrength),
-                  blurRadius: 16,
-                  spreadRadius: -3,
-                  offset: const Offset(5, 10),
-                ),
-              ];
-
     final Widget frameFooter = Padding(
       padding: EdgeInsets.fromLTRB(
         compactHeight ? 12 : 16,
         compactHeight ? 6 : 10,
         compactHeight ? 12 : 16,
-        compactHeight ? 8 : 13,
+        compactHeight ? 12 : 14,
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -1443,7 +1415,7 @@ class _DeskEmptyMainFrame extends StatelessWidget {
             borderRadius: ctaRadius,
             rippleColor: theme.accent,
             child: AnimatedContainer(
-              duration: pack.switchDuration,
+              duration: switchDuration,
               curve: pack.switchCurve,
               padding: EdgeInsets.symmetric(
                 horizontal: compactHeight ? 16 : 20,
@@ -1476,13 +1448,13 @@ class _DeskEmptyMainFrame extends StatelessWidget {
         RepaintBoundary(
           child: AnimatedContainer(
             key: const Key('desk_empty_frame_stage'),
-            duration: pack.switchDuration,
+            duration: switchDuration,
             curve: pack.switchCurve,
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(
                 isPorcelain ? pack.cardRadius : pack.cardRadius + 1,
               ),
-              boxShadow: stageShadows,
+              boxShadow: const <BoxShadow>[],
             ),
             child: FramedPhotoShell(
               theme: theme,
@@ -1734,7 +1706,7 @@ class _DeskEmptyPrintStack extends StatelessWidget {
                   width: cardW,
                   height: cardH,
                   child: Transform.rotate(
-                    angle: isPorcelain ? 0.028 : 0.068,
+                    angle: isPorcelain ? 0.016 : 0.068,
                     child: _DeskBlankPadSlab(theme: theme, depthLevel: 2),
                   ),
                 ),
@@ -1745,7 +1717,7 @@ class _DeskEmptyPrintStack extends StatelessWidget {
                   width: cardW,
                   height: cardH,
                   child: Transform.rotate(
-                    angle: isPorcelain ? -0.022 : -0.052,
+                    angle: isPorcelain ? -0.014 : -0.052,
                     child: _DeskBlankPadSlab(theme: theme, depthLevel: 1),
                   ),
                 ),
@@ -1911,13 +1883,10 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
   double _dragVelocityY = 0.0;
   bool _isDragging = false;
 
-  // 缓存相纸静态子树（避免拖拽/动画每帧重建 Image 与 DecoratedBox）
-  List<Widget> _cachedSlabs = const <Widget>[];
-  List<String> _cachedSignatures = const <String>[];
-  GalleryThemeId? _cachedThemeId;
-  bool? _cachedIsLight;
-  double? _cachedScreenWidth;
-  double? _cachedDpr;
+  // 按 albumId 轻 LRU 缓存静态封面图片层（与动态 badgeText 解耦，连抽零闪空且严控内存）
+  static const int _maxCoverCacheEntries = 12;
+  final LinkedHashMap<String, ({String sig, Widget child})> _coverLruCache =
+      LinkedHashMap<String, ({String sig, Widget child})>();
 
   @override
   void initState() {
@@ -1963,6 +1932,7 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
 
   @override
   void dispose() {
+    _coverLruCache.clear();
     _swapCurve.dispose();
     _swapCtrl.dispose();
     _snapCtrl.dispose();
@@ -1970,53 +1940,77 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
     super.dispose();
   }
 
-  void _ensureSlabsCached() {
-    final albums = widget.albums;
-    final count = albums.length;
-    final sigs = List<String>.generate(count, (i) {
-      final a = albums[i];
-      final c = a.coverPhotoOrNull;
-      return '${a.albumId}|${c?.assetPath ?? ''}|${c?.isAnimatedImage ?? false}';
-    }, growable: false);
+  Widget _resolveCachedCover(AlbumModel album) {
+    final theme = widget.theme;
+    final pack = theme.pack;
+    final cover = album.coverPhotoOrNull;
+    final double innerPhotoRadius = math.min(pack.photoRadius, 14.0);
+    final String sig =
+        '${cover?.assetPath ?? ''}|${cover?.isAnimatedImage ?? false}|'
+        '${pack.id.name}|${theme.isLight}|${widget.screenWidth.round()}|'
+        '${widget.devicePixelRatio.toStringAsFixed(2)}';
 
-    final bool unchanged = _cachedSlabs.length == count &&
-        _cachedThemeId == widget.theme.pack.id &&
-        _cachedIsLight == widget.theme.isLight &&
-        _cachedScreenWidth == widget.screenWidth &&
-        _cachedDpr == widget.devicePixelRatio &&
-        _sameStrings(_cachedSignatures, sigs);
-    if (unchanged) return;
+    final existing = _coverLruCache.remove(album.albumId);
+    if (existing != null && existing.sig == sig) {
+      _coverLruCache[album.albumId] = existing;
+      return existing.child;
+    }
 
-    _cachedSignatures = sigs;
-    _cachedThemeId = widget.theme.pack.id;
-    _cachedIsLight = widget.theme.isLight;
-    _cachedScreenWidth = widget.screenWidth;
-    _cachedDpr = widget.devicePixelRatio;
-    _cachedSlabs = List<Widget>.generate(count, (i) {
-      final album = albums[i];
-      final cover = album.coverPhotoOrNull;
-      final badge =
-          '${(i + 1).toString().padLeft(2, '0')}/${count.toString().padLeft(2, '0')}';
-      return RepaintBoundary(
-        child: _DeskPrintPaperSlab(
-          theme: widget.theme,
-          badgeText: badge,
-          coverPath: cover?.assetPath,
-          isAnimatedCover: cover?.isAnimatedImage ?? false,
-          screenWidth: widget.screenWidth,
-          dpr: widget.devicePixelRatio,
-          showBadge: true,
-        ),
-      );
-    }, growable: false);
+    final Widget built = ClipRRect(
+      borderRadius: BorderRadius.circular(innerPhotoRadius),
+      child: cover != null
+          ? Image(
+              image: PhotoImageProviders.stillForTier(
+                cover.assetPath,
+                tier: PhotoDecodeTier.microGrid,
+                logicalScreenWidth: widget.screenWidth * 0.32,
+                devicePixelRatio: widget.devicePixelRatio,
+                isAnimated: cover.isAnimatedImage,
+              ),
+              fit: BoxFit.cover,
+              alignment: const Alignment(0, -0.22),
+              gaplessPlayback: true,
+              errorBuilder: (context, _, _) => ColoredBox(
+                color: theme.surfaceSecondary,
+              ),
+            )
+          : Container(
+              color: theme.surfaceSecondary.withValues(
+                alpha: pack.usesHardEditorialOutline ? 0.55 : 0.72,
+              ),
+              child: Icon(
+                Icons.photo_library_outlined,
+                size: 18,
+                color: theme.textSecondary,
+              ),
+            ),
+    );
+
+    _coverLruCache[album.albumId] = (sig: sig, child: built);
+    while (_coverLruCache.length > _maxCoverCacheEntries) {
+      _coverLruCache.remove(_coverLruCache.keys.first);
+    }
+    return built;
   }
 
-  bool _sameStrings(List<String> a, List<String> b) {
-    if (a.length != b.length) return false;
-    for (int i = 0; i < a.length; i++) {
-      if (a[i] != b[i]) return false;
-    }
-    return true;
+  Widget _buildAlbumSlab(int albumIdx) {
+    final albums = widget.albums;
+    final album = albums[albumIdx];
+    final cover = album.coverPhotoOrNull;
+    final badge =
+        '${(albumIdx + 1).toString().padLeft(2, '0')}/${albums.length.toString().padLeft(2, '0')}';
+    return RepaintBoundary(
+      child: _DeskPrintPaperSlab(
+        theme: widget.theme,
+        badgeText: badge,
+        coverPath: cover?.assetPath,
+        isAnimatedCover: cover?.isAnimatedImage ?? false,
+        screenWidth: widget.screenWidth,
+        dpr: widget.devicePixelRatio,
+        showBadge: true,
+        cachedCoverWidget: _resolveCachedCover(album),
+      ),
+    );
   }
 
   double _liveDragDy() {
@@ -2111,6 +2105,7 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
   Widget build(BuildContext context) {
     final albums = widget.albums;
     final theme = widget.theme;
+    final bool isPorcelain = theme.pack.usesHardEditorialOutline;
     final count = albums.length;
     final bool canCycle = count >= 2;
     final int safeFocused =
@@ -2118,10 +2113,6 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
 
     final double cardW = (widget.width - 14.0).clamp(76.0, 128.0);
     final double cardH = widget.height - 10.0;
-
-    if (count > 0) {
-      _ensureSlabsCached();
-    }
 
     return RepaintBoundary(
       child: Semantics(
@@ -2152,7 +2143,7 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
                       top: 6,
                       width: cardW,
                       height: cardH,
-                      angle: -0.03,
+                      angle: isPorcelain ? -0.01 : -0.03,
                       child: _DeskPrintPaperSlab(
                         theme: theme,
                         badgeText: '00',
@@ -2171,7 +2162,7 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
                       top: 2,
                       width: cardW,
                       height: cardH,
-                      angle: 0.055,
+                      angle: isPorcelain ? 0.015 : 0.055,
                       child: _DeskBlankPadSlab(theme: theme),
                     ),
                   );
@@ -2181,8 +2172,8 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
                       top: 6,
                       width: cardW,
                       height: cardH,
-                      angle: -0.018,
-                      child: _cachedSlabs.first,
+                      angle: isPorcelain ? -0.008 : -0.018,
+                      child: _buildAlbumSlab(0),
                     ),
                   );
                 } else {
@@ -2192,6 +2183,8 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
                     (slot) => (safeFocused + slot) % count,
                   );
 
+                  final double slot1Base = isPorcelain ? -0.014 : -0.055;
+                  final double slot2Base = isPorcelain ? 0.017 : 0.062;
                   for (int slot = visibleLayers - 1; slot >= 0; slot--) {
                     final int albumIdx = slotAlbumIndices[slot];
                     final album = albums[albumIdx];
@@ -2199,10 +2192,11 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
                         ? (slot + (1.0 - t))
                         : slot.toDouble();
                     final double angle = switch (slot) {
-                      0 => 0.0 + (dragDy * 0.0022),
+                      0 => 0.0 + (dragDy * (isPorcelain ? 0.0008 : 0.0022)),
                       1 =>
-                        -0.055 * (1.0 - (1.0 - t) * (_hasOutgoing ? 0.3 : 0.0)),
-                      _ => 0.062,
+                        slot1Base *
+                            (1.0 - (1.0 - t) * (_hasOutgoing ? 0.3 : 0.0)),
+                      _ => slot2Base,
                     };
                     final double dx = slotFloat * 5.0;
                     final double dy =
@@ -2219,7 +2213,7 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
                         width: cardW,
                         height: cardH,
                         angle: angle,
-                        child: _cachedSlabs[albumIdx],
+                        child: _buildAlbumSlab(albumIdx),
                       ),
                     );
                   }
@@ -2232,7 +2226,9 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
                     final double arc = math.sin(math.pi * t);
                     final double slideX = -24.0 * arc + 10.0 * t;
                     final double slideY = -18.0 * arc + 4.0 * t;
-                    final double outAngle = -0.14 * arc + 0.06 * t;
+                    final double outAngle = isPorcelain
+                        ? (-0.03 * arc + 0.015 * t)
+                        : (-0.14 * arc + 0.06 * t);
                     final double opacity = (1.0 - t * 0.85).clamp(0.0, 1.0);
 
                     final Widget outLayer = _buildPositionedPrint(
@@ -2244,7 +2240,7 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
                       angle: outAngle,
                       child: Opacity(
                         opacity: opacity,
-                        child: _cachedSlabs[_outgoingIndex],
+                        child: _buildAlbumSlab(_outgoingIndex),
                       ),
                     );
                     if (t < 0.52) {
@@ -2313,7 +2309,7 @@ class _DeskBlankPadSlab extends StatelessWidget {
     };
 
     return AnimatedContainer(
-      duration: pack.switchDuration,
+      duration: pack.effectiveSwitchDuration(context),
       curve: pack.switchCurve,
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(pack.cardRadius),
@@ -2348,6 +2344,7 @@ class _DeskPrintPaperSlab extends StatelessWidget {
     required this.dpr,
     this.showBadge = false,
     this.emptyPlaceholderIcon = Icons.photo_library_outlined,
+    this.cachedCoverWidget,
   });
 
   final AdaptivePhotoTheme theme;
@@ -2358,6 +2355,7 @@ class _DeskPrintPaperSlab extends StatelessWidget {
   final double dpr;
   final bool showBadge;
   final IconData emptyPlaceholderIcon;
+  final Widget? cachedCoverWidget;
 
   @override
   Widget build(BuildContext context) {
@@ -2388,9 +2386,38 @@ class _DeskPrintPaperSlab extends StatelessWidget {
                 ),
               ];
 
-    return AnimatedContainer(
-      duration: pack.switchDuration,
-      curve: pack.switchCurve,
+    final Widget coverContent = cachedCoverWidget ??
+        ClipRRect(
+          borderRadius: BorderRadius.circular(innerPhotoRadius),
+          child: coverPath != null
+              ? Image(
+                  image: PhotoImageProviders.stillForTier(
+                    coverPath!,
+                    tier: PhotoDecodeTier.microGrid,
+                    logicalScreenWidth: screenWidth * 0.32,
+                    devicePixelRatio: dpr,
+                    isAnimated: isAnimatedCover,
+                  ),
+                  fit: BoxFit.cover,
+                  alignment: const Alignment(0, -0.22),
+                  gaplessPlayback: true,
+                  errorBuilder: (context, _, _) => ColoredBox(
+                    color: theme.surfaceSecondary,
+                  ),
+                )
+              : Container(
+                  color: theme.surfaceSecondary.withValues(
+                    alpha: isPorcelain ? 0.55 : 0.72,
+                  ),
+                  child: Icon(
+                    emptyPlaceholderIcon,
+                    size: 18,
+                    color: theme.textSecondary,
+                  ),
+                ),
+        );
+
+    return Container(
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(outerRadius),
         color: theme.paperFrameBg,
@@ -2405,28 +2432,11 @@ class _DeskPrintPaperSlab extends StatelessWidget {
           if (pack.frameStyle == GalleryFrameStyle.specimenDoubleLine)
             Positioned.fill(
               child: IgnorePointer(
-                child: RepaintBoundary(
-                  child: CustomPaint(
-                    painter: _DeskTeaDoubleLinePainter(
-                      color: pack.accent.withValues(alpha: 0.32),
-                      outerRadius: outerRadius,
-                      inset: 3.0,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          if (pack.frameStyle == GalleryFrameStyle.postcardTape)
-            Positioned(
-              right: 4,
-              bottom: 3,
-              child: IgnorePointer(
-                child: RepaintBoundary(
-                  child: CustomPaint(
-                    size: const Size(26, 12),
-                    painter: _DeskSeaPostmarkPainter(
-                      color: pack.accent.withValues(alpha: 0.22),
-                    ),
+                child: CustomPaint(
+                  painter: _DeskTeaDoubleLinePainter(
+                    color: pack.accent.withValues(alpha: 0.32),
+                    outerRadius: outerRadius,
+                    inset: 3.0,
                   ),
                 ),
               ),
@@ -2436,37 +2446,7 @@ class _DeskPrintPaperSlab extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
-                Expanded(
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(innerPhotoRadius),
-                    child: coverPath != null
-                        ? Image(
-                            image: PhotoImageProviders.stillForTier(
-                              coverPath!,
-                              tier: PhotoDecodeTier.microGrid,
-                              logicalScreenWidth: screenWidth * 0.32,
-                              devicePixelRatio: dpr,
-                              isAnimated: isAnimatedCover,
-                            ),
-                            fit: BoxFit.cover,
-                            alignment: const Alignment(0, -0.22),
-                            gaplessPlayback: true,
-                            errorBuilder: (context, _, _) => ColoredBox(
-                              color: theme.surfaceSecondary,
-                            ),
-                          )
-                        : Container(
-                            color: theme.surfaceSecondary.withValues(
-                              alpha: isPorcelain ? 0.55 : 0.72,
-                            ),
-                            child: Icon(
-                              emptyPlaceholderIcon,
-                              size: 18,
-                              color: theme.textSecondary,
-                            ),
-                          ),
-                  ),
-                ),
+                Expanded(child: coverContent),
                 const SizedBox(height: 5),
                 Row(
                   children: <Widget>[
@@ -2576,7 +2556,7 @@ class DeskCalendarMemoCard extends StatelessWidget {
 
     return AnimatedContainer(
       key: const Key('desk_calendar_memo_card'),
-      duration: pack.switchDuration,
+      duration: pack.effectiveSwitchDuration(context),
       curve: pack.switchCurve,
       constraints: BoxConstraints(minHeight: compactHeight ? 72 : 112),
       decoration: BoxDecoration(
@@ -2604,10 +2584,11 @@ class DeskCalendarMemoCard extends StatelessWidget {
                 ),
               ),
             ),
-          if (pack.frameStyle == GalleryFrameStyle.postcardTape)
+          if (pack.frameStyle == GalleryFrameStyle.postcardTape &&
+              !compactHeight)
             Positioned(
               right: 8,
-              top: compactHeight ? 3 : 6,
+              top: 6,
               child: IgnorePointer(
                 child: RepaintBoundary(
                   child: CustomPaint(
@@ -2848,7 +2829,7 @@ class _DeskMemoChipRow extends StatelessWidget {
         : (pack.cardRadius * 0.42).clamp(4.0, 10.0);
 
     final content = AnimatedContainer(
-      duration: pack.switchDuration,
+      duration: pack.effectiveSwitchDuration(context),
       curve: pack.switchCurve,
       padding: EdgeInsets.symmetric(
         horizontal: 7,

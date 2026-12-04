@@ -14,6 +14,9 @@ import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/memory_interaction_store.dart';
 import 'package:couple_photo_prototype/theme/app_theme.dart';
 import 'package:couple_photo_prototype/theme/gallery_theme_pack.dart';
+import 'package:couple_photo_prototype/widgets/framed_photo_shell.dart';
+import 'package:couple_photo_prototype/widgets/gallery_photo_card.dart';
+import 'package:couple_photo_prototype/widgets/silk_shader_canvas.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -335,8 +338,11 @@ void main() {
       await _pumpFrames(tester, 400);
 
       final mainStage = find.byKey(const Key('desk_main_frame_stage'));
+      final firstTitle = stores.lib.albums[0].title;
+      final secondTitle = stores.lib.albums[1].title;
+      final thirdTitle = stores.lib.albums[2].title;
       expect(
-        find.descendant(of: mainStage, matching: find.text('海边日落相框')),
+        find.descendant(of: mainStage, matching: find.text(firstTitle)),
         findsOneWidget,
       );
 
@@ -347,7 +353,7 @@ void main() {
 
       expect(recordedHaptics, contains('polaroid_drop'));
       expect(
-        find.descendant(of: mainStage, matching: find.text('山野茶屋午后')),
+        find.descendant(of: mainStage, matching: find.text(secondTitle)),
         findsOneWidget,
       );
 
@@ -362,7 +368,7 @@ void main() {
 
       expect(recordedHaptics, contains('polaroid_drop'));
       expect(
-        find.descendant(of: mainStage, matching: find.text('冬日窗边咖啡馆第2辑')),
+        find.descendant(of: mainStage, matching: find.text(thirdTitle)),
         findsOneWidget,
       );
 
@@ -395,7 +401,7 @@ void main() {
           .toList();
 
       expect(
-        find.descendant(of: mainStage, matching: find.text('海边日落相框')),
+        find.descendant(of: mainStage, matching: find.text(firstTitle)),
         findsOneWidget,
         reason: 'before=$titlesBeforeTap after=$titlesAfterTap',
       );
@@ -634,20 +640,22 @@ void main() {
       await _pumpFrames(tester, 400);
 
       final mainStage = find.byKey(const Key('desk_main_frame_stage'));
+      final firstTitle = stores.lib.albums[0].title;
+      final secondTitle = stores.lib.albums[1].title;
       expect(
-        find.descendant(of: mainStage, matching: find.text('海边日落相框')),
+        find.descendant(of: mainStage, matching: find.text(firstTitle)),
         findsOneWidget,
       );
 
-      // 抽牌切到第 2 本「山野茶屋午后」
+      // 抽牌切到第 2 本
       await tester.tap(find.byKey(const Key('desk_album_deck')));
       await _pumpFrames(tester, 450);
 
       expect(
-        find.descendant(of: mainStage, matching: find.text('山野茶屋午后')),
+        find.descendant(of: mainStage, matching: find.text(secondTitle)),
         findsOneWidget,
       );
-      // 下方抽屉必须包含第 1 本「海边日落相框」且不重复展示当前桌立册「山野茶屋午后」
+      // 下方抽屉必须包含第 1 本且不重复展示当前桌立册
       final scrollable = find
           .descendant(
             of: find.byType(CustomScrollView).first,
@@ -655,13 +663,13 @@ void main() {
           )
           .first;
       await tester.scrollUntilVisible(
-        find.text('海边日落相框'),
+        find.text(firstTitle),
         150,
         scrollable: scrollable,
       );
       await _pumpFrames(tester, 180);
-      expect(find.text('海边日落相框'), findsOneWidget);
-      expect(find.text('山野茶屋午后'), findsOneWidget);
+      expect(find.text(firstTitle), findsOneWidget);
+      expect(find.text(secondTitle), findsOneWidget);
 
       // 滚回顶部后，外部调用 createAlbum 新建「夜色星空露营」并包含超长 60 字图注
       tester.state<ScrollableState>(scrollable).position.jumpTo(0.0);
@@ -906,11 +914,12 @@ void main() {
           find.byKey(const Key('desk_main_frame_stage')),
         );
         final stageDeco = stageContainer.decoration! as BoxDecoration;
+        // 去主框外层重复阴影：外层阶段容器在全 5 套主题均不叠加重复投影，阴影交由 FramedPhotoShell 统一收敛
+        expect(stageDeco.boxShadow, isEmpty);
 
         if (themeId == GalleryThemeId.porcelain) {
           expect(pack.cardRadius, 3.0);
           expect(memoDeco.boxShadow, isEmpty);
-          expect(stageDeco.boxShadow, isEmpty);
           final border = memoDeco.border! as Border;
           expect(border.top.width, 1.0);
         } else {
@@ -935,6 +944,165 @@ void main() {
       await _pumpFrames(tester, 450);
       expect(find.byType(DeskAlbumSpreadSliver), findsOneWidget);
       expect(find.text('NO.01'), findsOneWidget);
+      // 校验详情页长列表退化为静态 FramedPhotoShell 且 GalleryPhotoCard 抑制重复糊影
+      final spreadShell = tester.widget<FramedPhotoShell>(
+        find.descendant(
+          of: find.byType(DeskAlbumSpreadSliver),
+          matching: find.byType(FramedPhotoShell),
+        ).first,
+      );
+      expect(spreadShell.animateThemeTransition, isFalse);
+      final spreadPhotoCard = tester.widget<GalleryPhotoCard>(
+        find.descendant(
+          of: find.byType(DeskAlbumSpreadSliver),
+          matching: find.byType(GalleryPhotoCard),
+        ).first,
+      );
+      expect(spreadPhotoCard.suppressShadow, isTrue);
+    });
+  });
+
+  testWidgets('11. 320x568 @1.5x 有图态：主相框齐宽不缩水、放映回忆首屏稳居 Dock 之上、窗光 0.62x 裁剪且去叠白', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(320, 568);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await _runZeroError(tester, 'Desk320CompactFullWidthAndSunlight', () async {
+      final stores = await createDeskStores(
+        albumCount: 3,
+        withCapsule: false,
+        withMotion: false,
+      );
+      addTearDown(stores.lib.dispose);
+      addTearDown(stores.mem.dispose);
+
+      await tester.pumpWidget(
+        _wrapViewport(
+          size: const Size(320, 568),
+          textScale: 1.5,
+          child: HomeShellPage(
+            libraryStore: stores.lib,
+            interactionStore: stores.mem,
+          ),
+        ),
+      );
+      await _pumpFrames(tester, 400);
+
+      // 1) 启用 DeskSunlightOverlay 时，SilkShaderCanvas.tyndallIntensity 归零避免浅色三层叠白
+      final silk = tester.widget<SilkShaderCanvas>(find.byType(SilkShaderCanvas));
+      expect(silk.tyndallIntensity, 0.0);
+
+      // 2) DeskSunlightOverlay 严格裁剪在顶部 0.62 高度，省离屏显存
+      final sunlightRect = tester.getRect(find.byType(DeskSunlightOverlay));
+      expect(sunlightRect.top, closeTo(0.0, 1.0));
+      expect(sunlightRect.height, closeTo(568 * 0.62, 2.0));
+
+      // 3) 320x568 紧凑高度下主相框与下方双小物齐宽（不再出现 38px 缩水跳变）
+      final mainStageRect = tester.getRect(
+        find.byKey(const Key('desk_main_frame_stage')),
+      );
+      final deckRect = tester.getRect(find.byKey(const Key('desk_album_deck')));
+      final memoRect = tester.getRect(
+        find.byKey(const Key('desk_calendar_memo_card')),
+      );
+      expect(mainStageRect.left, closeTo(deckRect.left, 1.5));
+      expect(mainStageRect.right, closeTo(memoRect.right, 1.5));
+
+      // 4) 放映回忆按钮稳居 568px 首屏且位于浮动 Dock 之上直接可命中
+      final playBtn = find.bySemanticsLabel('放映回忆');
+      final dockRect = tester.getRect(find.byType(HomeFloatingDock));
+      expect(playBtn.hitTestable(), findsOneWidget);
+      expect(tester.getRect(playBtn).bottom, lessThanOrEqualTo(dockRect.top + 1.0));
+    });
+  });
+
+  testWidgets('12. 空态真实建册/空白相纸叠/台历交互闭环 + teaHerb/porcelain 长按分类与跨多格跳页', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await _runZeroError(tester, 'DeskEmptyActionsAndMultiCategoryJump', () async {
+      final stores = await createDeskStores(
+        albumCount: 0,
+        withCapsule: false,
+        withMotion: false,
+      );
+      addTearDown(stores.lib.dispose);
+      addTearDown(stores.mem.dispose);
+
+      await tester.pumpWidget(
+        _wrapViewport(
+          size: const Size(390, 844),
+          textScale: 1.0,
+          child: HomeShellPage(
+            libraryStore: stores.lib,
+            interactionStore: stores.mem,
+          ),
+        ),
+      );
+      await _pumpFrames(tester, 400);
+
+      // 1) 空态真实点击「创建第一本相册」弹出新建相册抽屉
+      await tester.tap(find.text('创建第一本相册'));
+      await _pumpFrames(tester, 400);
+      expect(find.text('新建专属相册'), findsOneWidget);
+      Navigator.of(tester.element(find.text('新建专属相册'))).pop();
+      await _pumpFrames(tester, 350);
+      expect(find.text('新建专属相册'), findsNothing);
+
+      // 2) 空态真实点击左下空白相纸叠同样可直达新建相册抽屉
+      await tester.tap(find.byKey(const Key('desk_empty_print_stack')));
+      await _pumpFrames(tester, 400);
+      expect(find.text('新建专属相册'), findsOneWidget);
+      Navigator.of(tester.element(find.text('新建专属相册'))).pop();
+      await _pumpFrames(tester, 350);
+
+      // 3) 空态真实点击右下活页双孔台历便签卡可打开双人档案与纪念日弹窗
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const Key('desk_calendar_memo_card')),
+          matching: find.text('相伴 '),
+        ),
+      );
+      await _pumpFrames(tester, 400);
+      expect(find.text('双人档案与纪念日'), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await _pumpFrames(tester, 350);
+      expect(find.text('双人档案与纪念日'), findsNothing);
+
+      // 4) 在 teaHerb 与 porcelain 主题下验证长按分类菜单与跨多格精准跳页
+      for (final themeId in const <GalleryThemeId>[
+        GalleryThemeId.teaHerb,
+        GalleryThemeId.porcelain,
+      ]) {
+        stores.lib.setGalleryTheme(themeId);
+        await _pumpFrames(tester, 350);
+
+        // 先回到「全部」，再直接跨多格跳至「纪念日」
+        await tester.tap(find.text('全部'));
+        await _pumpFrames(tester, 450);
+        await tester.tap(find.text('纪念日'));
+        await _pumpFrames(tester, 520);
+        final annivPage = find.byKey(
+          const PageStorageKey<String>('cat_scroll_纪念日'),
+        );
+        expect(annivPage, findsOneWidget);
+        expect(tester.getTopLeft(annivPage).dx.abs(), lessThan(5.0));
+
+        // 长按分类「日常」呼出分类管理菜单并安全关闭
+        await tester.longPress(find.text('日常'));
+        await _pumpFrames(tester, 360);
+        expect(find.text('管理分类 · 日常'), findsOneWidget);
+        Navigator.of(tester.element(find.text('管理分类 · 日常'))).pop();
+        await _pumpFrames(tester, 300);
+        expect(find.text('管理分类 · 日常'), findsNothing);
+      }
     });
   });
 }
