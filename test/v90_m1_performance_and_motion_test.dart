@@ -175,6 +175,54 @@ void main() {
         findsOneWidget,
       );
     });
+
+    testWidgets('guarantees strictly zero overlapping opacity frames across tab switches', (
+      tester,
+    ) async {
+      var active = _DemoTab.albums;
+      late StateSetter outerSetState;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (context, setState) {
+                outerSetState = setState;
+                return KeepAliveTabStage<_DemoTab>(
+                  values: _DemoTab.values,
+                  activeTab: active,
+                  tabBuilder: (context, tab, isActive) =>
+                      Center(child: Text('tab_${tab.name}')),
+                );
+              },
+            ),
+          ),
+        ),
+      );
+
+      outerSetState(() => active = _DemoTab.timeline);
+      await tester.pump();
+      // 每 16ms 逐帧采样整个 300ms 切页窗口，数学验证任意帧至多 1 个 Tab 处于可见态（零字体重合）
+      for (int ms = 0; ms <= 300; ms += 16) {
+        final fades = tester
+            .widgetList<FadeTransition>(
+              find.descendant(
+                of: find.byType(KeepAliveTabStage<_DemoTab>),
+                matching: find.byType(FadeTransition, skipOffstage: false),
+              ),
+            )
+            .toList();
+        final visibleCount =
+            fades.where((f) => f.opacity.value > 0.001).length;
+        expect(
+          visibleCount,
+          lessThanOrEqualTo(1),
+          reason: 'At ${ms}ms found $visibleCount tabs simultaneously visible',
+        );
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(find.text('tab_timeline'), findsOneWidget);
+    });
   });
 
   group('V9.0-M1 LazyLayoutHelpers (zero shrinkWrap)', () {

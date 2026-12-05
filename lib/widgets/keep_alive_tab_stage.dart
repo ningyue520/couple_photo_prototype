@@ -15,11 +15,11 @@ class KeepAliveTabStage<T extends Enum> extends StatefulWidget {
     required this.values,
     required this.activeTab,
     required this.tabBuilder,
-    this.duration = const Duration(milliseconds: 280),
-    this.reverseDuration = const Duration(milliseconds: 150),
-    this.slideDistance = 18.0,
+    this.duration = const Duration(milliseconds: 260),
+    this.reverseDuration = const Duration(milliseconds: 85),
+    this.slideDistance = 14.0,
     this.switchInCurve = AppMotion.swapCurve,
-    this.switchOutCurve = Curves.easeOutQuad,
+    this.switchOutCurve = Curves.easeInCubic,
   });
 
   final List<T> values;
@@ -76,15 +76,18 @@ class _KeepAliveTabStageState<T extends Enum>
       }
     });
     _controllers[tab] = ctrl;
-    // 进场错峰 8% 起显影，避免与正在快速淡出的旧页面文字重影闪烁；退场直接干脆淡净。
+    // 严格零交集错峰时序（Fade-Through）：
+    // - 退场页在 reverseDuration(85ms) 内直接干脆淡出归零；
+    // - 进场页在前 35%(~91ms > 85ms) 严格保持 opacity == 0.0，待旧页标题文字彻底退净后再柔和滑入显影，
+    //   数学上保证任意 1 帧均绝无两页字体重合！
     _opacityAnimations[tab] = CurvedAnimation(
       parent: ctrl,
-      curve: const Interval(0.08, 0.80, curve: Curves.easeOutCubic),
+      curve: const Interval(0.35, 1.0, curve: Curves.easeOutCubic),
       reverseCurve: widget.switchOutCurve,
     );
     _slideAnimations[tab] = CurvedAnimation(
       parent: ctrl,
-      curve: widget.switchInCurve,
+      curve: Interval(0.35, 1.0, curve: widget.switchInCurve),
       reverseCurve: Curves.easeInCubic,
     );
     return ctrl;
@@ -96,8 +99,9 @@ class _KeepAliveTabStageState<T extends Enum>
     final bool reduceMotion = AppMotion.reduceMotionOf(context);
     final Duration forwardDur =
         reduceMotion ? AppMotion.reducedMotionFade : widget.duration;
-    final Duration reverseDur =
-        reduceMotion ? AppMotion.reducedMotionFade : widget.reverseDuration;
+    final Duration reverseDur = reduceMotion
+        ? const Duration(milliseconds: 40)
+        : widget.reverseDuration;
     for (final ctrl in _controllers.values) {
       ctrl.duration = forwardDur;
       ctrl.reverseDuration = reverseDur;
