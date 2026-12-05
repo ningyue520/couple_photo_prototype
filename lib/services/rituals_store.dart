@@ -451,11 +451,6 @@ class RitualsStore extends ChangeNotifier {
         .map((p) => p.trim())
         .where((p) => p.isNotEmpty && _isPublicSafePhotoPath(p))
         .toList(growable: false);
-    final normalizedUnlock = DateTime(
-      unlockAt.year,
-      unlockAt.month,
-      unlockAt.day,
-    );
     final existing = _state.parsedTimeCapsules;
     final entry = TimeCapsuleEntry(
       id: 'capsule_${nowDt.millisecondsSinceEpoch}_${existing.length}',
@@ -464,7 +459,7 @@ class RitualsStore extends ChangeNotifier {
       senderLabel: senderLabel.trim(),
       sealStyle: sealStyle,
       createdAtMs: nowDt.millisecondsSinceEpoch,
-      unlockAtMs: normalizedUnlock.millisecondsSinceEpoch,
+      unlockAtMs: unlockAt.millisecondsSinceEpoch,
       attachedPhotoPaths: safePhotos,
       status: TimeCapsuleStatus.sealed,
       isFromPartner: isFromPartner,
@@ -551,6 +546,110 @@ class RitualsStore extends ChangeNotifier {
     }
     await _updateTimeCapsules(existing, libraryStore: libraryStore);
     return sanitized;
+  }
+
+  // ==================== 真机内测体验版辅助方法（仅 kWithYouTestLabEnabled 调用） ====================
+
+  /// 内测辅助：将指定待启封时光胶囊立即设为已到期（`now - 1s`），便于立即破蜡或回首页验自动弹窗。
+  Future<TimeCapsuleEntry?> debugMakeCapsuleDueNow(
+    String id, {
+    DateTime? now,
+    AlbumLibraryStore? libraryStore,
+  }) async {
+    final cleanId = id.trim();
+    final list = List<TimeCapsuleEntry>.of(_state.parsedTimeCapsules);
+    final idx = list.indexWhere((c) => c.id == cleanId);
+    if (idx < 0) return null;
+    final target = list[idx];
+    if (!target.isSealed) return target;
+    final dueMs = (now ?? DateTime.now()).millisecondsSinceEpoch - 1000;
+    final updated = target.copyWith(unlockAtMs: dueMs > 0 ? dueMs : 1);
+    list[idx] = updated;
+    await _updateTimeCapsules(list, libraryStore: libraryStore);
+    return updated;
+  }
+
+  /// 内测辅助：解除「今日限点亮 1 件」限制（将今日记录的自然日键回调至昨日，不丢失已完成记录）。
+  Future<void> debugResetTodayBucketLimit([DateTime? now]) async {
+    final currentNow = now ?? DateTime.now();
+    final todayKey = dayKeyOf(currentNow);
+    final yesterday = DateTime(
+      currentNow.year,
+      currentNow.month,
+      currentNow.day - 1,
+      12,
+      0,
+    );
+    final yesterdayKey = dayKeyOf(yesterday);
+    final current = bucketList;
+    var changed = false;
+    final nextCompletions = Map<String, BucketCompletionRecord>.of(
+      current.completions,
+    );
+    for (final entry in current.completions.entries) {
+      if (entry.value.effectiveDayKey == todayKey) {
+        nextCompletions[entry.key] = entry.value.copyWith(
+          completedDayKey: yesterdayKey,
+          completedAtMs: yesterday.millisecondsSinceEpoch,
+        );
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    await _updateBucketListState(
+      current.copyWith(completions: nextCompletions),
+    );
+  }
+
+  /// 内测辅助：一键将第一卷前 99 件填满（历史日期，不占今日名额），保留 NO.100 供亲手盖章触发第二卷启封仪式。
+  Future<void> debugPrefillVolume1To99(AlbumLibraryStore libraryStore) async {
+    final current = bucketList;
+    final publicPhotos = libraryStore.orderedPhotoEntries
+        .where((e) => _isPublicSafePhotoPath(e.photo.assetPath))
+        .toList(growable: false);
+    final nextCompletions = Map<String, BucketCompletionRecord>.of(
+      current.completions,
+    );
+    final baseDate = DateTime(2025, 5, 1, 18, 0);
+    for (var i = 0; i < 99; i++) {
+      final item = LoveBucketCatalog.volume1[i];
+      if (nextCompletions.containsKey(item.id)) continue;
+      final dt = baseDate.add(Duration(days: i));
+      final sample = i < publicPhotos.length ? publicPhotos[i] : null;
+      nextCompletions[item.id] = BucketCompletionRecord(
+        itemId: item.id,
+        completedAtMs: dt.millisecondsSinceEpoch,
+        completedDayKey: dayKeyOf(dt),
+        photoId: sample?.photo.id,
+        albumId: sample?.album.albumId,
+        photoPathSnapshot: sample?.photo.assetPath,
+        note: '内测预填见证 · ${item.title}',
+        locationLabel: sample?.photo.location.trim().isNotEmpty == true
+            ? sample!.photo.location.trim()
+            : null,
+      );
+    }
+    // 保留第 100 件为未点亮，确保亲手盖章可体验完整满百仪式
+    nextCompletions.remove(LoveBucketCatalog.volume1[99].id);
+    await _updateBucketListState(
+      current.copyWith(
+        completions: nextCompletions,
+        volume2Unlocked: false,
+      ),
+    );
+  }
+
+  /// 内测辅助：清空百事志点亮进度、约定与第二卷解锁态（保留自定义条目与时光胶囊信）。
+  Future<void> debugResetBucketTestProgress() async {
+    final current = bucketList;
+    await _updateBucketListState(
+      current.copyWith(
+        completions: const <String, BucketCompletionRecord>{},
+        clearTomorrowPromise: true,
+        clearWeeklyPromise: true,
+        volume2Unlocked: false,
+      ),
+    );
   }
 
   // ==================== 持久化读写与桌面小组件/提醒同步 ====================

@@ -857,4 +857,84 @@ void main() {
       expect(find.byKey(const Key('moments_card_capsule')), findsOneWidget);
     });
   });
+
+  testWidgets(
+    '5. #95 切回相册 Tab 与应用 resumed 均在 300ms 延迟自动弹出新到期胶囊，且同会话绝不重复打扰',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await _runZeroError(tester, 'DueCapsuleTabReturnAndResumed', () async {
+        final stores = await createStores();
+        addTearDown(stores.lib.dispose);
+        addTearDown(stores.mem.dispose);
+        addTearDown(stores.rit.dispose);
+
+        await tester.pumpWidget(
+          _wrapViewport(
+            child: HomeShellPage(
+              libraryStore: stores.lib,
+              interactionStore: stores.mem,
+              ritualsStore: stores.rit,
+            ),
+          ),
+        );
+        await _pumpFrames(tester, 500);
+        // 初始无到期胶囊，不弹窗
+        expect(find.textContaining('稍后'), findsNothing);
+
+        // 1) 切换到「拾光」Tab，期间写入 1 封刚刚到期的胶囊
+        await tester.tap(find.text('拾光'));
+        await _pumpFrames(tester, 360);
+        final now = DateTime.now();
+        await stores.rit.addTimeCapsule(
+          title: '切回首页惊喜信',
+          body: '回到相册桌面就收到啦。',
+          unlockAt: now.subtract(const Duration(seconds: 5)),
+          sealStyle: WaxSealStyle.amberHearts,
+          createdAt: now.subtract(const Duration(minutes: 10)),
+        );
+
+        // 切回「相册」Tab -> 柔和延迟 300ms 自动弹出立体火漆信封（160ms 时弹层尚未出现）
+        await tester.tap(find.text('相册'));
+        await _pumpFrames(tester, 160);
+        expect(find.textContaining('稍后'), findsNothing);
+        await _pumpFrames(tester, 360);
+        expect(find.textContaining('稍后'), findsOneWidget);
+        expect(find.textContaining('切回首页惊喜信'), findsWidgets);
+
+        // 点击「稍后」关闭 -> 再次切 Tab 回来绝不重复弹出同一封
+        await tester.tap(find.textContaining('稍后'));
+        await _pumpFrames(tester, 360);
+        expect(find.textContaining('切回首页惊喜信'), findsNothing);
+
+        await tester.tap(find.text('拾光'));
+        await _pumpFrames(tester, 320);
+        await tester.tap(find.text('相册'));
+        await _pumpFrames(tester, 500);
+        expect(find.textContaining('切回首页惊喜信'), findsNothing);
+
+        // 2) 后台期间又有第 2 封新胶囊到期 -> resumed 回前台 300ms 后自动弹出新胶囊
+        await stores.rit.addTimeCapsule(
+          title: '回前台惊喜信',
+          body: '从后台回来也能第一时间拆封。',
+          unlockAt: now.subtract(const Duration(seconds: 2)),
+          sealStyle: WaxSealStyle.pineStar,
+          createdAt: now.subtract(const Duration(minutes: 5)),
+        );
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+        await _pumpFrames(tester, 80);
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        await _pumpFrames(tester, 520);
+        expect(find.textContaining('回前台惊喜信'), findsWidgets);
+
+        await tester.tap(find.textContaining('稍后'));
+        await _pumpFrames(tester, 360);
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+      });
+    },
+  );
 }

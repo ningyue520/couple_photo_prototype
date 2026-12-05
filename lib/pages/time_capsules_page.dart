@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:material_ui/material_ui.dart';
 
+import '../config/test_lab_flags.dart';
 import '../models/time_capsule_model.dart';
 import '../models/wax_envelope_model.dart';
 import '../services/album_library_store.dart';
@@ -67,6 +68,8 @@ class TimeCapsulesPage extends StatefulWidget {
 
 class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
   late int _tabIndex; // 0 = 待启封, 1 = 已启封珍藏
+  Timer? _countdownTicker;
+  Duration? _activeTickerInterval;
 
   DateTime get _now => (widget.clock ?? DateTime.now)();
   WaxEnvelopeService get _envelopeService =>
@@ -76,9 +79,11 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
   void initState() {
     super.initState();
     _tabIndex = widget.initialTabIndex == 1 ? 1 : 0;
+    widget.ritualsStore.addListener(_syncCountdownTicker);
     if (!widget.ritualsStore.isLoaded) {
       unawaited(widget.ritualsStore.load().catchError((Object _) {}));
     }
+    _syncCountdownTicker();
     if (widget.highlightCapsuleId != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
@@ -91,6 +96,47 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
         } else if (target != null && target.isDueAt(_now)) {
           unawaited(_openDueCapsule(target));
         }
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.ritualsStore.removeListener(_syncCountdownTicker);
+    _countdownTicker?.cancel();
+    _countdownTicker = null;
+    _activeTickerInterval = null;
+    super.dispose();
+  }
+
+  /// 仅当存在 24 小时内未到期胶囊时开启轻量自动刷新定时器（到点免重启自动切为可破蜡启封）。
+  void _syncCountdownTicker() {
+    if (!mounted) return;
+    final now = _now;
+    Duration? shortest;
+    for (final c in widget.ritualsStore.sealedTimeCapsules) {
+      final rem = c.remainingDurationAt(now);
+      if (rem > Duration.zero && rem < const Duration(hours: 24)) {
+        if (shortest == null || rem < shortest) {
+          shortest = rem;
+        }
+      }
+    }
+    final Duration? desiredInterval = shortest == null
+        ? null
+        : (shortest < const Duration(minutes: 2)
+              ? const Duration(seconds: 1)
+              : const Duration(seconds: 15));
+
+    if (desiredInterval == _activeTickerInterval) return;
+    _countdownTicker?.cancel();
+    _countdownTicker = null;
+    _activeTickerInterval = desiredInterval;
+    if (desiredInterval != null) {
+      _countdownTicker = Timer.periodic(desiredInterval, (_) {
+        if (!mounted) return;
+        setState(() {});
+        _syncCountdownTicker();
       });
     }
   }
@@ -154,7 +200,6 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
   Future<void> _confirmAndOpenEarly(TimeCapsuleEntry capsule) async {
     V3HapticsBridge.trigger('light_tap');
     final theme = widget.theme;
-    final remain = capsule.daysRemainingAt(_now);
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dCtx) {
@@ -191,7 +236,7 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
             ],
           ),
           content: Text(
-            '《${capsule.title}》距离原定解封日还剩 $remain 天。\n\n提前破蜡后无法重新封存，信纸将永久刻录「提前启封印记」并移入已启封珍藏馆。',
+            '《${capsule.title}》距离原定解封时间还剩（${capsule.countdownLabelAt(_now)}）。\n\n提前破蜡后无法重新封存，信纸将永久刻录「提前启封印记」并移入已启封珍藏馆。',
             style: AppTheme.bodyStyle.copyWith(
               color: theme.textPrimary,
               fontSize: 13.5,
@@ -677,7 +722,7 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
       itemBuilder: (context, idx) {
         final c = list[idx];
         final isDue = c.isDueAt(now);
-        final remainDays = c.daysRemainingAt(now);
+        final countdownText = c.countdownLabelAt(now);
         final style = c.sealStyle;
 
         return Container(
@@ -721,7 +766,10 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
                                     : theme.surfaceSecondary,
                               ),
                               child: Text(
-                                isDue ? '已到期 · 可破蜡启封' : '还有 $remainDays 天解封',
+                                countdownText,
+                                key: ValueKey<String>(
+                                  'capsule_countdown_${c.id}',
+                                ),
                                 style: ThemeTypography.metaStyle(
                                   color: isDue
                                       ? style.waxColor
@@ -766,7 +814,7 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
                         ),
                         const SizedBox(height: 3),
                         Text(
-                          '封存于 ${TimeCapsuleEntry.formatDotDate(c.createdAtMs)} · 解封日 ${TimeCapsuleEntry.formatDotDate(c.unlockAtMs)}'
+                          '封存于 ${TimeCapsuleEntry.formatDotDate(c.createdAtMs)} · 解封 ${TimeCapsuleEntry.formatDotDateTime(c.unlockAtMs)}'
                           '${c.linkedAnniversaryTitle != null ? ' · ${c.linkedAnniversaryTitle}' : ''}',
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
@@ -813,7 +861,52 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
                         ),
                       ),
                     )
-                  else
+                  else ...<Widget>[
+                    if (kWithYouTestLabEnabled)
+                      SpringPressable(
+                        key: ValueKey<String>('capsule_test_make_due_${c.id}'),
+                        onTap: () async {
+                          V3HapticsBridge.trigger('light_tap');
+                          await widget.ritualsStore.debugMakeCapsuleDueNow(
+                            c.id,
+                            now: _now,
+                            libraryStore: widget.libraryStore,
+                          );
+                          if (!context.mounted) return;
+                          GlassToast.show(
+                            context,
+                            '已模拟到期：可立即破蜡，或退回首页验证自动弹出',
+                            theme: theme,
+                            icon: Icons.science_outlined,
+                          );
+                        },
+                        borderRadius: 999,
+                        rippleColor: theme.accent,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 6.5,
+                          ),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
+                            color: theme.accent.withValues(
+                              alpha: theme.isLight ? 0.12 : 0.22,
+                            ),
+                            border: Border.all(
+                              color: theme.accent.withValues(alpha: 0.45),
+                              width: theme.cardBorderWidth,
+                            ),
+                          ),
+                          child: Text(
+                            '模拟到期',
+                            style: ThemeTypography.metaStyle(
+                              color: theme.accent,
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
                     SpringPressable(
                       key: ValueKey<String>('capsule_early_open_${c.id}'),
                       onTap: () => _confirmAndOpenEarly(c),
@@ -842,6 +935,7 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
                         ),
                       ),
                     ),
+                  ],
                   SpringPressable(
                     key: ValueKey<String>('capsule_send_partner_${c.id}'),
                     onTap: () => _sendCapsuleToPartner(c),

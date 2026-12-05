@@ -155,22 +155,57 @@ class TimeCapsuleEntry {
     return dt.year;
   }
 
-  /// 是否已到达解封日（按本地自然日比较，防零点几分钟误差）。
+  /// 是否已到达解封时刻（严格精确到毫秒：`now >= unlockAtMs`）。
   bool isDueAt(DateTime now) {
     if (!isSealed) return false;
     if (unlockAtMs <= 0) return false;
-    final today = DateTime(now.year, now.month, now.day);
-    final target = DateTime(unlockAt.year, unlockAt.month, unlockAt.day);
-    return !today.isBefore(target);
+    return now.millisecondsSinceEpoch >= unlockAtMs;
   }
 
-  /// 距离解封日还剩多少自然天（已到期或已启封返回 0）。
+  /// 距离解封时刻的精确剩余时长（已到期或已启封返回 `Duration.zero`）。
+  Duration remainingDurationAt(DateTime now) {
+    if (!isSealed || unlockAtMs <= 0) return Duration.zero;
+    final diffMs = unlockAtMs - now.millisecondsSinceEpoch;
+    if (diffMs <= 0) return Duration.zero;
+    return Duration(milliseconds: diffMs);
+  }
+
+  /// 精细化倒计时展示文案：
+  /// - 已到期：`已到期 · 点击破蜡启封`
+  /// - `< 1 分钟`：`不到 1 分钟`（`<= 10s`）或 `XX 秒后`
+  /// - `< 1 小时`：`还有 X 分钟`
+  /// - `< 24 小时`：`还有 X 小时 Y 分钟`
+  /// - `>= 1 天`：`还有 N 天 · YYYY.MM.DD HH:mm`
+  String countdownLabelAt(DateTime now) {
+    if (isDueAt(now)) return '已到期 · 点击破蜡启封';
+    final rem = remainingDurationAt(now);
+    final totalSecs = (rem.inMilliseconds / 1000).ceil();
+    if (totalSecs <= 0) return '已到期 · 点击破蜡启封';
+    if (totalSecs < 60) {
+      return totalSecs <= 10 ? '不到 1 分钟' : '$totalSecs 秒后';
+    }
+    final totalMins = (totalSecs / 60).ceil();
+    if (totalMins < 60) {
+      return '还有 $totalMins 分钟';
+    }
+    final totalHours = totalMins ~/ 60;
+    final remMins = totalMins % 60;
+    if (totalHours < 24) {
+      return remMins == 0
+          ? '还有 $totalHours 小时'
+          : '还有 $totalHours 小时 $remMins 分钟';
+    }
+    final days = rem.inHours ~/ 24;
+    return '还有 ${days < 1 ? 1 : days} 天 · ${formatDotDateTime(unlockAtMs)}';
+  }
+
+  /// 距离解封日还剩多少天（已到期或已启封返回 0；不足 1 天但未到期返回 1）。
   int daysRemainingAt(DateTime now) {
     if (!isSealed || unlockAtMs <= 0) return 0;
-    final today = DateTime(now.year, now.month, now.day);
-    final target = DateTime(unlockAt.year, unlockAt.month, unlockAt.day);
-    final diff = target.difference(today).inDays;
-    return diff > 0 ? diff : 0;
+    final rem = remainingDurationAt(now);
+    if (rem <= Duration.zero) return 0;
+    final days = rem.inHours ~/ 24;
+    return days > 0 ? days : 1;
   }
 
   /// 封存至启封跨越的天数（至少显示 1 天）。
@@ -187,6 +222,19 @@ class TimeCapsuleEntry {
     if (ms <= 0 || ms > 4102444800000) return '—';
     final dt = DateTime.fromMillisecondsSinceEpoch(ms);
     return '${dt.year}.${dt.month.toString().padLeft(2, '0')}.${dt.day.toString().padLeft(2, '0')}';
+  }
+
+  /// 格式化精确到分钟的时间：`YYYY.MM.DD HH:mm`。
+  static String formatDotDateTime(int ms) {
+    if (ms <= 0 || ms > 4102444800000) return '—';
+    final dt = DateTime.fromMillisecondsSinceEpoch(ms);
+    return '${dt.year}.${dt.month.toString().padLeft(2, '0')}.${dt.day.toString().padLeft(2, '0')} '
+        '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
+  }
+
+  /// 格式化时分：`HH:mm`。
+  static String formatHourMinute(DateTime dt) {
+    return '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
   }
 
   TimeCapsuleEntry copyWith({

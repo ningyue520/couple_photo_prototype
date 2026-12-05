@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:material_ui/material_ui.dart';
 
+import '../config/test_lab_flags.dart';
 import '../models/time_capsule_model.dart';
 import '../models/wax_envelope_model.dart';
 import '../services/album_library_store.dart';
@@ -21,7 +22,7 @@ import 'spring_pressable.dart';
 import 'wax_envelope_reveal_dialog.dart';
 
 /// 弹出「写一封火漆时光胶囊信」阳光桌面纯色面板：
-/// - 选择解封日期（快捷预设 / 日期选择器 / 一键关联公农历纪念日）；
+/// - 精确到分钟的「解封时间」选择（丰富快捷预设 + `YYYY.MM.DD` 与 `HH:mm` 双自定义胶囊 + 一键关联公农历纪念日）；
 /// - 挑选 4 种火漆蜡色与印章纹样；
 /// - 附选公开相册照片（严禁暗室与回收站）；
 /// - 长按 0.8 秒蓄力「按下火漆封印」；
@@ -47,6 +48,47 @@ Future<TimeCapsuleEntry?> showTimeCapsuleEditorSheet(
       envelopeService: envelopeService ?? WaxEnvelopeService.instance,
     ),
   );
+}
+
+class _UnlockPresetOption {
+  const _UnlockPresetOption({
+    required this.id,
+    required this.label,
+    this.relativeDuration,
+    this.monthsOffset,
+    this.yearsOffset,
+  });
+
+  final String id;
+  final String label;
+  final Duration? relativeDuration;
+  final int? monthsOffset;
+  final int? yearsOffset;
+
+  DateTime resolveFrom(DateTime now) {
+    if (relativeDuration != null) {
+      return now.add(relativeDuration!);
+    }
+    if (monthsOffset != null) {
+      return DateTime(
+        now.year,
+        now.month + monthsOffset!,
+        now.day,
+        now.hour,
+        now.minute,
+      );
+    }
+    if (yearsOffset != null) {
+      return DateTime(
+        now.year + yearsOffset!,
+        now.month,
+        now.day,
+        now.hour,
+        now.minute,
+      );
+    }
+    return now.add(const Duration(days: 30));
+  }
 }
 
 class _TimeCapsuleEditorSheetBody extends StatefulWidget {
@@ -75,13 +117,68 @@ class _TimeCapsuleEditorSheetBodyState
   static const Duration _sealHoldDuration = Duration(milliseconds: 800);
   static const int _maxAttachedPhotos = 4;
 
+  static final List<_UnlockPresetOption> _presets = <_UnlockPresetOption>[
+    if (kWithYouTestLabEnabled)
+      const _UnlockPresetOption(
+        id: '10s',
+        label: '10 秒后(测)',
+        relativeDuration: Duration(seconds: 10),
+      ),
+    const _UnlockPresetOption(
+      id: '1m',
+      label: '1 分钟后',
+      relativeDuration: Duration(minutes: 1),
+    ),
+    const _UnlockPresetOption(
+      id: '10m',
+      label: '10 分钟后',
+      relativeDuration: Duration(minutes: 10),
+    ),
+    const _UnlockPresetOption(
+      id: '1h',
+      label: '1 小时后',
+      relativeDuration: Duration(hours: 1),
+    ),
+    const _UnlockPresetOption(
+      id: '1d',
+      label: '明天此时',
+      relativeDuration: Duration(days: 1),
+    ),
+    const _UnlockPresetOption(
+      id: '7d',
+      label: '7 天后',
+      relativeDuration: Duration(days: 7),
+    ),
+    const _UnlockPresetOption(
+      id: '30d',
+      label: '30 天后',
+      relativeDuration: Duration(days: 30),
+    ),
+    const _UnlockPresetOption(
+      id: '100d',
+      label: '100 天后',
+      relativeDuration: Duration(days: 100),
+    ),
+    const _UnlockPresetOption(
+      id: '6m',
+      label: '半年后',
+      monthsOffset: 6,
+    ),
+    const _UnlockPresetOption(
+      id: '1y',
+      label: '一年后',
+      yearsOffset: 1,
+    ),
+  ];
+
   late final TextEditingController _titleCtrl;
   late final TextEditingController _bodyCtrl;
   late final TextEditingController _senderCtrl;
   late final TextEditingController _passphraseCtrl;
   late final AnimationController _sealCtrl;
 
-  late DateTime _unlockDate;
+  late DateTime _unlockDateTime;
+  String? _selectedPresetId = '1y';
   String? _linkedAnniversaryTitle;
   WaxSealStyle _sealStyle = WaxSealStyle.amberHearts;
   final List<String> _selectedPhotoPaths = <String>[];
@@ -94,7 +191,13 @@ class _TimeCapsuleEditorSheetBodyState
   void initState() {
     super.initState();
     final now = DateTime.now();
-    _unlockDate = DateTime(now.year + 1, now.month, now.day);
+    _unlockDateTime = DateTime(
+      now.year + 1,
+      now.month,
+      now.day,
+      now.hour,
+      now.minute,
+    );
     _titleCtrl = TextEditingController();
     _bodyCtrl = TextEditingController();
     _senderCtrl = TextEditingController(text: widget.libraryStore.coupleLabel);
@@ -121,7 +224,8 @@ class _TimeCapsuleEditorSheetBodyState
     return !lower.contains('/private_vault/') &&
         !lower.contains('/vault_media/') &&
         !lower.contains('/vault_thumbs/') &&
-        !lower.endsWith('.wyv');
+        !lower.endsWith('.wyv') &&
+        !lower.endsWith('.wyvm');
   }
 
   List<LibraryPhotoEntry> _publicPhotos() {
@@ -139,6 +243,23 @@ class _TimeCapsuleEditorSheetBodyState
         .toList(growable: false);
   }
 
+  _UnlockPresetOption? _findPreset(String? id) {
+    if (id == null) return null;
+    for (final p in _presets) {
+      if (p.id == id) return p;
+    }
+    return null;
+  }
+
+  DateTime _resolveEffectiveUnlockDateTime(DateTime now) {
+    final preset = _findPreset(_selectedPresetId);
+    if (preset != null && preset.relativeDuration != null) {
+      // 短时相对预设按按下封印的此刻实时计算，避免写信耗时导致刚封存就过期
+      return preset.resolveFrom(now);
+    }
+    return _unlockDateTime;
+  }
+
   void _onSealStatus(AnimationStatus status) {
     if (status == AnimationStatus.completed && !_submitting && !_sealedDone) {
       _sealedDone = true;
@@ -151,6 +272,22 @@ class _TimeCapsuleEditorSheetBodyState
 
   Future<void> _commitCapsule() async {
     if (_submitting) return;
+    final now = DateTime.now();
+    final targetUnlock = _resolveEffectiveUnlockDateTime(now);
+    if (!targetUnlock.isAfter(now)) {
+      _sealedDone = false;
+      _sealCtrl.reset();
+      if (mounted) {
+        GlassToast.show(
+          context,
+          '请选择一个未来的解封时刻',
+          theme: widget.theme,
+          icon: Icons.schedule_rounded,
+        );
+      }
+      return;
+    }
+
     setState(() => _submitting = true);
     try {
       final title = _titleCtrl.text.trim();
@@ -159,11 +296,12 @@ class _TimeCapsuleEditorSheetBodyState
       final entry = await widget.ritualsStore.addTimeCapsule(
         title: title,
         body: body,
-        unlockAt: _unlockDate,
+        unlockAt: targetUnlock,
         sealStyle: _sealStyle,
         senderLabel: sender,
         attachedPhotoPaths: _selectedPhotoPaths,
         linkedAnniversaryTitle: _linkedAnniversaryTitle,
+        createdAt: now,
         libraryStore: widget.libraryStore,
       );
 
@@ -172,7 +310,8 @@ class _TimeCapsuleEditorSheetBodyState
         await widget.envelopeService.exportTimeCapsule(
           capsulePayloadJson: jsonEncode(entry.toJson()),
           photoPaths: entry.attachedPhotoPaths,
-          greeting: '一封封存至 ${TimeCapsuleEntry.formatDotDate(entry.unlockAtMs)} 的时光胶囊信',
+          greeting:
+              '一封封存至 ${TimeCapsuleEntry.formatDotDateTime(entry.unlockAtMs)} 的时光胶囊信',
           senderLabel: sender,
           themeId: widget.libraryStore.galleryTheme.storageValue,
           unlockAtMs: entry.unlockAtMs,
@@ -222,6 +361,19 @@ class _TimeCapsuleEditorSheetBodyState
       );
       return;
     }
+    final now = DateTime.now();
+    final targetUnlock = _resolveEffectiveUnlockDateTime(now);
+    if (!targetUnlock.isAfter(now)) {
+      V3HapticsBridge.trigger('light_tap');
+      GlassToast.show(
+        context,
+        '请选择一个未来的解封时刻',
+        theme: widget.theme,
+        icon: Icons.schedule_rounded,
+      );
+      return;
+    }
+
     unawaited(HapticsService.instance.trigger(HapticCue.sparkleCharge));
     _chargeHapticTimer?.cancel();
     _chargeHapticTimer = Timer.periodic(
@@ -245,19 +397,76 @@ class _TimeCapsuleEditorSheetBodyState
 
   Future<void> _pickCustomUnlockDate() async {
     final now = DateTime.now();
-    final tomorrow = DateTime(now.year, now.month, now.day + 1);
+    final today = DateTime(now.year, now.month, now.day);
     final picked = await showAnniversaryDatePickerDialog(
       context,
-      initialDate: _unlockDate.isBefore(tomorrow) ? tomorrow : _unlockDate,
-      firstDate: tomorrow,
+      initialDate: _unlockDateTime.isBefore(today) ? today : _unlockDateTime,
+      firstDate: today,
       lastDate: DateTime(now.year + 25, 12, 31),
       theme: widget.theme,
       headerTitle: '选择解封日期',
     );
     if (!mounted || picked == null) return;
+    var candidate = DateTime(
+      picked.year,
+      picked.month,
+      picked.day,
+      _unlockDateTime.hour,
+      _unlockDateTime.minute,
+    );
+    // 若选了今天且原时分已过去，自动顺延到 10 分钟后方便直接微调
+    final freshNow = DateTime.now();
+    if (!candidate.isAfter(freshNow)) {
+      final bump = freshNow.add(const Duration(minutes: 10));
+      if (bump.year == picked.year &&
+          bump.month == picked.month &&
+          bump.day == picked.day) {
+        candidate = DateTime(
+          bump.year,
+          bump.month,
+          bump.day,
+          bump.hour,
+          bump.minute,
+        );
+      }
+    }
     setState(() {
-      _unlockDate = DateTime(picked.year, picked.month, picked.day);
+      _unlockDateTime = candidate;
+      _selectedPresetId = null;
       _linkedAnniversaryTitle = null;
+    });
+  }
+
+  Future<void> _pickCustomUnlockTime() async {
+    V3HapticsBridge.trigger('light_tap');
+    final picked = await showDialog<({int hour, int minute})>(
+      context: context,
+      builder: (dCtx) => _SunlitHourMinutePickerDialog(
+        theme: widget.theme,
+        initialHour: _unlockDateTime.hour,
+        initialMinute: _unlockDateTime.minute,
+      ),
+    );
+    if (!mounted || picked == null) return;
+    final candidate = DateTime(
+      _unlockDateTime.year,
+      _unlockDateTime.month,
+      _unlockDateTime.day,
+      picked.hour,
+      picked.minute,
+    );
+    if (!candidate.isAfter(DateTime.now())) {
+      GlassToast.show(
+        context,
+        '该时刻已经过去啦，请挑选一个未来分钟或改选明天',
+        theme: widget.theme,
+        icon: Icons.schedule_rounded,
+      );
+      return;
+    }
+    setState(() {
+      _unlockDateTime = candidate;
+      _selectedPresetId = null;
     });
   }
 
@@ -331,7 +540,7 @@ class _TimeCapsuleEditorSheetBodyState
                             ),
                           ),
                           Text(
-                            '到期日自动浮现火漆信封 · 100% 本机离线珍藏',
+                            '到期自动浮现火漆信封 · 100% 本机离线珍藏',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: ThemeTypography.metaStyle(
@@ -429,38 +638,62 @@ class _TimeCapsuleEditorSheetBodyState
                         ),
                         const SizedBox(height: 12),
 
-                        // 解封日期与纪念日一键关联
-                        Text(
-                          '解封日期',
-                          style: ThemeTypography.metaStyle(
-                            color: theme.textSecondary,
-                            fontSize: 11.8,
-                            fontWeight: FontWeight.w600,
-                          ),
+                        // 解封时间（精确到分钟 YYYY.MM.DD HH:mm）
+                        Row(
+                          children: <Widget>[
+                            Expanded(
+                              child: Text(
+                                '解封时间',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ThemeTypography.metaStyle(
+                                  color: theme.textSecondary,
+                                  fontSize: 11.8,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Flexible(
+                              child: Text(
+                                TimeCapsuleEntry.formatDotDateTime(
+                                  _unlockDateTime.millisecondsSinceEpoch,
+                                ),
+                                key: const Key('capsule_editor_unlock_preview'),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ThemeTypography.metaStyle(
+                                  color: theme.accent,
+                                  fontSize: 11.2,
+                                  fontWeight: FontWeight.w600,
+                                ).copyWith(
+                                  fontFeatures: ThemeTypography.tabularFigures,
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
                         const SizedBox(height: 6),
                         Wrap(
                           spacing: 6,
                           runSpacing: 6,
-                          children: <Widget>[
-                            _buildDatePresetChip(
-                              label: '30 天后',
-                              date: DateTime(now.year, now.month, now.day + 30),
-                              theme: theme,
-                            ),
-                            _buildDatePresetChip(
-                              label: '半年后',
-                              date: DateTime(now.year, now.month + 6, now.day),
-                              theme: theme,
-                            ),
-                            _buildDatePresetChip(
-                              label: '一年后',
-                              date: DateTime(now.year + 1, now.month, now.day),
-                              theme: theme,
-                            ),
-                            GestureDetector(
-                              key: const Key('capsule_editor_custom_date_btn'),
-                              onTap: _pickCustomUnlockDate,
+                          children: _presets.map((preset) {
+                            final selected =
+                                _linkedAnniversaryTitle == null &&
+                                _selectedPresetId == preset.id;
+                            return GestureDetector(
+                              key: ValueKey<String>(
+                                'capsule_preset_${preset.id}',
+                              ),
+                              onTap: () {
+                                V3HapticsBridge.trigger('light_tap');
+                                final freshNow = DateTime.now();
+                                setState(() {
+                                  _selectedPresetId = preset.id;
+                                  _linkedAnniversaryTitle = null;
+                                  _unlockDateTime = preset.resolveFrom(freshNow);
+                                });
+                              },
                               child: Container(
                                 padding: const EdgeInsets.symmetric(
                                   horizontal: 10,
@@ -468,9 +701,52 @@ class _TimeCapsuleEditorSheetBodyState
                                 ),
                                 decoration: BoxDecoration(
                                   borderRadius: BorderRadius.circular(999),
-                                  color: theme.surfaceSecondary,
+                                  color: selected
+                                      ? theme.controlActiveBg
+                                      : theme.surfaceSecondary,
                                   border: Border.all(
-                                    color: theme.accent.withValues(alpha: 0.35),
+                                    color: selected
+                                        ? theme.controlActiveBg
+                                        : theme.cardBorderColor,
+                                    width: theme.cardBorderWidth,
+                                  ),
+                                ),
+                                child: Text(
+                                  preset.label,
+                                  style: ThemeTypography.metaStyle(
+                                    color: selected
+                                        ? theme.controlActiveFg
+                                        : theme.textPrimary,
+                                    fontSize: 11.2,
+                                    fontWeight: selected
+                                        ? FontWeight.w600
+                                        : FontWeight.w500,
+                                  ),
+                                ),
+                              ),
+                            );
+                          }).toList(growable: false),
+                        ),
+                        const SizedBox(height: 8),
+
+                        // 双自定义胶囊：日期 YYYY.MM.DD + 时间 HH:mm
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 6,
+                          children: <Widget>[
+                            GestureDetector(
+                              key: const Key('capsule_editor_custom_date_btn'),
+                              onTap: _pickCustomUnlockDate,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 11,
+                                  vertical: 6.5,
+                                ),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(999),
+                                  color: theme.cardSurfaceBg,
+                                  border: Border.all(
+                                    color: theme.accent.withValues(alpha: 0.38),
                                     width: theme.cardBorderWidth,
                                   ),
                                 ),
@@ -479,17 +755,59 @@ class _TimeCapsuleEditorSheetBodyState
                                   children: <Widget>[
                                     Icon(
                                       Icons.calendar_today_outlined,
-                                      size: 12,
+                                      size: 12.5,
                                       color: theme.accent,
                                     ),
-                                    const SizedBox(width: 4),
+                                    const SizedBox(width: 5),
                                     Text(
                                       TimeCapsuleEntry.formatDotDate(
-                                        _unlockDate.millisecondsSinceEpoch,
+                                        _unlockDateTime.millisecondsSinceEpoch,
                                       ),
                                       style: ThemeTypography.metaStyle(
                                         color: theme.accent,
-                                        fontSize: 11.2,
+                                        fontSize: 11.4,
+                                        fontWeight: FontWeight.w600,
+                                      ).copyWith(
+                                        fontFeatures:
+                                            ThemeTypography.tabularFigures,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                            GestureDetector(
+                              key: const Key('capsule_editor_custom_time_btn'),
+                              onTap: _pickCustomUnlockTime,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 11,
+                                  vertical: 6.5,
+                                ),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(999),
+                                  color: theme.cardSurfaceBg,
+                                  border: Border.all(
+                                    color: theme.accent.withValues(alpha: 0.38),
+                                    width: theme.cardBorderWidth,
+                                  ),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    Icon(
+                                      Icons.schedule_rounded,
+                                      size: 13,
+                                      color: theme.accent,
+                                    ),
+                                    const SizedBox(width: 5),
+                                    Text(
+                                      TimeCapsuleEntry.formatHourMinute(
+                                        _unlockDateTime,
+                                      ),
+                                      style: ThemeTypography.metaStyle(
+                                        color: theme.accent,
+                                        fontSize: 11.4,
                                         fontWeight: FontWeight.w600,
                                       ).copyWith(
                                         fontFeatures:
@@ -516,8 +834,22 @@ class _TimeCapsuleEditorSheetBodyState
                                 ),
                                 onTap: () {
                                   V3HapticsBridge.trigger('light_tap');
+                                  final freshNow = DateTime.now();
+                                  var target = DateTime(
+                                    res.nextOccurrence.year,
+                                    res.nextOccurrence.month,
+                                    res.nextOccurrence.day,
+                                    9,
+                                    0,
+                                  );
+                                  if (!target.isAfter(freshNow)) {
+                                    target = freshNow.add(
+                                      const Duration(minutes: 10),
+                                    );
+                                  }
                                   setState(() {
-                                    _unlockDate = res.nextOccurrence;
+                                    _unlockDateTime = target;
+                                    _selectedPresetId = null;
                                     _linkedAnniversaryTitle = res.item.title;
                                   });
                                 },
@@ -830,7 +1162,7 @@ class _TimeCapsuleEditorSheetBodyState
                                           ),
                                         ),
                                         Text(
-                                          '对方导入后同样火漆封印，等待解封日共同拆开',
+                                          '对方导入后同样火漆封印，等待解封时刻共同拆开',
                                           style: ThemeTypography.metaStyle(
                                             color: theme.textSecondary,
                                             fontSize: 10.6,
@@ -987,40 +1319,253 @@ class _TimeCapsuleEditorSheetBodyState
       child: child,
     );
   }
+}
 
-  Widget _buildDatePresetChip({
-    required String label,
-    required DateTime date,
-    required AdaptivePhotoTheme theme,
-  }) {
-    final normalized = DateTime(date.year, date.month, date.day);
-    final selected = _linkedAnniversaryTitle == null &&
-        _unlockDate.year == normalized.year &&
-        _unlockDate.month == normalized.month &&
-        _unlockDate.day == normalized.day;
-    return GestureDetector(
-      onTap: () {
-        V3HapticsBridge.trigger('light_tap');
-        setState(() {
-          _unlockDate = normalized;
-          _linkedAnniversaryTitle = null;
-        });
-      },
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(999),
-          color: selected ? theme.controlActiveBg : theme.surfaceSecondary,
-        ),
-        child: Text(
-          label,
-          style: ThemeTypography.metaStyle(
-            color: selected ? theme.controlActiveFg : theme.textPrimary,
-            fontSize: 11.4,
-            fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-          ),
+/// 阳光桌面极净纯色时分选择器（精确到分钟 `HH:mm`，320×568 @1.5x 严守零溢出）。
+class _SunlitHourMinutePickerDialog extends StatefulWidget {
+  const _SunlitHourMinutePickerDialog({
+    required this.theme,
+    required this.initialHour,
+    required this.initialMinute,
+  });
+
+  final AdaptivePhotoTheme theme;
+  final int initialHour;
+  final int initialMinute;
+
+  @override
+  State<_SunlitHourMinutePickerDialog> createState() =>
+      _SunlitHourMinutePickerDialogState();
+}
+
+class _SunlitHourMinutePickerDialogState
+    extends State<_SunlitHourMinutePickerDialog> {
+  late int _hour;
+  late int _minute;
+
+  @override
+  void initState() {
+    super.initState();
+    _hour = widget.initialHour.clamp(0, 23);
+    _minute = widget.initialMinute.clamp(0, 59);
+  }
+
+  void _stepHour(int delta) {
+    V3HapticsBridge.trigger('light_tap');
+    setState(() => _hour = (_hour + delta) % 24);
+  }
+
+  void _stepMinute(int delta) {
+    V3HapticsBridge.trigger('light_tap');
+    setState(() => _minute = (_minute + delta) % 60);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = widget.theme;
+    return AlertDialog(
+      key: const Key('capsule_custom_time_picker_dialog'),
+      backgroundColor: theme.paperFrameBg,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(24),
+        side: BorderSide(
+          color: theme.cardBorderColor,
+          width: theme.cardBorderWidth,
         ),
       ),
+      title: Text(
+        '选择解封时刻',
+        style: ThemeTypography.sectionHeadingStyle(
+          color: theme.textPrimary,
+          fontSize: 16,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: <Widget>[
+                _buildUnitColumn(
+                  theme: theme,
+                  label: '时',
+                  value: _hour.toString().padLeft(2, '0'),
+                  incKey: const Key('capsule_time_hour_inc'),
+                  decKey: const Key('capsule_time_hour_dec'),
+                  onInc: () => _stepHour(1),
+                  onDec: () => _stepHour(23),
+                ),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  child: Text(
+                    ':',
+                    style: ThemeTypography.titleStyle(
+                      color: theme.textPrimary,
+                      fontSize: 24,
+                    ),
+                  ),
+                ),
+                _buildUnitColumn(
+                  theme: theme,
+                  label: '分',
+                  value: _minute.toString().padLeft(2, '0'),
+                  incKey: const Key('capsule_time_minute_inc'),
+                  decKey: const Key('capsule_time_minute_dec'),
+                  onInc: () => _stepMinute(1),
+                  onDec: () => _stepMinute(59),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              alignment: WrapAlignment.center,
+              children: const <(String, int, int)>[
+                ('09:00', 9, 0),
+                ('13:14', 13, 14),
+                ('20:00', 20, 0),
+                ('23:59', 23, 59),
+              ].map((preset) {
+                final active = _hour == preset.$2 && _minute == preset.$3;
+                return GestureDetector(
+                  onTap: () {
+                    V3HapticsBridge.trigger('light_tap');
+                    setState(() {
+                      _hour = preset.$2;
+                      _minute = preset.$3;
+                    });
+                  },
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 9,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(999),
+                      color: active
+                          ? theme.controlActiveBg
+                          : theme.surfaceSecondary,
+                    ),
+                    child: Text(
+                      preset.$1,
+                      style: ThemeTypography.metaStyle(
+                        color: active
+                            ? theme.controlActiveFg
+                            : theme.textPrimary,
+                        fontSize: 11.2,
+                        fontWeight: FontWeight.w600,
+                      ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+                    ),
+                  ),
+                );
+              }).toList(growable: false),
+            ),
+          ],
+        ),
+      ),
+      actions: <Widget>[
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: Text('取消', style: TextStyle(color: theme.textSecondary)),
+        ),
+        TextButton(
+          key: const Key('capsule_time_picker_confirm_btn'),
+          onPressed: () =>
+              Navigator.of(context).pop((hour: _hour, minute: _minute)),
+          child: Text(
+            '确定',
+            style: TextStyle(
+              color: theme.accent,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildUnitColumn({
+    required AdaptivePhotoTheme theme,
+    required String label,
+    required String value,
+    required Key incKey,
+    required Key decKey,
+    required VoidCallback onInc,
+    required VoidCallback onDec,
+  }) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        Text(
+          label,
+          style: ThemeTypography.metaStyle(
+            color: theme.textSecondary,
+            fontSize: 11,
+          ),
+        ),
+        const SizedBox(height: 4),
+        GestureDetector(
+          key: incKey,
+          onTap: onInc,
+          child: Container(
+            width: 56,
+            height: 30,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(10),
+              color: theme.surfaceSecondary,
+            ),
+            child: Icon(
+              Icons.keyboard_arrow_up_rounded,
+              size: 18,
+              color: theme.textPrimary,
+            ),
+          ),
+        ),
+        const SizedBox(height: 6),
+        Container(
+          width: 56,
+          height: 42,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(12),
+            color: theme.cardSurfaceBg,
+            border: Border.all(
+              color: theme.cardBorderColor,
+              width: theme.cardBorderWidth,
+            ),
+          ),
+          child: Text(
+            value,
+            style: ThemeTypography.titleStyle(
+              color: theme.textPrimary,
+              fontSize: 20,
+            ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+          ),
+        ),
+        const SizedBox(height: 6),
+        GestureDetector(
+          key: decKey,
+          onTap: onDec,
+          child: Container(
+            width: 56,
+            height: 30,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(10),
+              color: theme.surfaceSecondary,
+            ),
+            child: Icon(
+              Icons.keyboard_arrow_down_rounded,
+              size: 18,
+              color: theme.textPrimary,
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

@@ -127,15 +127,20 @@ class _HomeShellPageState extends State<HomeShellPage>
     });
   }
 
-  Future<void> _runStartupEntryChecks() async {
+  Future<void> _runStartupEntryChecks({
+    Duration dueCapsuleDelay = const Duration(milliseconds: 400),
+  }) async {
     await _checkPendingDeepLink();
     if (!mounted) return;
     await _checkPendingEnvelopeUri();
     if (!mounted) return;
-    _scheduleDueCapsuleAutoReveal();
+    _scheduleDueCapsuleAutoReveal(delay: dueCapsuleDelay);
   }
 
-  void _scheduleDueCapsuleAutoReveal() {
+  void _scheduleDueCapsuleAutoReveal({
+    Duration delay = const Duration(milliseconds: 400),
+  }) {
+    if (!mounted || _dueCapsuleDialogOpen) return;
     final rituals = widget.ritualsStore ?? _ownedRitualsStore;
     if (rituals == null) return;
     final due = rituals
@@ -144,7 +149,7 @@ class _HomeShellPageState extends State<HomeShellPage>
         .toList(growable: false);
     if (due.isEmpty) return;
     _dueCapsuleTimer?.cancel();
-    _dueCapsuleTimer = Timer(const Duration(milliseconds: 400), () {
+    _dueCapsuleTimer = Timer(delay, () {
       _dueCapsuleTimer = null;
       unawaited(_checkAndRevealDueCapsule());
     });
@@ -174,9 +179,10 @@ class _HomeShellPageState extends State<HomeShellPage>
     }
 
     final capsule = due.first;
+    _deferredDueCapsuleIds.add(capsule.id);
     _dueCapsuleDialogOpen = true;
     try {
-      final opened = await showTimeCapsuleRevealExperience(
+      await showTimeCapsuleRevealExperience(
         context,
         theme: theme,
         capsule: capsule,
@@ -194,9 +200,6 @@ class _HomeShellPageState extends State<HomeShellPage>
           _deferredDueCapsuleIds.add(capsule.id);
         },
       );
-      if (!opened) {
-        _deferredDueCapsuleIds.add(capsule.id);
-      }
     } finally {
       _dueCapsuleDialogOpen = false;
     }
@@ -221,7 +224,11 @@ class _HomeShellPageState extends State<HomeShellPage>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      unawaited(_runStartupEntryChecks());
+      unawaited(
+        _runStartupEntryChecks(
+          dueCapsuleDelay: const Duration(milliseconds: 300),
+        ),
+      );
     }
   }
 
@@ -721,6 +728,9 @@ class _HomeShellPageState extends State<HomeShellPage>
       vaultStore: VaultScope.readMaybeOf(context),
       initialUri: initialUri,
     );
+    if (mounted && _activeTab == HomeTab.albums) {
+      _scheduleDueCapsuleAutoReveal(delay: const Duration(milliseconds: 300));
+    }
   }
 
   Future<void> _checkPendingEnvelopeUri() async {
@@ -2667,6 +2677,11 @@ class _HomeShellPageState extends State<HomeShellPage>
                                       _selectedCompositeKeys.clear();
                                     }
                                   });
+                                  if (tab == HomeTab.albums) {
+                                    _scheduleDueCapsuleAutoReveal(
+                                      delay: const Duration(milliseconds: 300),
+                                    );
+                                  }
                                 },
                               );
                             },

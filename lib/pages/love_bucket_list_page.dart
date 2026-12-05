@@ -4,6 +4,7 @@ import 'dart:ui' as ui;
 
 import 'package:material_ui/material_ui.dart';
 
+import '../config/test_lab_flags.dart';
 import '../data/love_bucket_list_catalog.dart';
 import '../models/bucket_list_model.dart';
 import '../models/time_capsule_model.dart';
@@ -503,18 +504,229 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
           );
         },
       );
+    if (!mounted) return;
+    if (openVol2Now == true && widget.ritualsStore.isVolume2Unlocked) {
+      setState(() {
+        _selectedVolume = BucketVolume.volume2;
+        _selectedChapter = null;
+      });
+      GlassToast.show(
+        context,
+        '第二卷《深海与共鸣》已为你翻开',
+        theme: widget.theme,
+        icon: Icons.auto_awesome_rounded,
+      );
+    }
+    } finally {
+      _ceremonyOpen = false;
+    }
+  }
+
+  /// 内测体验版专属快捷面板（严格由 `kWithYouTestLabEnabled` 编译期常量门控，正式版零痕迹）。
+  Future<void> _openBucketTestLabSheet() async {
+    if (!kWithYouTestLabEnabled) return;
+    V3HapticsBridge.trigger('light_tap');
+    final theme = widget.theme;
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      barrierColor: const Color(0x661C1917),
+      builder: (sheetCtx) {
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+            child: Container(
+              key: const Key('bucket_test_lab_sheet'),
+              padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
+              decoration: BoxDecoration(
+                color: theme.paperFrameBg,
+                borderRadius: BorderRadius.circular(24),
+                border: Border.all(
+                  color: theme.cardBorderColor,
+                  width: theme.cardBorderWidth,
+                ),
+              ),
+              child: Material(
+                type: MaterialType.transparency,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    Row(
+                      children: <Widget>[
+                        Icon(
+                          Icons.science_outlined,
+                          size: 18,
+                          color: theme.accent,
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            '恋爱百事志 · 内测体验工具',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.sectionHeadingStyle(
+                              color: theme.textPrimary,
+                              fontSize: 15.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    ListTile(
+                      key: const Key('bucket_test_reset_today_btn'),
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: Icon(
+                        Icons.lock_open_rounded,
+                        color: theme.accent,
+                      ),
+                      title: Text(
+                        '解除今日限 1 件（立即再测）',
+                        style: TextStyle(color: theme.textPrimary),
+                      ),
+                      onTap: () => Navigator.of(sheetCtx).pop('reset_today'),
+                    ),
+                    ListTile(
+                      key: const Key('bucket_test_prefill_99_btn'),
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: Icon(
+                        Icons.playlist_add_check_rounded,
+                        color: theme.accent,
+                      ),
+                      title: Text(
+                        '一键填至 99/100（亲手盖章第 100 件触发第二卷破蜡启封）',
+                        style: TextStyle(color: theme.textPrimary),
+                      ),
+                      onTap: () => Navigator.of(sheetCtx).pop('prefill_99'),
+                    ),
+                    ListTile(
+                      key: const Key('bucket_test_preview_ceremony_btn'),
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: Icon(
+                        Icons.auto_awesome_rounded,
+                        color: theme.accent,
+                      ),
+                      title: Text(
+                        '直接预演满百火漆启封仪式',
+                        style: TextStyle(color: theme.textPrimary),
+                      ),
+                      onTap: () =>
+                          Navigator.of(sheetCtx).pop('preview_ceremony'),
+                    ),
+                    ListTile(
+                      key: const Key('bucket_test_reset_all_btn'),
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: Icon(
+                        Icons.restart_alt_rounded,
+                        color: theme.dangerColor,
+                      ),
+                      title: Text(
+                        '清空测试进度',
+                        style: TextStyle(color: theme.dangerColor),
+                      ),
+                      onTap: () => Navigator.of(sheetCtx).pop('reset_all'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+    if (!mounted || action == null) return;
+    switch (action) {
+      case 'reset_today':
+        await widget.ritualsStore.debugResetTodayBucketLimit(_now);
+        if (mounted) {
+          GlassToast.show(
+            context,
+            '已解除今日限 1 件，现在可立即再点亮 1 件',
+            theme: theme,
+            icon: Icons.check_circle_outline_rounded,
+          );
+        }
+      case 'prefill_99':
+        await widget.ritualsStore.debugPrefillVolume1To99(widget.libraryStore);
+        if (mounted) {
+          setState(() {
+            _selectedVolume = BucketVolume.volume1;
+            _selectedChapter = null;
+            _statusFilter = _BucketStatusFilter.pending;
+            _didAutoPromptCeremony = false;
+          });
+          GlassToast.show(
+            context,
+            '已填至 99/100 并筛出 NO.100，亲手盖章体验满百破蜡启封吧！',
+            theme: theme,
+            icon: Icons.auto_awesome_rounded,
+          );
+        }
+      case 'preview_ceremony':
+        await _previewVolume2CeremonyForTestLab();
+      case 'reset_all':
+        await widget.ritualsStore.debugResetBucketTestProgress();
+        if (mounted) {
+          setState(() {
+            _selectedVolume = BucketVolume.volume1;
+            _selectedChapter = null;
+            _statusFilter = _BucketStatusFilter.all;
+            _didAutoPromptCeremony = false;
+          });
+          GlassToast.show(
+            context,
+            '已清空百事志测试进度',
+            theme: theme,
+            icon: Icons.info_outline_rounded,
+          );
+        }
+    }
+  }
+
+  Future<void> _previewVolume2CeremonyForTestLab() async {
+    if (!kWithYouTestLabEnabled || _ceremonyOpen) return;
+    _ceremonyOpen = true;
+    final reduceMotion = AppMotion.reduceMotionOf(context);
+    try {
+      final openVol2Now = await showGeneralDialog<bool>(
+        context: context,
+        barrierDismissible: true,
+        barrierLabel: '隐藏篇章启封仪式预览',
+        barrierColor: const Color(0xA6161412),
+        transitionDuration: Duration(milliseconds: reduceMotion ? 150 : 300),
+        pageBuilder: (dialogCtx, _, _) {
+          return _Volume2HiddenCeremonyOverlay(
+            theme: widget.theme,
+            onCommitUnlock: () async {
+              if (widget.ritualsStore.isVolume1Completed) {
+                return widget.ritualsStore.unlockVolume2();
+              }
+              return false;
+            },
+          );
+        },
+        transitionBuilder: (ctx, animation, _, child) {
+          return FadeTransition(
+            opacity: CurvedAnimation(
+              parent: animation,
+              curve: Curves.easeOutCubic,
+            ),
+            child: child,
+          );
+        },
+      );
       if (!mounted) return;
       if (openVol2Now == true && widget.ritualsStore.isVolume2Unlocked) {
         setState(() {
           _selectedVolume = BucketVolume.volume2;
           _selectedChapter = null;
         });
-        GlassToast.show(
-          context,
-          '第二卷《深海与共鸣》已为你翻开',
-          theme: widget.theme,
-          icon: Icons.auto_awesome_rounded,
-        );
       }
     } finally {
       _ceremonyOpen = false;
@@ -1271,6 +1483,39 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
                         ),
                       ),
                       const SizedBox(width: 6),
+                      if (kWithYouTestLabEnabled) ...<Widget>[
+                        SpringPressable(
+                          key: const Key('bucket_test_lab_btn'),
+                          onTap: _openBucketTestLabSheet,
+                          borderRadius: 999,
+                          rippleColor: theme.accent,
+                          child: Container(
+                            padding: EdgeInsets.symmetric(
+                              horizontal: compact ? 8 : 10,
+                              vertical: 6.5,
+                            ),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(999),
+                              color: theme.accent.withValues(
+                                alpha: theme.isLight ? 0.12 : 0.22,
+                              ),
+                              border: Border.all(
+                                color: theme.accent.withValues(alpha: 0.45),
+                                width: theme.cardBorderWidth,
+                              ),
+                            ),
+                            child: Text(
+                              '测试',
+                              style: ThemeTypography.metaStyle(
+                                color: theme.accent,
+                                fontSize: 11.4,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                      ],
                       SpringPressable(
                         key: const Key('bucket_add_custom_btn'),
                         onTap: () => _openCustomItemEditor(),

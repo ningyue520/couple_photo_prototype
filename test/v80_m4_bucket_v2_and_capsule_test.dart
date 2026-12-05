@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:couple_photo_prototype/config/test_lab_flags.dart';
 import 'package:couple_photo_prototype/data/love_bucket_list_catalog.dart';
 import 'package:couple_photo_prototype/models/album_model.dart';
 import 'package:couple_photo_prototype/models/bucket_list_model.dart';
@@ -445,6 +446,90 @@ void main() {
         isTrue,
       );
     });
+
+    test('精确到分钟到期判定、全档位倒计时文案、默认正式版零内测标记与 RitualsStore 调试辅助方法', () async {
+      // 正式版默认关闭测试实验室开关
+      expect(kWithYouTestLabEnabled, isFalse);
+
+      final stores = await createStores();
+      addTearDown(stores.lib.dispose);
+      addTearDown(stores.mem.dispose);
+      addTearDown(stores.rit.dispose);
+
+      final base = DateTime(2026, 6, 10, 14, 30, 0);
+      final oneMinCap = await stores.rit.addTimeCapsule(
+        title: '一分钟惊喜信',
+        body: '一分钟后准时开启',
+        unlockAt: base.add(const Duration(minutes: 1)),
+        createdAt: base,
+      );
+      // 差 1 秒未到期，到点毫秒级精准到期
+      expect(oneMinCap.isDueAt(base.add(const Duration(seconds: 59))), isFalse);
+      expect(oneMinCap.isDueAt(base.add(const Duration(seconds: 60))), isTrue);
+      expect(
+        TimeCapsuleEntry.formatDotDateTime(oneMinCap.unlockAtMs),
+        '2026.06.10 14:31',
+      );
+
+      // 全档位倒计时文案验证
+      expect(
+        oneMinCap.countdownLabelAt(base.add(const Duration(seconds: 55))),
+        '不到 1 分钟',
+      );
+      expect(
+        oneMinCap.countdownLabelAt(base.add(const Duration(seconds: 20))),
+        '40 秒后',
+      );
+      final fifteenMinCap = oneMinCap.copyWith(
+        unlockAtMs: base.add(const Duration(minutes: 15)).millisecondsSinceEpoch,
+      );
+      expect(fifteenMinCap.countdownLabelAt(base), '还有 15 分钟');
+      final twoHoursCap = oneMinCap.copyWith(
+        unlockAtMs: base
+            .add(const Duration(hours: 2, minutes: 30))
+            .millisecondsSinceEpoch,
+      );
+      expect(twoHoursCap.countdownLabelAt(base), '还有 2 小时 30 分钟');
+      final threeDaysCap = oneMinCap.copyWith(
+        unlockAtMs: base.add(const Duration(days: 3)).millisecondsSinceEpoch,
+      );
+      expect(
+        threeDaysCap.countdownLabelAt(base),
+        '还有 3 天 · 2026.06.13 14:30',
+      );
+      expect(
+        oneMinCap.countdownLabelAt(base.add(const Duration(minutes: 1))),
+        '已到期 · 点击破蜡启封',
+      );
+
+      // RitualsStore 4 个内测辅助方法验证
+      final madeDue = await stores.rit.debugMakeCapsuleDueNow(
+        oneMinCap.id,
+        now: base,
+        libraryStore: stores.lib,
+      );
+      expect(madeDue, isNotNull);
+      expect(madeDue!.isDueAt(base), isTrue);
+
+      await stores.rit.completeBucketItem(
+        itemId: 'bucket_001',
+        note: '今日测试',
+        now: base,
+      );
+      expect(stores.rit.canCompleteToday('bucket_002', base), isFalse);
+      await stores.rit.debugResetTodayBucketLimit(base);
+      expect(stores.rit.canCompleteToday('bucket_002', base), isTrue);
+
+      await stores.rit.debugPrefillVolume1To99(stores.lib);
+      expect(stores.rit.volume1CompletedCount, 99);
+      expect(stores.rit.isVolume1Completed, isFalse);
+      expect(stores.rit.bucketList.isCompleted('bucket_100'), isFalse);
+      expect(stores.rit.isVolume2Unlocked, isFalse);
+
+      await stores.rit.debugResetBucketTestProgress();
+      expect(stores.rit.volume1CompletedCount, 0);
+      expect(stores.rit.bucketList.completions, isEmpty);
+    });
   });
 
   group('Widget 端到端交互与 320×568 @1.5x 零溢出门禁', () {
@@ -854,10 +939,39 @@ void main() {
           );
           await _pumpFrames(tester, 250);
 
-          // 打开写信面板检验 320×568 @1.5x 零溢出
+          // 打开写信面板检验正式版无测试入口 + 丰富快捷选项 + 双自定义时间胶囊在 320×568 @1.5x 零溢出
+          expect(find.byKey(const Key('bucket_test_lab_btn')), findsNothing);
+          expect(find.text('模拟到期'), findsNothing);
           await tester.tap(find.byKey(const Key('capsules_compose_btn')));
           await _pumpFrames(tester, 300);
           expect(find.byKey(const Key('time_capsule_editor_sheet')), findsOneWidget);
+          expect(find.text('解封时间'), findsOneWidget);
+          expect(find.byKey(const ValueKey<String>('capsule_preset_10s')), findsNothing);
+          expect(find.byKey(const ValueKey<String>('capsule_preset_1m')), findsOneWidget);
+          expect(find.byKey(const ValueKey<String>('capsule_preset_10m')), findsOneWidget);
+          expect(find.byKey(const ValueKey<String>('capsule_preset_1h')), findsOneWidget);
+          expect(find.byKey(const ValueKey<String>('capsule_preset_1d')), findsOneWidget);
+          expect(find.byKey(const ValueKey<String>('capsule_preset_7d')), findsOneWidget);
+          expect(find.byKey(const ValueKey<String>('capsule_preset_100d')), findsOneWidget);
+          expect(find.byKey(const Key('capsule_editor_custom_date_btn')), findsOneWidget);
+          final customTimeBtn = find.byKey(
+            const Key('capsule_editor_custom_time_btn'),
+          );
+          expect(customTimeBtn, findsOneWidget);
+          await tester.ensureVisible(customTimeBtn);
+          await _pumpFrames(tester, 120);
+          await tester.tap(customTimeBtn);
+          await _pumpFrames(tester, 250);
+          expect(
+            find.byKey(const Key('capsule_custom_time_picker_dialog')),
+            findsOneWidget,
+          );
+          await tester.tap(find.byKey(const Key('capsule_time_minute_inc')));
+          await _pumpFrames(tester, 100);
+          await tester.tap(
+            find.byKey(const Key('capsule_time_picker_confirm_btn')),
+          );
+          await _pumpFrames(tester, 200);
           Navigator.of(
             tester.element(find.byKey(const Key('time_capsule_editor_sheet'))),
           ).pop();
