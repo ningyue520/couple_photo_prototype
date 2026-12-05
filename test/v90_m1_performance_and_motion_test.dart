@@ -1,4 +1,7 @@
 import 'package:couple_photo_prototype/models/album_model.dart';
+import 'package:couple_photo_prototype/pages/home/home_floating_dock.dart';
+import 'package:couple_photo_prototype/pages/home/home_timeline_view.dart';
+import 'package:couple_photo_prototype/pages/home/home_types.dart';
 import 'package:couple_photo_prototype/pages/home_shell_page.dart';
 import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/memory_interaction_store.dart';
@@ -446,6 +449,148 @@ void main() {
       expect(find.text('host'), findsOneWidget);
       expect(tester.takeException(), isNull);
       hidden.dispose();
+    });
+
+    testWidgets('HomeFloatingDock slides pill smoothly with zero width jitter on standard screen', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(412, 915);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      var active = HomeTab.albums;
+      final theme = AdaptivePhotoTheme.fromGalleryTheme(
+        themeId: GalleryThemeId.warmPaper,
+        ambientTintEnabled: false,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: StatefulBuilder(
+                builder: (context, setState) {
+                  return HomeFloatingDock(
+                    theme: theme,
+                    tilt: Offset.zero,
+                    activeTab: active,
+                    dimmed: false,
+                    onSelectTab: (next) => setState(() => active = next),
+                    onPlusPressed: () {},
+                  );
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+
+      final initialDockWidth =
+          tester.getSize(find.byType(HomeFloatingDock)).width;
+      final albumsRectBefore =
+          tester.getRect(find.byKey(const Key('dock_tab_albums')));
+
+      await tester.tap(find.byKey(const Key('dock_tab_moments')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 90));
+      // 滑行中段 Dock 总宽度与槽位坐标必须零抖动
+      expect(
+        tester.getSize(find.byType(HomeFloatingDock)).width,
+        closeTo(initialDockWidth, 0.1),
+      );
+      expect(
+        tester.getRect(find.byKey(const Key('dock_tab_albums'))),
+        equals(albumsRectBefore),
+      );
+
+      await tester.pumpAndSettle();
+      expect(active, HomeTab.moments);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('HomeTimelineView supports horizontal swipe across filter tabs and locks swipe when selecting', (
+      tester,
+    ) async {
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      const hapticsCh = MethodChannel('couple_photo_prototype/haptics');
+      messenger.setMockMethodCallHandler(hapticsCh, (_) async => null);
+      addTearDown(() => messenger.setMockMethodCallHandler(hapticsCh, null));
+
+      final interactionStore = MemoryInteractionStore(useDetailedStorage: false);
+      final hidden = ValueNotifier<String?>(null);
+      addTearDown(() {
+        interactionStore.dispose();
+        hidden.dispose();
+      });
+
+      var filter = TimelineFilter.all;
+      var selecting = false;
+      var cols = 3;
+      final theme = AdaptivePhotoTheme.fromGalleryTheme(
+        themeId: GalleryThemeId.warmPaper,
+        ambientTintEnabled: false,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (context, setState) {
+                return HomeTimelineView(
+                  theme: theme,
+                  interactionStore: interactionStore,
+                  filteredEntries: const <LibraryPhotoEntry>[],
+                  entriesForFilter: (_) => const <LibraryPhotoEntry>[],
+                  gridColumns: cols,
+                  timelineFilter: filter,
+                  isSelecting: selecting,
+                  selectedCompositeKeys: const <String>{},
+                  hiddenSourcePhotoId: hidden,
+                  safeBottom: 0,
+                  compositeKeyFor: (e) => '${e.album.albumId}::${e.photo.id}',
+                  onGridColumnsChanged: (c) => setState(() => cols = c),
+                  onToggleSelecting: () => setState(() => selecting = !selecting),
+                  onFilterChanged: (f) => setState(() => filter = f),
+                  onEmptyActionTap: () {},
+                  onToggleSelectEntry: (_, _) {},
+                  onStartSelectEntry: (_) {},
+                );
+              },
+            ),
+          ),
+        ),
+      );
+
+      final pager = find.byKey(const Key('timeline_filter_page_view'));
+      expect(pager, findsOneWidget);
+      expect(filter, TimelineFilter.all);
+
+      // 左滑切换至下一栏目「双人合照」
+      await tester.fling(pager, const Offset(-320, 0), 1200);
+      await tester.pumpAndSettle();
+      expect(filter, TimelineFilter.coupleTogether);
+
+      // 再次左滑切换至「动态照片」
+      await tester.fling(pager, const Offset(-320, 0), 1200);
+      await tester.pumpAndSettle();
+      expect(filter, TimelineFilter.motion);
+
+      // 右滑回到「双人合照」
+      await tester.fling(pager, const Offset(320, 0), 1200);
+      await tester.pumpAndSettle();
+      expect(filter, TimelineFilter.coupleTogether);
+
+      // 点击 2列 / 4列 弹簧滑块切换无异常
+      await tester.tap(find.text('2列'));
+      await tester.pumpAndSettle();
+      expect(cols, 2);
+      await tester.tap(find.text('4列'));
+      await tester.pumpAndSettle();
+      expect(cols, 4);
+
+      expect(tester.takeException(), isNull);
     });
   });
 }

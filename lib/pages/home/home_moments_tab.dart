@@ -249,6 +249,18 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
     });
   }
 
+  List<LibraryPhotoEntry>? _cachedEntriesRef;
+  Map<String, List<LibraryPhotoEntry>> _cachedEntriesByDate =
+      const <String, List<LibraryPhotoEntry>>{};
+  int _cachedLitCityCount = 0;
+
+  void _ensureEntriesMemoized(List<LibraryPhotoEntry> allEntries) {
+    if (identical(allEntries, _cachedEntriesRef)) return;
+    _cachedEntriesRef = allEntries;
+    _cachedEntriesByDate = _indexEntriesByDate(allEntries);
+    _cachedLitCityCount = _countLitCities(allEntries);
+  }
+
   int _countLitCities(List<LibraryPhotoEntry> allEntries) {
     final cities = <String>{};
     for (final entry in allEntries) {
@@ -288,24 +300,28 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
     );
   }
 
-  Widget _buildMomentsBody(BuildContext context) {
-    final theme = widget.theme;
-    final store = widget.libraryStore;
-    final rituals = widget.ritualsStore;
-    final now = DateTime.now();
-    final screenWidth = MediaQuery.sizeOf(context).width;
-    final dpr = MediaQuery.devicePixelRatioOf(context);
-    final bool isWide = screenWidth >= 520;
-    final double hPad = isWide ? 24.0 : (screenWidth <= 345 ? 16.0 : 20.0);
-    final double maxStageWidth = isWide ? 540.0 : double.infinity;
+  String _cachedAnnivKey = '';
+  Map<String, List<String>> _cachedVisibleAnniversaries =
+      const <String, List<String>>{};
 
-    final allEntries = store.allPhotoEntries();
-    final entriesByDate = _indexEntriesByDate(allEntries);
-    final int litCityCount = _countLitCities(allEntries);
-    final weekDays = _currentWeekDays();
-
-    // 收集当前月（以及周视图跨月时相邻月）的公/农历纪念日
-    final visibleAnniversaries = <String, List<String>>{
+  Map<String, List<String>> _resolveVisibleAnniversaries(
+    AlbumLibraryStore store,
+    List<DateTime> weekDays,
+  ) {
+    final annivSig = store.anniversaries
+        .map(
+          (a) =>
+              '${a.id}:${a.date}:${a.repeatYearly}:${a.calendarType}:${a.isLeapMonth}:${a.title}',
+        )
+        .join('|');
+    final weekSig = _calendarExpanded
+        ? 'exp'
+        : '${weekDays.first.year}-${weekDays.first.month}-${weekDays.first.day}';
+    final key = '${_displayMonth.year}-${_displayMonth.month}#$weekSig#$annivSig';
+    if (key == _cachedAnnivKey) {
+      return _cachedVisibleAnniversaries;
+    }
+    final result = <String, List<String>>{
       ..._indexAnniversariesForMonth(
         _displayMonth.year,
         _displayMonth.month,
@@ -319,12 +335,36 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
       for (final d in weekDays) {
         final token = '${d.year}-${d.month}';
         if (seenMonths.add(token)) {
-          visibleAnniversaries.addAll(
+          result.addAll(
             _indexAnniversariesForMonth(d.year, d.month, store),
           );
         }
       }
     }
+    _cachedAnnivKey = key;
+    _cachedVisibleAnniversaries = result;
+    return result;
+  }
+
+  Widget _buildMomentsBody(BuildContext context) {
+    final theme = widget.theme;
+    final store = widget.libraryStore;
+    final rituals = widget.ritualsStore;
+    final now = DateTime.now();
+    final screenWidth = MediaQuery.sizeOf(context).width;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final bool isWide = screenWidth >= 520;
+    final double hPad = isWide ? 24.0 : (screenWidth <= 345 ? 16.0 : 20.0);
+    final double maxStageWidth = isWide ? 540.0 : double.infinity;
+
+    final allEntries = store.allPhotoEntries();
+    _ensureEntriesMemoized(allEntries);
+    final entriesByDate = _cachedEntriesByDate;
+    final int litCityCount = _cachedLitCityCount;
+    final weekDays = _currentWeekDays();
+
+    // 收集当前月（以及周视图跨月时相邻月）的公/农历纪念日（按月与纪念日签名记忆化缓存）
+    final visibleAnniversaries = _resolveVisibleAnniversaries(store, weekDays);
 
     final selectedKey = _formatDateKey(_selectedDate);
     final selectedDayEntries =

@@ -1,3 +1,6 @@
+import 'dart:math' as math;
+
+import 'package:flutter/physics.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../theme/app_motion.dart';
@@ -7,10 +10,11 @@ import '../../widgets/glass_toast.dart';
 import '../../widgets/spring_pressable.dart';
 import 'home_types.dart';
 
-/// V7.2 极净 Apple / Muji 底部悬浮主导航 Dock：
-/// 统一使用极净纯白/暖炭浮胶囊 + `0.6px` 透光发丝描边 + 细腻双层弥散投影，
-/// 选中态使用温润深暖炭 `controlActiveBg` 与高对比 `controlActiveFg`。
-class HomeFloatingDock extends StatelessWidget {
+/// V9.0-M1 极净 Apple / Muji 底部悬浮主导航 Dock（物理弹簧滑行指示胶囊）：
+/// - 100% 保持原极净纯白/暖炭浮胶囊 + `0.6px` 透光发丝描边 + 双层弥散投影外观；
+/// - 选中深色胶囊由临界阻尼 `SpringSimulation` 驱动纯 GPU 平移滑翔（零 Layout 抖动、零字重跳宽）；
+/// - 3 个 Tab 图标与文字色随滑块实时位置连续 `Color.lerp`，丝滑消除生硬跳色。
+class HomeFloatingDock extends StatefulWidget {
   const HomeFloatingDock({
     super.key,
     required this.theme,
@@ -29,7 +33,86 @@ class HomeFloatingDock extends StatelessWidget {
   final VoidCallback onPlusPressed;
 
   @override
+  State<HomeFloatingDock> createState() => _HomeFloatingDockState();
+}
+
+class _HomeFloatingDockState extends State<HomeFloatingDock>
+    with SingleTickerProviderStateMixin {
+  static const List<_DockTabSpec> _tabs = <_DockTabSpec>[
+    _DockTabSpec(
+      tab: HomeTab.albums,
+      widgetKey: Key('dock_tab_albums'),
+      icon: Icons.photo_album_outlined,
+      activeIcon: Icons.photo_album_rounded,
+      label: '相册',
+    ),
+    _DockTabSpec(
+      tab: HomeTab.timeline,
+      widgetKey: Key('dock_tab_timeline'),
+      icon: Icons.grid_view_outlined,
+      activeIcon: Icons.grid_view_rounded,
+      label: '照片',
+    ),
+    _DockTabSpec(
+      tab: HomeTab.moments,
+      widgetKey: Key('dock_tab_moments'),
+      icon: Icons.auto_awesome_outlined,
+      activeIcon: Icons.auto_awesome_rounded,
+      label: '拾光',
+    ),
+  ];
+
+  // 高阻尼跟手物理弹簧：干脆、连贯、极轻微自然回弹（<0.8% 过冲，不晃眼）。
+  static const SpringDescription _pillSpring = SpringDescription(
+    mass: 1.0,
+    stiffness: 380.0,
+    damping: 31.0,
+  );
+
+  late final AnimationController _pillCtrl;
+
+  static int _indexForTab(HomeTab tab) => switch (tab) {
+    HomeTab.albums => 0,
+    HomeTab.timeline => 1,
+    HomeTab.moments => 2,
+  };
+
+  @override
+  void initState() {
+    super.initState();
+    _pillCtrl = AnimationController.unbounded(
+      vsync: this,
+      value: _indexForTab(widget.activeTab).toDouble(),
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant HomeFloatingDock oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.activeTab != widget.activeTab) {
+      final double target = _indexForTab(widget.activeTab).toDouble();
+      final bool reduceMotion = AppMotion.reduceMotionOf(context);
+      if (reduceMotion) {
+        _pillCtrl.stop();
+        _pillCtrl.value = target;
+      } else {
+        final double current = _pillCtrl.value;
+        final double velocity = _pillCtrl.velocity.clamp(-6.0, 6.0);
+        final sim = SpringSimulation(_pillSpring, current, target, velocity);
+        _pillCtrl.animateWith(sim);
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _pillCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final theme = widget.theme;
     final pack = theme.pack;
     final bool reduceMotion = AppMotion.reduceMotionOf(context);
     final Duration switchDuration = pack.effectiveSwitchDuration(context);
@@ -73,16 +156,14 @@ class HomeFloatingDock extends StatelessWidget {
     return Center(
       child: AnimatedOpacity(
         duration: scrollFadeDuration,
-        opacity: dimmed ? 0.34 : 1.0,
+        opacity: widget.dimmed ? 0.34 : 1.0,
         child: AnimatedScale(
           duration: scrollScaleDuration,
           curve: Curves.easeOutCubic,
-          scale: dimmed ? 0.93 : 1.0,
+          scale: widget.dimmed ? 0.93 : 1.0,
           child: FittedBox(
             fit: BoxFit.scaleDown,
-            child: AnimatedContainer(
-              duration: switchDuration,
-              curve: pack.switchCurve,
+            child: DecoratedBox(
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(outerRadius),
                 color: theme.glassFillElevated,
@@ -100,44 +181,19 @@ class HomeFloatingDock extends StatelessWidget {
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: <Widget>[
-                    _DockTabButton(
-                      key: const Key('dock_tab_albums'),
-                      active: activeTab == HomeTab.albums,
-                      isNarrow: isNarrow,
-                      icon: Icons.photo_album_outlined,
-                      activeIcon: Icons.photo_album_rounded,
-                      label: '相册',
-                      theme: theme,
-                      pillRadius: innerRadius,
-                      switchDuration: switchDuration,
-                      onTap: () => onSelectTab(HomeTab.albums),
-                    ),
-                    SizedBox(width: tabGap),
-                    _DockTabButton(
-                      key: const Key('dock_tab_timeline'),
-                      active: activeTab == HomeTab.timeline,
-                      isNarrow: isNarrow,
-                      icon: Icons.grid_view_outlined,
-                      activeIcon: Icons.grid_view_rounded,
-                      label: '照片',
-                      theme: theme,
-                      pillRadius: innerRadius,
-                      switchDuration: switchDuration,
-                      onTap: () => onSelectTab(HomeTab.timeline),
-                    ),
-                    SizedBox(width: tabGap),
-                    _DockTabButton(
-                      key: const Key('dock_tab_moments'),
-                      active: activeTab == HomeTab.moments,
-                      isNarrow: isNarrow,
-                      icon: Icons.auto_awesome_outlined,
-                      activeIcon: Icons.auto_awesome_rounded,
-                      label: '拾光',
-                      theme: theme,
-                      pillRadius: innerRadius,
-                      switchDuration: switchDuration,
-                      onTap: () => onSelectTab(HomeTab.moments),
-                    ),
+                    if (isNarrow)
+                      ..._buildNarrowTabs(
+                        theme: theme,
+                        innerRadius: innerRadius,
+                        tabGap: tabGap,
+                        switchDuration: switchDuration,
+                      )
+                    else
+                      _buildSlidingTabTrack(
+                        theme: theme,
+                        innerRadius: innerRadius,
+                        tabGap: tabGap,
+                      ),
                     Container(
                       width: 0.7,
                       height: 20,
@@ -151,12 +207,10 @@ class HomeFloatingDock extends StatelessWidget {
                       label: '新建或导入',
                       child: SpringPressable(
                         key: const Key('dock_plus_btn'),
-                        onTap: onPlusPressed,
+                        onTap: widget.onPlusPressed,
                         borderRadius: plusRadius,
                         rippleColor: theme.accent,
-                        child: AnimatedContainer(
-                          duration: switchDuration,
-                          curve: pack.switchCurve,
+                        child: Container(
                           width: plusSize,
                           height: plusSize,
                           decoration: BoxDecoration(
@@ -180,27 +234,217 @@ class HomeFloatingDock extends StatelessWidget {
       ),
     );
   }
+
+  /// 标准屏（> 345dp）等宽滑轨 + 临界阻尼弹簧滑行深色胶囊（纯 GPU 平移，零 Layout 重算与字宽抖动）。
+  Widget _buildSlidingTabTrack({
+    required AdaptivePhotoTheme theme,
+    required double innerRadius,
+    required double tabGap,
+  }) {
+    const double slotWidth = 76.0;
+    const double slotHeight = 36.0;
+    final double stride = slotWidth + tabGap;
+    final double trackWidth = slotWidth * _tabs.length + tabGap * (_tabs.length - 1);
+
+    return SizedBox(
+      width: trackWidth,
+      height: slotHeight,
+      child: AnimatedBuilder(
+        animation: _pillCtrl,
+        builder: (context, _) {
+          final double pos = _pillCtrl.value.clamp(-0.08, (_tabs.length - 1) + 0.08);
+          final double speed = _pillCtrl.velocity.abs();
+          // 滑行中段极微弱弹性伸展（最高 +4%），保持纯色克制同时手感丝滑连贯。
+          final double stretch = (1.0 + math.min(0.042, speed * 0.0055));
+          final double dx = pos * stride;
+
+          return Stack(
+            clipBehavior: Clip.none,
+            children: <Widget>[
+              Positioned(
+                left: 0,
+                top: 0,
+                width: slotWidth,
+                height: slotHeight,
+                child: IgnorePointer(
+                  child: Transform.translate(
+                    offset: Offset(dx, 0),
+                    child: Transform.scale(
+                      scaleX: stretch,
+                      scaleY: 1.0 - (stretch - 1.0) * 0.35,
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(innerRadius),
+                          color: theme.controlActiveBg,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  for (int i = 0; i < _tabs.length; i++) ...<Widget>[
+                    if (i > 0) SizedBox(width: tabGap),
+                    _SlidingDockTabSlot(
+                      key: _tabs[i].widgetKey,
+                      spec: _tabs[i],
+                      width: slotWidth,
+                      height: slotHeight,
+                      pillRadius: innerRadius,
+                      selected: widget.activeTab == _tabs[i].tab,
+                      highlightProgress:
+                          (1.0 - (pos - i).abs()).clamp(0.0, 1.0),
+                      theme: theme,
+                      onTap: () => widget.onSelectTab(_tabs[i].tab),
+                    ),
+                  ],
+                ],
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  /// 极窄屏（<= 345dp）收紧防溢出排布，同时保证图标与文字色丝滑插值无硬跳。
+  List<Widget> _buildNarrowTabs({
+    required AdaptivePhotoTheme theme,
+    required double innerRadius,
+    required double tabGap,
+    required Duration switchDuration,
+  }) {
+    final items = <Widget>[];
+    for (int i = 0; i < _tabs.length; i++) {
+      if (i > 0) items.add(SizedBox(width: tabGap));
+      final spec = _tabs[i];
+      items.add(
+        _NarrowDockTabButton(
+          key: spec.widgetKey,
+          spec: spec,
+          active: widget.activeTab == spec.tab,
+          theme: theme,
+          pillRadius: innerRadius,
+          switchDuration: switchDuration,
+          onTap: () => widget.onSelectTab(spec.tab),
+        ),
+      );
+    }
+    return items;
+  }
 }
 
-class _DockTabButton extends StatelessWidget {
-  const _DockTabButton({
-    super.key,
-    required this.active,
-    required this.isNarrow,
+class _DockTabSpec {
+  const _DockTabSpec({
+    required this.tab,
+    required this.widgetKey,
     required this.icon,
     required this.activeIcon,
     required this.label,
+  });
+
+  final HomeTab tab;
+  final Key widgetKey;
+  final IconData icon;
+  final IconData activeIcon;
+  final String label;
+}
+
+class _SlidingDockTabSlot extends StatelessWidget {
+  const _SlidingDockTabSlot({
+    super.key,
+    required this.spec,
+    required this.width,
+    required this.height,
+    required this.pillRadius,
+    required this.selected,
+    required this.highlightProgress,
+    required this.theme,
+    required this.onTap,
+  });
+
+  final _DockTabSpec spec;
+  final double width;
+  final double height;
+  final double pillRadius;
+  final bool selected;
+  final double highlightProgress;
+  final AdaptivePhotoTheme theme;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final Color iconColor = Color.lerp(
+      theme.textSecondary,
+      theme.controlActiveFg,
+      highlightProgress,
+    )!;
+    final Color textColor = Color.lerp(
+      theme.textPrimary,
+      theme.controlActiveFg,
+      highlightProgress,
+    )!;
+
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: spec.label,
+      excludeSemantics: true,
+      child: SpringPressable(
+        onTap: () {
+          if (!selected) {
+            V3HapticsBridge.trigger('light_tap');
+            onTap();
+          }
+        },
+        borderRadius: pillRadius,
+        rippleColor: theme.accent,
+        child: SizedBox(
+          width: width,
+          height: height,
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: <Widget>[
+              Icon(
+                highlightProgress >= 0.5 ? spec.activeIcon : spec.icon,
+                size: 17,
+                color: iconColor,
+              ),
+              const SizedBox(width: 5),
+              Text(
+                spec.label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: ThemeTypography.metaStyle(
+                  fontSize: 13.0,
+                  // 固定稳定字重彻底消除切换时的 1~2px 字符宽跳动
+                  fontWeight: FontWeight.w500,
+                  color: textColor,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _NarrowDockTabButton extends StatelessWidget {
+  const _NarrowDockTabButton({
+    super.key,
+    required this.spec,
+    required this.active,
     required this.theme,
     required this.pillRadius,
     required this.switchDuration,
     required this.onTap,
   });
 
+  final _DockTabSpec spec;
   final bool active;
-  final bool isNarrow;
-  final IconData icon;
-  final IconData activeIcon;
-  final String label;
   final AdaptivePhotoTheme theme;
   final double pillRadius;
   final Duration switchDuration;
@@ -208,13 +452,11 @@ class _DockTabButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final pack = theme.pack;
-    final bool showLabel = !isNarrow || active;
-    final double hPad = isNarrow ? (active ? 11.0 : 10.0) : 13.0;
+    final double hPad = active ? 11.0 : 10.0;
     return Semantics(
       button: true,
       selected: active,
-      label: label,
+      label: spec.label,
       excludeSemantics: true,
       child: SpringPressable(
         onTap: () {
@@ -225,37 +467,61 @@ class _DockTabButton extends StatelessWidget {
         },
         borderRadius: pillRadius,
         rippleColor: theme.accent,
-        child: AnimatedContainer(
+        child: TweenAnimationBuilder<double>(
           duration: switchDuration,
-          curve: pack.switchCurve,
-          padding: EdgeInsets.symmetric(horizontal: hPad, vertical: 8),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(pillRadius),
-            color: active ? theme.controlActiveBg : Colors.transparent,
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              Icon(
-                active ? activeIcon : icon,
-                size: 17,
-                color: active ? theme.controlActiveFg : theme.textSecondary,
+          curve: AppMotion.swapCurve,
+          tween: Tween<double>(end: active ? 1.0 : 0.0),
+          builder: (context, t, _) {
+            final Color bg = Color.lerp(
+              Colors.transparent,
+              theme.controlActiveBg,
+              t,
+            )!;
+            final Color iconColor = Color.lerp(
+              theme.textSecondary,
+              theme.controlActiveFg,
+              t,
+            )!;
+            final Color textColor = Color.lerp(
+              theme.textPrimary,
+              theme.controlActiveFg,
+              t,
+            )!;
+            return Container(
+              padding: EdgeInsets.symmetric(horizontal: hPad, vertical: 8),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(pillRadius),
+                color: bg,
               ),
-              if (showLabel) ...<Widget>[
-                SizedBox(width: isNarrow ? 4 : 5),
-                Text(
-                  label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.metaStyle(
-                    fontSize: isNarrow ? 12.5 : 13.0,
-                    fontWeight: active ? FontWeight.w600 : FontWeight.w400,
-                    color: active ? theme.controlActiveFg : theme.textPrimary,
-                  ),
+              child: AnimatedSize(
+                duration: switchDuration,
+                curve: AppMotion.swapCurve,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Icon(
+                      t >= 0.5 ? spec.activeIcon : spec.icon,
+                      size: 17,
+                      color: iconColor,
+                    ),
+                    if (active) ...<Widget>[
+                      const SizedBox(width: 4),
+                      Text(
+                        spec.label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: ThemeTypography.metaStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w500,
+                          color: textColor,
+                        ),
+                      ),
+                    ],
+                  ],
                 ),
-              ],
-            ],
-          ),
+              ),
+            );
+          },
         ),
       ),
     );

@@ -432,8 +432,12 @@ class _HomeShellPageState extends State<HomeShellPage>
     );
   }
 
-  List<LibraryPhotoEntry> _filteredTimelineEntries(List<LibraryPhotoEntry> all) {
-    switch (_timelineFilter) {
+  List<LibraryPhotoEntry> _filteredTimelineEntries(
+    List<LibraryPhotoEntry> all, {
+    TimelineFilter? filterOverride,
+  }) {
+    final activeFilter = filterOverride ?? _timelineFilter;
+    switch (activeFilter) {
       case TimelineFilter.all:
         return all;
       case TimelineFilter.coupleTogether:
@@ -2406,17 +2410,33 @@ class _HomeShellPageState extends State<HomeShellPage>
                     child: Stack(
                       fit: StackFit.expand,
                       children: <Widget>[
-                        SilkShaderCanvas(
-                          theme: theme,
-                          animate: false,
-                          tyndallIntensity:
-                              (_activeTab == HomeTab.albums ||
-                                      _activeTab == HomeTab.moments)
-                                  ? 0.0
-                                  : 0.28,
+                        TweenAnimationBuilder<double>(
+                          duration: AppMotion.reduceMotionOf(context)
+                              ? AppMotion.reducedMotionFade
+                              : const Duration(milliseconds: 280),
+                          curve: Curves.easeOutCubic,
+                          tween: Tween<double>(
+                            end: (_activeTab == HomeTab.albums ||
+                                    _activeTab == HomeTab.moments)
+                                ? 0.0
+                                : 0.28,
+                          ),
+                          builder: (context, intensity, _) {
+                            return SilkShaderCanvas(
+                              theme: theme,
+                              animate: false,
+                              tyndallIntensity: intensity,
+                            );
+                          },
                         ),
-                        if (_activeTab == HomeTab.albums)
-                          Align(
+                        // 阳光叠层与材质层走平滑淡入淡出，彻底消除切 Tab 瞬间背景硬闪一下
+                        AnimatedOpacity(
+                          duration: AppMotion.reduceMotionOf(context)
+                              ? AppMotion.reducedMotionFade
+                              : const Duration(milliseconds: 280),
+                          curve: Curves.easeOutCubic,
+                          opacity: _activeTab == HomeTab.albums ? 1.0 : 0.0,
+                          child: Align(
                             alignment: Alignment.topCenter,
                             child: FractionallySizedBox(
                               widthFactor: 1.0,
@@ -2425,20 +2445,19 @@ class _HomeShellPageState extends State<HomeShellPage>
                                 theme: theme,
                               ),
                             ),
-                          )
-                        else if (_activeTab == HomeTab.timeline)
-                          AnimatedSwitcher(
-                            duration: theme.pack
-                                .effectiveSwitchDuration(context),
-                            switchInCurve: Curves.easeOutCubic,
-                            switchOutCurve: Curves.easeInCubic,
-                            child: SurfaceTextureLayer(
-                              key: ValueKey<GalleryThemeId>(
-                                theme.pack.id,
-                              ),
-                              theme: theme,
-                            ),
                           ),
+                        ),
+                        AnimatedOpacity(
+                          duration: AppMotion.reduceMotionOf(context)
+                              ? AppMotion.reducedMotionFade
+                              : const Duration(milliseconds: 280),
+                          curve: Curves.easeOutCubic,
+                          opacity: _activeTab == HomeTab.timeline ? 1.0 : 0.0,
+                          child: SurfaceTextureLayer(
+                            key: ValueKey<GalleryThemeId>(theme.pack.id),
+                            theme: theme,
+                          ),
+                        ),
                       ],
                     ),
                   ),
@@ -2446,7 +2465,6 @@ class _HomeShellPageState extends State<HomeShellPage>
                 KeepAliveTabStage<HomeTab>(
                   values: HomeTab.values,
                   activeTab: _activeTab,
-                  duration: AppMotion.quickSwitch,
                   tabBuilder: (context, tab, isActive) {
                     return switch (tab) {
                       HomeTab.albums => _HomeAlbumsTabView(
@@ -2941,6 +2959,10 @@ class _HomeShellPageState extends State<HomeShellPage>
           theme: theme,
           interactionStore: widget.interactionStore,
           filteredEntries: filteredTimeline,
+          entriesForFilter: (filter) => _filteredTimelineEntries(
+            allEntries,
+            filterOverride: filter,
+          ),
           gridColumns: _gridColumns,
           timelineFilter: _timelineFilter,
           isSelecting: effectiveSelecting,
