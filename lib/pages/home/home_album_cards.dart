@@ -1,6 +1,9 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../models/album_model.dart';
+import '../../services/tilt_sensor_service.dart';
 import '../../theme/app_motion.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/theme_typography.dart';
@@ -194,6 +197,281 @@ class HomeEmptyGalleryCard extends StatelessWidget {
   }
 }
 
+/// V8.0-M4「1 + 2 融合 · 实体相纸微光（Silky Photo Glint）」：
+/// - 严格裁切在主画报封面照片圆角内部（不扫白框与文字，抽屉小卡零扫光）；
+/// - 45° 宽幅渐隐柔光：浅色 4 主题柔和纯白（峰值 11%–16%），静夜暖炭微暖柔金（峰值 10%–12%）；
+/// - 三层防乱闪触发：
+///   1) 仪式一次性（`highlightNew`）：900ms 慢掠 1 遍，播完立即回调 [onHighlightNewConsumed] 清零；
+///   2) 拨牌落稳轻掠（`deckChangeEpoch`）：250ms 防抖，仅对最终停住封面 700ms 轻掠 1 遍；
+///   3) 陀螺仪手腕轻晃微光（`enableTiltGlint`）：静止可见时 `|ΔtiltX| >= 0.28` 触发物理反光并带 2.5s 冷却锁，
+///      静止握持 0 重绘，切 Tab / 滚出首屏 / 退后台自动停止监听；
+/// - 尊重 [AppMotion.reduceMotionOf]。
+class SilkyPhotoGlint extends StatefulWidget {
+  const SilkyPhotoGlint({
+    super.key,
+    required this.isLight,
+    required this.highlightNew,
+    required this.child,
+    this.onHighlightNewConsumed,
+    this.deckChangeEpoch = 0,
+    this.enableTiltGlint = false,
+  });
+
+  final bool isLight;
+  final bool highlightNew;
+  final VoidCallback? onHighlightNewConsumed;
+  final int deckChangeEpoch;
+  final bool enableTiltGlint;
+  final Widget child;
+
+  @override
+  State<SilkyPhotoGlint> createState() => _SilkyPhotoGlintState();
+}
+
+class _SilkyPhotoGlintState extends State<SilkyPhotoGlint>
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
+  static const double _tiltTriggerThreshold = 0.28;
+  static const Duration _tiltCooldown = Duration(milliseconds: 2500);
+  static const Duration _deckDebounceDuration = Duration(milliseconds: 250);
+
+  late final AnimationController _controller;
+  late final CurvedAnimation _curved;
+  Timer? _deckDebounceTimer;
+  double _peakAlpha = 0.0;
+  bool _pendingConsumeHighlight = false;
+  bool _tiltAttached = false;
+  bool _appResumed = true;
+  double? _tiltAnchorX;
+  DateTime? _lastTiltGlintAt;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 900),
+    )..addStatusListener(_onAnimStatus);
+    _curved = CurvedAnimation(
+      parent: _controller,
+      curve: Curves.easeInOutCubic,
+    );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (widget.highlightNew) {
+        _triggerCeremonyGlint();
+      } else if (widget.deckChangeEpoch > 0) {
+        _scheduleDeckSettleGlint();
+      }
+      _syncTiltSubscription();
+    });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncTiltSubscription();
+  }
+
+  @override
+  void didUpdateWidget(covariant SilkyPhotoGlint oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.highlightNew && !oldWidget.highlightNew) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && widget.highlightNew) {
+          _triggerCeremonyGlint();
+        }
+      });
+    }
+    if (widget.deckChangeEpoch != oldWidget.deckChangeEpoch &&
+        widget.deckChangeEpoch > 0) {
+      _scheduleDeckSettleGlint();
+    }
+    if (widget.enableTiltGlint != oldWidget.enableTiltGlint) {
+      _syncTiltSubscription();
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final nextResumed = state == AppLifecycleState.resumed;
+    if (nextResumed == _appResumed) return;
+    _appResumed = nextResumed;
+    _syncTiltSubscription();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _deckDebounceTimer?.cancel();
+    _detachTilt();
+    _controller.removeStatusListener(_onAnimStatus);
+    _curved.dispose();
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _onAnimStatus(AnimationStatus status) {
+    if (status == AnimationStatus.completed) {
+      final shouldConsume = _pendingConsumeHighlight;
+      _pendingConsumeHighlight = false;
+      if (mounted) {
+        setState(() {});
+      }
+      if (shouldConsume) {
+        widget.onHighlightNewConsumed?.call();
+      }
+    }
+  }
+
+  void _triggerCeremonyGlint() {
+    if (!mounted) return;
+    if (AppMotion.reduceMotionOf(context)) {
+      widget.onHighlightNewConsumed?.call();
+      return;
+    }
+    _deckDebounceTimer?.cancel();
+    _pendingConsumeHighlight = true;
+    _runSweep(
+      duration: const Duration(milliseconds: 900),
+      peakAlpha: widget.isLight ? 0.16 : 0.12,
+    );
+  }
+
+  void _scheduleDeckSettleGlint() {
+    _deckDebounceTimer?.cancel();
+    _deckDebounceTimer = Timer(_deckDebounceDuration, () {
+      _deckDebounceTimer = null;
+      if (!mounted || AppMotion.reduceMotionOf(context)) return;
+      if (_pendingConsumeHighlight && _controller.isAnimating) return;
+      _runSweep(
+        duration: const Duration(milliseconds: 700),
+        peakAlpha: widget.isLight ? 0.12 : 0.10,
+      );
+    });
+  }
+
+  void _runSweep({required Duration duration, required double peakAlpha}) {
+    if (!mounted) return;
+    _peakAlpha = peakAlpha;
+    _controller.duration = duration;
+    setState(() {});
+    _controller.forward(from: 0.0);
+  }
+
+  void _syncTiltSubscription() {
+    if (!mounted) {
+      _detachTilt();
+      return;
+    }
+    final bool shouldListen =
+        widget.enableTiltGlint &&
+        _appResumed &&
+        !AppMotion.reduceMotionOf(context);
+    if (shouldListen && !_tiltAttached) {
+      _tiltAttached = true;
+      _tiltAnchorX = TiltSensorService.instance.tilt.value.dx;
+      TiltSensorService.instance.attach();
+      TiltSensorService.instance.tilt.addListener(_onTiltChanged);
+    } else if (!shouldListen && _tiltAttached) {
+      _detachTilt();
+    }
+  }
+
+  void _detachTilt() {
+    if (!_tiltAttached) return;
+    _tiltAttached = false;
+    _tiltAnchorX = null;
+    TiltSensorService.instance.tilt.removeListener(_onTiltChanged);
+    TiltSensorService.instance.detach();
+  }
+
+  void _onTiltChanged() {
+    if (!mounted || !_tiltAttached || !_appResumed) return;
+    if (AppMotion.reduceMotionOf(context)) return;
+    final double currentX = TiltSensorService.instance.tilt.value.dx;
+    final double? anchor = _tiltAnchorX;
+    if (anchor == null) {
+      _tiltAnchorX = currentX;
+      return;
+    }
+    final double delta = (currentX - anchor).abs();
+    if (delta < _tiltTriggerThreshold) {
+      return;
+    }
+    final now = DateTime.now();
+    if (_lastTiltGlintAt != null &&
+        now.difference(_lastTiltGlintAt!) < _tiltCooldown) {
+      return;
+    }
+    if (_controller.isAnimating) {
+      return;
+    }
+    _tiltAnchorX = currentX;
+    _lastTiltGlintAt = now;
+    _runSweep(
+      duration: const Duration(milliseconds: 720),
+      peakAlpha: widget.isLight ? 0.11 : 0.10,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bool active =
+        _controller.isAnimating && !AppMotion.reduceMotionOf(context);
+    if (!active) {
+      return widget.child;
+    }
+    final Color glintColor = widget.isLight
+        ? Colors.white
+        : const Color(0xFFF6DFB8);
+    final double peak = _peakAlpha;
+
+    return Stack(
+      fit: StackFit.passthrough,
+      children: <Widget>[
+        widget.child,
+        Positioned.fill(
+          child: IgnorePointer(
+            child: RepaintBoundary(
+              child: AnimatedBuilder(
+                animation: _curved,
+                builder: (context, _) {
+                  final double t = _curved.value;
+                  // 首尾自然淡入淡出，避免边缘突然起止
+                  final double envelope = (t < 0.15
+                          ? (t / 0.15)
+                          : (t > 0.85 ? ((1.0 - t) / 0.15) : 1.0))
+                      .clamp(0.0, 1.0);
+                  final double effPeak = peak * envelope;
+                  final double p = -1.65 + t * 3.3;
+                  return DecoratedBox(
+                    key: const Key('silky_photo_glint_overlay'),
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment(p - 0.72, -1.0),
+                        end: Alignment(p + 0.72, 1.0),
+                        colors: <Color>[
+                          Colors.transparent,
+                          glintColor.withValues(alpha: effPeak * 0.42),
+                          glintColor.withValues(alpha: effPeak),
+                          glintColor.withValues(alpha: effPeak * 0.42),
+                          Colors.transparent,
+                        ],
+                        stops: const <double>[0.0, 0.34, 0.50, 0.66, 1.0],
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 /// 置顶全宽精装实体相纸装裱画报卡。
 class HomeFeaturedAlbumCard extends StatelessWidget {
   const HomeFeaturedAlbumCard({
@@ -209,6 +487,9 @@ class HomeFeaturedAlbumCard extends StatelessWidget {
     this.onPlayAlbum,
     this.showPlayButton = true,
     this.coverAspectRatio,
+    this.onHighlightNewConsumed,
+    this.deckChangeEpoch = 0,
+    this.enableTiltGlint = false,
   });
 
   final AlbumModel album;
@@ -222,12 +503,15 @@ class HomeFeaturedAlbumCard extends StatelessWidget {
   final VoidCallback? onPlayAlbum;
   final bool showPlayButton;
   final double? coverAspectRatio;
+  final VoidCallback? onHighlightNewConsumed;
+  final int deckChangeEpoch;
+  final bool enableTiltGlint;
 
   @override
   Widget build(BuildContext context) {
     final cover = album.coverPhotoOrNull;
 
-    Widget card = GestureDetector(
+    return GestureDetector(
       onLongPress: onLongPress,
       child: SpringPressable(
         onTap: onOpenAlbum,
@@ -292,140 +576,127 @@ class HomeFeaturedAlbumCard extends StatelessWidget {
           ),
           child: AspectRatio(
             aspectRatio: coverAspectRatio ?? 1.62,
-            child: Stack(
-              fit: StackFit.expand,
-              children: <Widget>[
-                if (cover != null)
-                  Image(
-                    image: PhotoImageProviders.stillForTier(
-                      cover.assetPath,
-                      tier: PhotoDecodeTier.fullHero,
-                      logicalScreenWidth: screenWidth,
-                      devicePixelRatio: dpr,
-                      isAnimated: cover.isAnimatedImage,
-                    ),
-                    fit: BoxFit.cover,
-                    alignment: const Alignment(0, -0.22),
-                    gaplessPlayback: true,
-                  )
-                else
-                  HomeEmptyCoverPlaceholder(
-                    album: album,
-                    albumTheme: albumTheme,
-                    showSubtitle: true,
-                  ),
-                Positioned.fill(
-                  child: IgnorePointer(
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          begin: Alignment.topCenter,
-                          end: Alignment.bottomCenter,
-                          colors: <Color>[
-                            Colors.transparent,
-                            AppTheme.warmScrimDark.withValues(alpha: 0.08),
-                          ],
-                          stops: const <double>[0.72, 1.0],
-                        ),
+            child: SilkyPhotoGlint(
+              isLight: albumTheme.isLight,
+              highlightNew: highlightNew,
+              onHighlightNewConsumed: onHighlightNewConsumed,
+              deckChangeEpoch: deckChangeEpoch,
+              enableTiltGlint: enableTiltGlint,
+              child: Stack(
+                fit: StackFit.expand,
+                children: <Widget>[
+                  if (cover != null)
+                    Image(
+                      image: PhotoImageProviders.stillForTier(
+                        cover.assetPath,
+                        tier: PhotoDecodeTier.fullHero,
+                        logicalScreenWidth: screenWidth,
+                        devicePixelRatio: dpr,
+                        isAnimated: cover.isAnimatedImage,
                       ),
+                      fit: BoxFit.cover,
+                      alignment: const Alignment(0, -0.22),
+                      gaplessPlayback: true,
+                    )
+                  else
+                    HomeEmptyCoverPlaceholder(
+                      album: album,
+                      albumTheme: albumTheme,
+                      showSubtitle: true,
                     ),
-                  ),
-                ),
-                if (album.category.trim().isNotEmpty || album.isPinned)
-                  Positioned(
-                    top: 10,
-                    left: 10,
-                    right: 10,
-                    child: Align(
-                      alignment: Alignment.topLeft,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 5,
-                        ),
+                  Positioned.fill(
+                    child: IgnorePointer(
+                      child: DecoratedBox(
                         decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(
-                            albumTheme.controlPillRadius,
-                          ),
-                          color: albumTheme.isLight
-                              ? const Color(0xDCFAF8F5)
-                              : const Color(0xCC282420),
-                          border: Border.all(
-                            color: albumTheme.isLight
-                                ? const Color(0x1F2F2A26)
-                                : const Color(0x28F2EEE8),
-                            width: 0.6,
-                          ),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: <Widget>[
-                            if (album.isPinned) ...<Widget>[
-                              Icon(
-                                Icons.push_pin_rounded,
-                                size: 11,
-                                color: albumTheme.accent,
-                              ),
-                              if (album.category.trim().isNotEmpty)
-                                const SizedBox(width: 4)
-                              else ...<Widget>[
-                                const SizedBox(width: 3),
-                                Text(
-                                  '置顶',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: ThemeTypography.metaStyle(
-                                    fontSize: 11.2,
-                                    color: albumTheme.textPrimary,
-                                    fontWeight: FontWeight.w500,
-                                  ),
-                                ),
-                              ],
+                          gradient: LinearGradient(
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
+                            colors: <Color>[
+                              Colors.transparent,
+                              AppTheme.warmScrimDark.withValues(alpha: 0.08),
                             ],
-                            if (album.category.trim().isNotEmpty)
-                              Flexible(
-                                child: Text(
-                                  album.category,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: ThemeTypography.metaStyle(
-                                    fontSize: 11.2,
-                                    color: albumTheme.textPrimary,
-                                    fontWeight: FontWeight.w500,
-                                  ),
-                                ),
-                              ),
-                          ],
+                            stops: const <double>[0.72, 1.0],
+                          ),
                         ),
                       ),
                     ),
                   ),
-              ],
+                  if (album.category.trim().isNotEmpty || album.isPinned)
+                    Positioned(
+                      top: 10,
+                      left: 10,
+                      right: 10,
+                      child: Align(
+                        alignment: Alignment.topLeft,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 5,
+                          ),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(
+                              albumTheme.controlPillRadius,
+                            ),
+                            color: albumTheme.isLight
+                                ? const Color(0xDCFAF8F5)
+                                : const Color(0xCC282420),
+                            border: Border.all(
+                              color: albumTheme.isLight
+                                  ? const Color(0x1F2F2A26)
+                                  : const Color(0x28F2EEE8),
+                              width: 0.6,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              if (album.isPinned) ...<Widget>[
+                                Icon(
+                                  Icons.push_pin_rounded,
+                                  size: 11,
+                                  color: albumTheme.accent,
+                                ),
+                                if (album.category.trim().isNotEmpty)
+                                  const SizedBox(width: 4)
+                                else ...<Widget>[
+                                  const SizedBox(width: 3),
+                                  Text(
+                                    '置顶',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: ThemeTypography.metaStyle(
+                                      fontSize: 11.2,
+                                      color: albumTheme.textPrimary,
+                                      fontWeight: FontWeight.w500,
+                                    ),
+                                  ),
+                                ],
+                              ],
+                              if (album.category.trim().isNotEmpty)
+                                Flexible(
+                                  child: Text(
+                                    album.category,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: ThemeTypography.metaStyle(
+                                      fontSize: 11.2,
+                                      color: albumTheme.textPrimary,
+                                      fontWeight: FontWeight.w500,
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
             ),
           ),
         ),
       ),
     );
-
-    if (highlightNew && !AppMotion.reduceMotionOf(context)) {
-      card = TweenAnimationBuilder<double>(
-        key: ValueKey<String>('new_album_${album.albumId}'),
-        tween: Tween<double>(begin: 0.92, end: 1.0),
-        duration: const Duration(milliseconds: 340),
-        curve: Curves.easeOutBack,
-        builder: (context, scale, child) => Transform.scale(
-          scale: scale,
-          child: ShimmerSweep(
-            borderRadius: 24,
-            tintColor: albumTheme.accent,
-            repeatCount: 2,
-            child: child!,
-          ),
-        ),
-        child: card,
-      );
-    }
-    return card;
   }
 }
 
@@ -787,24 +1058,7 @@ class _HomeHorizontalAlbumCardState extends State<HomeHorizontalAlbumCard> {
       ),
     );
 
-    if (widget.highlightNew && !AppMotion.reduceMotionOf(context)) {
-      card = TweenAnimationBuilder<double>(
-        key: ValueKey<String>('new_h_card_${album.albumId}'),
-        tween: Tween<double>(begin: 0.94, end: 1.0),
-        duration: const Duration(milliseconds: 320),
-        curve: Curves.easeOutBack,
-        builder: (context, scale, child) => Transform.scale(
-          scale: scale,
-          child: ShimmerSweep(
-            borderRadius: 22,
-            tintColor: albumTheme.accent,
-            repeatCount: 2,
-            child: child!,
-          ),
-        ),
-        child: card,
-      );
-    }
+    // V8.0-M4：抽屉小卡与次级卡片不再做切页弹跳与扫光，保持实体相纸克制纯色质感
     return card;
   }
 }

@@ -335,7 +335,13 @@ void main() {
     await tester.tap(find.text('相册'));
     await tester.pumpAndSettle();
 
-    expect(find.text('海边那天'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('desk_main_frame_stage')),
+        matching: find.text('海边那天'),
+      ),
+      findsOneWidget,
+    );
     expect(tester.takeException(), isNull);
   });
 

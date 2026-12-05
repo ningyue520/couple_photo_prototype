@@ -146,6 +146,10 @@ class PhotoItem {
     this.mutedAutoTags = const <String>[],
     this.faceCount,
     this.aiModelVersion,
+    this.latitude,
+    this.longitude,
+    this.resolvedCity,
+    this.resolvedProvince,
   });
 
   static const int currentPaletteVersion = 2;
@@ -193,6 +197,19 @@ class PhotoItem {
   final List<String> mutedAutoTags;
   final int? faceCount;
   final int? aiModelVersion;
+  final double? latitude;
+  final double? longitude;
+  final String? resolvedCity;
+  final String? resolvedProvince;
+
+  bool get hasGpsCoordinates =>
+      latitude != null &&
+      longitude != null &&
+      latitude!.isFinite &&
+      longitude!.isFinite &&
+      latitude!.abs() <= 90.0 &&
+      longitude!.abs() <= 180.0 &&
+      (latitude!.abs() > 0.0001 || longitude!.abs() > 0.0001);
 
   bool get hasPairedOrigin =>
       pairedOriginPhotoId != null && pairedOriginPhotoId!.trim().isNotEmpty;
@@ -316,6 +333,11 @@ class PhotoItem {
     List<String>? mutedAutoTags,
     int? faceCount,
     int? aiModelVersion,
+    double? latitude,
+    double? longitude,
+    String? resolvedCity,
+    String? resolvedProvince,
+    bool clearResolvedCity = false,
   }) {
     return PhotoItem(
       id: id ?? this.id,
@@ -365,6 +387,14 @@ class PhotoItem {
           : List<String>.unmodifiable(mutedAutoTags),
       faceCount: faceCount ?? this.faceCount,
       aiModelVersion: aiModelVersion ?? this.aiModelVersion,
+      latitude: latitude ?? this.latitude,
+      longitude: longitude ?? this.longitude,
+      resolvedCity: clearResolvedCity
+          ? null
+          : (resolvedCity ?? this.resolvedCity),
+      resolvedProvince: clearResolvedCity
+          ? null
+          : (resolvedProvince ?? this.resolvedProvince),
     );
   }
 
@@ -413,6 +443,12 @@ class PhotoItem {
       'mutedAutoTags': List<String>.from(mutedAutoTags),
     'faceCount': ?faceCount,
     'aiModelVersion': ?aiModelVersion,
+    if (latitude != null && latitude!.isFinite) 'latitude': latitude,
+    if (longitude != null && longitude!.isFinite) 'longitude': longitude,
+    if (resolvedCity != null && resolvedCity!.trim().isNotEmpty)
+      'resolvedCity': resolvedCity!.trim(),
+    if (resolvedProvince != null && resolvedProvince!.trim().isNotEmpty)
+      'resolvedProvince': resolvedProvince!.trim(),
   };
 
   factory PhotoItem.fromJson(Map<String, dynamic> json) {
@@ -511,7 +547,26 @@ class PhotoItem {
               (json['aiModelVersion'] as num) > 0
           ? (json['aiModelVersion'] as num).toInt()
           : null,
+      latitude: _parseCoordinate(json['latitude'], maxAbs: 90.0),
+      longitude: _parseCoordinate(json['longitude'], maxAbs: 180.0),
+      resolvedCity:
+          json['resolvedCity'] is String &&
+              (json['resolvedCity'] as String).trim().isNotEmpty
+          ? (json['resolvedCity'] as String).trim()
+          : null,
+      resolvedProvince:
+          json['resolvedProvince'] is String &&
+              (json['resolvedProvince'] as String).trim().isNotEmpty
+          ? (json['resolvedProvince'] as String).trim()
+          : null,
     );
+  }
+
+  static double? _parseCoordinate(Object? raw, {required double maxAbs}) {
+    if (raw is! num || !raw.isFinite) return null;
+    final val = raw.toDouble();
+    if (val.abs() > maxAbs) return null;
+    return val;
   }
 
   static List<String> _parseStringTagList(Object? raw) {

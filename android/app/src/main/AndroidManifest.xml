@@ -41,6 +41,36 @@
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
+            <!-- 火漆信封与时光胶囊外部唤起：严格限定 .withyou-album / .withyou-capsule 后缀，绝不劫持全局 octet-stream -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:host="*" />
+                <data android:pathPattern=".*\\.withyou-album" />
+                <data android:pathPattern=".*\\..*\\.withyou-album" />
+                <data android:pathPattern=".*\\..*\\..*\\.withyou-album" />
+                <data android:pathPattern=".*\\.withyou-capsule" />
+                <data android:pathPattern=".*\\..*\\.withyou-capsule" />
+                <data android:pathPattern=".*\\..*\\..*\\.withyou-capsule" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:host="*" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:pathPattern=".*\\.withyou-album" />
+                <data android:pathPattern=".*\\..*\\.withyou-album" />
+                <data android:pathPattern=".*\\..*\\..*\\.withyou-album" />
+                <data android:pathPattern=".*\\.withyou-capsule" />
+                <data android:pathPattern=".*\\..*\\.withyou-capsule" />
+                <data android:pathPattern=".*\\..*\\..*\\.withyou-capsule" />
+            </intent-filter>
         </activity>
         <meta-data
             android:name="flutterEmbedding"

@@ -4744,6 +4744,14 @@ class VaultSecurityController(
         activeDek != null && activeMode != VaultMode.NONE
     }
 
+    /** 供火漆信封等本应用原生模块在暗室已解锁时获取短期 DEK 副本（调用方用毕须立即 Arrays.fill 清零）。 */
+    internal fun copyUnlockedSessionOrNull(): Pair<ByteArray, VaultMode>? = synchronized(sessionLock) {
+        val dek = activeDek ?: return null
+        val mode = activeMode
+        if (mode == VaultMode.NONE) return null
+        dek.copyOf() to mode
+    }
+
     internal fun shouldApplyScreenSecureFlag(): Boolean =
         isScreenSecureEnabled() || isVaultUnlocked()
 

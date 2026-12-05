@@ -1,11 +1,15 @@
 import '../models/bucket_list_model.dart';
 
-/// 「恋爱 100 件小事」高审美内置目录（5 大篇章 × 20 条 = 100 条，`NO.001–NO.100`）。
+/// 《恋爱百事志》高审美离线内置目录：
+/// - 第一卷《初见与烟火》（NO.001–NO.100，5 大篇章 × 20 条）
+/// - 第二卷《深海与共鸣》（NO.101–NO.200，5 大进阶篇章 × 20 条，第一卷满 100/100 解锁）
+/// - 第三卷《我们的续篇》（无限自定义）
 /// 每条附带 `suggestedVisionTags`（对齐 `VisionCategory.storageKey`）与关键词，用于端侧识图智能推荐旧照。
 class LoveBucketCatalog {
   const LoveBucketCatalog._();
 
-  static const List<BucketListItemDef> all = <BucketListItemDef>[
+  /// 第一卷《初见与烟火》（NO.001–NO.100）。
+  static const List<BucketListItemDef> volume1 = <BucketListItemDef>[
     // ==================== 一、四季烟火 (NO.001 - NO.020) ====================
     BucketListItemDef(
       id: 'bucket_001',
@@ -917,6 +921,924 @@ class LoveBucketCatalog {
     ),
   ];
 
+  /// 第二卷《深海与共鸣》（NO.101–NO.200，5 大进阶篇章 × 20 条 = 100 条）。
+  static const List<BucketListItemDef> volume2 = <BucketListItemDef>[
+    // ==================== 一、灵魂对话与情绪同频 (NO.101 - NO.120) ====================
+    BucketListItemDef(
+      id: 'bucket_101',
+      number: 101,
+      title: '完成一场不看手机的三小时深度夜谈',
+      subtitle: '把手机放进客厅抽屉，只听彼此心里最真实的回音',
+      chapter: BucketChapter.soulResonance,
+      suggestedVisionTags: <String>['night', 'couple'],
+      suggestedKeywords: <String>['夜谈', '聊天', '茶'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_102',
+      number: 102,
+      title: '互相写下十件「我最欣赏你的特质」',
+      subtitle: '把平时不好意思当面夸的话，认真落笔交到对方手里',
+      chapter: BucketChapter.soulResonance,
+      suggestedVisionTags: <String>['couple'],
+      suggestedKeywords: <String>['手写', '信', '纸条'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_103',
+      number: 103,
+      title: '复盘一次曾让我们闹别扭的小事并笑着和解',
+      subtitle: '学会并肩对抗问题，而不是站在彼此的对立面',
+      chapter: BucketChapter.soulResonance,
+      suggestedVisionTags: <String>['couple', 'food'],
+      suggestedKeywords: <String>['咖啡', '散步', '和解'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_104',
+      number: 104,
+      title: '为彼此制定一份专属「情绪急救清单」',
+      subtitle: '难过时想要拥抱还是热可可，全都悄悄记在心上',
+      chapter: BucketChapter.soulResonance,
+      suggestedVisionTags: <String>['food', 'couple'],
+      suggestedKeywords: <String>['清单', '笔记', '热饮'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_105',
+      number: 105,
+      title: '交换读完一本对对方人生影响最深的书',
+      subtitle: '在书页空白处写下批注，像隔空进行一场精神握手',
+      chapter: BucketChapter.soulResonance,
+      suggestedVisionTags: <String>['city'],
+      suggestedKeywords: <String>['书', '阅读', '书店'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_106',
+      number: 106,
+      title: '在海边或山野里一起大声喊出近期的烦恼',
+      subtitle: '让风带走疲惫，转身就能扑进最安心的怀抱',
+      chapter: BucketChapter.soulResonance,
+      suggestedVisionTags: <String>['scenery', 'couple'],
+      suggestedKeywords: <String>['山野', '海边', '风'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_107',
+      number: 107,
+      title: '互相分享一件童年最委屈却没说出口的事',
+      subtitle: '抱一抱那个曾经孤单的小孩，告诉 TA 现在有人撑腰了',
+      chapter: BucketChapter.soulResonance,
+      suggestedVisionTags: <String>['couple', 'night'],
+      suggestedKeywords: <String>['童年', '旧照', '拥抱'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_108',
+      number: 108,
+      title: '认真聊一次彼此对「安全感」的真实定义',
+      subtitle: '猜来猜去太累，把内心需求摊开才是最稳的温柔',
+      chapter: BucketChapter.soulResonance,
+      suggestedVisionTags: <String>['night', 'couple'],
+      suggestedKeywords: <String>['聊天', '夜晚', '散步'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_109',
+      number: 109,
+      title: '一起体验一次完整的双人冥想或颂钵放松',
+      subtitle: '调整呼吸频率，让心跳在安静里慢慢趋于同频',
+      chapter: BucketChapter.soulResonance,
+      suggestedVisionTags: <String>['flower', 'couple'],
+      suggestedKeywords: <String>['冥想', '放松', '安静'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_110',
+      number: 110,
+      title: '在完全不说话的半小时里靠眼神和牵手陪伴',
+      subtitle: '最高级的松弛，是沉默也觉得空气里全是安心',
+      chapter: BucketChapter.soulResonance,
+      suggestedVisionTags: <String>['couple', 'scenery'],
+      suggestedKeywords: <String>['牵手', '发呆', '阳光'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_111',
+      number: 111,
+      title: '互相讲一次「我第一次决定要珍惜你」的瞬间',
+      subtitle: '原来心动并不是一刹那，而是无数细节叠成的笃定',
+      chapter: BucketChapter.soulResonance,
+      suggestedVisionTags: <String>['couple'],
+      suggestedKeywords: <String>['回忆', '纪念', '心动'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_112',
+      number: 112,
+      title: '为对方录一段低谷时随时可听的鼓励语音',
+      subtitle: '就算暂时不在身旁，声音也能替我握紧你的手',
+      chapter: BucketChapter.soulResonance,
+      suggestedVisionTags: <String>['night'],
+      suggestedKeywords: <String>['录音', '陪伴', '耳机'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_113',
+      number: 113,
+      title: '一起看完一部高分爱情纪录片并聊各自观后感',
+      subtitle: '借别人的故事照见自己，学着把爱经营得更长久',
+      chapter: BucketChapter.soulResonance,
+      suggestedVisionTags: <String>['night', 'couple'],
+      suggestedKeywords: <String>['纪录片', '电影', '投影'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_114',
+      number: 114,
+      title: '坦诚聊一次双方关于金钱观与消费习惯的默契',
+      subtitle: '不回避现实的浪漫，才能稳稳走过柴米油盐',
+      chapter: BucketChapter.soulResonance,
+      suggestedVisionTags: <String>['food', 'city'],
+      suggestedKeywords: <String>['计划', '咖啡', '账本'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_115',
+      number: 115,
+      title: '互相写下三个「希望今年彼此都能放下的执念」',
+      subtitle: '轻装上阵，允许自己偶尔不完美也依然值得被爱',
+      chapter: BucketChapter.soulResonance,
+      suggestedVisionTags: <String>['flower'],
+      suggestedKeywords: <String>['心愿', '笔记', '手账'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_116',
+      number: 116,
+      title: '约好一个专属暗号，争执上头时喊停拥抱十秒',
+      subtitle: '先拥抱降温，再牵着手把误会一点点讲清楚',
+      chapter: BucketChapter.soulResonance,
+      suggestedVisionTags: <String>['couple'],
+      suggestedKeywords: <String>['拥抱', '暗号', '默契'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_117',
+      number: 117,
+      title: '给对方当一天「零评判倾听者」',
+      subtitle: '不急着给建议，只认真说一句「我知道你很辛苦」',
+      chapter: BucketChapter.soulResonance,
+      suggestedVisionTags: <String>['couple', 'food'],
+      suggestedKeywords: <String>['倾听', '下午茶', '温暖'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_118',
+      number: 118,
+      title: '一起画出两个人的「理想周末能量图」',
+      subtitle: '尊重独处充电的时间，也珍惜并肩看世界的欢喜',
+      chapter: BucketChapter.soulResonance,
+      suggestedVisionTags: <String>['flower', 'city'],
+      suggestedKeywords: <String>['周末', '手绘', '计划'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_119',
+      number: 119,
+      title: '在雨夜里互相念一首打动过自己的诗或散文',
+      subtitle: '窗外雨声淅沥，文字替我们说出最绵长的情意',
+      chapter: BucketChapter.soulResonance,
+      suggestedVisionTags: <String>['night'],
+      suggestedKeywords: <String>['雨夜', '诗', '读书'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_120',
+      number: 120,
+      title: '完成一次「给彼此打气」的半年关系复盘会',
+      subtitle: '盘点最幸福的三件事，和下个半年想改进的小习惯',
+      chapter: BucketChapter.soulResonance,
+      suggestedVisionTags: <String>['couple', 'food'],
+      suggestedKeywords: <String>['复盘', '总结', '干杯'],
+    ),
+
+    // ==================== 二、携手挑战与共同技能 (NO.121 - NO.140) ====================
+    BucketListItemDef(
+      id: 'bucket_121',
+      number: 121,
+      title: '共同完成一次 15 公里以上的长距离徒步',
+      subtitle: '累到双腿发酸时互相递水，山顶的风会奖励坚持',
+      chapter: BucketChapter.sharedSkills,
+      suggestedVisionTags: <String>['scenery', 'travel'],
+      suggestedKeywords: <String>['徒步', '登山', '山顶'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_122',
+      number: 122,
+      title: '一起报名并完成一场城市半马或趣味接力赛',
+      subtitle: '挂上并肩冲线的奖牌，把汗水存成闪亮勋章',
+      chapter: BucketChapter.sharedSkills,
+      suggestedVisionTags: <String>['couple', 'city'],
+      suggestedKeywords: <String>['跑步', '马拉松', '奖牌'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_123',
+      number: 123,
+      title: '一起学会冲浪、桨板或皮划艇一项水上运动',
+      subtitle: '被浪花拍翻也没关系，大笑着再爬上板继续出发',
+      chapter: BucketChapter.sharedSkills,
+      suggestedVisionTags: <String>['scenery', 'travel'],
+      suggestedKeywords: <String>['冲浪', '桨板', '划船', '大海'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_124',
+      number: 124,
+      title: '挑战在室内攀岩馆互相保护登顶一条新路线',
+      subtitle: '把安全绳交到你手里，是我最毫无保留的信任',
+      chapter: BucketChapter.sharedSkills,
+      suggestedVisionTags: <String>['couple'],
+      suggestedKeywords: <String>['攀岩', '运动', '挑战'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_125',
+      number: 125,
+      title: '一起从零学会手冲咖啡或拉花并做出像样一杯',
+      subtitle: '记住彼此喜欢的豆子风味，清晨满屋都是咖啡香',
+      chapter: BucketChapter.sharedSkills,
+      suggestedVisionTags: <String>['food'],
+      suggestedKeywords: <String>['手冲', '咖啡', '拉花'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_126',
+      number: 126,
+      title: '合作挑战做出一桌四菜一汤的硬核家宴',
+      subtitle: '掌勺与打下手无缝衔接，招待彼此或最好的朋友',
+      chapter: BucketChapter.sharedSkills,
+      suggestedVisionTags: <String>['food', 'couple'],
+      suggestedKeywords: <String>['做饭', '家宴', '晚餐'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_127',
+      number: 127,
+      title: '一起坚持连续 30 天早睡早起或运动打卡',
+      subtitle: '互相监督不偷懒，一起收获更轻盈的好状态',
+      chapter: BucketChapter.sharedSkills,
+      suggestedVisionTags: <String>['couple', 'scenery'],
+      suggestedKeywords: <String>['打卡', '健身', '晨跑'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_128',
+      number: 128,
+      title: '一起学会骑双人公路车完成一次环湖骑行',
+      subtitle: '迎着树影和微风，把几十公里湖岸线一寸寸骑完',
+      chapter: BucketChapter.sharedSkills,
+      suggestedVisionTags: <String>['scenery', 'travel'],
+      suggestedKeywords: <String>['骑行', '环湖', '单车'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_129',
+      number: 129,
+      title: '一起上一节双人舞蹈课（摇摆舞或交谊舞）',
+      subtitle: '踩到脚背就哈哈大笑，在节拍里练出默契步伐',
+      chapter: BucketChapter.sharedSkills,
+      suggestedVisionTags: <String>['couple'],
+      suggestedKeywords: <String>['跳舞', '舞蹈', '排练'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_130',
+      number: 130,
+      title: '一起学会基础摄影构图并互拍一组满意肖像',
+      subtitle: '把彼此眼里最闪光的那一面，稳稳装进取景框',
+      chapter: BucketChapter.sharedSkills,
+      suggestedVisionTags: <String>['couple', 'city'],
+      suggestedKeywords: <String>['摄影', '相机', '写真'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_131',
+      number: 131,
+      title: '共同通关一间高难度实景密室或推理剧本',
+      subtitle: '一个找线索一个解机关，绝佳拍档谁也拦不住',
+      chapter: BucketChapter.sharedSkills,
+      suggestedVisionTags: <String>['night', 'couple'],
+      suggestedKeywords: <String>['密室', '推理', '解谜'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_132',
+      number: 132,
+      title: '一起学习一门基础外语日常对话为远行做准备',
+      subtitle: '练习点餐与问路，把憧憬的远方提前装进口袋',
+      chapter: BucketChapter.sharedSkills,
+      suggestedVisionTags: <String>['travel', 'city'],
+      suggestedKeywords: <String>['学习', '语言', '旅行'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_133',
+      number: 133,
+      title: '挑战一次零外卖、自己采买烹饪的精致周末',
+      subtitle: '从菜市场挑选新鲜食材开始，认真对待每一口食物',
+      chapter: BucketChapter.sharedSkills,
+      suggestedVisionTags: <String>['food'],
+      suggestedKeywords: <String>['菜市场', '买菜', '料理'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_134',
+      number: 134,
+      title: '一起体验一次完整的户外荒野轻露营搭建',
+      subtitle: '自己支帐篷、生火煮热汤，在自然里找回协作的快乐',
+      chapter: BucketChapter.sharedSkills,
+      suggestedVisionTags: <String>['travel', 'scenery'],
+      suggestedKeywords: <String>['露营', '帐篷', '野外'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_135',
+      number: 135,
+      title: '一起考取一项小证书或共同完成一门线上课程',
+      subtitle: '急救、潜水、烘焙或剪辑，让彼此成为最好的同学',
+      chapter: BucketChapter.sharedSkills,
+      suggestedVisionTags: <String>['couple'],
+      suggestedKeywords: <String>['证书', '学习', '课堂'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_136',
+      number: 136,
+      title: '一起打一场酣畅淋漓的网球、羽毛球或匹克球',
+      subtitle: '势均力敌地接住每一记好球，输的人请喝冰美式',
+      chapter: BucketChapter.sharedSkills,
+      suggestedVisionTags: <String>['couple', 'scenery'],
+      suggestedKeywords: <String>['羽毛球', '网球', '球场'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_137',
+      number: 137,
+      title: '合作挑战亲手制作一份复杂法式甜点或手工面条',
+      subtitle: '揉面打发都不马虎，尝到成品那刻格外骄傲',
+      chapter: BucketChapter.sharedSkills,
+      suggestedVisionTags: <String>['food'],
+      suggestedKeywords: <String>['烘焙', '甜点', '手工'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_138',
+      number: 138,
+      title: '一起在滑雪场攻克一条此前不敢下的中级雪道',
+      subtitle: '先滑下去在雪道尽头张开双臂接住勇敢的你',
+      chapter: BucketChapter.sharedSkills,
+      suggestedVisionTags: <String>['travel', 'scenery'],
+      suggestedKeywords: <String>['滑雪', '雪道', '冬天'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_139',
+      number: 139,
+      title: '一起学会一款简单乐器合奏一首我们最爱的歌',
+      subtitle: '哪怕弹得磕磕绊绊，也是世上独一份的现场版',
+      chapter: BucketChapter.sharedSkills,
+      suggestedVisionTags: <String>['night', 'couple'],
+      suggestedKeywords: <String>['吉他', '钢琴', '音乐'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_140',
+      number: 140,
+      title: '一起策划并独自完成一次跨省深度自由行',
+      subtitle: '机票住宿攻略全包办，检验两个人的旅行天花板默契',
+      chapter: BucketChapter.sharedSkills,
+      suggestedVisionTags: <String>['travel', 'scenery'],
+      suggestedKeywords: <String>['自由行', '跨省', '旅行'],
+    ),
+
+    // ==================== 三、共同创造与家的模样 (NO.141 - NO.160) ====================
+    BucketListItemDef(
+      id: 'bucket_141',
+      number: 141,
+      title: '亲手打造一面挂满回忆的照片墙或展架',
+      subtitle: '每天经过这面墙，都会被悄悄治愈一次',
+      chapter: BucketChapter.coCreationHome,
+      suggestedVisionTags: <String>['couple', 'city'],
+      suggestedKeywords: <String>['照片墙', '相框', '房间'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_142',
+      number: 142,
+      title: '一起动手拼装一件大件家具并签上纪念日期',
+      subtitle: '在木板背面写下名字，把共同流过的汗藏进家的纹理',
+      chapter: BucketChapter.coCreationHome,
+      suggestedVisionTags: <String>['couple'],
+      suggestedKeywords: <String>['家具', '组装', '新家'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_143',
+      number: 143,
+      title: '共同种出一盆能端上餐桌的小番茄或香草',
+      subtitle: '每天浇水晒太阳，收获属于两个人的第一份果实',
+      chapter: BucketChapter.coCreationHome,
+      suggestedVisionTags: <String>['flower', 'food'],
+      suggestedKeywords: <String>['阳台', '绿植', '种花'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_144',
+      number: 144,
+      title: '一起编纂一本《我们的拿手菜私房食谱》',
+      subtitle: '记下火候、盐量和只属于你俩口味的独家秘方',
+      chapter: BucketChapter.coCreationHome,
+      suggestedVisionTags: <String>['food'],
+      suggestedKeywords: <String>['食谱', '做饭', '厨房'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_145',
+      number: 145,
+      title: '一起去木工坊亲手打磨一对餐具或托盘',
+      subtitle: '每次端起热茶，指尖都能摸到彼此打磨的温度',
+      chapter: BucketChapter.coCreationHome,
+      suggestedVisionTags: <String>['couple', 'food'],
+      suggestedKeywords: <String>['木工', '手作', '餐具'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_146',
+      number: 146,
+      title: '一起完成一幅双人联名丙烯画挂在客厅',
+      subtitle: '你画天空我画晚风，把共同审美装点在日常里',
+      chapter: BucketChapter.coCreationHome,
+      suggestedVisionTags: <String>['couple', 'flower'],
+      suggestedKeywords: <String>['油画', '画画', '装饰'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_147',
+      number: 147,
+      title: '为小家挑选并调配一款专属的居家香氛味道',
+      subtitle: '推开门闻到这股气息，就知道已经回到最安全的地方',
+      chapter: BucketChapter.coCreationHome,
+      suggestedVisionTags: <String>['flower'],
+      suggestedKeywords: <String>['香薰', '香氛', '蜡烛'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_148',
+      number: 148,
+      title: '一起整理一次彻底的换季断舍离并奖励大餐',
+      subtitle: '腾出干净空间，也给生活来一次清爽的新开始',
+      chapter: BucketChapter.coCreationHome,
+      suggestedVisionTags: <String>['city', 'food'],
+      suggestedKeywords: <String>['整理', '收纳', '大扫除'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_149',
+      number: 149,
+      title: '把旅行带回的票根、冰箱贴做成一座纪念盒',
+      subtitle: '打开盒子，山川湖海和走过的城市一秒涌回眼前',
+      chapter: BucketChapter.coCreationHome,
+      suggestedVisionTags: <String>['travel'],
+      suggestedKeywords: <String>['票根', '冰箱贴', '纪念品'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_150',
+      number: 150,
+      title: '一起设计一对只属于两个人的专属印章或徽标',
+      subtitle: '盖在明信片、书扉页和每一封未来的情书角落',
+      chapter: BucketChapter.coCreationHome,
+      suggestedVisionTags: <String>['couple'],
+      suggestedKeywords: <String>['印章', '手作', '设计'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_151',
+      number: 151,
+      title: '亲手改造一处阳台或飘窗成为双人阅读角',
+      subtitle: '铺上柔软地毯与抱枕，周末午后谁也不想离开',
+      chapter: BucketChapter.coCreationHome,
+      suggestedVisionTags: <String>['flower', 'city'],
+      suggestedKeywords: <String>['飘窗', '阳台', '阅读角'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_152',
+      number: 152,
+      title: '共同剪辑一支 3 分钟年度恋爱微电影',
+      subtitle: '把零散片段配好音乐，关灯窝在沙发首映观影',
+      chapter: BucketChapter.coCreationHome,
+      suggestedVisionTags: <String>['couple', 'night'],
+      suggestedKeywords: <String>['视频', '剪辑', '回忆'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_153',
+      number: 153,
+      title: '一起去瓷器市集或中古店淘一对心头好杯盘',
+      subtitle: '每件器物都有来处，从此每日三餐都多一分欢喜',
+      chapter: BucketChapter.coCreationHome,
+      suggestedVisionTags: <String>['city', 'food'],
+      suggestedKeywords: <String>['市集', '中古', '杯子'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_154',
+      number: 154,
+      title: '亲手为彼此缝制或织一件小物件（围巾或挂饰）',
+      subtitle: '一针一线略显笨拙，却织满了沉甸甸的牵挂',
+      chapter: BucketChapter.coCreationHome,
+      suggestedVisionTags: <String>['couple'],
+      suggestedKeywords: <String>['手工', '围巾', '毛线'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_155',
+      number: 155,
+      title: '建立一本《小家好物与愿望清单》并实现三项',
+      subtitle: '从咖啡机到落地灯，一点点把日子过得闪闪发光',
+      chapter: BucketChapter.coCreationHome,
+      suggestedVisionTags: <String>['city'],
+      suggestedKeywords: <String>['家居', '愿望', '小家'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_156',
+      number: 156,
+      title: '一起制作一罐属于当季风味的手工果酱或青梅酒',
+      subtitle: '写上酿造日期贴在瓶身，静待时间酿出清甜',
+      chapter: BucketChapter.coCreationHome,
+      suggestedVisionTags: <String>['food', 'flower'],
+      suggestedKeywords: <String>['果酱', '青梅酒', '酿造'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_157',
+      number: 157,
+      title: '共同领养或云助养一只小动物并长期关注成长',
+      subtitle: '把多余的爱分享出去，世界因为你们柔软了一角',
+      chapter: BucketChapter.coCreationHome,
+      suggestedVisionTags: <String>['pet', 'couple'],
+      suggestedKeywords: <String>['宠物', '猫', '狗', '公益'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_158',
+      number: 158,
+      title: '一起布置一次节气或圣诞主题的温馨餐桌',
+      subtitle: '松枝、暖灯与热汤，在平凡房子里造出一场节日魔法',
+      chapter: BucketChapter.coCreationHome,
+      suggestedVisionTags: <String>['food', 'night'],
+      suggestedKeywords: <String>['餐桌', '节日', '布置'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_159',
+      number: 159,
+      title: '一起画一张「我们理想未来小屋」的平面草图',
+      subtitle: '要大书架、采光厨房，还是能看日落的小露台',
+      chapter: BucketChapter.coCreationHome,
+      suggestedVisionTags: <String>['city'],
+      suggestedKeywords: <String>['手绘', '房子', '未来'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_160',
+      number: 160,
+      title: '用彼此的签名和指纹共同装裱一幅专属纪念画',
+      subtitle: '独一无二的纹理交叠，是家里最珍贵的镇宅收藏',
+      chapter: BucketChapter.coCreationHome,
+      suggestedVisionTags: <String>['couple'],
+      suggestedKeywords: <String>['纪念画', '装裱', '签名'],
+    ),
+
+    // ==================== 四、反差浪漫与惊喜策划 (NO.161 - NO.180) ====================
+    BucketListItemDef(
+      id: 'bucket_161',
+      number: 161,
+      title: '轮流全权策划一次「盲盒约会日」',
+      subtitle: '另一半只需负责美美赴约，每站揭晓都是心动彩蛋',
+      chapter: BucketChapter.contrastRomance,
+      suggestedVisionTags: <String>['couple', 'city'],
+      suggestedKeywords: <String>['约会', '惊喜', '盲盒'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_162',
+      number: 162,
+      title: '在完全普通的周三下班后制造一场迷你约会',
+      subtitle: '不必等周末和节日，随时随地都能逃离庸常两小时',
+      chapter: BucketChapter.contrastRomance,
+      suggestedVisionTags: <String>['night', 'food'],
+      suggestedKeywords: <String>['下班', '晚餐', '惊喜'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_163',
+      number: 163,
+      title: '在对方意想不到的角落藏一张手写情话纸条',
+      subtitle: '可能是大衣口袋、电脑键盘或便当盖下的一句偏爱',
+      chapter: BucketChapter.contrastRomance,
+      suggestedVisionTags: <String>['couple'],
+      suggestedKeywords: <String>['纸条', '情书', '小惊喜'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_164',
+      number: 164,
+      title: '互换角色拍一组「模仿对方日常神态」的搞笑照',
+      subtitle: '原来我在你眼里这么可爱又好笑，快存进专属相册',
+      chapter: BucketChapter.contrastRomance,
+      suggestedVisionTags: <String>['couple'],
+      suggestedKeywords: <String>['搞怪', '互换', '合照'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_165',
+      number: 165,
+      title: '坐一趟随机公交到终点站探索陌生街区',
+      subtitle: '没有攻略也能玩得尽兴，只要同行的人是你',
+      chapter: BucketChapter.contrastRomance,
+      suggestedVisionTags: <String>['city', 'travel'],
+      suggestedKeywords: <String>['公交', '街拍', '散步'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_166',
+      number: 166,
+      title: '在盛夏穿得漂漂亮亮去听一场古典交响音乐会',
+      subtitle: '偶尔跳出卫衣球鞋，体验一次电影主角般的晚宴感',
+      chapter: BucketChapter.contrastRomance,
+      suggestedVisionTags: <String>['night', 'city'],
+      suggestedKeywords: <String>['音乐会', '礼服', '剧院'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_167',
+      number: 167,
+      title: '清晨五点半偷偷起床去买对方最爱的限量早餐',
+      subtitle: '迷迷糊糊被香气唤醒的瞬间，幸福感直接拉满',
+      chapter: BucketChapter.contrastRomance,
+      suggestedVisionTags: <String>['food'],
+      suggestedKeywords: <String>['早餐', '清晨', '面包'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_168',
+      number: 168,
+      title: '用 50 元预算互相给对方挑一份走心小礼物',
+      subtitle: '无关价格高低，比的是谁更懂对方心里的小癖好',
+      chapter: BucketChapter.contrastRomance,
+      suggestedVisionTags: <String>['couple'],
+      suggestedKeywords: <String>['礼物', '挑战', '逛街'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_169',
+      number: 169,
+      title: '在家里复刻一次「第一次约会」的同款餐食与歌单',
+      subtitle: '把时间一键倒带，重温当初怦然心动的青涩模样',
+      chapter: BucketChapter.contrastRomance,
+      suggestedVisionTags: <String>['food', 'couple'],
+      suggestedKeywords: <String>['初见', '约会', '复刻'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_170',
+      number: 170,
+      title: '悄悄接对方下班并带 TA 去看一场落日电影',
+      subtitle: '在地铁口突然出现的那秒，所有工作疲惫瞬间清零',
+      chapter: BucketChapter.contrastRomance,
+      suggestedVisionTags: <String>['night', 'city'],
+      suggestedKeywords: <String>['接下班', '落日', '电影'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_171',
+      number: 171,
+      title: '一起体验一次完全没尝试过的小众运动或工坊',
+      subtitle: '射箭、陶艺拉坯、玻璃吹制或皮具，越新鲜越难忘',
+      chapter: BucketChapter.contrastRomance,
+      suggestedVisionTags: <String>['couple'],
+      suggestedKeywords: <String>['工坊', '射箭', '体验'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_172',
+      number: 172,
+      title: '在书店各自盲选一本书写上扉页寄语送给彼此',
+      subtitle: '拆开包装读到寄语那一刻，像收到一份灵魂回信',
+      chapter: BucketChapter.contrastRomance,
+      suggestedVisionTags: <String>['city'],
+      suggestedKeywords: <String>['书店', '送书', '礼物'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_173',
+      number: 173,
+      title: '雨天故意不打伞在温暖夏雨里疯跑回屋',
+      subtitle: '擦干头发喝着热姜茶，笑成两个偷跑出来的少年',
+      chapter: BucketChapter.contrastRomance,
+      suggestedVisionTags: <String>['scenery', 'couple'],
+      suggestedKeywords: <String>['雨天', '夏天', '奔跑'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_174',
+      number: 174,
+      title: '一起拍一组「黑白复古胶片风」的居家情绪写真',
+      subtitle: '去掉绚烂色彩，只剩光影线条与眼里藏不住的爱意',
+      chapter: BucketChapter.contrastRomance,
+      suggestedVisionTags: <String>['couple'],
+      suggestedKeywords: <String>['黑白', '胶片', '写真'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_175',
+      number: 175,
+      title: '互相给对方搭配一整套平时绝不敢穿的风格造型',
+      subtitle: '打破固有审美标签，发现彼此意想不到的另一面',
+      chapter: BucketChapter.contrastRomance,
+      suggestedVisionTags: <String>['couple', 'city'],
+      suggestedKeywords: <String>['穿搭', '造型', '试衣'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_176',
+      number: 176,
+      title: '在家里搭一座被子小帐篷串上星星灯看漫画',
+      subtitle: '大人也需要秘密基地，钻进去就隔绝了世界喧嚣',
+      chapter: BucketChapter.contrastRomance,
+      suggestedVisionTags: <String>['night'],
+      suggestedKeywords: <String>['灯串', '帐篷', '客厅'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_177',
+      number: 177,
+      title: '在城市天文馆或郊外观星点共追一场流星雨',
+      subtitle: '守着深夜微凉的风，抢在流星划落前把愿望许给你',
+      chapter: BucketChapter.contrastRomance,
+      suggestedVisionTags: <String>['night', 'scenery'],
+      suggestedKeywords: <String>['流星雨', '星空', '夜晚'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_178',
+      number: 178,
+      title: '用火漆封缄一封带暗号的秘密邀请函寄给对方',
+      subtitle: '破蜡瞬间就知道，这个周末有一场专属惊喜在等我',
+      chapter: BucketChapter.contrastRomance,
+      suggestedVisionTags: <String>['couple'],
+      suggestedKeywords: <String>['火漆', '信封', '邀请函'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_179',
+      number: 179,
+      title: '在一个清冷清晨坐首班轮渡或缆车看城市苏醒',
+      subtitle: '整座城市还在沉睡，只有我们提前签收了第一缕阳光',
+      chapter: BucketChapter.contrastRomance,
+      suggestedVisionTags: <String>['scenery', 'travel'],
+      suggestedKeywords: <String>['清晨', '轮渡', '缆车'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_180',
+      number: 180,
+      title: '用一整天扮演「来本城旅游的游客」重新逛故地',
+      subtitle: '以初次相遇的眼光，再次爱上我们生活的这座城市',
+      chapter: BucketChapter.contrastRomance,
+      suggestedVisionTags: <String>['city', 'couple'],
+      suggestedKeywords: <String>['城市漫步', 'citywalk', '街拍'],
+    ),
+
+    // ==================== 五、长远盟约与岁月见证 (NO.181 - NO.200) ====================
+    BucketListItemDef(
+      id: 'bucket_181',
+      number: 181,
+      title: '共同封存一封寄给「五年后的我们」的时光胶囊信',
+      subtitle: '写下此刻最炙热的期许，静待五年后亲手破蜡重逢',
+      chapter: BucketChapter.longTermVow,
+      suggestedVisionTags: <String>['couple'],
+      suggestedKeywords: <String>['时光胶囊', '五年', '信'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_182',
+      number: 182,
+      title: '一起拍一张每年同一天、同一背景的岁岁合影',
+      subtitle: '多年后拼成时间长卷，看我们在爱里一点点舒展',
+      chapter: BucketChapter.longTermVow,
+      suggestedVisionTags: <String>['couple'],
+      suggestedKeywords: <String>['合影', '每年', '同框'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_183',
+      number: 183,
+      title: '一起完成一次全面的年度体检并互相叮嘱饮食作息',
+      subtitle: '最深情的承诺，是健健康康陪你走到很老很老',
+      chapter: BucketChapter.longTermVow,
+      suggestedVisionTags: <String>['couple'],
+      suggestedKeywords: <String>['健康', '陪伴', '日常'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_184',
+      number: 184,
+      title: '带着双方父母或挚友安排一次温暖的家庭聚餐',
+      subtitle: '让最爱我们的人聚在一起，分享这份踏实的幸福',
+      chapter: BucketChapter.longTermVow,
+      suggestedVisionTags: <String>['food', 'couple'],
+      suggestedKeywords: <String>['家人', '聚餐', '团圆'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_185',
+      number: 185,
+      title: '一起制定一份跨越三年的「共同成长与储蓄蓝图」',
+      subtitle: '把梦想拆成一步步脚印，并肩走向更自由的远方',
+      chapter: BucketChapter.longTermVow,
+      suggestedVisionTags: <String>['city'],
+      suggestedKeywords: <String>['计划', '三年', '未来'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_186',
+      number: 186,
+      title: '重返我们第一次相遇或表白的地点拍张跨时空同框',
+      subtitle: '旧地风物依旧，身旁人早已成了生命里最稳的归途',
+      chapter: BucketChapter.longTermVow,
+      suggestedVisionTags: <String>['couple', 'city'],
+      suggestedKeywords: <String>['初遇', '重拍', '故地'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_187',
+      number: 187,
+      title: '一起种下一棵树或认养一株会陪伴很久的花树',
+      subtitle: '愿我们的感情如年轮般向深处扎根、向阳光生长',
+      chapter: BucketChapter.longTermVow,
+      suggestedVisionTags: <String>['flower', 'scenery'],
+      suggestedKeywords: <String>['种树', '花树', '春天'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_188',
+      number: 188,
+      title: '为对方写下并亲口念出一段「专属岁月誓言」',
+      subtitle: '无需盛大舞台，目光交汇的这一刻就足够庄重',
+      chapter: BucketChapter.longTermVow,
+      suggestedVisionTags: <String>['couple', 'flower'],
+      suggestedKeywords: <String>['誓言', '手写', '浪漫'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_189',
+      number: 189,
+      title: '一起整理并导出我们完整的离线年度回忆画报',
+      subtitle: '让一整年的山海足迹与欢笑，浓缩成珍藏典籍',
+      chapter: BucketChapter.longTermVow,
+      suggestedVisionTags: <String>['couple', 'travel'],
+      suggestedKeywords: <String>['年度', '画报', '足迹'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_190',
+      number: 190,
+      title: '一起去一座心心念念的远方海岛或雪山庆祝大周年',
+      subtitle: '跨越山川奔赴一场郑重的仪式，铭记相守的年份',
+      chapter: BucketChapter.longTermVow,
+      suggestedVisionTags: <String>['travel', 'scenery'],
+      suggestedKeywords: <String>['周年', '雪山', '海岛'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_191',
+      number: 191,
+      title: '彼此学会做对方家乡最地道的一道传统年菜',
+      subtitle: '把两个家的味道融在同一张饭桌上，从此都是故乡',
+      chapter: BucketChapter.longTermVow,
+      suggestedVisionTags: <String>['food'],
+      suggestedKeywords: <String>['家乡菜', '年夜饭', '厨房'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_192',
+      number: 192,
+      title: '在重要的城市地标留下我们连续两年的足迹对比',
+      subtitle: '足迹地图越点越亮，并肩看过的风景越来越辽阔',
+      chapter: BucketChapter.longTermVow,
+      suggestedVisionTags: <String>['city', 'travel'],
+      suggestedKeywords: <String>['地标', '足迹', '旅行'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_193',
+      number: 193,
+      title: '一起参与一次公益志愿活动传递温暖',
+      subtitle: '因为被好好爱着，所以也有力量去照亮别人一点点',
+      chapter: BucketChapter.longTermVow,
+      suggestedVisionTags: <String>['couple'],
+      suggestedKeywords: <String>['公益', '志愿', '温暖'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_194',
+      number: 194,
+      title: '在某个难忘的夜晚一起选定属于两人的「主题曲」',
+      subtitle: '以后不管多少岁，前奏一响就能一眼认出彼此',
+      chapter: BucketChapter.longTermVow,
+      suggestedVisionTags: <String>['night', 'couple'],
+      suggestedKeywords: <String>['主题曲', '歌单', '音乐'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_195',
+      number: 195,
+      title: '亲手制作一份属于两个人的「家规与温柔公约」',
+      subtitle: '不隔夜生气、出门拥抱、永远站在彼此这一边',
+      chapter: BucketChapter.longTermVow,
+      suggestedVisionTags: <String>['couple'],
+      suggestedKeywords: <String>['公约', '手写', '约定'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_196',
+      number: 196,
+      title: '认真备份一次我们全部的珍贵照片与时光胶囊',
+      subtitle: '给记忆上好双重安全锁，几十年后翻开依然清晰如初',
+      chapter: BucketChapter.longTermVow,
+      suggestedVisionTags: <String>['couple'],
+      suggestedKeywords: <String>['备份', '相册', '珍藏'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_197',
+      number: 197,
+      title: '在日出时分彼此许下一个「十年后再验证」的约定',
+      subtitle: '迎着朝阳拉钩盖章，期待十年后的我们微笑兑现',
+      chapter: BucketChapter.longTermVow,
+      suggestedVisionTags: <String>['scenery', 'couple'],
+      suggestedKeywords: <String>['日出', '十年', '约定'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_198',
+      number: 198,
+      title: '一起拍一组穿着正装或白衬衫的极简纪念肖像',
+      subtitle: '干干净净的纯色背景，衬出眼里藏不住的笃定与温柔',
+      chapter: BucketChapter.longTermVow,
+      suggestedVisionTags: <String>['couple'],
+      suggestedKeywords: <String>['白衬衫', '正装', '肖像'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_199',
+      number: 199,
+      title: '细数点亮这 200 件小事途中最难忘的三个画面',
+      subtitle: '翻看每一张编号票根，原来我们已经走过这么长的浪漫',
+      chapter: BucketChapter.longTermVow,
+      suggestedVisionTags: <String>['couple', 'night'],
+      suggestedKeywords: <String>['回顾', '票根', '感动'],
+    ),
+    BucketListItemDef(
+      id: 'bucket_200',
+      number: 200,
+      title: '翻开第三卷《我们的续篇》，写下往后余生的第一章',
+      subtitle: '两百件小事只是序章，真正的故事由我们亲手续写一生',
+      chapter: BucketChapter.longTermVow,
+      suggestedVisionTags: <String>['couple', 'scenery'],
+      suggestedKeywords: <String>['续篇', '一生', '永远'],
+    ),
+  ];
+
+  /// 全部内置条目（第一卷 100 条 + 第二卷 100 条 = 200 条）。
+  static final List<BucketListItemDef> all = List<BucketListItemDef>.unmodifiable(
+    <BucketListItemDef>[...volume1, ...volume2],
+  );
+
   static final Map<String, BucketListItemDef> _byId =
       <String, BucketListItemDef>{
         for (final item in all) item.id: item,
@@ -924,20 +1846,81 @@ class LoveBucketCatalog {
 
   static BucketListItemDef? byId(String id) => _byId[id];
 
+  /// 根据 ID（支持内置两卷与用户自定义条目）查找条目定义。
+  static BucketListItemDef? findItem(BucketListState state, String id) {
+    final builtIn = _byId[id];
+    if (builtIn != null) return builtIn;
+    for (var i = 0; i < state.customItems.length; i++) {
+      if (state.customItems[i].id == id) {
+        return state.customItems[i].toDef(i);
+      }
+    }
+    return null;
+  }
+
   static List<BucketListItemDef> byChapter(BucketChapter chapter) =>
       all.where((item) => item.chapter == chapter).toList(growable: false);
 
-  /// 合并内置 100 条与用户自定义条目（按需过滤已隐藏条目）。
-  static List<BucketListItemDef> mergedItems(
+  static List<BucketListItemDef> byVolume(
+    BucketVolume volume,
     BucketListState state, {
     BucketChapter? chapter,
     bool includeHidden = false,
   }) {
     final result = <BucketListItemDef>[];
-    for (final item in all) {
+    if (volume == BucketVolume.volume1) {
+      for (final item in volume1) {
+        if (!includeHidden && state.isHidden(item.id)) continue;
+        if (chapter != null && item.chapter != chapter) continue;
+        result.add(item);
+      }
+    } else if (volume == BucketVolume.volume2) {
+      for (final item in volume2) {
+        if (!includeHidden && state.isHidden(item.id)) continue;
+        if (chapter != null && item.chapter != chapter) continue;
+        result.add(item);
+      }
+    } else {
+      for (var i = 0; i < state.customItems.length; i++) {
+        final custom = state.customItems[i];
+        if (!includeHidden && state.isHidden(custom.id)) continue;
+        if (chapter != null && custom.chapter != chapter) continue;
+        result.add(custom.toDef(i));
+      }
+    }
+    return List<BucketListItemDef>.unmodifiable(result);
+  }
+
+  /// 合并已解锁内置目录与用户自定义条目（按需过滤篇章、卷别与已隐藏条目）。
+  /// - 默认（`volume == null`）：返回第一卷 +（已解锁时的第二卷）+ 第三卷自定义条目，
+  ///   保证未解锁第二卷前对外总进度分母严格对齐第一卷 100 件与既有战报口径。
+  static List<BucketListItemDef> mergedItems(
+    BucketListState state, {
+    BucketChapter? chapter,
+    BucketVolume? volume,
+    bool includeHidden = false,
+    bool includeLockedVolume2 = false,
+  }) {
+    if (volume != null) {
+      return byVolume(
+        volume,
+        state,
+        chapter: chapter,
+        includeHidden: includeHidden,
+      );
+    }
+    final result = <BucketListItemDef>[];
+    for (final item in volume1) {
       if (!includeHidden && state.isHidden(item.id)) continue;
       if (chapter != null && item.chapter != chapter) continue;
       result.add(item);
+    }
+    if (state.volume2Unlocked || includeLockedVolume2) {
+      for (final item in volume2) {
+        if (!includeHidden && state.isHidden(item.id)) continue;
+        if (chapter != null && item.chapter != chapter) continue;
+        result.add(item);
+      }
     }
     for (var i = 0; i < state.customItems.length; i++) {
       final custom = state.customItems[i];

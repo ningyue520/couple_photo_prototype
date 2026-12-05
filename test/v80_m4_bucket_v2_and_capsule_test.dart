@@ -1,0 +1,802 @@
+import 'dart:io';
+
+import 'package:couple_photo_prototype/data/love_bucket_list_catalog.dart';
+import 'package:couple_photo_prototype/models/album_model.dart';
+import 'package:couple_photo_prototype/models/bucket_list_model.dart';
+import 'package:couple_photo_prototype/models/time_capsule_model.dart';
+import 'package:couple_photo_prototype/pages/love_bucket_list_page.dart';
+import 'package:couple_photo_prototype/pages/time_capsules_page.dart';
+import 'package:couple_photo_prototype/services/album_library_store.dart';
+import 'package:couple_photo_prototype/services/memory_interaction_store.dart';
+import 'package:couple_photo_prototype/services/offline_vision_service.dart';
+import 'package:couple_photo_prototype/services/rituals_store.dart';
+import 'package:couple_photo_prototype/theme/app_theme.dart';
+import 'package:couple_photo_prototype/theme/gallery_theme_pack.dart';
+import 'package:couple_photo_prototype/widgets/glass_toast.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+
+import 'helpers/test_fixtures.dart';
+
+const MethodChannel _storageChannel = MethodChannel(
+  'couple_photo_prototype/storage',
+);
+const MethodChannel _hapticsChannel = MethodChannel(
+  'couple_photo_prototype/haptics',
+);
+const MethodChannel _soundChannel = MethodChannel(
+  'couple_photo_prototype/sound',
+);
+const MethodChannel _mediaChannel = MethodChannel(
+  'couple_photo_prototype/media',
+);
+const MethodChannel _ritualsWidgetChannel = MethodChannel(
+  'couple_photo_prototype/rituals_widget',
+);
+const MethodChannel _envelopeChannel = MethodChannel(
+  'couple_photo_prototype/envelope',
+);
+
+Future<void> _pumpFrames(WidgetTester tester, [int totalMs = 360]) async {
+  await tester.pump();
+  const step = Duration(milliseconds: 50);
+  final count = (totalMs / 50).ceil();
+  for (var i = 0; i < count; i++) {
+    await tester.pump(step);
+  }
+}
+
+Future<void> _runZeroError(
+  WidgetTester tester,
+  String label,
+  Future<void> Function() body,
+) async {
+  final errors = <FlutterErrorDetails>[];
+  final prev = FlutterError.onError;
+  FlutterError.onError = errors.add;
+  try {
+    await body();
+  } finally {
+    FlutterError.onError = prev;
+  }
+  final uncaught = tester.takeException();
+  expect(
+    errors,
+    isEmpty,
+    reason: '$label 捕获到 FlutterError:\n${errors.join('\n---\n')}',
+  );
+  expect(uncaught, isNull, reason: '$label 发生未捕获异常: $uncaught');
+}
+
+Widget _wrapViewport({
+  required Size size,
+  double textScale = 1.0,
+  bool disableAnimations = false,
+  required Widget child,
+}) {
+  return MediaQuery(
+    data: MediaQueryData(
+      size: size,
+      devicePixelRatio: 1.0,
+      textScaler: TextScaler.linear(textScale),
+      disableAnimations: disableAnimations,
+    ),
+    child: MaterialApp(
+      theme: AppTheme.buildTheme(),
+      builder: (context, inner) => MediaQuery(
+        data: MediaQuery.of(context).copyWith(
+          textScaler: TextScaler.linear(textScale),
+          disableAnimations: disableAnimations,
+        ),
+        child: inner ?? const SizedBox.shrink(),
+      ),
+      home: child,
+    ),
+  );
+}
+
+void main() {
+  final messenger =
+      TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
+
+  late Directory tempDir;
+  late String photoPathA;
+  late String photoPathB;
+  late Map<String, String> memoryFiles;
+  late List<MethodCall> mediaCalls;
+  late List<MethodCall> envelopeCalls;
+  Map<Object?, Object?>? lastRemindersPayload;
+
+  setUpAll(() async {
+    tempDir = Directory.systemTemp.createTempSync('v80_m4_ritual_ui_');
+    photoPathA = await writeTempTestPhoto(tempDir);
+    photoPathB = '${tempDir.path}${Platform.pathSeparator}photo_b.png';
+    await File(photoPathA).copy(photoPathB);
+  });
+
+  tearDownAll(() {
+    PaintingBinding.instance.imageCache.clear();
+    PaintingBinding.instance.imageCache.clearLiveImages();
+    if (tempDir.existsSync()) {
+      try {
+        tempDir.deleteSync(recursive: true);
+      } catch (_) {}
+    }
+  });
+
+  setUp(() {
+    memoryFiles = <String, String>{};
+    mediaCalls = <MethodCall>[];
+    envelopeCalls = <MethodCall>[];
+    lastRemindersPayload = null;
+    OfflineVisionService.instance.setEnabled(true);
+
+    messenger.setMockMethodCallHandler(_storageChannel, (call) async {
+      final args = call.arguments as Map<dynamic, dynamic>?;
+      final file = (args?['fileName'] as String?) ?? 'default';
+      if (call.method == 'read') return memoryFiles[file];
+      if (call.method == 'readDetailed') {
+        if (!memoryFiles.containsKey(file)) {
+          return <String, Object?>{'ok': true, 'exists': false};
+        }
+        return <String, Object?>{
+          'ok': true,
+          'exists': true,
+          'content': memoryFiles[file],
+        };
+      }
+      if (call.method == 'write') {
+        memoryFiles[file] = args!['content'] as String;
+        return true;
+      }
+      if (call.method == 'writeDetailed') {
+        memoryFiles[file] = args!['content'] as String;
+        return <String, Object?>{'ok': true};
+      }
+      return null;
+    });
+
+    messenger.setMockMethodCallHandler(_hapticsChannel, (_) async => null);
+    messenger.setMockMethodCallHandler(_soundChannel, (_) async => null);
+
+    messenger.setMockMethodCallHandler(_ritualsWidgetChannel, (call) async {
+      if (call.method == 'scheduleReminders') {
+        lastRemindersPayload = call.arguments as Map<Object?, Object?>?;
+        return true;
+      }
+      if (call.method == 'syncWidgetSnapshot') return true;
+      return null;
+    });
+
+    messenger.setMockMethodCallHandler(_mediaChannel, (call) async {
+      mediaCalls.add(call);
+      if (call.method == 'saveFileToGallery' || call.method == 'shareFile') {
+        return <String, Object?>{'ok': true, 'label': '系统相册'};
+      }
+      return null;
+    });
+
+    messenger.setMockMethodCallHandler(_envelopeChannel, (call) async {
+      envelopeCalls.add(call);
+      if (call.method == 'exportTimeCapsule') {
+        return <String, Object?>{
+          'status': 'ok',
+          'photoCount': 1,
+          'estimatedBytes': 2048,
+          'encrypted': false,
+          'filePath': '${tempDir.path}/gift.withyou-capsule',
+        };
+      }
+      return null;
+    });
+  });
+
+  tearDown(() {
+    GlassToast.dismiss();
+    for (final ch in <MethodChannel>[
+      _storageChannel,
+      _hapticsChannel,
+      _soundChannel,
+      _mediaChannel,
+      _ritualsWidgetChannel,
+      _envelopeChannel,
+    ]) {
+      messenger.setMockMethodCallHandler(ch, null);
+    }
+  });
+
+  Future<({AlbumLibraryStore lib, MemoryInteractionStore mem, RitualsStore rit})>
+  createStores() async {
+    final lib = AlbumLibraryStore();
+    final mem = MemoryInteractionStore();
+    final rit = RitualsStore();
+    await lib.load();
+    await mem.load();
+    await rit.load();
+
+    lib.updateCoupleProfile(
+      coupleLabel: '阿满 & 小舟',
+      anniversaryDate: '2024.05.20',
+      signature: '慢慢点亮我们的百事志',
+    );
+    lib.addAnniversary(
+      title: '相爱纪念日',
+      date: '2024.05.20',
+      repeatYearly: true,
+      isPrimary: true,
+    );
+    lib.createAlbum(
+      title: '山海相逢集',
+      subtitle: '橘子色晚霞',
+      date: '2026.05.20',
+      category: '旅行',
+      initialPhotos: <PhotoItem>[
+        PhotoItem(
+          id: 'p_photo_1',
+          assetPath: photoPathA,
+          timeLabel: '18:20',
+          dateLabel: '2026.05.20',
+          caption: '海边日落合照',
+          aspectHint: 'landscape',
+          location: '南澳岛',
+          autoTags: const <String>['scenery', 'couple'],
+          faceCount: 2,
+          aiModelVersion: 1,
+        ),
+        PhotoItem(
+          id: 'p_photo_2',
+          assetPath: photoPathB,
+          timeLabel: '14:15',
+          dateLabel: '2026.05.21',
+          caption: '春日樱花树下',
+          aspectHint: 'portrait',
+          location: '植物园',
+          autoTags: const <String>['flower', 'couple'],
+          faceCount: 2,
+          aiModelVersion: 1,
+        ),
+      ],
+    );
+    return (lib: lib, mem: mem, rit: rit);
+  }
+
+  group('《恋爱百事志》2.0 目录与 RitualsStore 防刷/解锁规则', () {
+    test('三卷目录完整（第一卷 100 条 + 第二卷 5 进阶篇章 × 20 条 = 100 条），编号与推荐标签齐备', () {
+      expect(LoveBucketCatalog.volume1.length, 100);
+      expect(LoveBucketCatalog.volume2.length, 100);
+      expect(LoveBucketCatalog.all.length, 200);
+
+      final ids = LoveBucketCatalog.all.map((e) => e.id).toSet();
+      expect(ids.length, 200);
+      expect(LoveBucketCatalog.volume1.first.codeLabel, 'NO.001');
+      expect(LoveBucketCatalog.volume1.last.codeLabel, 'NO.100');
+      expect(LoveBucketCatalog.volume2.first.codeLabel, 'NO.101');
+      expect(LoveBucketCatalog.volume2.last.codeLabel, 'NO.200');
+
+      for (final ch in BucketChapter.volume2Chapters) {
+        final items = LoveBucketCatalog.volume2
+            .where((e) => e.chapter == ch)
+            .toList(growable: false);
+        expect(items.length, 20, reason: '${ch.label} 必须恰好 20 条');
+        for (final item in items) {
+          expect(item.suggestedVisionTags, isNotEmpty);
+          expect(item.suggestedKeywords, isNotEmpty);
+        }
+      }
+    });
+
+    test('每日最多点亮 1 件、撤销当日点亮释放名额、一图限绑 1 件、满 100/100 才可解锁第二卷', () async {
+      final stores = await createStores();
+      addTearDown(stores.lib.dispose);
+      addTearDown(stores.mem.dispose);
+      addTearDown(stores.rit.dispose);
+
+      final day1 = DateTime(2026, 6, 10, 20, 15);
+      final day2 = DateTime(2026, 6, 11, 9, 0);
+
+      expect(stores.rit.todayCompletedItemId(day1), isNull);
+      expect(stores.rit.canCompleteToday('bucket_001', day1), isTrue);
+      expect(
+        stores.rit.remainingDurationUntilTomorrow(day1),
+        const Duration(hours: 3, minutes: 45),
+      );
+
+      // 当日点亮 bucket_001 并绑定 p_photo_1
+      await stores.rit.completeBucketItem(
+        itemId: 'bucket_001',
+        photoId: 'p_photo_1',
+        albumId: stores.lib.albums.first.albumId,
+        photoPathSnapshot: photoPathA,
+        note: '南澳日落',
+        locationLabel: '南澳岛',
+        isLiveOnSite: true,
+        now: day1,
+      );
+
+      expect(stores.rit.todayCompletedItemId(day1), 'bucket_001');
+      expect(stores.rit.canCompleteToday('bucket_001', day1), isTrue);
+      expect(stores.rit.canCompleteToday('bucket_002', day1), isFalse);
+      expect(stores.rit.canCompleteToday('bucket_002', day2), isTrue);
+
+      // 一图限绑 1 件校验
+      expect(
+        stores.rit.findItemBoundToPhoto('p_photo_1'),
+        'bucket_001',
+      );
+      expect(
+        stores.rit.findItemBoundToPhoto('p_photo_1', excludeItemId: 'bucket_001'),
+        isNull,
+      );
+      expect(
+        stores.rit.findItemBoundToPhoto('p_photo_1', excludeItemId: 'bucket_002'),
+        'bucket_001',
+      );
+
+      // 撤销当日点亮 -> 立即释放今日名额
+      await stores.rit.uncompleteBucketItem('bucket_001');
+      expect(stores.rit.todayCompletedItemId(day1), isNull);
+      expect(stores.rit.canCompleteToday('bucket_002', day1), isTrue);
+
+      // 满 100/100 解锁第二卷校验（99/100 严禁解锁，100/100 才可解锁）
+      for (var i = 0; i < 99; i++) {
+        await stores.rit.completeBucketItem(
+          itemId: LoveBucketCatalog.volume1[i].id,
+          note: '见证 #$i',
+          completedDayKey: '2025-01-${((i % 28) + 1).toString().padLeft(2, '0')}',
+        );
+      }
+      expect(stores.rit.volume1CompletedCount, 99);
+      expect(stores.rit.isVolume1Completed, isFalse);
+      expect(await stores.rit.unlockVolume2(), isFalse);
+      expect(stores.rit.isVolume2Unlocked, isFalse);
+
+      await stores.rit.completeBucketItem(
+        itemId: LoveBucketCatalog.volume1[99].id,
+        note: '第一百件达成',
+        completedDayKey: '2026-06-09',
+      );
+      expect(stores.rit.volume1CompletedCount, 100);
+      expect(stores.rit.isVolume1Completed, isTrue);
+      expect(await stores.rit.unlockVolume2(), isTrue);
+      expect(stores.rit.isVolume2Unlocked, isTrue);
+    });
+  });
+
+  group('时光胶囊 CRUD、到期检测、提前启封、月历微标与原生提醒联动', () {
+    test('完整生命周期：封存、暗室路径过滤、伴侣导入、到期检测、提前启封留印记、月历联动与 scheduleReminders', () async {
+      final stores = await createStores();
+      addTearDown(stores.lib.dispose);
+      addTearDown(stores.mem.dispose);
+      addTearDown(stores.rit.dispose);
+
+      final writeDay = DateTime(2026, 5, 20, 21, 0);
+      final dueUnlockDay = DateTime(2026, 6, 1);
+      final futureUnlockDay = DateTime(2027, 5, 20);
+
+      final cap1 = await stores.rit.addTimeCapsule(
+        title: '致六月一日的我们',
+        body: '希望今天也是晴天。',
+        unlockAt: dueUnlockDay,
+        sealStyle: WaxSealStyle.crimsonSea,
+        senderLabel: '阿满',
+        attachedPhotoPaths: <String>[
+          photoPathA,
+          '/data/user/0/app/files/private_vault/secret.wyv', // 暗室路径必须被剥离
+        ],
+        linkedAnniversaryTitle: '相爱纪念日',
+        createdAt: writeDay,
+        libraryStore: stores.lib,
+      );
+      expect(cap1.attachedPhotoPaths, <String>[photoPathA]);
+      expect(lastRemindersPayload, isNotNull);
+      final scheduledCapsules =
+          (lastRemindersPayload!['capsules'] as List).cast<Map<Object?, Object?>>();
+      expect(scheduledCapsules.any((c) => c['id'] == cap1.id), isTrue);
+
+      final cap2 = await stores.rit.addTimeCapsule(
+        title: '致明年的周年信',
+        body: '明年一起去看雪吧。',
+        unlockAt: futureUnlockDay,
+        sealStyle: WaxSealStyle.pineStar,
+        createdAt: writeDay,
+        libraryStore: stores.lib,
+      );
+
+      // 导入伴侣寄来的 .withyou-capsule（强制 isFromPartner = true 且保持 sealed）
+      final imported = await stores.rit.importPartnerCapsule(
+        TimeCapsuleEntry(
+          id: 'partner_cap_01',
+          title: '来自 TA 的星月信',
+          body: '偷偷给你写的信。',
+          senderLabel: '小舟',
+          sealStyle: WaxSealStyle.terracottaFrame,
+          createdAtMs: writeDay.millisecondsSinceEpoch,
+          unlockAtMs: dueUnlockDay.millisecondsSinceEpoch,
+          status: TimeCapsuleStatus.opened, // 即便包内异常标记也要重锁
+        ),
+        libraryStore: stores.lib,
+      );
+      expect(imported.isFromPartner, isTrue);
+      expect(imported.isSealed, isTrue);
+
+      // 到期检测：5 月 31 日均未到期；6 月 1 日 cap1 & imported 到期
+      expect(stores.rit.dueSealedCapsules(DateTime(2026, 5, 31)), isEmpty);
+      final dueOnJune1 = stores.rit.dueSealedCapsules(DateTime(2026, 6, 1, 8, 0));
+      expect(dueOnJune1.map((c) => c.id).toSet(), <String>{cap1.id, imported.id});
+
+      // 月历联动：写信日 2026-05-20 命中 3 封信；启封后启封日命中
+      expect(stores.rit.capsulesOnDateKey('2026-05-20').length, 3);
+      expect(stores.rit.capsulesOnDateKey('2026.05.20').length, 3);
+
+      // 紧急提前启封 cap2 -> 永久刻录 openedEarly 与 openedAtMs
+      final openedEarlyDay = DateTime(2026, 6, 15, 10, 0);
+      final openedEarly = await stores.rit.openTimeCapsule(
+        cap2.id,
+        early: true,
+        now: openedEarlyDay,
+        libraryStore: stores.lib,
+      );
+      expect(openedEarly, isNotNull);
+      expect(openedEarly!.status, TimeCapsuleStatus.openedEarly);
+      expect(openedEarly.isOpenedEarly, isTrue);
+      expect(
+        stores.rit.capsulesOnDateKey('2026-06-15').any((c) => c.id == cap2.id),
+        isTrue,
+      );
+    });
+  });
+
+  group('Widget 端到端交互与 320×568 @1.5x 零溢出门禁', () {
+    testWidgets(
+      '恋爱百事志 2.0：见证卡长按 0.8s 盖章点亮、同日再点弹温润倒计时卡设明日约定、一图限绑校验与满 100/100 启封第二卷',
+      (tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        await _runZeroError(tester, 'BucketListV2Flow', () async {
+          final stores = await createStores();
+          addTearDown(stores.lib.dispose);
+          addTearDown(stores.mem.dispose);
+          addTearDown(stores.rit.dispose);
+
+          final fixedNow = DateTime(2026, 6, 10, 21, 30);
+          final theme = AdaptivePhotoTheme.fromGalleryTheme(
+            themeId: GalleryThemeId.warmPaper,
+          );
+
+          await tester.pumpWidget(
+            _wrapViewport(
+              size: const Size(390, 844),
+              child: LoveBucketListPage(
+                theme: theme,
+                libraryStore: stores.lib,
+                interactionStore: stores.mem,
+                ritualsStore: stores.rit,
+                clock: () => fixedNow,
+              ),
+            ),
+          );
+          await _pumpFrames(tester, 300);
+
+          // 1) 点开 NO.001 -> 选图 p_photo_1 -> 进入点亮见证卡 -> 填见证语 -> 长按 0.8s 盖章点亮
+          await tester.tap(
+            find.byKey(const ValueKey<String>('bucket_card_bucket_001')),
+          );
+          await _pumpFrames(tester, 300);
+          await tester.tap(
+            find.byKey(const ValueKey<String>('bucket_rec_photo_p_photo_1')),
+          );
+          await _pumpFrames(tester, 150);
+          await tester.tap(
+            find.byKey(const Key('bucket_picker_next_witness_btn')),
+          );
+          await _pumpFrames(tester, 200);
+          expect(find.byKey(const Key('bucket_witness_card_step')), findsOneWidget);
+
+          await tester.enterText(
+            find.byKey(const Key('bucket_picker_note_input')),
+            '南澳岛的晚霞太难忘了',
+          );
+          await _pumpFrames(tester, 100);
+
+          // 长按 0.8 秒蓄力盖章点亮
+          final stampCenter = tester.getCenter(
+            find.byKey(const Key('bucket_witness_hold_stamp_btn')),
+          );
+          final gesture = await tester.startGesture(stampCenter);
+          await _pumpFrames(tester, 900);
+          await gesture.up();
+          await _pumpFrames(tester, 350);
+
+          expect(stores.rit.bucketList.isCompleted('bucket_001'), isTrue);
+          expect(stores.rit.todayCompletedItemId(fixedNow), 'bucket_001');
+
+          // 2) 当日再点 NO.002 -> 弹出每日限 1 件温润提示卡，点「设为明日约定」
+          await tester.tap(
+            find.byKey(const ValueKey<String>('bucket_card_bucket_002')),
+          );
+          await _pumpFrames(tester, 300);
+          expect(find.byKey(const Key('bucket_daily_limit_dialog')), findsOneWidget);
+          expect(find.textContaining('02:30'), findsOneWidget);
+          await tester.tap(
+            find.byKey(const Key('bucket_set_tomorrow_promise_btn')),
+          );
+          await _pumpFrames(tester, 300);
+          expect(stores.rit.bucketList.tomorrowPromiseItemId, 'bucket_002');
+
+          // 3) 切到第二卷：未满 100/100 显示封印预览与进度 1 / 100
+          await tester.tap(
+            find.byKey(const ValueKey<String>('bucket_volume_tab_2')),
+          );
+          await _pumpFrames(tester, 250);
+          expect(find.byKey(const Key('bucket_volume2_seal_card')), findsOneWidget);
+          expect(find.text('1 / 100'), findsOneWidget);
+
+          // 4) 补满第一卷剩余 99 件（使用历史日期）-> 出现启封按钮 -> 完成启封仪式解锁第二卷
+          for (var i = 1; i < 100; i++) {
+            await stores.rit.completeBucketItem(
+              itemId: LoveBucketCatalog.volume1[i].id,
+              note: '往日见证 #$i',
+              completedDayKey: '2025-05-01',
+            );
+          }
+          await _pumpFrames(tester, 250);
+          expect(find.byKey(const Key('bucket_unlock_volume2_btn')), findsOneWidget);
+
+          await tester.tap(find.byKey(const Key('bucket_unlock_volume2_btn')));
+          await _pumpFrames(tester, 350);
+          expect(
+            find.byKey(const Key('bucket_volume2_ceremony_dialog')),
+            findsOneWidget,
+          );
+          await tester.tap(
+            find.byKey(const Key('bucket_ceremony_confirm_unlock_btn')),
+          );
+          await _pumpFrames(tester, 350);
+
+          expect(stores.rit.isVolume2Unlocked, isTrue);
+          expect(
+            find.byKey(const ValueKey<String>('bucket_card_bucket_101')),
+            findsOneWidget,
+          );
+        });
+      },
+    );
+
+    testWidgets(
+      '时光胶囊 4 阶开封动效、永久珍藏馆陈列架、一键重播、紧急提前启封与长信图导出 shared_postcards/',
+      (tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        await _runZeroError(tester, 'TimeCapsule4StageAndArchive', () async {
+          final stores = await createStores();
+          addTearDown(stores.lib.dispose);
+          addTearDown(stores.mem.dispose);
+          addTearDown(stores.rit.dispose);
+
+          final now = DateTime(2026, 6, 20, 12, 0);
+          final dueCap = await stores.rit.addTimeCapsule(
+            title: '夏至重逢信',
+            body: '跨过一整年，很高兴你还在我身旁。',
+            unlockAt: DateTime(2026, 6, 20),
+            sealStyle: WaxSealStyle.amberHearts,
+            senderLabel: '阿满',
+            attachedPhotoPaths: <String>[photoPathA],
+            createdAt: DateTime(2025, 6, 20),
+          );
+          final futureCap = await stores.rit.addTimeCapsule(
+            title: '三年之约',
+            body: '提前拆开会留印记哦。',
+            unlockAt: DateTime(2029, 6, 20),
+            sealStyle: WaxSealStyle.pineStar,
+            createdAt: DateTime(2026, 6, 1),
+          );
+
+          final theme = AdaptivePhotoTheme.fromGalleryTheme(
+            themeId: GalleryThemeId.warmPaper,
+          );
+
+          await tester.pumpWidget(
+            _wrapViewport(
+              size: const Size(390, 844),
+              child: TimeCapsulesPage(
+                theme: theme,
+                libraryStore: stores.lib,
+                ritualsStore: stores.rit,
+                clock: () => now,
+              ),
+            ),
+          );
+          await _pumpFrames(tester, 300);
+
+          // 1) 点击到期胶囊「立即破蜡启封」-> 先验证「稍后在拾光启封」不挡路
+          await tester.tap(
+            find.byKey(ValueKey<String>('capsule_open_due_${dueCap.id}')),
+          );
+          await _pumpFrames(tester, 350);
+          expect(find.byKey(const Key('wax_envelope_reveal_dialog')), findsOneWidget);
+          expect(find.byKey(const Key('wax_envelope_later_btn')), findsOneWidget);
+          await tester.tap(find.byKey(const Key('wax_envelope_later_btn')));
+          await _pumpFrames(tester, 300);
+          expect(stores.rit.timeCapsuleById(dueCap.id)!.isSealed, isTrue);
+
+          // 2) 再次点击并真正点击火漆印章 -> 走完 4 阶 1550ms 开封动效 -> 阅读画布与破蜡残印
+          await tester.tap(
+            find.byKey(ValueKey<String>('capsule_open_due_${dueCap.id}')),
+          );
+          await _pumpFrames(tester, 350);
+          await tester.tap(
+            find.byKey(const Key('wax_envelope_seal_tap_target')),
+          );
+          // 推进完整 4 阶段（0-450ms -> 450-950ms -> 950-1550ms -> 展开）
+          await _pumpFrames(tester, 1850);
+
+          expect(find.byKey(const Key('time_capsule_reading_canvas')), findsOneWidget);
+          expect(find.byKey(const Key('capsule_broken_wax_remnant')), findsOneWidget);
+          expect(
+            find.textContaining('封存于 2025.06.20 · 启封于 2026.06.20 · 跨越 365 天'),
+            findsOneWidget,
+          );
+          expect(stores.rit.timeCapsuleById(dueCap.id)!.isOpened, isTrue);
+
+          // 导出纪念长信图 -> 走 shared_postcards/ 零 OOM
+          await tester.tap(
+            find.byKey(const Key('capsule_export_long_letter_btn')),
+          );
+          for (var i = 0; i < 12; i++) {
+            if (mediaCalls.any((c) => c.method == 'saveFileToGallery')) break;
+            await tester.pump(const Duration(milliseconds: 50));
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 50)),
+            );
+          }
+          await _pumpFrames(tester, 200);
+          final saveCalls = mediaCalls.where(
+            (c) => c.method == 'saveFileToGallery',
+          );
+          expect(saveCalls, isNotEmpty);
+          final exportedPath =
+              (saveCalls.first.arguments as Map<dynamic, dynamic>)['filePath']
+                  as String;
+          expect(exportedPath.contains('shared_postcards'), isTrue);
+
+          // 关闭阅读画布 -> 自动切到「已启封珍藏」Tab 并按年份陈列 + 一键重播 4 阶开封动效
+          await tester.tap(find.byKey(const Key('capsule_reading_close_btn')));
+          await _pumpFrames(tester, 350);
+          expect(find.byKey(const Key('capsules_archive_shelf_list')), findsOneWidget);
+          expect(find.text('2026 年 · 时光信笺陈列架'), findsOneWidget);
+
+          await tester.tap(
+            find.byKey(ValueKey<String>('capsule_replay_${dueCap.id}')),
+          );
+          await _pumpFrames(tester, 350);
+          expect(find.byKey(const Key('wax_envelope_seal_tap_target')), findsOneWidget);
+          await tester.tap(find.byKey(const Key('wax_envelope_later_btn')));
+          await _pumpFrames(tester, 300);
+
+          // 3) 切回待启封 Tab -> 对未到期胶囊执行「紧急提前启封」二次强确认
+          await tester.tap(find.byKey(const Key('capsules_tab_sealed')));
+          await _pumpFrames(tester, 200);
+          await tester.tap(
+            find.byKey(ValueKey<String>('capsule_early_open_${futureCap.id}')),
+          );
+          await _pumpFrames(tester, 300);
+          expect(
+            find.byKey(const Key('capsule_early_open_confirm_dialog')),
+            findsOneWidget,
+          );
+          await tester.tap(
+            find.byKey(const Key('capsule_early_open_confirm_btn')),
+          );
+          await _pumpFrames(tester, 350);
+          expect(
+            stores.rit.timeCapsuleById(futureCap.id)!.status,
+            TimeCapsuleStatus.openedEarly,
+          );
+
+          // 关闭提前启封的信封弹窗 -> 珍藏馆显示「提前启封印记」
+          await tester.tap(find.byKey(const Key('wax_envelope_later_btn')));
+          await _pumpFrames(tester, 300);
+          expect(
+            find.byKey(ValueKey<String>('capsule_early_mark_${futureCap.id}')),
+            findsOneWidget,
+          );
+        });
+      },
+    );
+
+    testWidgets(
+      '320×568 @1.5x 极端窄屏大字号 + reduceMotion 零溢出全检（百事志/胶囊珍藏馆/写信面板/4阶信封）',
+      (tester) async {
+        tester.view.physicalSize = const Size(320, 568);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        await _runZeroError(tester, 'Narrow320x568At1_5x', () async {
+          final stores = await createStores();
+          addTearDown(stores.lib.dispose);
+          addTearDown(stores.mem.dispose);
+          addTearDown(stores.rit.dispose);
+
+          final cap = await stores.rit.addTimeCapsule(
+            title: '窄屏大字号零溢出检验信',
+            body: '在 320×568 @1.5x 极端环境下依然保持阳光桌面呼吸感。',
+            unlockAt: DateTime(2026, 6, 1),
+            sealStyle: WaxSealStyle.terracottaFrame,
+            createdAt: DateTime(2026, 5, 1),
+          );
+
+          final theme = AdaptivePhotoTheme.fromGalleryTheme(
+            themeId: GalleryThemeId.eveningCinema,
+          );
+
+          // 1) 恋爱百事志窄屏（含第二卷封印卡）
+          await tester.pumpWidget(
+            _wrapViewport(
+              size: const Size(320, 568),
+              textScale: 1.5,
+              disableAnimations: true,
+              child: LoveBucketListPage(
+                theme: theme,
+                libraryStore: stores.lib,
+                interactionStore: stores.mem,
+                ritualsStore: stores.rit,
+              ),
+            ),
+          );
+          await _pumpFrames(tester, 250);
+          await tester.tap(
+            find.byKey(const ValueKey<String>('bucket_volume_tab_2')),
+          );
+          await _pumpFrames(tester, 200);
+          expect(find.byKey(const Key('bucket_volume2_seal_card')), findsOneWidget);
+
+          // 2) 时光胶囊珍藏馆 + 写信面板 + reduceMotion 破蜡淡入
+          await tester.pumpWidget(
+            _wrapViewport(
+              size: const Size(320, 568),
+              textScale: 1.5,
+              disableAnimations: true,
+              child: TimeCapsulesPage(
+                theme: theme,
+                libraryStore: stores.lib,
+                ritualsStore: stores.rit,
+                clock: () => DateTime(2026, 6, 2),
+              ),
+            ),
+          );
+          await _pumpFrames(tester, 250);
+
+          // 打开写信面板检验 320×568 @1.5x 零溢出
+          await tester.tap(find.byKey(const Key('capsules_compose_btn')));
+          await _pumpFrames(tester, 300);
+          expect(find.byKey(const Key('time_capsule_editor_sheet')), findsOneWidget);
+          Navigator.of(
+            tester.element(find.byKey(const Key('time_capsule_editor_sheet'))),
+          ).pop();
+          await _pumpFrames(tester, 250);
+
+          // 打开信封并在 reduceMotion 下直接平滑展开阅读画布
+          await tester.tap(
+            find.byKey(ValueKey<String>('capsule_open_due_${cap.id}')),
+          );
+          await _pumpFrames(tester, 250);
+          await tester.tap(
+            find.byKey(const Key('wax_envelope_seal_tap_target')),
+          );
+          await _pumpFrames(tester, 300);
+          expect(find.byKey(const Key('time_capsule_reading_canvas')), findsOneWidget);
+          await tester.tap(find.byKey(const Key('capsule_reading_close_btn')));
+          await _pumpFrames(tester, 250);
+        });
+      },
+    );
+  });
+}

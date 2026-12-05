@@ -505,7 +505,12 @@ void main() {
       await _pumpFrames(tester, 360);
 
       // 进相册详情页 -> 切网格 -> 多选 1 张时不显示拼图，选 2 张时显示拼图并直达工坊
-      await tester.tap(find.text('海边夏夜卷'));
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const Key('desk_main_frame_stage')),
+          matching: find.text('海边夏夜卷'),
+        ),
+      );
       await _pumpFrames(tester, 450);
       expect(find.byType(AlbumPage), findsOneWidget);
 

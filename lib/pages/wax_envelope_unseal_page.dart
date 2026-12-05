@@ -1,0 +1,1131 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:math' as math;
+
+import 'package:material_ui/material_ui.dart';
+
+import '../models/album_model.dart';
+import '../models/time_capsule_model.dart';
+import '../models/wax_envelope_model.dart';
+import '../services/album_library_store.dart';
+import '../services/memory_interaction_store.dart';
+import '../services/rituals_store.dart';
+import '../services/vault_store.dart';
+import '../services/wax_envelope_service.dart';
+import '../theme/app_theme.dart';
+import '../theme/gallery_theme_pack.dart';
+import '../theme/theme_typography.dart';
+import '../widgets/glass_toast.dart';
+import '../widgets/spring_pressable.dart';
+
+/// 打开「拆封火漆信封」页面（支持 `.withyou-album` 单册与 `.withyou-capsule` 时光胶囊信）。
+///
+/// 返回 `true` 表示已成功破蜡收录至图库、暗室或时光胶囊馆。
+Future<bool> openWaxEnvelopeUnsealPage(
+  BuildContext context, {
+  required AdaptivePhotoTheme theme,
+  required AlbumLibraryStore libraryStore,
+  required MemoryInteractionStore interactionStore,
+  required RitualsStore ritualsStore,
+  VaultStore? vaultStore,
+  String? initialUri,
+}) async {
+  final result = await Navigator.of(context).push<bool>(
+    MaterialPageRoute<bool>(
+      builder: (_) => WaxEnvelopeUnsealPage(
+        theme: theme,
+        libraryStore: libraryStore,
+        interactionStore: interactionStore,
+        ritualsStore: ritualsStore,
+        vaultStore: vaultStore,
+        initialUri: initialUri,
+      ),
+    ),
+  );
+  return result == true;
+}
+
+enum _AlbumImportTargetMode { newAlbum, mergeExisting, privateVault }
+
+class WaxEnvelopeUnsealPage extends StatefulWidget {
+  const WaxEnvelopeUnsealPage({
+    super.key,
+    required this.theme,
+    required this.libraryStore,
+    required this.interactionStore,
+    required this.ritualsStore,
+    this.vaultStore,
+    this.initialUri,
+  });
+
+  final AdaptivePhotoTheme theme;
+  final AlbumLibraryStore libraryStore;
+  final MemoryInteractionStore interactionStore;
+  final RitualsStore ritualsStore;
+  final VaultStore? vaultStore;
+  final String? initialUri;
+
+  @override
+  State<WaxEnvelopeUnsealPage> createState() => _WaxEnvelopeUnsealPageState();
+}
+
+class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
+  final TextEditingController _passphraseController = TextEditingController();
+
+  WaxEnvelopeInspectResult? _inspect;
+  String? _activeSessionId;
+  bool _busy = false;
+  bool _committed = false;
+  String? _errorText;
+
+  _AlbumImportTargetMode _targetMode = _AlbumImportTargetMode.newAlbum;
+  String? _mergeAlbumId;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.libraryStore.albums.isNotEmpty) {
+      _mergeAlbumId = widget.libraryStore.albums.first.albumId;
+    }
+    final initial = widget.initialUri?.trim();
+    if (initial != null && initial.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_inspectEnvelope(uri: initial));
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    final sessionId = _activeSessionId;
+    if (sessionId != null && !_committed) {
+      unawaited(WaxEnvelopeService.instance.cancelEnvelopeSession(sessionId));
+    }
+    _passphraseController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _inspectEnvelope({String? uri}) async {
+    if (_busy) return;
+    V3HapticsBridge.trigger('light_tap');
+    final previousSession = _activeSessionId;
+    if (previousSession != null && !_committed) {
+      unawaited(
+        WaxEnvelopeService.instance.cancelEnvelopeSession(previousSession),
+      );
+      _activeSessionId = null;
+    }
+
+    setState(() {
+      _busy = true;
+      _errorText = null;
+    });
+    final res = await WaxEnvelopeService.instance.inspectEnvelope(uri: uri);
+    if (!mounted) return;
+    if (res.isCancelled) {
+      setState(() => _busy = false);
+      return;
+    }
+    setState(() {
+      _busy = false;
+      _inspect = res;
+      _activeSessionId = res.sessionId;
+      _errorText = res.isFailure
+          ? _friendlyError(res.errorCode, fallback: '无法识别该火漆信封文件')
+          : null;
+    });
+  }
+
+  Future<void> _unlockWithPassphrase() async {
+    final sessionId = _activeSessionId;
+    final pass = _passphraseController.text.trim();
+    if (_busy || sessionId == null) return;
+    if (pass.isEmpty) {
+      setState(() => _errorText = '请输入对方告知的封缄口令');
+      return;
+    }
+    V3HapticsBridge.trigger('light_tap');
+    setState(() {
+      _busy = true;
+      _errorText = null;
+    });
+    final res = await WaxEnvelopeService.instance.unlockEnvelope(
+      sessionId: sessionId,
+      passphrase: pass,
+    );
+    if (!mounted) return;
+    if (res.isWrongPassphrase) {
+      setState(() {
+        _busy = false;
+        _errorText = '口令不正确，请向对方确认后再试';
+      });
+      return;
+    }
+    setState(() {
+      _busy = false;
+      if (res.isReady || res.needsPassphrase) {
+        _inspect = res;
+        if (res.sessionId != null) _activeSessionId = res.sessionId;
+      } else {
+        _errorText = _friendlyError(res.errorCode, fallback: '解锁失败，请重试');
+      }
+    });
+  }
+
+  Future<void> _commitUnseal() async {
+    final inspect = _inspect;
+    final sessionId = _activeSessionId;
+    if (_busy || inspect == null || !inspect.isReady || sessionId == null) {
+      return;
+    }
+    final isCapsule = inspect.packageType == WaxEnvelopePackageType.timeCapsule;
+    final importToVault =
+        !isCapsule && _targetMode == _AlbumImportTargetMode.privateVault;
+
+    if (importToVault &&
+        (widget.vaultStore == null || !widget.vaultStore!.isUnlocked)) {
+      setState(() {
+        _errorText = '私密暗室尚未解锁，请先解锁暗室后再直接收入';
+      });
+      return;
+    }
+
+    V3HapticsBridge.trigger('light_tap');
+    setState(() {
+      _busy = true;
+      _errorText = null;
+    });
+
+    final existingShaList = <String>[];
+    if (importToVault && widget.vaultStore != null) {
+      for (final item in widget.vaultStore!.items) {
+        final sha = item.sha256?.trim();
+        if (sha != null && sha.isNotEmpty) {
+          existingShaList.add(sha);
+        }
+      }
+    } else if (!isCapsule &&
+        _targetMode == _AlbumImportTargetMode.mergeExisting &&
+        _mergeAlbumId != null) {
+      final target = widget.libraryStore.albumById(_mergeAlbumId!);
+      if (target != null) {
+        for (final p in target.photos) {
+          final sha = p.sha256?.trim();
+          if (sha != null && sha.isNotEmpty) {
+            existingShaList.add(sha);
+          }
+        }
+      }
+    }
+
+    final commit = await WaxEnvelopeService.instance.commitEnvelopeImport(
+      sessionId: sessionId,
+      existingSha256List: existingShaList,
+      importToVault: importToVault,
+    );
+    if (!mounted) return;
+    if (!commit.isOk) {
+      setState(() {
+        _busy = false;
+        _errorText = _friendlyError(commit.errorCode, fallback: '破蜡收录未完成，已自动回滚');
+      });
+      return;
+    }
+
+    final resolvedType = commit.packageType ?? inspect.packageType;
+    if (resolvedType == WaxEnvelopePackageType.timeCapsule) {
+      final saved = await _finalizeTimeCapsuleImport(inspect, commit);
+      if (!mounted) return;
+      if (!saved) {
+        setState(() {
+          _busy = false;
+          _errorText = '时光胶囊信解析失败，请确认文件完整';
+        });
+        return;
+      }
+      _committed = true;
+      GlassToast.show(
+        context,
+        '时光胶囊信已收进「拾光 · 时光胶囊信」，静候启封日',
+        theme: widget.theme,
+        icon: Icons.mark_email_unread_rounded,
+      );
+      Navigator.of(context).pop(true);
+      return;
+    }
+
+    final summary = await _finalizeAlbumImport(
+      commit,
+      importToVault: importToVault,
+    );
+    if (!mounted) return;
+    if (summary == null) {
+      setState(() {
+        _busy = false;
+        _errorText = '相册数据解析失败，请确认文件完整';
+      });
+      return;
+    }
+    _committed = true;
+    GlassToast.show(
+      context,
+      summary,
+      theme: widget.theme,
+      icon: Icons.check_circle_outline_rounded,
+    );
+    Navigator.of(context).pop(true);
+  }
+
+  Future<bool> _finalizeTimeCapsuleImport(
+    WaxEnvelopeInspectResult inspect,
+    WaxEnvelopeCommitResult commit,
+  ) async {
+    final rawJson = commit.capsulePayloadJson;
+    if (rawJson == null || rawJson.trim().isEmpty) return false;
+    try {
+      final decoded = jsonDecode(rawJson);
+      if (decoded is! Map<String, dynamic>) return false;
+      final parsed = TimeCapsuleEntry.fromJson(decoded);
+      if (parsed == null) return false;
+      final mappedPhotos = parsed.attachedPhotoPaths
+          .map((oldPath) {
+            final direct = commit.importedPhotoFiles[oldPath];
+            if (direct != null && direct.isNotEmpty) return direct;
+            final base = oldPath.replaceAll('\\', '/').split('/').last;
+            return commit.importedPhotoFiles[base] ?? oldPath;
+          })
+          .where((p) => p.trim().isNotEmpty)
+          .toSet()
+          .toList(growable: false);
+      final partnerEntry = parsed.copyWith(
+        attachedPhotoPaths: mappedPhotos.isNotEmpty
+            ? mappedPhotos
+            : commit.importedPhotoFiles.values.toSet().toList(growable: false),
+        status: TimeCapsuleStatus.sealed,
+        isFromPartner: true,
+        senderLabel: parsed.senderLabel.trim().isNotEmpty
+            ? parsed.senderLabel
+            : inspect.coverMeta.senderLabel,
+      );
+      await widget.ritualsStore.importPartnerCapsule(
+        partnerEntry,
+        libraryStore: widget.libraryStore,
+      );
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<String?> _finalizeAlbumImport(
+    WaxEnvelopeCommitResult commit, {
+    required bool importToVault,
+  }) async {
+    final rawAlbumJson = commit.albumPayloadJson;
+    if (rawAlbumJson == null || rawAlbumJson.trim().isEmpty) return null;
+    try {
+      final decoded = jsonDecode(rawAlbumJson);
+      if (decoded is! Map<String, dynamic>) return null;
+      final importedAlbum = AlbumModel.fromJson(decoded);
+
+      if (importToVault) {
+        final vaultStore = widget.vaultStore;
+        if (vaultStore == null || !vaultStore.isUnlocked) {
+          return null;
+        }
+        Map<String, dynamic>? interactionsSnapshot;
+        final rawWhispers = commit.whispersJson;
+        if (rawWhispers != null && rawWhispers.trim().isNotEmpty) {
+          final decodedWhispers = jsonDecode(rawWhispers);
+          if (decodedWhispers is Map<String, dynamic>) {
+            interactionsSnapshot = decodedWhispers;
+          }
+        }
+        final vaultOutcome = await vaultStore.importEnvelopeVaultItems(
+          importedAlbum: importedAlbum,
+          importedPhotoFiles: commit.importedPhotoFiles,
+          importedMotionFiles: commit.importedMotionFiles,
+          importedAudioPath: commit.importedAudioPath,
+          interactionsSnapshot: interactionsSnapshot,
+        );
+        final skipped = math.max(
+          vaultOutcome.skippedDuplicateCount,
+          commit.skippedDuplicateCount,
+        );
+        if (skipped > 0) {
+          return '已安全破蜡收入私密暗室 ${vaultOutcome.addedCount} 帧（跳过 $skipped 帧重复）';
+        }
+        return '已安全破蜡收入私密暗室 ${vaultOutcome.addedCount} 帧';
+      }
+
+      final outcome = widget.libraryStore.applyWaxEnvelopeImport(
+        importedAlbum: importedAlbum,
+        mergeIntoAlbumId: _targetMode == _AlbumImportTargetMode.mergeExisting
+            ? _mergeAlbumId
+            : null,
+        importedPhotoFiles: commit.importedPhotoFiles,
+        importedMotionFiles: commit.importedMotionFiles,
+        importedAudioPath: commit.importedAudioPath,
+      );
+
+      final rawWhispers = commit.whispersJson;
+      if (rawWhispers != null && rawWhispers.trim().isNotEmpty) {
+        final decodedWhispers = jsonDecode(rawWhispers);
+        if (decodedWhispers is Map<String, dynamic>) {
+          final remapped = _remapInteractionsSnapshot(
+            decodedWhispers,
+            outcome.photoIdMap,
+          );
+          await widget.interactionStore.importInteractions(remapped);
+        }
+      }
+
+      final skipped = math.max(
+        outcome.skippedDuplicateCount,
+        commit.skippedDuplicateCount,
+      );
+      if (_targetMode == _AlbumImportTargetMode.mergeExisting) {
+        return skipped > 0
+            ? '已合并新增 ${outcome.addedCount} 帧（自动跳过 $skipped 帧重复）'
+            : '已合并新增 ${outcome.addedCount} 帧至《${outcome.album.title}》';
+      }
+      return '已破蜡收录《${outcome.album.title}》（${outcome.addedCount} 帧）';
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Map<String, dynamic> _remapInteractionsSnapshot(
+    Map<String, dynamic> raw,
+    Map<String, String> photoIdMap,
+  ) {
+    final remappedHearts = <String, dynamic>{};
+    final remappedWhispers = <String, dynamic>{};
+    final rawHearts = raw['hearts'];
+    if (rawHearts is Map) {
+      for (final entry in rawHearts.entries) {
+        final mappedId = photoIdMap[entry.key.toString()];
+        if (mappedId != null) remappedHearts[mappedId] = entry.value;
+      }
+    }
+    final rawWhispers = raw['whispers'];
+    if (rawWhispers is Map) {
+      for (final entry in rawWhispers.entries) {
+        final mappedId = photoIdMap[entry.key.toString()];
+        if (mappedId != null) remappedWhispers[mappedId] = entry.value;
+      }
+    }
+    return <String, dynamic>{
+      'hearts': remappedHearts,
+      'whispers': remappedWhispers,
+    };
+  }
+
+  String _friendlyError(String? code, {required String fallback}) {
+    return switch (code) {
+      'wrong_passphrase' => '口令不正确，请向对方确认后再试',
+      'invalid_magic' ||
+      'corrupt_archive' ||
+      'corrupted_archive' => '该文件不是有效的火漆信封或已损坏',
+      'vault_locked' => '私密暗室未解锁，请先解锁暗室后再试',
+      'disk_full' => '设备剩余存储空间不足，请清理后重试',
+      'unsupported_version' => '信封版本较新，请升级应用后再拆封',
+      'unsupported' => '当前平台暂不支持原生拆封通道',
+      _ => fallback,
+    };
+  }
+
+  String _formatDate(int? epochMs) {
+    if (epochMs == null || epochMs <= 0) return '待定启封日';
+    final dt = DateTime.fromMillisecondsSinceEpoch(epochMs);
+    final m = dt.month.toString().padLeft(2, '0');
+    final d = dt.day.toString().padLeft(2, '0');
+    return '${dt.year}.$m.$d';
+  }
+
+  String _formatMb(int bytes) {
+    if (bytes <= 0) return '未知体积';
+    final mb = bytes / (1024 * 1024);
+    if (mb < 1) return '< 1 MB';
+    return '${mb.toStringAsFixed(1)} MB';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final pack = widget.libraryStore.activeThemePack;
+    final inspect = _inspect;
+
+    return Scaffold(
+      key: const Key('wax_envelope_unseal_page'),
+      backgroundColor: pack.canvasBase,
+      body: SafeArea(
+        child: Column(
+          children: <Widget>[
+            _buildTopBar(context, pack),
+            Expanded(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(18, 12, 18, 28),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    if (inspect == null || inspect.isFailure)
+                      _buildPickerEmptyCard(pack),
+                    if (inspect != null && inspect.needsPassphrase)
+                      _buildPassphraseCard(pack, inspect),
+                    if (inspect != null && inspect.isReady)
+                      inspect.packageType == WaxEnvelopePackageType.timeCapsule
+                          ? _buildCapsuleReadyCard(pack, inspect)
+                          : _buildAlbumReadyCard(pack, inspect),
+                    if (_errorText != null) ...<Widget>[
+                      const SizedBox(height: 12),
+                      Container(
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: const Color(0x14B33A3A),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                            color: const Color(0x40B33A3A),
+                            width: 0.6,
+                          ),
+                        ),
+                        child: Text(
+                          _errorText!,
+                          key: const Key('wax_unseal_error_text'),
+                          style: ThemeTypography.metaStyle(
+                            color: const Color(0xFFB33A3A),
+                            fontSize: 12.5,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTopBar(BuildContext context, GalleryThemePack pack) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
+      child: Row(
+        children: <Widget>[
+          SpringPressable(
+            key: const Key('wax_unseal_back_btn'),
+            onTap: () => Navigator.of(context).pop(false),
+            borderRadius: 999,
+            rippleColor: pack.accent,
+            child: Container(
+              width: 38,
+              height: 38,
+              decoration: BoxDecoration(
+                color: pack.cardSurface,
+                shape: BoxShape.circle,
+                border: Border.all(color: pack.cardBorder, width: 0.6),
+              ),
+              child: Icon(
+                Icons.arrow_back_ios_new_rounded,
+                size: 16,
+                color: pack.textPrimary,
+              ),
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  '拆封火漆信封',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.sectionHeadingStyle(
+                    color: pack.textPrimary,
+                    fontSize: 17,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                Text(
+                  '支持 .withyou-album 单册与 .withyou-capsule 时光胶囊',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.metaStyle(
+                    color: pack.textSecondary,
+                    fontSize: 11,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPickerEmptyCard(GalleryThemePack pack) {
+    return Container(
+      padding: const EdgeInsets.all(22),
+      decoration: BoxDecoration(
+        color: pack.cardSurface,
+        borderRadius: BorderRadius.circular(22),
+        border: Border.all(color: pack.cardBorder, width: 0.6),
+      ),
+      child: Column(
+        children: <Widget>[
+          Container(
+            width: 58,
+            height: 58,
+            decoration: BoxDecoration(
+              color: pack.accent.withValues(alpha: 0.12),
+              shape: BoxShape.circle,
+            ),
+            child: Icon(
+              Icons.mark_email_unread_outlined,
+              size: 28,
+              color: pack.accent,
+            ),
+          ),
+          const SizedBox(height: 14),
+          Text(
+            '选择一封 TA 寄来的火漆信封',
+            style: ThemeTypography.sectionHeadingStyle(
+              color: pack.textPrimary,
+              fontSize: 16,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            '离线解析无损相册、实况原片、悄悄话或封装待启封的时光胶囊信',
+            textAlign: TextAlign.center,
+            style: ThemeTypography.bodyStyle(
+              color: pack.textSecondary,
+              fontSize: 12.5,
+              height: 1.45,
+            ),
+          ),
+          const SizedBox(height: 18),
+          SizedBox(
+            width: double.infinity,
+            child: SpringPressable(
+              key: const Key('wax_unseal_pick_file_btn'),
+              onTap: _busy ? null : () => _inspectEnvelope(),
+              borderRadius: 14,
+              rippleColor: pack.accent,
+              child: Container(
+                padding: const EdgeInsets.symmetric(vertical: 13),
+                decoration: BoxDecoration(
+                  color: pack.accent,
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                alignment: Alignment.center,
+                child: Text(
+                  _busy ? '读取中…' : '从手机文件中选取火漆信封',
+                  style: ThemeTypography.bodyStyle(
+                    color: pack.cardSurface,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPassphraseCard(
+    GalleryThemePack pack,
+    WaxEnvelopeInspectResult inspect,
+  ) {
+    return Container(
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: pack.cardSurface,
+        borderRadius: BorderRadius.circular(22),
+        border: Border.all(color: pack.cardBorder, width: 0.6),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          _buildEnvelopeCoverBanner(pack, inspect),
+          const SizedBox(height: 16),
+          Text(
+            '这封信以 6 位口令火漆封缄',
+            style: ThemeTypography.sectionHeadingStyle(
+              color: pack.textPrimary,
+              fontSize: 15,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            decoration: BoxDecoration(
+              color: pack.canvasBase,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: pack.cardBorder, width: 0.6),
+            ),
+            child: TextField(
+              key: const Key('wax_unseal_passphrase_input'),
+              controller: _passphraseController,
+              maxLength: 12,
+              style: ThemeTypography.sectionHeadingStyle(
+                color: pack.textPrimary,
+                fontSize: 16,
+              ).copyWith(letterSpacing: 2.0),
+              decoration: InputDecoration(
+                border: InputBorder.none,
+                counterText: '',
+                hintText: '输入 TA 告诉你的封缄口令',
+                hintStyle: ThemeTypography.metaStyle(
+                  color: pack.textSecondary,
+                  fontSize: 13,
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 14),
+          SpringPressable(
+            key: const Key('wax_unseal_unlock_btn'),
+            onTap: _busy ? null : _unlockWithPassphrase,
+            borderRadius: 14,
+            rippleColor: pack.accent,
+            child: Container(
+              padding: const EdgeInsets.symmetric(vertical: 13),
+              decoration: BoxDecoration(
+                color: pack.accent,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              alignment: Alignment.center,
+              child: Text(
+                _busy ? '校验口令中…' : '校验口令并拆封',
+                style: ThemeTypography.bodyStyle(
+                  color: pack.cardSurface,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCapsuleReadyCard(
+    GalleryThemePack pack,
+    WaxEnvelopeInspectResult inspect,
+  ) {
+    final sealStyle = WaxSealStyle.fromStorage(inspect.resolvedSealStyle);
+    return Container(
+      key: const Key('wax_unseal_capsule_card'),
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: pack.cardSurface,
+        borderRadius: BorderRadius.circular(22),
+        border: Border.all(color: pack.cardBorder, width: 0.6),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          _buildEnvelopeCoverBanner(pack, inspect),
+          const SizedBox(height: 14),
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: pack.canvasBase,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: pack.cardBorder, width: 0.6),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Row(
+                  children: <Widget>[
+                    Container(
+                      width: 12,
+                      height: 12,
+                      decoration: BoxDecoration(
+                        color: sealStyle.waxColor,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        '火漆样式：${sealStyle.label}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: ThemeTypography.bodyStyle(
+                          color: pack.textPrimary,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '约定启封日：${_formatDate(inspect.resolvedUnlockAtMs)}',
+                  style: ThemeTypography.metaStyle(
+                    color: pack.accent,
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  '收入后将保持封印状态静候到期日，届时打开软件将自动弹出立体火漆信封。',
+                  style: ThemeTypography.metaStyle(
+                    color: pack.textSecondary,
+                    fontSize: 11.5,
+                    height: 1.4,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
+          SpringPressable(
+            key: const Key('wax_unseal_commit_capsule_btn'),
+            onTap: _busy ? null : _commitUnseal,
+            borderRadius: 14,
+            rippleColor: pack.accent,
+            child: Container(
+              padding: const EdgeInsets.symmetric(vertical: 13),
+              decoration: BoxDecoration(
+                color: pack.accent,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              alignment: Alignment.center,
+              child: Text(
+                _busy ? '收入胶囊馆中…' : '收进我的时光胶囊馆',
+                style: ThemeTypography.bodyStyle(
+                  color: pack.cardSurface,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildAlbumReadyCard(
+    GalleryThemePack pack,
+    WaxEnvelopeInspectResult inspect,
+  ) {
+    final albums = widget.libraryStore.albums;
+    return Container(
+      key: const Key('wax_unseal_album_card'),
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: pack.cardSurface,
+        borderRadius: BorderRadius.circular(22),
+        border: Border.all(color: pack.cardBorder, width: 0.6),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          _buildEnvelopeCoverBanner(pack, inspect),
+          const SizedBox(height: 14),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: <Widget>[
+              _MetaBadge(pack: pack, label: '${inspect.photoCount} 帧照片'),
+              if (inspect.motionCount > 0)
+                _MetaBadge(pack: pack, label: '${inspect.motionCount} 实况/动图'),
+              if (inspect.whisperCount > 0)
+                _MetaBadge(pack: pack, label: '${inspect.whisperCount} 条悄悄话'),
+              if (inspect.hasBgm) _MetaBadge(pack: pack, label: '含相册配乐'),
+              _MetaBadge(pack: pack, label: _formatMb(inspect.estimatedBytes)),
+            ],
+          ),
+          const SizedBox(height: 16),
+          Text(
+            '选择收录方式',
+            style: ThemeTypography.bodyStyle(
+              color: pack.textPrimary,
+              fontSize: 13.5,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 8),
+          _TargetModeTile(
+            key: const Key('wax_unseal_mode_new'),
+            pack: pack,
+            title: '作为新相册收录',
+            subtitle: '保留原相册名、配乐与全部悄悄话',
+            selected: _targetMode == _AlbumImportTargetMode.newAlbum,
+            onTap: () =>
+                setState(() => _targetMode = _AlbumImportTargetMode.newAlbum),
+          ),
+          if (albums.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 8),
+            _TargetModeTile(
+              key: const Key('wax_unseal_mode_merge'),
+              pack: pack,
+              title: '增量合并到已有相册',
+              subtitle: '按 sha256 自动跳过重复帧，悄悄话自动求并集',
+              selected: _targetMode == _AlbumImportTargetMode.mergeExisting,
+              onTap: () => setState(
+                () => _targetMode = _AlbumImportTargetMode.mergeExisting,
+              ),
+            ),
+            if (_targetMode == _AlbumImportTargetMode.mergeExisting) ...<Widget>[
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: albums.take(8).map((album) {
+                  final active = _mergeAlbumId == album.albumId;
+                  return SpringPressable(
+                    key: Key('wax_unseal_merge_target_${album.albumId}'),
+                    onTap: () => setState(() => _mergeAlbumId = album.albumId),
+                    borderRadius: 999,
+                    rippleColor: pack.accent,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 6,
+                      ),
+                      decoration: BoxDecoration(
+                        color: active ? pack.accent : pack.canvasBase,
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(
+                          color: active ? pack.accent : pack.cardBorder,
+                          width: 0.6,
+                        ),
+                      ),
+                      child: Text(
+                        album.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: ThemeTypography.metaStyle(
+                          color: active ? pack.cardSurface : pack.textPrimary,
+                          fontSize: 11.5,
+                        ),
+                      ),
+                    ),
+                  );
+                }).toList(),
+              ),
+            ],
+          ],
+          if (widget.vaultStore != null) ...<Widget>[
+            const SizedBox(height: 8),
+            _TargetModeTile(
+              key: const Key('wax_unseal_mode_vault'),
+              pack: pack,
+              title: '直接收入私密暗室',
+              subtitle: '流式落盘至加密暗室，不在公开相册中出现',
+              selected: _targetMode == _AlbumImportTargetMode.privateVault,
+              onTap: () => setState(
+                () => _targetMode = _AlbumImportTargetMode.privateVault,
+              ),
+            ),
+          ],
+          const SizedBox(height: 18),
+          SpringPressable(
+            key: const Key('wax_unseal_commit_album_btn'),
+            onTap: _busy ? null : _commitUnseal,
+            borderRadius: 14,
+            rippleColor: pack.accent,
+            child: Container(
+              padding: const EdgeInsets.symmetric(vertical: 13),
+              decoration: BoxDecoration(
+                color: pack.accent,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              alignment: Alignment.center,
+              child: Text(
+                _busy ? '破蜡收录中…' : '破蜡并收录进图库',
+                style: ThemeTypography.bodyStyle(
+                  color: pack.cardSurface,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildEnvelopeCoverBanner(
+    GalleryThemePack pack,
+    WaxEnvelopeInspectResult inspect,
+  ) {
+    final sender = inspect.coverMeta.senderLabel.isEmpty
+        ? '你的另一半'
+        : inspect.coverMeta.senderLabel;
+    final greeting = inspect.coverMeta.greeting.isEmpty
+        ? '亲启这份专属于我们的光影封缄'
+        : inspect.coverMeta.greeting;
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: pack.canvasBase,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: pack.cardBorder, width: 0.6),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Icon(
+                inspect.packageType == WaxEnvelopePackageType.timeCapsule
+                    ? Icons.hourglass_bottom_rounded
+                    : Icons.auto_stories_outlined,
+                size: 15,
+                color: pack.accent,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  '来自 $sender · ${inspect.packageType?.label ?? '火漆信封'}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.metaStyle(
+                    color: pack.accent,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            inspect.displayTitle,
+            style: ThemeTypography.sectionHeadingStyle(
+              color: pack.textPrimary,
+              fontSize: 16,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            '“$greeting”',
+            style: ThemeTypography.bodyStyle(
+              color: pack.textSecondary,
+              fontSize: 12.5,
+              height: 1.4,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _MetaBadge extends StatelessWidget {
+  const _MetaBadge({required this.pack, required this.label});
+
+  final GalleryThemePack pack;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+      decoration: BoxDecoration(
+        color: pack.canvasBase,
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: pack.cardBorder, width: 0.6),
+      ),
+      child: Text(
+        label,
+        style: ThemeTypography.metaStyle(
+          color: pack.textSecondary,
+          fontSize: 11,
+        ),
+      ),
+    );
+  }
+}
+
+class _TargetModeTile extends StatelessWidget {
+  const _TargetModeTile({
+    super.key,
+    required this.pack,
+    required this.title,
+    required this.subtitle,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final GalleryThemePack pack;
+  final String title;
+  final String subtitle;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return SpringPressable(
+      onTap: () {
+        V3HapticsBridge.trigger('light_tap');
+        onTap();
+      },
+      borderRadius: 14,
+      rippleColor: pack.accent,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: selected ? pack.accent.withValues(alpha: 0.12) : pack.canvasBase,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(
+            color: selected ? pack.accent : pack.cardBorder,
+            width: selected ? 1.0 : 0.6,
+          ),
+        ),
+        child: Row(
+          children: <Widget>[
+            Icon(
+              selected
+                  ? Icons.radio_button_checked_rounded
+                  : Icons.radio_button_unchecked_rounded,
+              size: 18,
+              color: selected ? pack.accent : pack.textSecondary,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Text(
+                    title,
+                    style: ThemeTypography.bodyStyle(
+                      color: pack.textPrimary,
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  Text(
+                    subtitle,
+                    style: ThemeTypography.metaStyle(
+                      color: pack.textSecondary,
+                      fontSize: 11,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

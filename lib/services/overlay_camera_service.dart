@@ -31,7 +31,7 @@ class CameraPermissionResult {
   }
 }
 
-/// CameraX 零拷贝纹理会话元数据（含旋转与前摄镜像信息）。
+/// CameraX 零拷贝纹理会话元数据（含硬件旋转托管标志、传感器/显示方向与前摄镜像信息）。
 @immutable
 class CameraPreviewSession {
   const CameraPreviewSession({
@@ -40,6 +40,9 @@ class CameraPreviewSession {
     required this.previewHeight,
     required this.rotationDegrees,
     required this.isFrontMirror,
+    this.handlesCropAndRotation = true,
+    this.sensorOrientation = 90,
+    this.displayRotation = 0,
     this.hasFront = true,
     this.hasBack = true,
     this.hasFlash = false,
@@ -52,6 +55,9 @@ class CameraPreviewSession {
   final int previewHeight;
   final int rotationDegrees;
   final bool isFrontMirror;
+  final bool handlesCropAndRotation;
+  final int sensorOrientation;
+  final int displayRotation;
   final bool hasFront;
   final bool hasBack;
   final bool hasFlash;
@@ -63,6 +69,9 @@ class CameraPreviewSession {
     int? previewHeight,
     int? rotationDegrees,
     bool? isFrontMirror,
+    bool? handlesCropAndRotation,
+    int? sensorOrientation,
+    int? displayRotation,
   }) {
     return CameraPreviewSession(
       textureId: textureId,
@@ -70,6 +79,10 @@ class CameraPreviewSession {
       previewHeight: previewHeight ?? this.previewHeight,
       rotationDegrees: rotationDegrees ?? this.rotationDegrees,
       isFrontMirror: isFrontMirror ?? this.isFrontMirror,
+      handlesCropAndRotation:
+          handlesCropAndRotation ?? this.handlesCropAndRotation,
+      sensorOrientation: sensorOrientation ?? this.sensorOrientation,
+      displayRotation: displayRotation ?? this.displayRotation,
       hasFront: hasFront,
       hasBack: hasBack,
       hasFlash: hasFlash,
@@ -87,6 +100,14 @@ class CameraPreviewSession {
     final width = _safeInt(raw['previewWidth'], fallback: 1080, min: 1);
     final height = _safeInt(raw['previewHeight'], fallback: 1440, min: 1);
     final rotation = _safeInt(raw['rotationDegrees'], fallback: 0);
+    final handlesCropAndRotation = raw['handlesCropAndRotation'] is bool
+        ? raw['handlesCropAndRotation'] as bool
+        : true;
+    final sensorOrientation = _safeInt(
+      raw['sensorOrientation'],
+      fallback: rotation,
+    );
+    final displayRotation = _safeInt(raw['displayRotation'], fallback: 0);
     final minZoom = _safeDouble(raw['minZoom'], fallback: 1.0, min: 0.5);
     final maxZoom = _safeDouble(
       raw['maxZoom'],
@@ -99,11 +120,65 @@ class CameraPreviewSession {
       previewHeight: height,
       rotationDegrees: rotation,
       isFrontMirror: raw['isFrontMirror'] == true,
+      handlesCropAndRotation: handlesCropAndRotation,
+      sensorOrientation: sensorOrientation,
+      displayRotation: displayRotation,
       hasFront: raw['hasFront'] is bool ? raw['hasFront'] as bool : true,
       hasBack: raw['hasBack'] is bool ? raw['hasBack'] as bool : true,
       hasFlash: raw['hasFlash'] == true,
       minZoom: minZoom,
       maxZoom: maxZoom,
+    );
+  }
+}
+
+/// 相机纹理展示几何计算结果，杜绝在硬件已转正纹理上二次 `RotatedBox` 旋转与反向拉伸。
+@immutable
+class CameraPreviewGeometry {
+  const CameraPreviewGeometry({
+    required this.textureWidth,
+    required this.textureHeight,
+    required this.compensationQuarterTurns,
+    required this.applyDartFrontMirror,
+  });
+
+  /// 传给内层 `Texture` 盒子的逻辑宽高（已保证与未旋转/已转正内容纵横比一致）。
+  final double textureWidth;
+  final double textureHeight;
+
+  /// 仅当 `!handlesCropAndRotation` 时非 0；硬件已转正时恒为 0。
+  final int compensationQuarterTurns;
+
+  /// 仅当 `!handlesCropAndRotation && isFrontMirror` 时需要 Dart 侧镜像。
+  final bool applyDartFrontMirror;
+
+  static CameraPreviewGeometry resolve(CameraPreviewSession session) {
+    final rawW = (session.previewWidth > 0 ? session.previewWidth : 1080)
+        .toDouble();
+    final rawH = (session.previewHeight > 0 ? session.previewHeight : 1440)
+        .toDouble();
+    final normalizedDeg = ((session.rotationDegrees % 360) + 360) % 360;
+    final rawTurns = (normalizedDeg ~/ 90) % 4;
+    final isOddRotation = rawTurns.isOdd;
+
+    if (session.handlesCropAndRotation) {
+      // SurfaceProducer / SurfaceTexture 已由系统硬件矩阵自动旋转与镜像：
+      // 严禁再包 RotatedBox，也严禁在已为竖屏的尺寸上错误互换宽高。
+      final shouldSwapForPortraitDisplay = isOddRotation && rawW > rawH;
+      return CameraPreviewGeometry(
+        textureWidth: shouldSwapForPortraitDisplay ? rawH : rawW,
+        textureHeight: shouldSwapForPortraitDisplay ? rawW : rawH,
+        compensationQuarterTurns: 0,
+        applyDartFrontMirror: false,
+      );
+    }
+
+    // 后端声明不处理裁剪与旋转时，Texture 内部保持原始 buffer 比例，由外层 RotatedBox 旋转补偿。
+    return CameraPreviewGeometry(
+      textureWidth: rawW,
+      textureHeight: rawH,
+      compensationQuarterTurns: rawTurns,
+      applyDartFrontMirror: session.isFrontMirror,
     );
   }
 }
@@ -116,12 +191,18 @@ class CameraTransformEvent {
     required this.isFrontMirror,
     required this.bufferWidth,
     required this.bufferHeight,
+    this.handlesCropAndRotation,
+    this.sensorOrientation,
+    this.displayRotation,
   });
 
   final int rotationDegrees;
   final bool isFrontMirror;
   final int bufferWidth;
   final int bufferHeight;
+  final bool? handlesCropAndRotation;
+  final int? sensorOrientation;
+  final int? displayRotation;
 
   static CameraTransformEvent? fromEvent(Object? raw) {
     if (raw is! Map) return null;
@@ -132,6 +213,15 @@ class CameraTransformEvent {
       isFrontMirror: raw['isFrontMirror'] == true,
       bufferWidth: _safeInt(raw['bufferWidth'], fallback: 0, min: 0),
       bufferHeight: _safeInt(raw['bufferHeight'], fallback: 0, min: 0),
+      handlesCropAndRotation: raw['handlesCropAndRotation'] is bool
+          ? raw['handlesCropAndRotation'] as bool
+          : null,
+      sensorOrientation: raw['sensorOrientation'] is num
+          ? _safeInt(raw['sensorOrientation'], fallback: 90)
+          : null,
+      displayRotation: raw['displayRotation'] is num
+          ? _safeInt(raw['displayRotation'], fallback: 0)
+          : null,
     );
   }
 }

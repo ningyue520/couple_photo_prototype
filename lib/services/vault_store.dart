@@ -1994,6 +1994,210 @@ class VaultStore extends ChangeNotifier {
     }
   }
 
+  /// 将已由原生 `WaxEnvelopeController` 流式加密落盘为 `.wyvm` 的火漆信封媒体写入暗室加密状态（`vault_state.wyv`）。
+  ///
+  /// 要求当前暗室处于已解锁状态；按 `sha256` 跳过暗室中已存在的重复密文项，
+  /// 若写盘失败则自动清理本批次孤儿 `.wyvm` 文件确保零残留。
+  Future<({int addedCount, int skippedDuplicateCount})>
+  importEnvelopeVaultItems({
+    required AlbumModel importedAlbum,
+    required Map<String, String> importedPhotoFiles,
+    Map<String, String> importedMotionFiles = const <String, String>{},
+    String? importedAudioPath,
+    Map<String, dynamic>? interactionsSnapshot,
+  }) async {
+    if (!isUnlocked) {
+      throw const VaultException(
+        code: 'vault_locked',
+        message: '私密暗室未解锁',
+      );
+    }
+    return _runBusy<({int addedCount, int skippedDuplicateCount})>(() async {
+      final opEpoch = _sessionEpoch;
+      _assertSessionActive(opEpoch);
+
+      final existingShas = _items
+          .map((e) => e.sha256?.trim().toLowerCase())
+          .whereType<String>()
+          .where((s) => s.isNotEmpty)
+          .toSet();
+      final existingIds = _items.map((e) => e.id).toSet();
+
+      final rawHearts = interactionsSnapshot?['hearts'];
+      final rawWhispers = interactionsSnapshot?['whispers'];
+
+      String? resolveMappedFile(
+        String original,
+        String photoId,
+        Map<String, String> mapping,
+      ) {
+        if (mapping.isEmpty) return null;
+        final direct = mapping[original] ?? mapping[photoId];
+        if (direct != null && direct.trim().isNotEmpty) return direct.trim();
+        final baseName = original.replaceAll('\\', '/').split('/').last;
+        final byBase = mapping[baseName];
+        if (byBase != null && byBase.trim().isNotEmpty) return byBase.trim();
+        return null;
+      }
+
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      final newVaultItems = <VaultPhotoItem>[];
+      final createdFiles = <String>[];
+      var skippedDuplicateCount = 0;
+
+      final cleanBgm = importedAudioPath?.trim();
+      final hasVaultBgm = cleanBgm != null && cleanBgm.isNotEmpty;
+      if (hasVaultBgm) {
+        createdFiles.add(cleanBgm);
+      }
+
+      for (var i = 0; i < importedAlbum.photos.length; i++) {
+        final photo = importedAlbum.photos[i];
+        final sha = photo.sha256?.trim().toLowerCase();
+        if (sha != null && sha.isNotEmpty && existingShas.contains(sha)) {
+          skippedDuplicateCount++;
+          continue;
+        }
+        final vaultFileName = resolveMappedFile(
+          photo.assetPath,
+          photo.id,
+          importedPhotoFiles,
+        );
+        if (vaultFileName == null || vaultFileName.isEmpty) {
+          continue;
+        }
+        createdFiles.add(vaultFileName);
+
+        String? motionVaultName;
+        if (photo.motionVideoPath != null &&
+            photo.motionVideoPath!.trim().isNotEmpty) {
+          motionVaultName = resolveMappedFile(
+            photo.motionVideoPath!,
+            photo.id,
+            importedMotionFiles,
+          );
+          if (motionVaultName != null && motionVaultName.isNotEmpty) {
+            createdFiles.add(motionVaultName);
+          }
+        }
+
+        final extraHearts = rawHearts is Map && rawHearts[photo.id] is num
+            ? (rawHearts[photo.id] as num).toInt().clamp(0, 999999)
+            : 0;
+        final userWhispers = <WhisperNote>[];
+        if (rawWhispers is Map && rawWhispers[photo.id] is List) {
+          for (final item in rawWhispers[photo.id] as List) {
+            if (item is Map<String, dynamic>) {
+              try {
+                userWhispers.add(WhisperNote.fromJson(item));
+              } catch (_) {}
+            } else if (item is Map) {
+              try {
+                userWhispers.add(
+                  WhisperNote.fromJson(
+                    item.map((k, v) => MapEntry(k.toString(), v)),
+                  ),
+                );
+              } catch (_) {}
+            }
+          }
+        }
+
+        final (width, height) = _resolveDimensions(photo);
+        var nextId = photo.id.trim().isEmpty
+            ? 'vault_env_${nowMs}_$i'
+            : photo.id.trim();
+        if (existingIds.contains(nextId)) {
+          nextId = 'vault_env_${nowMs}_$i';
+        }
+        existingIds.add(nextId);
+        if (sha != null && sha.isNotEmpty) {
+          existingShas.add(sha);
+        }
+
+        newVaultItems.add(
+          VaultPhotoItem(
+            id: nextId,
+            vaultFileName: vaultFileName,
+            vaultMotionFileName: motionVaultName,
+            vaultBgmFileName: hasVaultBgm ? cleanBgm : null,
+            vaultBgmTitle: hasVaultBgm ? importedAlbum.bgmTitle : null,
+            originalAlbumId: importedAlbum.albumId,
+            originalAlbumTitle: importedAlbum.title,
+            caption: photo.caption,
+            location: photo.location,
+            takenDate: photo.dateLabel,
+            isHearted: extraHearts > 0,
+            whispers: List<WhisperNote>.unmodifiable(userWhispers),
+            width: width,
+            height: height,
+            isLivePhoto: photo.isLivePhoto,
+            isAnimatedImage: photo.isAnimatedImage,
+            sha256: photo.sha256,
+            dHash: photo.dHash,
+            addedAt: nowMs + i,
+            fileSizeBytes: photo.fileSizeBytes ?? 0,
+            extraHearts: extraHearts,
+            initialHearts: photo.initialHearts,
+            presetWhispers: photo.presetWhispers,
+            timeLabel: photo.timeLabel,
+            aspectHint: photo.aspectHint,
+            weatherTag: photo.weatherTag,
+            exifTag: photo.exifTag,
+            exifSummary: photo.exifSummary,
+            takenAtMs: photo.takenAtMs ?? photo.capturedAtEpochMs,
+            takenTimeSource: photo.takenTimeSource,
+            createdAtMs: photo.createdAtMs,
+            mediaType: photo.mediaType,
+            motionDurationMs: photo.motionDurationMs,
+            hasMotionAudio: photo.hasMotionAudio,
+            motionWidth: photo.motionWidth,
+            motionHeight: photo.motionHeight,
+            motionRotation: photo.motionRotation,
+            sourceExtension: _defaultPhotoExtension(),
+            motionExtension: motionVaultName != null ? 'motion.mp4' : null,
+            bgmExtension: hasVaultBgm ? 'audio' : null,
+          ),
+        );
+      }
+
+      if (newVaultItems.isEmpty) {
+        return (
+          addedCount: 0,
+          skippedDuplicateCount: skippedDuplicateCount,
+        );
+      }
+
+      _assertSessionActive(opEpoch);
+      final nextItems = List<VaultPhotoItem>.unmodifiable(<VaultPhotoItem>[
+        ...newVaultItems,
+        ..._items,
+      ]);
+      final persisted = await _service.writeVaultState(
+        VaultStateSnapshot(
+          items: nextItems,
+          pendingTransfers: _pendingTransfers,
+          pendingVaultMediaDeletions: _pendingVaultMediaDeletions,
+        ).toJsonString(),
+      );
+      if (!persisted) {
+        await _rollbackCreatedVaultFiles(createdFiles);
+        throw const VaultException(
+          code: 'io_error',
+          message: '写入暗室加密索引失败',
+        );
+      }
+      _assertSessionActive(opEpoch);
+      _items = nextItems;
+      _lastError = null;
+      _safeNotify();
+      return (
+        addedCount: newVaultItems.length,
+        skippedDuplicateCount: skippedDuplicateCount,
+      );
+    });
+  }
+
   /// 永久删除暗室中的指定条目及其对应的 `.wyvm` 密文媒体。
   Future<int> deleteVaultItems(List<String> vaultItemIds) {
     return _runBusy<int>(() async {

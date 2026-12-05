@@ -1,0 +1,343 @@
+import 'package:flutter/foundation.dart';
+import 'package:material_ui/material_ui.dart';
+
+import 'bucket_list_model.dart';
+
+/// 火漆蜡色与印章纹样（4 套高定实体材质风格）。
+enum WaxSealStyle {
+  amberHearts(
+    storageKey: 'amber_hearts',
+    label: '琥珀金双心',
+    subtitle: '温润蜂蜜琥珀 · 双心交叠暗纹',
+    waxColor: Color(0xFFB87B32),
+    waxHighlight: Color(0xFFE3B76B),
+    waxShadow: Color(0xFF7B4C18),
+    emblemColor: Color(0xFFFBE9C8),
+    envelopeTint: Color(0xFFF6EFE2),
+    linerColor: Color(0xFFEBDCC4),
+  ),
+  crimsonSea(
+    storageKey: 'crimson_sea',
+    label: '酒红山海',
+    subtitle: '复古勃艮第红 · 山海潮汐印记',
+    waxColor: Color(0xFF933239),
+    waxHighlight: Color(0xFFC95A61),
+    waxShadow: Color(0xFF5D1A20),
+    emblemColor: Color(0xFFF6D9DC),
+    envelopeTint: Color(0xFFF7F1EC),
+    linerColor: Color(0xFFEAD9D5),
+  ),
+  pineStar(
+    storageKey: 'pine_star',
+    label: '松青星月',
+    subtitle: '静谧松针青绿 · 弯月繁星浮雕',
+    waxColor: Color(0xFF3A6457),
+    waxHighlight: Color(0xFF609283),
+    waxShadow: Color(0xFF213F36),
+    emblemColor: Color(0xFFDCEEE6),
+    envelopeTint: Color(0xFFF1F5F2),
+    linerColor: Color(0xFFD8E4DE),
+  ),
+  terracottaFrame(
+    storageKey: 'terracotta_frame',
+    label: '暖陶同框',
+    subtitle: '落日赤陶暖棕 · 双人取景框徽章',
+    waxColor: Color(0xFFB55D44),
+    waxHighlight: Color(0xFFDC856A),
+    waxShadow: Color(0xFF7A3825),
+    emblemColor: Color(0xFFFBE4DB),
+    envelopeTint: Color(0xFFF7F0EA),
+    linerColor: Color(0xFFECDBD2),
+  );
+
+  const WaxSealStyle({
+    required this.storageKey,
+    required this.label,
+    required this.subtitle,
+    required this.waxColor,
+    required this.waxHighlight,
+    required this.waxShadow,
+    required this.emblemColor,
+    required this.envelopeTint,
+    required this.linerColor,
+  });
+
+  final String storageKey;
+  final String label;
+  final String subtitle;
+  final Color waxColor;
+  final Color waxHighlight;
+  final Color waxShadow;
+  final Color emblemColor;
+  final Color envelopeTint;
+  final Color linerColor;
+
+  static WaxSealStyle fromStorage(String? raw) {
+    final cleaned = raw?.trim().toLowerCase();
+    for (final style in WaxSealStyle.values) {
+      if (style.storageKey == cleaned || style.label == raw?.trim()) {
+        return style;
+      }
+    }
+    return WaxSealStyle.amberHearts;
+  }
+}
+
+/// 时光胶囊信封存状态。
+enum TimeCapsuleStatus {
+  sealed('sealed', '待启封'),
+  opened('opened', '已启封'),
+  openedEarly('opened_early', '提前启封');
+
+  const TimeCapsuleStatus(this.storageKey, this.label);
+
+  final String storageKey;
+  final String label;
+
+  static TimeCapsuleStatus fromStorage(String? raw) {
+    final cleaned = raw?.trim().toLowerCase();
+    for (final status in TimeCapsuleStatus.values) {
+      if (status.storageKey == cleaned) return status;
+    }
+    return TimeCapsuleStatus.sealed;
+  }
+}
+
+/// 离线「火漆时光胶囊信」实体模型，持久化于 `rituals_state.json['timeCapsules']`。
+@immutable
+class TimeCapsuleEntry {
+  const TimeCapsuleEntry({
+    required this.id,
+    required this.title,
+    required this.body,
+    this.senderLabel = '',
+    this.sealStyle = WaxSealStyle.amberHearts,
+    required this.createdAtMs,
+    required this.unlockAtMs,
+    this.attachedPhotoPaths = const <String>[],
+    this.status = TimeCapsuleStatus.sealed,
+    this.openedAtMs,
+    this.isFromPartner = false,
+    this.linkedAnniversaryTitle,
+  });
+
+  final String id;
+  final String title;
+  final String body;
+  final String senderLabel;
+  final WaxSealStyle sealStyle;
+  final int createdAtMs;
+  final int unlockAtMs;
+  final List<String> attachedPhotoPaths;
+  final TimeCapsuleStatus status;
+  final int? openedAtMs;
+  final bool isFromPartner;
+  final String? linkedAnniversaryTitle;
+
+  bool get isSealed => status == TimeCapsuleStatus.sealed;
+  bool get isOpened => status != TimeCapsuleStatus.sealed;
+  bool get isOpenedEarly => status == TimeCapsuleStatus.openedEarly;
+
+  DateTime get createdAt => DateTime.fromMillisecondsSinceEpoch(createdAtMs);
+  DateTime get unlockAt => DateTime.fromMillisecondsSinceEpoch(unlockAtMs);
+  DateTime? get openedAt => openedAtMs != null && openedAtMs! > 0
+      ? DateTime.fromMillisecondsSinceEpoch(openedAtMs!)
+      : null;
+
+  String get createdDayKey => createdAtMs > 0 ? formatBucketDayKey(createdAt) : '';
+  String get unlockDayKey => unlockAtMs > 0 ? formatBucketDayKey(unlockAt) : '';
+  String? get openedDayKey =>
+      openedAt == null ? null : formatBucketDayKey(openedAt!);
+
+  /// 启封年份（用于珍藏馆「时光信笺陈列架」按年份分组）。
+  int get archiveYear {
+    final dt = openedAt ?? (unlockAtMs > 0 ? unlockAt : createdAt);
+    return dt.year;
+  }
+
+  /// 是否已到达解封日（按本地自然日比较，防零点几分钟误差）。
+  bool isDueAt(DateTime now) {
+    if (!isSealed) return false;
+    if (unlockAtMs <= 0) return false;
+    final today = DateTime(now.year, now.month, now.day);
+    final target = DateTime(unlockAt.year, unlockAt.month, unlockAt.day);
+    return !today.isBefore(target);
+  }
+
+  /// 距离解封日还剩多少自然天（已到期或已启封返回 0）。
+  int daysRemainingAt(DateTime now) {
+    if (!isSealed || unlockAtMs <= 0) return 0;
+    final today = DateTime(now.year, now.month, now.day);
+    final target = DateTime(unlockAt.year, unlockAt.month, unlockAt.day);
+    final diff = target.difference(today).inDays;
+    return diff > 0 ? diff : 0;
+  }
+
+  /// 封存至启封跨越的天数（至少显示 1 天）。
+  int daysSpannedAt([DateTime? reference]) {
+    if (createdAtMs <= 0) return 1;
+    final end = openedAt ?? reference ?? DateTime.now();
+    final startDay = DateTime(createdAt.year, createdAt.month, createdAt.day);
+    final endDay = DateTime(end.year, end.month, end.day);
+    final diff = endDay.difference(startDay).inDays;
+    return diff >= 1 ? diff : 1;
+  }
+
+  static String formatDotDate(int ms) {
+    if (ms <= 0 || ms > 4102444800000) return '—';
+    final dt = DateTime.fromMillisecondsSinceEpoch(ms);
+    return '${dt.year}.${dt.month.toString().padLeft(2, '0')}.${dt.day.toString().padLeft(2, '0')}';
+  }
+
+  TimeCapsuleEntry copyWith({
+    String? id,
+    String? title,
+    String? body,
+    String? senderLabel,
+    WaxSealStyle? sealStyle,
+    int? createdAtMs,
+    int? unlockAtMs,
+    List<String>? attachedPhotoPaths,
+    TimeCapsuleStatus? status,
+    int? openedAtMs,
+    bool clearOpenedAt = false,
+    bool? isFromPartner,
+    String? linkedAnniversaryTitle,
+    bool clearLinkedAnniversary = false,
+  }) {
+    final nextLinked = clearLinkedAnniversary
+        ? null
+        : (linkedAnniversaryTitle ?? this.linkedAnniversaryTitle);
+    return TimeCapsuleEntry(
+      id: id ?? this.id,
+      title: title ?? this.title,
+      body: body ?? this.body,
+      senderLabel: senderLabel ?? this.senderLabel,
+      sealStyle: sealStyle ?? this.sealStyle,
+      createdAtMs: createdAtMs ?? this.createdAtMs,
+      unlockAtMs: unlockAtMs ?? this.unlockAtMs,
+      attachedPhotoPaths: attachedPhotoPaths == null
+          ? this.attachedPhotoPaths
+          : List<String>.unmodifiable(attachedPhotoPaths),
+      status: status ?? this.status,
+      openedAtMs: clearOpenedAt ? null : (openedAtMs ?? this.openedAtMs),
+      isFromPartner: isFromPartner ?? this.isFromPartner,
+      linkedAnniversaryTitle: nextLinked?.trim().isEmpty == true
+          ? null
+          : nextLinked?.trim(),
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'id': id,
+    'title': title,
+    'body': body,
+    if (senderLabel.trim().isNotEmpty) 'senderLabel': senderLabel.trim(),
+    'sealStyle': sealStyle.storageKey,
+    'createdAtMs': createdAtMs,
+    'unlockAtMs': unlockAtMs,
+    if (attachedPhotoPaths.isNotEmpty) 'attachedPhotoPaths': attachedPhotoPaths,
+    'status': status.storageKey,
+    if (openedAtMs != null && openedAtMs! > 0) 'openedAtMs': openedAtMs,
+    if (isFromPartner) 'isFromPartner': true,
+    if (linkedAnniversaryTitle != null &&
+        linkedAnniversaryTitle!.trim().isNotEmpty)
+      'linkedAnniversaryTitle': linkedAnniversaryTitle!.trim(),
+  };
+
+  static TimeCapsuleEntry? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final id = raw['id']?.toString().trim() ?? '';
+    if (id.isEmpty) return null;
+    final rawTitle = raw['title']?.toString().trim() ?? '';
+    final title = rawTitle.isNotEmpty ? rawTitle : '未命名时光胶囊';
+    final body = raw['body']?.toString() ?? '';
+    final senderLabel = raw['senderLabel']?.toString().trim() ?? '';
+    final sealStyle = WaxSealStyle.fromStorage(raw['sealStyle']?.toString());
+    final rawCreated = raw['createdAtMs'];
+    final createdAtMs = rawCreated is num && rawCreated.isFinite && rawCreated >= 0
+        ? rawCreated.toInt()
+        : 0;
+    final rawUnlock = raw['unlockAtMs'];
+    final unlockAtMs = rawUnlock is num && rawUnlock.isFinite && rawUnlock >= 0
+        ? rawUnlock.toInt()
+        : 0;
+    final rawOpened = raw['openedAtMs'];
+    final openedAtMs = rawOpened is num && rawOpened.isFinite && rawOpened > 0
+        ? rawOpened.toInt()
+        : null;
+    final status = TimeCapsuleStatus.fromStorage(raw['status']?.toString());
+    final isFromPartner = raw['isFromPartner'] == true;
+    final linked = raw['linkedAnniversaryTitle']?.toString().trim();
+
+    final paths = <String>[];
+    final rawPaths = raw['attachedPhotoPaths'];
+    if (rawPaths is List) {
+      for (final item in rawPaths) {
+        final p = item?.toString().trim() ?? '';
+        if (p.isNotEmpty && !_isForbiddenVaultPath(p)) {
+          paths.add(p);
+        }
+      }
+    }
+
+    return TimeCapsuleEntry(
+      id: id,
+      title: title,
+      body: body,
+      senderLabel: senderLabel,
+      sealStyle: sealStyle,
+      createdAtMs: createdAtMs,
+      unlockAtMs: unlockAtMs,
+      attachedPhotoPaths: List<String>.unmodifiable(paths),
+      status: status,
+      openedAtMs: openedAtMs,
+      isFromPartner: isFromPartner,
+      linkedAnniversaryTitle: linked != null && linked.isNotEmpty
+          ? linked
+          : null,
+    );
+  }
+
+  static bool _isForbiddenVaultPath(String path) {
+    final lower = path.replaceAll('\\', '/').toLowerCase();
+    return lower.contains('/private_vault/') ||
+        lower.contains('/vault_media/') ||
+        lower.contains('/vault_thumbs/') ||
+        lower.endsWith('.wyv');
+  }
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        other is TimeCapsuleEntry &&
+            other.id == id &&
+            other.title == title &&
+            other.body == body &&
+            other.senderLabel == senderLabel &&
+            other.sealStyle == sealStyle &&
+            other.createdAtMs == createdAtMs &&
+            other.unlockAtMs == unlockAtMs &&
+            listEquals(other.attachedPhotoPaths, attachedPhotoPaths) &&
+            other.status == status &&
+            other.openedAtMs == openedAtMs &&
+            other.isFromPartner == isFromPartner &&
+            other.linkedAnniversaryTitle == linkedAnniversaryTitle;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    id,
+    title,
+    body,
+    senderLabel,
+    sealStyle,
+    createdAtMs,
+    unlockAtMs,
+    Object.hashAll(attachedPhotoPaths),
+    status,
+    openedAtMs,
+    isFromPartner,
+    linkedAnniversaryTitle,
+  );
+}

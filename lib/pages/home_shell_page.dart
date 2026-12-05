@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
+import '../models/time_capsule_model.dart';
 import '../services/album_library_store.dart';
 import '../services/diagnostic_log_service.dart';
 import '../services/media_import_service.dart';
@@ -13,6 +14,7 @@ import '../services/offline_vision_service.dart';
 import '../services/rituals_store.dart';
 import '../services/vault_service.dart';
 import '../services/vault_store.dart';
+import '../services/wax_envelope_service.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
@@ -31,9 +33,11 @@ import '../widgets/silk_shader_canvas.dart';
 import '../widgets/spring_pressable.dart';
 import '../widgets/surface_texture_layer.dart';
 import '../widgets/theme_palette_sheet.dart';
+import '../widgets/wax_envelope_reveal_dialog.dart';
 import '../widgets/widget_studio_sheet.dart';
 import 'album_page.dart';
 import 'editorial_collage_studio_page.dart';
+import 'footprint_and_annual_page.dart';
 import 'home/home_floating_dock.dart';
 import 'home/home_header_bar.dart';
 import 'home/home_memories_capsule.dart';
@@ -49,10 +53,12 @@ import 'motion_moments_page.dart';
 import 'photo_compare_page.dart';
 import 'photo_viewer_page.dart';
 import 'quick_triage_page.dart';
+import 'time_capsules_page.dart';
 import 'time_frame_camera_page.dart';
 import 'today_capture_scan_page.dart';
 import 'trash_bin_page.dart';
 import 'vault_gate_page.dart';
+import 'wax_envelope_unseal_page.dart';
 
 /// V5 高定画廊双态主壳首页：
 /// - 极简杂志刊头（含「相伴 X 天」纪念日、全局回忆搜索、主题氛围切换）
@@ -93,11 +99,15 @@ class _HomeShellPageState extends State<HomeShellPage>
   bool _isVaultBusy = false;
   bool _importFlowBusy = false;
   bool _handlingDeepLink = false;
+  bool _handlingEnvelopeUri = false;
+  bool _dueCapsuleDialogOpen = false;
+  final Set<String> _deferredDueCapsuleIds = <String>{};
   final Set<String> _selectedCompositeKeys = <String>{};
 
   RitualsStore? _ownedRitualsStore;
   Timer? _dockRestoreTimer;
   Timer? _visionResumeTimer;
+  Timer? _dueCapsuleTimer;
   bool _visionPausedForScroll = false;
   List<String> _syncedTabs = const <String>['全部'];
 
@@ -113,8 +123,83 @@ class _HomeShellPageState extends State<HomeShellPage>
     widget.libraryStore.addListener(_onLibraryStoreChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      unawaited(_checkPendingDeepLink());
+      unawaited(_runStartupEntryChecks());
     });
+  }
+
+  Future<void> _runStartupEntryChecks() async {
+    await _checkPendingDeepLink();
+    if (!mounted) return;
+    await _checkPendingEnvelopeUri();
+    if (!mounted) return;
+    _scheduleDueCapsuleAutoReveal();
+  }
+
+  void _scheduleDueCapsuleAutoReveal() {
+    final rituals = widget.ritualsStore ?? _ownedRitualsStore;
+    if (rituals == null) return;
+    final due = rituals
+        .dueSealedCapsules(DateTime.now())
+        .where((c) => !_deferredDueCapsuleIds.contains(c.id))
+        .toList(growable: false);
+    if (due.isEmpty) return;
+    _dueCapsuleTimer?.cancel();
+    _dueCapsuleTimer = Timer(const Duration(milliseconds: 400), () {
+      _dueCapsuleTimer = null;
+      unawaited(_checkAndRevealDueCapsule());
+    });
+  }
+
+  Future<void> _checkAndRevealDueCapsule() async {
+    if (!mounted || _dueCapsuleDialogOpen) return;
+    if (ModalRoute.of(context)?.isCurrent != true) return;
+    final rituals = widget.ritualsStore ?? _ownedRitualsStore;
+    if (rituals == null) return;
+    final due = rituals
+        .dueSealedCapsules(DateTime.now())
+        .where((c) => !_deferredDueCapsuleIds.contains(c.id))
+        .toList(growable: false);
+    if (due.isEmpty) return;
+
+    final theme = _resolveCurrentTheme(
+      _filteredTimelineEntries(widget.libraryStore.allPhotoEntries()),
+    );
+    final vaultStore = VaultScope.readMaybeOf(context);
+    if (vaultStore != null &&
+        vaultStore.isInitialized &&
+        !vaultStore.isUnlocked &&
+        vaultStore.screenSecureEnabled) {
+      await _openVaultEntry(theme, popOnUnlock: true);
+      if (!mounted || !vaultStore.isUnlocked) return;
+    }
+
+    final capsule = due.first;
+    _dueCapsuleDialogOpen = true;
+    try {
+      final opened = await showTimeCapsuleRevealExperience(
+        context,
+        theme: theme,
+        capsule: capsule,
+        libraryStore: widget.libraryStore,
+        isReplay: false,
+        onOpened: () {
+          unawaited(
+            rituals.openTimeCapsule(
+              capsule.id,
+              libraryStore: widget.libraryStore,
+            ),
+          );
+        },
+        onLater: () {
+          _deferredDueCapsuleIds.add(capsule.id);
+        },
+      );
+      if (!opened) {
+        _deferredDueCapsuleIds.add(capsule.id);
+      }
+    } finally {
+      _dueCapsuleDialogOpen = false;
+    }
   }
 
   @override
@@ -136,7 +221,7 @@ class _HomeShellPageState extends State<HomeShellPage>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      unawaited(_checkPendingDeepLink());
+      unawaited(_runStartupEntryChecks());
     }
   }
 
@@ -169,6 +254,7 @@ class _HomeShellPageState extends State<HomeShellPage>
     widget.libraryStore.removeListener(_onLibraryStoreChanged);
     _dockRestoreTimer?.cancel();
     _visionResumeTimer?.cancel();
+    _dueCapsuleTimer?.cancel();
     if (_visionPausedForScroll) {
       _visionPausedForScroll = false;
       unawaited(OfflineVisionService.instance.resume());
@@ -209,6 +295,7 @@ class _HomeShellPageState extends State<HomeShellPage>
       }
       _dockRestoreTimer?.cancel();
     _visionResumeTimer?.cancel();
+    _dueCapsuleTimer?.cancel();
     if (_visionPausedForScroll) {
       _visionPausedForScroll = false;
       unawaited(OfflineVisionService.instance.resume());
@@ -221,6 +308,7 @@ class _HomeShellPageState extends State<HomeShellPage>
   void _scheduleDockRestore() {
     _dockRestoreTimer?.cancel();
     _visionResumeTimer?.cancel();
+    _dueCapsuleTimer?.cancel();
     if (_visionPausedForScroll) {
       _visionPausedForScroll = false;
       unawaited(OfflineVisionService.instance.resume());
@@ -382,6 +470,7 @@ class _HomeShellPageState extends State<HomeShellPage>
       onOpenPhoto: (entries, index) {
         _openPhotoEntriesViewer(entries, index, resolveRect: null);
       },
+      onOpenMotionMoments: _openMotionMoments,
     );
   }
 
@@ -599,6 +688,7 @@ class _HomeShellPageState extends State<HomeShellPage>
       onOpenTrashBin: _openTrashBin,
       onOpenVault: () => _openVaultEntry(theme),
       onOpenWidgetStudio: () => _openWidgetStudio(theme),
+      onOpenWaxEnvelopeUnseal: () => _openWaxEnvelopeUnseal(theme),
       onRestored: () {
         if (!mounted) return;
         setState(() {
@@ -609,6 +699,117 @@ class _HomeShellPageState extends State<HomeShellPage>
         });
         _categoryPageValue.value = 0.0;
       },
+    );
+  }
+
+  Future<void> _openWaxEnvelopeUnseal(
+    AdaptivePhotoTheme theme, {
+    String? initialUri,
+  }) async {
+    if (!mounted) return;
+    final rituals = _effectiveRitualsStore;
+    if (!rituals.isLoaded) {
+      await rituals.load().catchError((Object _) {});
+      if (!mounted) return;
+    }
+    await openWaxEnvelopeUnsealPage(
+      context,
+      theme: theme,
+      libraryStore: widget.libraryStore,
+      interactionStore: widget.interactionStore,
+      ritualsStore: rituals,
+      vaultStore: VaultScope.readMaybeOf(context),
+      initialUri: initialUri,
+    );
+  }
+
+  Future<void> _checkPendingEnvelopeUri() async {
+    if (!mounted || _handlingEnvelopeUri) return;
+    _handlingEnvelopeUri = true;
+    try {
+      final uri = await WaxEnvelopeService.instance.consumePendingEnvelopeUri();
+      if (!mounted || uri == null || uri.trim().isEmpty) return;
+
+      final theme = _resolveCurrentTheme(
+        _filteredTimelineEntries(widget.libraryStore.allPhotoEntries()),
+      );
+      final vaultStore = VaultScope.readMaybeOf(context);
+      if (vaultStore != null &&
+          vaultStore.isInitialized &&
+          !vaultStore.isUnlocked &&
+          vaultStore.screenSecureEnabled) {
+        await _openVaultEntry(theme, popOnUnlock: true);
+        if (!mounted || !vaultStore.isUnlocked) return;
+      }
+
+      await _openWaxEnvelopeUnseal(theme, initialUri: uri.trim());
+    } catch (_) {
+      // 忽略无效外部信封 URI，保持首页稳定可用
+    } finally {
+      _handlingEnvelopeUri = false;
+    }
+  }
+
+  Future<void> _openTimeCapsules(
+    AdaptivePhotoTheme theme, {
+    int initialTabIndex = 0,
+    String? highlightCapsuleId,
+  }) async {
+    if (!mounted) return;
+    final rituals = _effectiveRitualsStore;
+    if (!rituals.isLoaded) {
+      await rituals.load().catchError((Object _) {});
+      if (!mounted) return;
+    }
+    await openTimeCapsulesPage(
+      context,
+      theme: theme,
+      libraryStore: widget.libraryStore,
+      ritualsStore: rituals,
+      initialTabIndex: initialTabIndex,
+      highlightCapsuleId: highlightCapsuleId,
+    );
+  }
+
+  Future<void> _handleTapMomentsDayCapsule(
+    AdaptivePhotoTheme theme,
+    TimeCapsuleEntry capsule,
+  ) async {
+    if (!mounted) return;
+    final rituals = _effectiveRitualsStore;
+    if (capsule.isOpened) {
+      await showTimeCapsuleRevealExperience(
+        context,
+        theme: theme,
+        capsule: capsule,
+        libraryStore: widget.libraryStore,
+        isReplay: true,
+        skipEnvelopeToLetter: true,
+      );
+      return;
+    }
+    if (capsule.isDueAt(DateTime.now())) {
+      await showTimeCapsuleRevealExperience(
+        context,
+        theme: theme,
+        capsule: capsule,
+        libraryStore: widget.libraryStore,
+        isReplay: false,
+        onOpened: () {
+          unawaited(
+            rituals.openTimeCapsule(
+              capsule.id,
+              libraryStore: widget.libraryStore,
+            ),
+          );
+        },
+      );
+      return;
+    }
+    await _openTimeCapsules(
+      theme,
+      initialTabIndex: 0,
+      highlightCapsuleId: capsule.id,
     );
   }
 
@@ -1215,6 +1416,36 @@ class _HomeShellPageState extends State<HomeShellPage>
                           ),
                           Divider(height: 1, color: theme.dividerColor),
                           ListTile(
+                            key: const Key('plus_action_unseal_envelope'),
+                            leading: Icon(
+                              Icons.mark_email_read_outlined,
+                              color: theme.accent,
+                            ),
+                            title: Text(
+                              '拆封火漆信封',
+                              style: AppTheme.bodyStyle.copyWith(
+                                color: theme.textPrimary,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            subtitle: Text(
+                              '导入 TA 寄来的单册影集或时光胶囊信',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: AppTheme.secondaryMetaStyle.copyWith(
+                                fontSize: 12,
+                                color: theme.textSecondary,
+                              ),
+                            ),
+                            trailing: Icon(
+                              Icons.chevron_right_rounded,
+                              size: 18,
+                              color: theme.textSecondary,
+                            ),
+                            onTap: () => popChoice('unseal_envelope'),
+                          ),
+                          Divider(height: 1, color: theme.dividerColor),
+                          ListTile(
                             key: const Key('plus_action_capture_photo'),
                             leading: Icon(
                               Icons.photo_camera_outlined,
@@ -1305,6 +1536,8 @@ class _HomeShellPageState extends State<HomeShellPage>
           theme: theme,
           libraryStore: widget.libraryStore,
         );
+      } else if (action == 'unseal_envelope') {
+        await _openWaxEnvelopeUnseal(theme);
       } else if (action == 'capture_photo') {
         await _runQuickCaptureFlow(theme);
       } else if (action == 'new_album') {
@@ -2284,6 +2517,18 @@ class _HomeShellPageState extends State<HomeShellPage>
                                   interactionStore: widget.interactionStore,
                                   ritualsStore: _effectiveRitualsStore,
                                 ),
+                                onOpenFootprintAndAnnual: () =>
+                                    openFootprintAndAnnualPage(
+                                  context,
+                                  theme: theme,
+                                  libraryStore: store,
+                                  interactionStore: widget.interactionStore,
+                                  ritualsStore: _effectiveRitualsStore,
+                                ),
+                                onOpenTimeCapsules: () =>
+                                    _openTimeCapsules(theme),
+                                onTapDayCapsule: (capsule) =>
+                                    _handleTapMomentsDayCapsule(theme, capsule),
                                 onOpenAnniversaries: () =>
                                     showCoupleAnniversarySheet(
                                   context,
@@ -2765,20 +3010,12 @@ class _HomeShellPageState extends State<HomeShellPage>
             },
           );
 
-    final Widget? motionEntryWidget = motionEntries.isEmpty
-        ? null
-        : _HomeMotionMomentsEntryCard(
-            key: const Key('home_motion_moments_entry'),
-            motionEntries: motionEntries,
-            theme: theme,
-            screenWidth: screenWidth,
-            dpr: dpr,
-            onTap: _openMotionMoments,
-          );
-
     return DeskHomeCategoryPage(
       category: category,
       filteredAlbums: filteredAlbums,
+      availableCategories: store.categories,
+      isPageActive:
+          _activeTab == HomeTab.albums && category == _selectedCategory,
       theme: theme,
       themeId: _effectiveThemeId(store),
       ambientTintEnabled: store.ambientTintEnabled,
@@ -2795,10 +3032,16 @@ class _HomeShellPageState extends State<HomeShellPage>
       capsuleDismissed: capsuleDismissed,
       capsuleWidget: capsuleWidget,
       motionEntries: motionEntries,
-      motionEntryWidget: motionEntryWidget,
       onOpenAlbum: _openAlbum,
       onLongPressAlbum: _showAlbumContextMenu,
       onCreateAlbum: () => _handleCreateAlbum(theme),
+      onSelectCategory: _selectCategoryTab,
+      onBrowseCategoryPhotos: (entries) {
+        if (entries.isNotEmpty) {
+          _openPhotoEntriesViewer(entries, 0, resolveRect: null);
+        }
+      },
+      onHighlightNewConsumed: store.clearRecentlyAddedMarkers,
       onFocusedAlbumChanged: (albumId) {
         if (category == _selectedCategory) {
           _focusedAlbumId = albumId;
@@ -3079,180 +3322,6 @@ class _HomeAlbumsTabViewState extends State<_HomeAlbumsTabView> {
           ),
         ),
       ],
-    );
-  }
-}
-
-/// 首页「全部」分类顶部的「动态瞬间」智能聚合轻入口卡（液态玻璃质感，仅在有动态照片时展现）。
-class _HomeMotionMomentsEntryCard extends StatelessWidget {
-  const _HomeMotionMomentsEntryCard({
-    super.key,
-    required this.motionEntries,
-    required this.theme,
-    required this.screenWidth,
-    required this.dpr,
-    required this.onTap,
-  });
-
-  final List<LibraryPhotoEntry> motionEntries;
-  final AdaptivePhotoTheme theme;
-  final double screenWidth;
-  final double dpr;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final count = motionEntries.length;
-    final previews = motionEntries.take(3).toList(growable: false);
-    const double thumbWidth = 30.0;
-    const double thumbHeight = 36.0;
-    const double overlapStep = 16.0;
-    final double stackWidth =
-        thumbWidth + (previews.length - 1) * overlapStep;
-
-    return Semantics(
-      button: true,
-      label: '动态瞬间，$count 帧会动的回忆',
-      child: SpringPressable(
-        onTap: onTap,
-        borderRadius: 20,
-        pressedScale: 0.985,
-        rippleColor: theme.accent,
-        child: LiquidGlassContainer(
-          theme: theme,
-          borderRadius: 20,
-          blurSigma: 0,
-          enableBlur: false,
-          fillColor: theme.cardSurfaceBg,
-          padding: const EdgeInsets.fromLTRB(13, 11, 12, 11),
-          child: Row(
-            children: <Widget>[
-              Container(
-                width: 34,
-                height: 34,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: theme.accent.withValues(
-                    alpha: theme.isLight ? 0.14 : 0.22,
-                  ),
-                  border: Border.all(
-                    color: theme.accent.withValues(alpha: 0.36),
-                    width: 0.6,
-                  ),
-                ),
-                child: Icon(
-                  Icons.motion_photos_on_rounded,
-                  size: 18,
-                  color: theme.accent,
-                ),
-              ),
-              const SizedBox(width: 11),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    Text(
-                      '动态瞬间',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: AppTheme.chapterQuoteStyle.copyWith(
-                        fontSize: 15.5,
-                        height: 1.25,
-                        fontWeight: FontWeight.w500,
-                        color: theme.textPrimary,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      '$count 帧会动的回忆 · 实况与动图聚合',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: AppTheme.secondaryMetaStyle.copyWith(
-                        fontSize: 11.5,
-                        color: theme.textSecondary,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 8),
-              SizedBox(
-                width: stackWidth,
-                height: thumbHeight,
-                child: Stack(
-                  clipBehavior: Clip.none,
-                  children: <Widget>[
-                    for (int i = previews.length - 1; i >= 0; i--)
-                      Positioned(
-                        left: i * overlapStep,
-                        top: 0,
-                        width: thumbWidth,
-                        height: thumbHeight,
-                        child: Container(
-                          padding: const EdgeInsets.all(1.5),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(8),
-                            color: theme.paperFrameBg,
-                            border: Border.all(
-                              color: theme.cardBorderColor,
-                              width: 0.6,
-                            ),
-                            boxShadow: <BoxShadow>[
-                              BoxShadow(
-                                color: (theme.isLight
-                                        ? const Color(0xFF2F2A26)
-                                        : const Color(0xFF0E0D0C))
-                                    .withValues(
-                                  alpha: theme.isLight ? 0.08 : 0.28,
-                                ),
-                                blurRadius: 4,
-                                offset: const Offset(0, 1.5),
-                              ),
-                            ],
-                          ),
-                          child: ClipRRect(
-                            borderRadius: BorderRadius.circular(6.5),
-                            child: Image(
-                              image: PhotoImageProviders.stillForTier(
-                                previews[i].photo.assetPath,
-                                tier: PhotoDecodeTier.microGrid,
-                                logicalScreenWidth: screenWidth * 0.2,
-                                devicePixelRatio: dpr,
-                                isAnimated: previews[i].photo.isAnimatedImage,
-                              ),
-                              fit: BoxFit.cover,
-                              gaplessPlayback: true,
-                              errorBuilder: (context, _, _) => ColoredBox(
-                                color: theme.surfaceSecondary,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 6),
-              Container(
-                width: 26,
-                height: 26,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: theme.accent.withValues(
-                    alpha: theme.isLight ? 0.10 : 0.18,
-                  ),
-                ),
-                child: Icon(
-                  Icons.chevron_right_rounded,
-                  size: 17,
-                  color: theme.accent,
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
     );
   }
 }

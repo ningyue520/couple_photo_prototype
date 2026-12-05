@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart' show kIsWeb, listEquals;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../data/offline_geo_catalog.dart';
 import '../models/album_model.dart';
 import '../models/anniversary_item.dart';
 import '../models/trash_item_model.dart';
@@ -1653,13 +1654,328 @@ class AlbumLibraryStore extends ChangeNotifier {
     return true;
   }
 
+  /// 低优批量原地回填历史旧照 EXIF 经纬度，并自动离线反查城市与省区（不清空排序与胶囊缓存）。
+  int applyPhotoGpsResults(
+    Map<String, ({double latitude, double longitude})> gpsByPathOrId, {
+    bool notify = true,
+  }) {
+    if (gpsByPathOrId.isEmpty) return 0;
+    var updatedCount = 0;
+    for (var albumIdx = 0; albumIdx < _albums.length; albumIdx++) {
+      final album = _albums[albumIdx];
+      List<PhotoItem>? nextPhotos;
+      final updatedPhotosInAlbum = <PhotoItem>[];
+      for (var photoIdx = 0; photoIdx < album.photos.length; photoIdx++) {
+        final photo = album.photos[photoIdx];
+        if (!_isPublicSafeAssetPath(photo.assetPath)) continue;
+        final incoming =
+            gpsByPathOrId[photo.assetPath] ?? gpsByPathOrId[photo.id];
+        if (incoming == null) continue;
+        if (!incoming.latitude.isFinite ||
+            !incoming.longitude.isFinite ||
+            incoming.latitude.abs() > 90.0 ||
+            incoming.longitude.abs() > 180.0 ||
+            (incoming.latitude.abs() < 0.0001 &&
+                incoming.longitude.abs() < 0.0001)) {
+          continue;
+        }
+        final matchedCity = photo.resolvedCity?.trim().isNotEmpty == true
+            ? null
+            : OfflineGeoCatalog.resolveFromLatLng(
+                incoming.latitude,
+                incoming.longitude,
+              );
+        final nextCity =
+            photo.resolvedCity?.trim().isNotEmpty == true
+                ? photo.resolvedCity
+                : matchedCity?.name;
+        final nextProvince =
+            photo.resolvedProvince?.trim().isNotEmpty == true
+                ? photo.resolvedProvince
+                : matchedCity?.province;
+        final changed =
+            photo.latitude != incoming.latitude ||
+            photo.longitude != incoming.longitude ||
+            photo.resolvedCity != nextCity ||
+            photo.resolvedProvince != nextProvince;
+        if (!changed) continue;
+        nextPhotos ??= List<PhotoItem>.of(album.photos);
+        final updatedPhoto = photo.copyWith(
+          latitude: incoming.latitude,
+          longitude: incoming.longitude,
+          resolvedCity: nextCity,
+          resolvedProvince: nextProvince,
+        );
+        nextPhotos[photoIdx] = updatedPhoto;
+        updatedPhotosInAlbum.add(updatedPhoto);
+        updatedCount++;
+      }
+      if (nextPhotos != null) {
+        final updatedAlbum = album.copyWith(
+          photos: List<PhotoItem>.unmodifiable(nextPhotos),
+        );
+        _albums[albumIdx] = updatedAlbum;
+        for (final p in updatedPhotosInAlbum) {
+          _syncAlbumPaletteSnapshotInPlace(updatedAlbum, p);
+        }
+      }
+    }
+    if (updatedCount > 0) {
+      _scheduleWrite();
+      if (notify && !_disposed) {
+        super.notifyListeners();
+      }
+    }
+    return updatedCount;
+  }
+
+  /// 手动为「秘密角落」或任意照片补选/修正城市与省区（写入 `resolvedCity`/`resolvedProvince`）。
+  bool updatePhotoResolvedCity({
+    required String photoId,
+    String? albumId,
+    required String city,
+    String? province,
+    double? latitude,
+    double? longitude,
+  }) {
+    final cleanCity = city.trim();
+    if (cleanCity.isEmpty) return false;
+    final catalogMatch = OfflineGeoCatalog.findByName(cleanCity);
+    final resolvedProvince =
+        province?.trim().isNotEmpty == true
+            ? province!.trim()
+            : catalogMatch?.province;
+    for (var albumIdx = 0; albumIdx < _albums.length; albumIdx++) {
+      final album = _albums[albumIdx];
+      if (albumId != null && album.albumId != albumId) continue;
+      final photoIdx = album.photos.indexWhere((p) => p.id == photoId);
+      if (photoIdx < 0) continue;
+      final photo = album.photos[photoIdx];
+      final updatedPhoto = photo.copyWith(
+        resolvedCity: catalogMatch?.name ?? cleanCity,
+        resolvedProvince: resolvedProvince,
+        latitude: photo.hasGpsCoordinates
+            ? photo.latitude
+            : (latitude ?? catalogMatch?.latitude),
+        longitude: photo.hasGpsCoordinates
+            ? photo.longitude
+            : (longitude ?? catalogMatch?.longitude),
+      );
+      final nextPhotos = List<PhotoItem>.of(album.photos)
+        ..[photoIdx] = updatedPhoto;
+      final updatedAlbum = album.copyWith(
+        photos: List<PhotoItem>.unmodifiable(nextPhotos),
+      );
+      _albums[albumIdx] = updatedAlbum;
+      _syncAlbumPaletteSnapshotInPlace(updatedAlbum, updatedPhoto);
+      _scheduleWrite();
+      if (!_disposed) {
+        super.notifyListeners();
+      }
+      return true;
+    }
+    return false;
+  }
+
+  /// 获取所有需要补读 EXIF GPS 的公开本地照片路径列表（严禁包含暗室与回收站）。
+  List<String> publicLocalPhotoPathsNeedingGps({int limit = 200}) {
+    final trashedIds = _trashItems
+        .expand((item) => item.allPhotos)
+        .map((p) => p.id)
+        .toSet();
+    final paths = <String>[];
+    final seen = <String>{};
+    for (final album in _albums) {
+      for (final photo in album.photos) {
+        if (trashedIds.contains(photo.id)) continue;
+        if (!photo.isLocalFile || !_isPublicSafeAssetPath(photo.assetPath)) {
+          continue;
+        }
+        if (photo.hasGpsCoordinates) continue;
+        if (seen.add(photo.assetPath)) {
+          paths.add(photo.assetPath);
+          if (paths.length >= limit) return paths;
+        }
+      }
+    }
+    return paths;
+  }
+
+  /// 统计全部公开活跃照片已点亮的离线城市数（严格排除回收站与暗室，供「拾光」入口展示）。
+  int get publicVisitedCityCount {
+    final trashedIds = _trashItems
+        .expand((item) => item.allPhotos)
+        .map((p) => p.id)
+        .toSet();
+    final cities = <String>{};
+    for (final album in _albums) {
+      for (final photo in album.photos) {
+        if (trashedIds.contains(photo.id)) continue;
+        if (!_isPublicSafeAssetPath(photo.assetPath)) continue;
+        final geo = OfflineGeoCatalog.resolvePhoto(photo);
+        if (geo != null && geo.city.trim().isNotEmpty) {
+          cities.add(geo.city.trim());
+        }
+      }
+    }
+    return cities.length;
+  }
+
+  /// 将拆封的 `.withyou-album` 单册火漆信封落地为新相册，或按 `sha256` 去重增量合并到既有相册。
+  ///
+  /// 返回 `{album, addedCount, skippedDuplicateCount, photoIdMap}`（`photoIdMap` 映射旧 photoId -> 落库后 photoId，供悄悄话求并集）。
+  ({
+    AlbumModel album,
+    int addedCount,
+    int skippedDuplicateCount,
+    Map<String, String> photoIdMap,
+  })
+  applyWaxEnvelopeImport({
+    required AlbumModel importedAlbum,
+    String? mergeIntoAlbumId,
+    Map<String, String> importedPhotoFiles = const <String, String>{},
+    Map<String, String> importedMotionFiles = const <String, String>{},
+    String? importedAudioPath,
+  }) {
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final photoIdMap = <String, String>{};
+    final targetIdx = mergeIntoAlbumId == null
+        ? -1
+        : _albums.indexWhere((a) => a.albumId == mergeIntoAlbumId);
+
+    final existingBySha = <String, PhotoItem>{};
+    if (targetIdx >= 0) {
+      for (final p in _albums[targetIdx].photos) {
+        final sha = p.sha256?.trim().toLowerCase();
+        if (sha != null && sha.isNotEmpty) {
+          existingBySha[sha] = p;
+        }
+      }
+    }
+
+    String resolveMappedPath(
+      String original,
+      String photoId,
+      Map<String, String> mapping,
+    ) {
+      if (mapping.isEmpty) return original;
+      final direct = mapping[original] ?? mapping[photoId];
+      if (direct != null && direct.trim().isNotEmpty) return direct.trim();
+      final baseName = original.replaceAll('\\', '/').split('/').last;
+      final byBase = mapping[baseName];
+      if (byBase != null && byBase.trim().isNotEmpty) return byBase.trim();
+      return original;
+    }
+
+    final toAttach = <PhotoItem>[];
+    var skippedDuplicateCount = 0;
+    for (var i = 0; i < importedAlbum.photos.length; i++) {
+      final raw = importedAlbum.photos[i];
+      final sha = raw.sha256?.trim().toLowerCase();
+      if (sha != null && sha.isNotEmpty && existingBySha.containsKey(sha)) {
+        photoIdMap[raw.id] = existingBySha[sha]!.id;
+        skippedDuplicateCount++;
+        continue;
+      }
+      final mappedAsset = resolveMappedPath(
+        raw.assetPath,
+        raw.id,
+        importedPhotoFiles,
+      );
+      if (!_isPublicSafeAssetPath(mappedAsset)) continue;
+      final mappedMotion = raw.motionVideoPath == null
+          ? null
+          : resolveMappedPath(
+              raw.motionVideoPath!,
+              raw.id,
+              importedMotionFiles,
+            );
+      final nextId = 'env_${nowMs}_${_idSeq++}_$i';
+      photoIdMap[raw.id] = nextId;
+      final prepared = raw.copyWith(
+        id: nextId,
+        assetPath: mappedAsset,
+        motionVideoPath: mappedMotion,
+      );
+      if (!_canAttachPhoto(prepared)) continue;
+      toAttach.add(prepared);
+      if (sha != null && sha.isNotEmpty) {
+        existingBySha[sha] = prepared;
+      }
+    }
+
+    if (targetIdx >= 0) {
+      final target = _albums[targetIdx];
+      final mergedPhotos = List<PhotoItem>.unmodifiable(<PhotoItem>[
+        ...target.photos,
+        ...toAttach,
+      ]);
+      final coverId = target.coverPhotoId.isNotEmpty
+          ? target.coverPhotoId
+          : (mergedPhotos.isNotEmpty ? mergedPhotos.first.id : '');
+      final nextBgm = (target.bgmPath == null || target.bgmPath!.isEmpty)
+          ? (importedAudioPath?.trim().isNotEmpty == true
+                ? importedAudioPath!.trim()
+                : target.bgmPath)
+          : target.bgmPath;
+      final updated = target.copyWith(
+        photos: mergedPhotos,
+        coverPhotoId: coverId,
+        bgmPath: nextBgm,
+        bgmTitle:
+            (target.bgmTitle == null || target.bgmTitle!.isEmpty) &&
+                nextBgm != null
+            ? importedAlbum.bgmTitle
+            : target.bgmTitle,
+        closingLine: '那天一共 ${mergedPhotos.length} 张，下一次去哪呢',
+      );
+      _albums[targetIdx] = updated;
+      if (toAttach.isNotEmpty) {
+        _recentlyAddedAlbumId = updated.albumId;
+        for (final p in toAttach) {
+          _recentlyAddedPhotoIds.add(p.id);
+        }
+      }
+      notifyListeners();
+      _scheduleWrite();
+      unawaited(_hydratePalettes());
+      return (
+        album: updated,
+        addedCount: toAttach.length,
+        skippedDuplicateCount: skippedDuplicateCount,
+        photoIdMap: Map<String, String>.unmodifiable(photoIdMap),
+      );
+    }
+
+    final created = createAlbum(
+      title: importedAlbum.title,
+      subtitle: importedAlbum.subtitle,
+      date: importedAlbum.date,
+      category: importedAlbum.category,
+      initialPhotos: toAttach,
+      bgmPath: importedAudioPath?.trim().isNotEmpty == true
+          ? importedAudioPath!.trim()
+          : null,
+      bgmTitle: importedAudioPath?.trim().isNotEmpty == true
+          ? importedAlbum.bgmTitle
+          : null,
+    );
+    return (
+      album: created,
+      addedCount: created.photos.length,
+      skippedDuplicateCount: skippedDuplicateCount,
+      photoIdMap: Map<String, String>.unmodifiable(photoIdMap),
+    );
+  }
+
   static bool _isPublicSafeAssetPath(String path) {
     final normalized = path.trim().replaceAll('\\', '/').toLowerCase();
     if (normalized.isEmpty) return false;
     return !normalized.contains('/private_vault/') &&
         !normalized.contains('/vault_media/') &&
         !normalized.contains('/vault_thumbs/') &&
-        !normalized.endsWith('.wyv');
+        !normalized.endsWith('.wyv') &&
+        !normalized.endsWith('.wyvm');
   }
 
   /// 查询命中指定端侧智能视觉聚落的公开活跃照片（严禁包含回收站与暗室）。
@@ -2983,6 +3299,10 @@ class AlbumLibraryStore extends ChangeNotifier {
           (r.operationId != null && containsPhotoPath(r.path))) {
         continue;
       }
+      final geoFromGps =
+          r.latitude != null && r.longitude != null
+          ? OfflineGeoCatalog.resolveFromLatLng(r.latitude!, r.longitude!)
+          : null;
       items.add(
         PhotoItem(
           id: r.stablePhotoId ?? 'u_${baseTs}_$i',
@@ -2991,7 +3311,7 @@ class AlbumLibraryStore extends ChangeNotifier {
           dateLabel: r.dateLabel,
           caption: '此刻的光影碎片',
           aspectHint: r.aspectHint,
-          location: '此刻所在',
+          location: geoFromGps != null ? geoFromGps.displayLabel : '此刻所在',
           weatherTag: '日常记录',
           exifTag: '${r.width}×${r.height} · Digital',
           initialHearts: 1,
@@ -3010,6 +3330,10 @@ class AlbumLibraryStore extends ChangeNotifier {
           motionWidth: r.motionWidth,
           motionHeight: r.motionHeight,
           motionRotation: r.motionRotation,
+          latitude: r.latitude,
+          longitude: r.longitude,
+          resolvedCity: geoFromGps?.name,
+          resolvedProvince: geoFromGps?.province,
         ),
       );
     }

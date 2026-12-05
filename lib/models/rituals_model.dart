@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 
 import '../theme/gallery_theme_pack.dart';
 import 'bucket_list_model.dart';
+import 'time_capsule_model.dart';
 
 /// 桌面杂志小组件的用户偏好配置。
 @immutable
@@ -177,8 +178,21 @@ class RitualsState {
   /// M3 强类型视图：恋爱 100 件小事状态。
   BucketListState get parsedBucketList => BucketListState.fromJson(bucketList);
 
-  /// M4 预留：离线时光胶囊信列表（M1 原样保留不丢数据）。
+  /// M4：离线时光胶囊信原始字典列表（保持跨版本无损透传）。
   final List<Map<String, dynamic>> timeCapsules;
+
+  /// M4 强类型视图：解析后的离线时光胶囊信列表。
+  List<TimeCapsuleEntry> get parsedTimeCapsules {
+    final result = <TimeCapsuleEntry>[];
+    final seenIds = <String>{};
+    for (final raw in timeCapsules) {
+      final parsed = TimeCapsuleEntry.fromJson(raw);
+      if (parsed != null && seenIds.add(parsed.id)) {
+        result.add(parsed);
+      }
+    }
+    return List<TimeCapsuleEntry>.unmodifiable(result);
+  }
 
   RitualsState copyWith({
     int? schemaVersion,

@@ -31,6 +31,8 @@ class ImportedPhotoRecord {
     this.motionWidth,
     this.motionHeight,
     this.motionRotation,
+    this.latitude,
+    this.longitude,
   });
 
   final String path;
@@ -55,6 +57,8 @@ class ImportedPhotoRecord {
   final int? motionWidth;
   final int? motionHeight;
   final int? motionRotation;
+  final double? latitude;
+  final double? longitude;
 
   String? get stablePhotoId => operationId == null || itemIndex == null
       ? null
@@ -127,6 +131,8 @@ class ImportedPhotoRecord {
       motionRotation: rawMotionRotation is num && rawMotionRotation.isFinite
           ? rawMotionRotation.toInt()
           : null,
+      latitude: _optionalCoord(map['latitude'], maxAbs: 90.0),
+      longitude: _optionalCoord(map['longitude'], maxAbs: 180.0),
     );
   }
 }
@@ -1115,6 +1121,64 @@ class MediaImportService {
       return false;
     }
   }
+  /// 低优批量仅读 EXIF 头补全历史旧照经纬度（原生层拦截暗室与路径穿越）。
+  Future<Map<String, ({double latitude, double longitude})>>
+  backfillPhotoGpsBatch(List<String> paths) async {
+    final cleaned = paths
+        .map((p) => p.trim())
+        .where((p) => p.isNotEmpty && !p.startsWith('assets/'))
+        .toSet()
+        .toList(growable: false);
+    if (cleaned.isEmpty) {
+      return const <String, ({double latitude, double longitude})>{};
+    }
+    try {
+      final raw = await _channel.invokeMethod<Object?>(
+        'backfillPhotoGpsBatch',
+        <String, dynamic>{'paths': cleaned},
+      );
+      if (raw is! Map) {
+        return const <String, ({double latitude, double longitude})>{};
+      }
+      final rawResults = raw['results'];
+      if (rawResults is! Map) {
+        return const <String, ({double latitude, double longitude})>{};
+      }
+      final parsed = <String, ({double latitude, double longitude})>{};
+      for (final entry in rawResults.entries) {
+        final key = entry.key?.toString().trim() ?? '';
+        final val = entry.value;
+        if (key.isEmpty || val is! Map) continue;
+        final lat = _optionalCoord(val['latitude'], maxAbs: 90.0);
+        final lng = _optionalCoord(val['longitude'], maxAbs: 180.0);
+        if (lat != null &&
+            lng != null &&
+            (lat.abs() > 0.0001 || lng.abs() > 0.0001)) {
+          parsed[key] = (latitude: lat, longitude: lng);
+        }
+      }
+      return parsed;
+    } on MissingPluginException {
+      return const <String, ({double latitude, double longitude})>{};
+    } on PlatformException catch (error) {
+      DiagnosticLogService.instance.record(
+        module: 'media',
+        action: 'backfill_photo_gps',
+        code: DiagnosticLogService.sanitizeToken(
+          error.code,
+          fallback: 'io_error',
+        ),
+      );
+      return const <String, ({double latitude, double longitude})>{};
+    }
+  }
+}
+
+double? _optionalCoord(Object? raw, {required double maxAbs}) {
+  if (raw is! num || !raw.isFinite) return null;
+  final val = raw.toDouble();
+  if (val.abs() > maxAbs) return null;
+  return val;
 }
 
 int _nonNegativeInt(Object? raw, {int fallback = 0}) {

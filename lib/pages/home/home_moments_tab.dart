@@ -1,6 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../data/love_bucket_list_catalog.dart';
+import '../../data/offline_geo_catalog.dart';
+import '../../models/time_capsule_model.dart';
 import '../../services/album_library_store.dart';
 import '../../services/memory_interaction_store.dart';
 import '../../services/rituals_store.dart';
@@ -9,7 +11,6 @@ import '../../theme/app_theme.dart';
 import '../../theme/theme_typography.dart';
 import '../../utils/image_providers.dart';
 import '../../utils/lunar_calendar.dart';
-import '../../widgets/glass_toast.dart';
 import '../../widgets/spring_pressable.dart';
 
 /// V8.0-M2 「拾光」Tab（方案 B 轻相纸微格美学 × 方案 C 默认可折叠周/月双态）：
@@ -34,6 +35,9 @@ class HomeMomentsTab extends StatefulWidget {
     required this.onScrollDelta,
     this.ritualsStore,
     this.onOpenBucketList,
+    this.onOpenFootprintAndAnnual,
+    this.onOpenTimeCapsules,
+    this.onTapDayCapsule,
     this.initialFocusMonth,
     this.initialCalendarExpanded = false,
   });
@@ -52,6 +56,9 @@ class HomeMomentsTab extends StatefulWidget {
   final void Function(double delta, double pixels) onScrollDelta;
   final RitualsStore? ritualsStore;
   final VoidCallback? onOpenBucketList;
+  final VoidCallback? onOpenFootprintAndAnnual;
+  final VoidCallback? onOpenTimeCapsules;
+  final ValueChanged<TimeCapsuleEntry>? onTapDayCapsule;
   final DateTime? initialFocusMonth;
   final bool initialCalendarExpanded;
 
@@ -242,24 +249,50 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
     });
   }
 
-  void _showMilestonePreviewToast(
-    BuildContext context, {
-    required String title,
-    required String milestone,
-  }) {
-    V3HapticsBridge.trigger('light_tap');
-    GlassToast.show(
-      context,
-      '「$title」将于 $milestone 正式解锁，敬请期待',
-      theme: widget.theme,
-      icon: Icons.auto_awesome_outlined,
-    );
+  int _countLitCities(List<LibraryPhotoEntry> allEntries) {
+    final cities = <String>{};
+    for (final entry in allEntries) {
+      final geo = OfflineGeoCatalog.resolvePhoto(entry.photo);
+      if (geo != null && geo.city.trim().isNotEmpty) {
+        cities.add(geo.city.trim());
+      }
+    }
+    return cities.length;
+  }
+
+  String _formatCapsuleCardSubtitle(RitualsStore? rituals, DateTime now) {
+    if (rituals == null) return '火漆封印寄给未来';
+    final due = rituals.dueSealedCapsules(now).length;
+    final sealed = rituals.sealedTimeCapsules.length;
+    final opened = rituals.openedTimeCapsules.length;
+    if (due > 0) {
+      return '$due 封到期可启封 · 点击破蜡';
+    }
+    if (sealed > 0 && opened > 0) {
+      return '$sealed 封待启封 · $opened 封珍藏';
+    }
+    if (sealed > 0) {
+      return '$sealed 封火漆待启封';
+    }
+    if (opened > 0) {
+      return '已珍藏 $opened 封时光信';
+    }
+    return '火漆封印寄给未来';
   }
 
   @override
   Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: widget.ritualsStore ?? widget.libraryStore,
+      builder: (context, _) => _buildMomentsBody(context),
+    );
+  }
+
+  Widget _buildMomentsBody(BuildContext context) {
     final theme = widget.theme;
     final store = widget.libraryStore;
+    final rituals = widget.ritualsStore;
+    final now = DateTime.now();
     final screenWidth = MediaQuery.sizeOf(context).width;
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final bool isWide = screenWidth >= 520;
@@ -268,6 +301,7 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
 
     final allEntries = store.allPhotoEntries();
     final entriesByDate = _indexEntriesByDate(allEntries);
+    final int litCityCount = _countLitCities(allEntries);
     final weekDays = _currentWeekDays();
 
     // 收集当前月（以及周视图跨月时相邻月）的公/农历纪念日
@@ -297,6 +331,8 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
         entriesByDate[selectedKey] ?? const <LibraryPhotoEntry>[];
     final selectedDayAnniversaries =
         visibleAnniversaries[selectedKey] ?? const <String>[];
+    final selectedDayCapsules =
+        rituals?.capsulesOnDateKey(selectedKey) ?? const <TimeCapsuleEntry>[];
 
     // 当月与当周照片统计
     final monthPrefix =
@@ -459,6 +495,7 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
                     selectedKey: selectedKey,
                     selectedDayEntries: selectedDayEntries,
                     selectedDayAnniversaries: selectedDayAnniversaries,
+                    selectedDayCapsules: selectedDayCapsules,
                     monthPhotoDayCount: monthPhotoDayCount,
                     monthPhotoFrameCount: monthPhotoFrameCount,
                     weekPhotoDayCount: weekPhotoDayCount,
@@ -468,7 +505,7 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
               ),
             ),
 
-            // 2. 中部：2×2 极净纯色四宫格轻卡
+            // 2. 中部：2×2 极净纯色四宫格轻卡（V8.0-M4 全部 4 格正式点亮激活）
             SliverToBoxAdapter(
               child: constrainStage(
                 Padding(
@@ -478,13 +515,11 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
                       Row(
                         children: <Widget>[
                           Expanded(
-                            child: AnimatedBuilder(
-                              animation: widget.ritualsStore ?? store,
-                              builder: (context, _) {
-                                final bucketState =
-                                    widget.ritualsStore?.bucketList;
+                            child: Builder(
+                              builder: (context) {
+                                final bucketState = rituals?.bucketList;
                                 final totalBucket = bucketState == null
-                                    ? LoveBucketCatalog.all.length
+                                    ? LoveBucketCatalog.volume1.length
                                     : LoveBucketCatalog.mergedItems(
                                         bucketState,
                                       ).length;
@@ -517,14 +552,15 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
                               tileKey: const Key('moments_card_footprint'),
                               icon: Icons.map_outlined,
                               title: '足迹与年度画报',
-                              subtitle: 'M4 解锁 · 离线点亮城市地图',
+                              subtitle: litCityCount > 0
+                                  ? '已点亮 $litCityCount 城 · 年度画报'
+                                  : '已点亮 0 城 · 离线地图',
                               theme: theme,
-                              isPreview: true,
-                              onTap: () => _showMilestonePreviewToast(
-                                context,
-                                title: '足迹与年度画报',
-                                milestone: 'V8.0-M4',
-                              ),
+                              isPreview: false,
+                              onTap: () {
+                                V3HapticsBridge.trigger('light_tap');
+                                widget.onOpenFootprintAndAnnual?.call();
+                              },
                             ),
                           ),
                         ],
@@ -537,14 +573,13 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
                               tileKey: const Key('moments_card_capsule'),
                               icon: Icons.mail_outline_rounded,
                               title: '时光胶囊信',
-                              subtitle: 'M4 解锁 · 火漆封印寄给未来',
+                              subtitle: _formatCapsuleCardSubtitle(rituals, now),
                               theme: theme,
-                              isPreview: true,
-                              onTap: () => _showMilestonePreviewToast(
-                                context,
-                                title: '时光胶囊信',
-                                milestone: 'V8.0-M4',
-                              ),
+                              isPreview: false,
+                              onTap: () {
+                                V3HapticsBridge.trigger('light_tap');
+                                widget.onOpenTimeCapsules?.call();
+                              },
                             ),
                           ),
                           const SizedBox(width: 10),
@@ -682,6 +717,7 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
     required String selectedKey,
     required List<LibraryPhotoEntry> selectedDayEntries,
     required List<String> selectedDayAnniversaries,
+    required List<TimeCapsuleEntry> selectedDayCapsules,
     required int monthPhotoDayCount,
     required int monthPhotoFrameCount,
     required int weekPhotoDayCount,
@@ -1065,7 +1101,7 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
           Divider(height: 1, color: theme.dividerColor),
           const SizedBox(height: 10),
 
-          // 选中日期下方展开：当天照片胶片横带 + 轻胶囊「放映这一天」
+          // 选中日期下方展开：当天照片胶片横带 + 胶囊重温轻条 + 轻胶囊「放映这一天」
           _buildSelectedDayStrip(
             theme: theme,
             screenWidth: screenWidth,
@@ -1073,6 +1109,7 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
             selectedKey: selectedKey,
             dayEntries: selectedDayEntries,
             anniversaryTitles: selectedDayAnniversaries,
+            dayCapsules: selectedDayCapsules,
           ),
         ],
       ),
@@ -1183,11 +1220,13 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
     final dayEntries = entriesByDate[key] ?? const <LibraryPhotoEntry>[];
     final hasPhotos = dayEntries.isNotEmpty;
     final hasAnniversary = visibleAnniversaries.containsKey(key);
+    final hasCapsule =
+        (widget.ritualsStore?.capsulesOnDateKey(key).isNotEmpty ?? false);
     final isSelected = key == selectedKey;
     final isToday =
         date.year == now.year && date.month == now.month && date.day == now.day;
 
-    if (_onlyPhotoDays && !hasPhotos && !hasAnniversary) {
+    if (_onlyPhotoDays && !hasPhotos && !hasAnniversary && !hasCapsule) {
       return Container(
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(10),
@@ -1214,6 +1253,7 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
       dateKey: key,
       entries: dayEntries,
       hasAnniversary: hasAnniversary,
+      hasCapsule: hasCapsule,
       isSelected: isSelected,
       isToday: isToday,
       isMutedMonth: isOutsideDisplayMonth,
@@ -1237,9 +1277,14 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
     required String selectedKey,
     required List<LibraryPhotoEntry> dayEntries,
     required List<String> anniversaryTitles,
+    required List<TimeCapsuleEntry> dayCapsules,
   }) {
     final lunar = LunarCalendar.solarToLunar(_selectedDate);
     final lunarText = lunar != null ? lunar.formatChinese(withPrefix: false) : '';
+    final String selectedIsoKey =
+        '${_selectedDate.year.toString().padLeft(4, '0')}-'
+        '${_selectedDate.month.toString().padLeft(2, '0')}-'
+        '${_selectedDate.day.toString().padLeft(2, '0')}';
 
     return Column(
       key: const Key('moments_selected_day_strip'),
@@ -1422,6 +1467,111 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
             ),
           ),
         ],
+        if (dayCapsules.isNotEmpty) ...<Widget>[
+          const SizedBox(height: 10),
+          Column(
+            key: const Key('moments_day_capsule_strip'),
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: dayCapsules.map((capsule) {
+              final bool isOpenedDay = capsule.openedDayKey == selectedIsoKey;
+              final bool isWrittenDay = capsule.createdDayKey == selectedIsoKey;
+              final String badgeText = capsule.isOpened
+                  ? (isOpenedDay ? '启封于这一天 · 点击重温' : '已启封珍藏 · 点击重温')
+                  : (capsule.isDueAt(DateTime.now())
+                        ? '今日可破蜡启封'
+                        : (isWrittenDay ? '封存于这一天 · 待启封' : '预定于这一天启封'));
+              return Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: SpringPressable(
+                  key: ValueKey<String>('moments_day_capsule_item_${capsule.id}'),
+                  onTap: () {
+                    V3HapticsBridge.trigger('light_tap');
+                    if (widget.onTapDayCapsule != null) {
+                      widget.onTapDayCapsule!(capsule);
+                    } else {
+                      widget.onOpenTimeCapsules?.call();
+                    }
+                  },
+                  borderRadius: 12,
+                  pressedScale: 0.985,
+                  rippleColor: capsule.sealStyle.waxColor,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 11,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(12),
+                      color: theme.surfaceSecondary.withValues(
+                        alpha: theme.isLight ? 0.62 : 0.50,
+                      ),
+                      border: Border.all(
+                        color: theme.cardBorderColor,
+                        width: theme.cardBorderWidth,
+                      ),
+                    ),
+                    child: Row(
+                      children: <Widget>[
+                        Container(
+                          width: 24,
+                          height: 24,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: capsule.sealStyle.waxColor.withValues(
+                              alpha: theme.isLight ? 0.14 : 0.28,
+                            ),
+                          ),
+                          child: Icon(
+                            capsule.isOpened
+                                ? Icons.drafts_outlined
+                                : Icons.mail_outline_rounded,
+                            size: 13.5,
+                            color: capsule.sealStyle.waxColor,
+                          ),
+                        ),
+                        const SizedBox(width: 9),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              Text(
+                                '时光信 · ${capsule.title}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ThemeTypography.bodyStyle(
+                                  color: theme.textPrimary,
+                                  fontSize: 12.2,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              Text(
+                                badgeText,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ThemeTypography.metaStyle(
+                                  color: theme.textSecondary,
+                                  fontSize: 10.8,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Icon(
+                          Icons.chevron_right_rounded,
+                          size: 16,
+                          color: theme.textSecondary,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            }).toList(growable: false),
+          ),
+        ],
       ],
     );
   }
@@ -1474,6 +1624,7 @@ class _CalendarDayCell extends StatelessWidget {
     required this.dateKey,
     required this.entries,
     required this.hasAnniversary,
+    this.hasCapsule = false,
     required this.isSelected,
     required this.isToday,
     required this.isMutedMonth,
@@ -1487,6 +1638,7 @@ class _CalendarDayCell extends StatelessWidget {
   final String dateKey;
   final List<LibraryPhotoEntry> entries;
   final bool hasAnniversary;
+  final bool hasCapsule;
   final bool isSelected;
   final bool isToday;
   final bool isMutedMonth;
@@ -1625,6 +1777,30 @@ class _CalendarDayCell extends StatelessWidget {
                           width: 0.7,
                         )
                       : null,
+                ),
+              ),
+            ),
+          // 时光胶囊信写信/启封日小巧信封微标（放在左上或左下避免重叠）
+          if (hasCapsule)
+            Positioned(
+              top: (hasAnniversary && hasMultiplePhotos) ? null : 3,
+              bottom: (hasAnniversary && hasMultiplePhotos) ? 3 : null,
+              left: 3,
+              child: Container(
+                key: ValueKey<String>('moments_day_capsule_badge_$dateKey'),
+                padding: const EdgeInsets.all(1.2),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(3.5),
+                  color: hasPhotos
+                      ? const Color(0x9E1E1B18)
+                      : theme.accent.withValues(
+                          alpha: theme.isLight ? 0.14 : 0.24,
+                        ),
+                ),
+                child: Icon(
+                  Icons.mail_rounded,
+                  size: 8.5,
+                  color: hasPhotos ? const Color(0xFFFDFBF7) : theme.accent,
                 ),
               ),
             ),

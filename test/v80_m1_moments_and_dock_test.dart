@@ -380,7 +380,12 @@ void main() {
       expect(find.byIcon(Icons.play_arrow_rounded), findsNothing);
 
       // 整卡点击仍可正常进入相册详情页
-      await tester.tap(find.text('海边日落相框'));
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const Key('desk_main_frame_stage')),
+          matching: find.text('海边日落相框'),
+        ),
+      );
       await _pumpFrames(tester, 450);
       expect(find.byType(AlbumPage), findsOneWidget);
 

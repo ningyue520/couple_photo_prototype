@@ -94,11 +94,15 @@ void main() {
       expect(roundTrip.isCouplePhoto, isFalse);
     });
 
-    test('LoveBucketCatalog 严格 5 篇章 × 20 条 = 100 条，RitualsStore 全 CRUD 落盘往返', () async {
-      expect(LoveBucketCatalog.all.length, 100);
-      expect(LoveBucketCatalog.all.map((e) => e.id).toSet().length, 100);
-      expect(LoveBucketCatalog.all.first.codeLabel, 'NO.001');
-      expect(LoveBucketCatalog.all.last.codeLabel, 'NO.100');
+    test('LoveBucketCatalog 严格两卷 10 篇章 × 20 条 = 200 条，RitualsStore 全 CRUD 落盘往返', () async {
+      expect(LoveBucketCatalog.volume1.length, 100);
+      expect(LoveBucketCatalog.volume2.length, 100);
+      expect(LoveBucketCatalog.all.length, 200);
+      expect(LoveBucketCatalog.all.map((e) => e.id).toSet().length, 200);
+      expect(LoveBucketCatalog.volume1.first.codeLabel, 'NO.001');
+      expect(LoveBucketCatalog.volume1.last.codeLabel, 'NO.100');
+      expect(LoveBucketCatalog.volume2.first.codeLabel, 'NO.101');
+      expect(LoveBucketCatalog.volume2.last.codeLabel, 'NO.200');
 
       for (final chapter in BucketChapter.values) {
         expect(

@@ -4,12 +4,14 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import '../data/love_bucket_list_catalog.dart';
 import '../models/bucket_list_model.dart';
 import '../models/rituals_model.dart';
+import '../models/time_capsule_model.dart';
 import 'album_library_store.dart';
 import 'diagnostic_log_service.dart';
 
-/// 「拾光」仪式感、桌面杂志小组件与离线纪念日提醒独立状态仓库。
+/// 「拾光」仪式感、恋爱百事志 2.0、火漆时光胶囊、桌面杂志小组件与离线纪念日提醒独立状态仓库。
 ///
 /// - 持久化分舱：`rituals_state.json`（走 `couple_photo_prototype/storage` 的
 ///   `readDetailed` / `writeDetailed`，并在测试 mock 仅有 `read`/`write` 时平滑降级）；
@@ -48,6 +50,120 @@ class RitualsStore extends ChangeNotifier {
   WidgetPreference get widgetPreference => _state.widgetPreference;
   BucketListState get bucketList => _state.parsedBucketList;
 
+  /// 将本地日期规范化为 `YYYY-MM-DD` 自然日键。
+  static String dayKeyOf(DateTime date) => formatBucketDayKey(date);
+
+  // ==================== 恋爱百事志 2.0 防刷、约定与分卷解锁 ====================
+
+  /// 返回指定本地自然日内已点亮的条目 ID（若当日尚未点亮任何条目返回 `null`）。
+  String? todayCompletedItemId([DateTime? now]) {
+    final targetDay = dayKeyOf(now ?? DateTime.now());
+    final current = bucketList;
+    BucketCompletionRecord? matched;
+    for (final rec in current.completions.values) {
+      if (rec.effectiveDayKey == targetDay) {
+        if (matched == null || rec.completedAtMs >= matched.completedAtMs) {
+          matched = rec;
+        }
+      }
+    }
+    return matched?.itemId;
+  }
+
+  /// 按本地自然日 `YYYY-MM-DD` 校验今日是否允许点亮/编辑 [itemId]：
+  /// - 今日尚未点亮任何条目 -> 允许；
+  /// - 今日已点亮的就是 [itemId] 本身（允许修改当天刚点亮的那 1 件）-> 允许；
+  /// - 今日已点亮了其他条目 -> 拒绝（防刷）。
+  bool canCompleteToday(String itemId, [DateTime? now]) {
+    final cleanId = itemId.trim();
+    if (cleanId.isEmpty) return false;
+    final todayId = todayCompletedItemId(now);
+    return todayId == null || todayId == cleanId;
+  }
+
+  /// 距离明日 `00:00` 可再次打卡还剩多久。
+  Duration remainingDurationUntilTomorrow([DateTime? now]) {
+    final current = now ?? DateTime.now();
+    final nextMidnight = DateTime(
+      current.year,
+      current.month,
+      current.day + 1,
+    );
+    final diff = nextMidnight.difference(current);
+    return diff.isNegative ? Duration.zero : diff;
+  }
+
+  /// 一图限绑 1 件校验：查找除 [excludeItemId] 之外是否已有其他小事绑定了 [photoId]。
+  String? findItemBoundToPhoto(String photoId, {String? excludeItemId}) {
+    final cleanPhotoId = photoId.trim();
+    if (cleanPhotoId.isEmpty) return null;
+    final exclude = excludeItemId?.trim();
+    for (final rec in bucketList.completions.values) {
+      if (exclude != null && exclude.isNotEmpty && rec.itemId == exclude) {
+        continue;
+      }
+      if (rec.photoId?.trim() == cleanPhotoId) {
+        return rec.itemId;
+      }
+    }
+    return null;
+  }
+
+  /// 第一卷《初见与烟火》（NO.001–NO.100）已完成条数。
+  int get volume1CompletedCount {
+    final current = bucketList;
+    var count = 0;
+    for (final item in LoveBucketCatalog.volume1) {
+      if (current.isCompleted(item.id)) count++;
+    }
+    return count;
+  }
+
+  /// 第一卷是否已全部点亮（100 / 100）。
+  bool get isVolume1Completed =>
+      volume1CompletedCount >= LoveBucketCatalog.volume1.length;
+
+  /// 第二卷《深海与共鸣》是否已正式启封解锁。
+  bool get isVolume2Unlocked => bucketList.volume2Unlocked;
+
+  /// 当且仅当第一卷完成 100/100 时，执行启封解锁第二卷并持久化。
+  Future<bool> unlockVolume2() async {
+    if (!isVolume1Completed) return false;
+    final current = bucketList;
+    if (current.volume2Unlocked) return true;
+    await _updateBucketListState(current.copyWith(volume2Unlocked: true));
+    return true;
+  }
+
+  /// 设置或清除「明日约定」小事。
+  Future<void> setTomorrowPromise(String? itemId) async {
+    final clean = itemId?.trim();
+    final current = bucketList;
+    await _updateBucketListState(
+      clean == null || clean.isEmpty
+          ? current.copyWith(clearTomorrowPromise: true)
+          : current.copyWith(tomorrowPromiseItemId: clean),
+    );
+  }
+
+  /// 设置或清除「本周约定」小事与计划打卡日（`YYYY-MM-DD`）。
+  Future<void> setWeeklyPromise(String? itemId, {String? dayKey}) async {
+    final clean = itemId?.trim();
+    final current = bucketList;
+    if (clean == null || clean.isEmpty) {
+      await _updateBucketListState(current.copyWith(clearWeeklyPromise: true));
+      return;
+    }
+    final normalizedDay =
+        normalizeBucketDayKey(dayKey) ?? dayKeyOf(DateTime.now());
+    await _updateBucketListState(
+      current.copyWith(
+        weeklyPromiseItemId: clean,
+        weeklyPromiseDayKey: normalizedDay,
+      ),
+    );
+  }
+
   Future<void> _updateBucketListState(BucketListState next) async {
     if (_disposed) return;
     _state = _state.copyWith(bucketList: next.toJson());
@@ -57,7 +173,7 @@ class RitualsStore extends ChangeNotifier {
     await flushChanges();
   }
 
-  /// 点亮指定恋爱小事（支持绑定照片快照与心情随笔）。
+  /// 点亮指定恋爱小事（支持绑定照片快照、见证语、本地自然日键、现场打卡徽章与地点标签）。
   Future<void> completeBucketItem({
     required String itemId,
     String? photoId,
@@ -65,29 +181,56 @@ class RitualsStore extends ChangeNotifier {
     String? photoPathSnapshot,
     String note = '',
     int? completedAtMs,
+    String? completedDayKey,
+    bool isLiveOnSite = false,
+    String? locationLabel,
+    DateTime? now,
   }) async {
     final cleanId = itemId.trim();
     if (cleanId.isEmpty) return;
     final current = bucketList;
+    final existing = current.completions[cleanId];
+    final effectiveNow = now ?? DateTime.now();
+    final resolvedAtMs =
+        completedAtMs ??
+        existing?.completedAtMs ??
+        effectiveNow.millisecondsSinceEpoch;
+    final resolvedDayKey =
+        normalizeBucketDayKey(completedDayKey) ??
+        (completedAtMs != null && completedAtMs > 0
+            ? dayKeyOf(DateTime.fromMillisecondsSinceEpoch(completedAtMs))
+            : (existing?.effectiveDayKey ?? dayKeyOf(effectiveNow)));
+
+    final cleanLoc = locationLabel?.trim();
     final nextCompletions = Map<String, BucketCompletionRecord>.of(
       current.completions,
     );
     nextCompletions[cleanId] = BucketCompletionRecord(
       itemId: cleanId,
-      completedAtMs: completedAtMs ?? DateTime.now().millisecondsSinceEpoch,
+      completedAtMs: resolvedAtMs,
       photoId: photoId?.trim().isEmpty == true ? null : photoId?.trim(),
       albumId: albumId?.trim().isEmpty == true ? null : albumId?.trim(),
       photoPathSnapshot: photoPathSnapshot?.trim().isEmpty == true
           ? null
           : photoPathSnapshot?.trim(),
       note: note.trim(),
+      completedDayKey: resolvedDayKey,
+      isLiveOnSite: isLiveOnSite,
+      locationLabel: cleanLoc != null && cleanLoc.isNotEmpty ? cleanLoc : null,
     );
+
+    final clearTomorrow = current.tomorrowPromiseItemId == cleanId;
+    final clearWeekly = current.weeklyPromiseItemId == cleanId;
     await _updateBucketListState(
-      current.copyWith(completions: nextCompletions),
+      current.copyWith(
+        completions: nextCompletions,
+        clearTomorrowPromise: clearTomorrow,
+        clearWeeklyPromise: clearWeekly,
+      ),
     );
   }
 
-  /// 取消点亮指定恋爱小事。
+  /// 取消点亮指定恋爱小事（若撤销当天刚点亮的那 1 件，立即释放今日打卡名额）。
   Future<void> uncompleteBucketItem(String itemId) async {
     final cleanId = itemId.trim();
     final current = bucketList;
@@ -115,7 +258,7 @@ class RitualsStore extends ChangeNotifier {
     );
   }
 
-  /// 新增一条自定义恋爱小事并持久化。
+  /// 新增一条自定义恋爱小事并持久化（归属第三卷《我们的续篇》）。
   Future<CustomBucketItem> addCustomBucketItem({
     required String title,
     String subtitle = '',
@@ -149,7 +292,8 @@ class RitualsStore extends ChangeNotifier {
     final current = bucketList;
     final idx = current.customItems.indexWhere((item) => item.id == id);
     if (idx < 0) return false;
-    final nextTitle = title == null ? current.customItems[idx].title : title.trim();
+    final nextTitle =
+        title == null ? current.customItems[idx].title : title.trim();
     if (nextTitle.isEmpty) return false;
     final nextList = List<CustomBucketItem>.of(current.customItems);
     nextList[idx] = nextList[idx].copyWith(
@@ -161,7 +305,7 @@ class RitualsStore extends ChangeNotifier {
     return true;
   }
 
-  /// 删除自定义恋爱小事（同时清理对应完成记录与隐藏状态）。
+  /// 删除自定义恋爱小事（同时清理对应完成记录、隐藏状态与约定）。
   Future<bool> removeCustomBucketItem(String id) async {
     final current = bucketList;
     final nextList = current.customItems
@@ -177,6 +321,8 @@ class RitualsStore extends ChangeNotifier {
         customItems: nextList,
         completions: nextCompletions,
         hiddenIds: nextHidden,
+        clearTomorrowPromise: current.tomorrowPromiseItemId == id,
+        clearWeeklyPromise: current.weeklyPromiseItemId == id,
       ),
     );
     return true;
@@ -196,6 +342,218 @@ class RitualsStore extends ChangeNotifier {
     }
     await _updateBucketListState(current.copyWith(hiddenIds: nextHidden));
   }
+
+  // ==================== 离线火漆时光胶囊信 CRUD、月历联动与到期调度 ====================
+
+  /// 全部已解析时光胶囊信（按创建时间倒序）。
+  List<TimeCapsuleEntry> get timeCapsules {
+    final list = List<TimeCapsuleEntry>.of(_state.parsedTimeCapsules);
+    list.sort((a, b) => b.createdAtMs.compareTo(a.createdAtMs));
+    return List<TimeCapsuleEntry>.unmodifiable(list);
+  }
+
+  /// 待启封胶囊（按解封日升序，最快到期的在前）。
+  List<TimeCapsuleEntry> get sealedTimeCapsules {
+    final list = _state.parsedTimeCapsules
+        .where((c) => c.isSealed)
+        .toList(growable: true);
+    list.sort((a, b) => a.unlockAtMs.compareTo(b.unlockAtMs));
+    return List<TimeCapsuleEntry>.unmodifiable(list);
+  }
+
+  /// 已启封珍藏胶囊（按启封时间倒序，最新启封在前）。
+  List<TimeCapsuleEntry> get openedTimeCapsules {
+    final list = _state.parsedTimeCapsules
+        .where((c) => c.isOpened)
+        .toList(growable: true);
+    list.sort((a, b) {
+      final atA = a.openedAtMs ?? a.unlockAtMs;
+      final atB = b.openedAtMs ?? b.unlockAtMs;
+      return atB.compareTo(atA);
+    });
+    return List<TimeCapsuleEntry>.unmodifiable(list);
+  }
+
+  TimeCapsuleEntry? timeCapsuleById(String id) {
+    final clean = id.trim();
+    if (clean.isEmpty) return null;
+    for (final c in _state.parsedTimeCapsules) {
+      if (c.id == clean) return c;
+    }
+    return null;
+  }
+
+  /// 返回在 [now] 当天已到期且仍处于 `sealed` 状态的胶囊列表（供首页自动弹出火漆信封）。
+  List<TimeCapsuleEntry> dueSealedCapsules(DateTime now) {
+    final due = _state.parsedTimeCapsules
+        .where((c) => c.isDueAt(now))
+        .toList(growable: true);
+    due.sort((a, b) => a.unlockAtMs.compareTo(b.unlockAtMs));
+    return List<TimeCapsuleEntry>.unmodifiable(due);
+  }
+
+  /// 返回在指定日期键（兼容 `YYYY-MM-DD` / `YYYY.MM.DD`）写信或启封的胶囊列表，
+  /// 供「拾光」手账月历在写信日与启封日点缀信封微标及重温。
+  List<TimeCapsuleEntry> capsulesOnDateKey(String dayKey) {
+    final normalized = normalizeBucketDayKey(dayKey);
+    if (normalized == null) return const <TimeCapsuleEntry>[];
+    final result = <TimeCapsuleEntry>[];
+    for (final c in _state.parsedTimeCapsules) {
+      final hitCreated = c.createdDayKey == normalized;
+      final hitOpened = c.openedDayKey == normalized;
+      final hitUnlock = c.isSealed && c.unlockDayKey == normalized;
+      if (hitCreated || hitOpened || hitUnlock) {
+        result.add(c);
+      }
+    }
+    result.sort((a, b) => b.createdAtMs.compareTo(a.createdAtMs));
+    return List<TimeCapsuleEntry>.unmodifiable(result);
+  }
+
+  Future<void> _updateTimeCapsules(
+    List<TimeCapsuleEntry> next, {
+    AlbumLibraryStore? libraryStore,
+  }) async {
+    if (_disposed) return;
+    _state = _state.copyWith(
+      timeCapsules: List<Map<String, dynamic>>.unmodifiable(
+        next.map((e) => e.toJson()).toList(growable: false),
+      ),
+    );
+    _version++;
+    notifyListeners();
+    _scheduleWrite();
+    await flushChanges();
+    if (libraryStore != null) {
+      await syncFromLibrary(libraryStore);
+    }
+  }
+
+  /// 新建并火漆封存一封时光胶囊信（自动过滤暗室路径）。
+  Future<TimeCapsuleEntry> addTimeCapsule({
+    required String title,
+    required String body,
+    required DateTime unlockAt,
+    WaxSealStyle sealStyle = WaxSealStyle.amberHearts,
+    String senderLabel = '',
+    List<String> attachedPhotoPaths = const <String>[],
+    String? linkedAnniversaryTitle,
+    bool isFromPartner = false,
+    DateTime? createdAt,
+    AlbumLibraryStore? libraryStore,
+  }) async {
+    final cleanTitle = title.trim();
+    if (cleanTitle.isEmpty) {
+      throw ArgumentError.value(title, 'title', 'Capsule title is empty');
+    }
+    final nowDt = createdAt ?? DateTime.now();
+    final safePhotos = attachedPhotoPaths
+        .map((p) => p.trim())
+        .where((p) => p.isNotEmpty && _isPublicSafePhotoPath(p))
+        .toList(growable: false);
+    final normalizedUnlock = DateTime(
+      unlockAt.year,
+      unlockAt.month,
+      unlockAt.day,
+    );
+    final existing = _state.parsedTimeCapsules;
+    final entry = TimeCapsuleEntry(
+      id: 'capsule_${nowDt.millisecondsSinceEpoch}_${existing.length}',
+      title: cleanTitle,
+      body: body.trim(),
+      senderLabel: senderLabel.trim(),
+      sealStyle: sealStyle,
+      createdAtMs: nowDt.millisecondsSinceEpoch,
+      unlockAtMs: normalizedUnlock.millisecondsSinceEpoch,
+      attachedPhotoPaths: safePhotos,
+      status: TimeCapsuleStatus.sealed,
+      isFromPartner: isFromPartner,
+      linkedAnniversaryTitle: linkedAnniversaryTitle?.trim().isEmpty == true
+          ? null
+          : linkedAnniversaryTitle?.trim(),
+    );
+    await _updateTimeCapsules(
+      <TimeCapsuleEntry>[entry, ...existing],
+      libraryStore: libraryStore,
+    );
+    return entry;
+  }
+
+  /// 启封指定时光胶囊信（`early: true` 标记为「提前启封」并永久刻录印记）。
+  Future<TimeCapsuleEntry?> openTimeCapsule(
+    String id, {
+    bool early = false,
+    DateTime? now,
+    AlbumLibraryStore? libraryStore,
+  }) async {
+    final cleanId = id.trim();
+    final list = List<TimeCapsuleEntry>.of(_state.parsedTimeCapsules);
+    final idx = list.indexWhere((c) => c.id == cleanId);
+    if (idx < 0) return null;
+    final target = list[idx];
+    if (target.isOpened) return target;
+    final openedAtMs = (now ?? DateTime.now()).millisecondsSinceEpoch;
+    final updated = target.copyWith(
+      status: early ? TimeCapsuleStatus.openedEarly : TimeCapsuleStatus.opened,
+      openedAtMs: openedAtMs,
+    );
+    list[idx] = updated;
+    await _updateTimeCapsules(list, libraryStore: libraryStore);
+    return updated;
+  }
+
+  /// 删除指定时光胶囊信。
+  Future<bool> deleteTimeCapsule(
+    String id, {
+    AlbumLibraryStore? libraryStore,
+  }) async {
+    final cleanId = id.trim();
+    final existing = _state.parsedTimeCapsules;
+    final next = existing
+        .where((c) => c.id != cleanId)
+        .toList(growable: false);
+    if (next.length == existing.length) return false;
+    await _updateTimeCapsules(next, libraryStore: libraryStore);
+    return true;
+  }
+
+  /// 导入伴侣寄来的 `.withyou-capsule` 时光胶囊信，保留锁定态等待到期日启封。
+  Future<TimeCapsuleEntry> importPartnerCapsule(
+    TimeCapsuleEntry entry, {
+    AlbumLibraryStore? libraryStore,
+  }) async {
+    final existing = List<TimeCapsuleEntry>.of(_state.parsedTimeCapsules);
+    final safePhotos = entry.attachedPhotoPaths
+        .map((p) => p.trim())
+        .where((p) => p.isNotEmpty && _isPublicSafePhotoPath(p))
+        .toList(growable: false);
+    var targetId = entry.id.trim();
+    if (targetId.isEmpty) {
+      targetId =
+          'partner_capsule_${DateTime.now().millisecondsSinceEpoch}_${existing.length}';
+    }
+    final sanitized = entry.copyWith(
+      id: targetId,
+      attachedPhotoPaths: safePhotos,
+      isFromPartner: true,
+      status: TimeCapsuleStatus.sealed,
+      clearOpenedAt: true,
+    );
+    final dupIdx = existing.indexWhere((c) => c.id == sanitized.id);
+    if (dupIdx >= 0) {
+      // 幂等防重：若已导入且仍待启封则刷新，若已启封则保持不降级为未拆
+      if (existing[dupIdx].isOpened) {
+        return existing[dupIdx];
+      }
+      existing[dupIdx] = sanitized;
+    } else {
+      existing.insert(0, sanitized);
+    }
+    await _updateTimeCapsules(existing, libraryStore: libraryStore);
+    return sanitized;
+  }
+
+  // ==================== 持久化读写与桌面小组件/提醒同步 ====================
 
   /// 加载 `rituals_state.json`（幂等防重入）。
   Future<void> load() {
@@ -465,7 +823,7 @@ class RitualsStore extends ChangeNotifier {
     };
   }
 
-  /// 构建纪念日离线提醒调度载荷（包含公历与农历字段）。
+  /// 构建纪念日与待启封时光胶囊离线提醒调度载荷（包含公/农历纪念日与待启封胶囊）。
   Map<String, dynamic> buildRemindersPayload(AlbumLibraryStore libraryStore) {
     final items = libraryStore.anniversaries
         .map(
@@ -481,9 +839,20 @@ class RitualsStore extends ChangeNotifier {
           },
         )
         .toList(growable: false);
+    final capsules = sealedTimeCapsules
+        .where((c) => c.unlockAtMs > 0)
+        .map(
+          (c) => <String, dynamic>{
+            'id': c.id,
+            'title': c.title,
+            'unlockAtMs': c.unlockAtMs,
+          },
+        )
+        .toList(growable: false);
     return <String, dynamic>{
       'coupleLabel': libraryStore.coupleLabel,
       'anniversaries': items,
+      'capsules': capsules,
     };
   }
 
@@ -518,7 +887,7 @@ class RitualsStore extends ChangeNotifier {
     final trimmed = path.trim();
     if (trimmed.isEmpty) return false;
     final normalized = trimmed.replaceAll('\\', '/').toLowerCase();
-    // 严禁任何私密暗室加密路径进入小组件快照
+    // 严禁任何私密暗室加密路径进入小组件快照或公开胶囊
     if (normalized.contains('/private_vault/') ||
         normalized.contains('/vault_media/') ||
         normalized.contains('/vault_thumbs/') ||
@@ -528,7 +897,7 @@ class RitualsStore extends ChangeNotifier {
     return true;
   }
 
-  /// 从 [libraryStore] 同步脱敏小组件快照并刷新离线纪念日提醒调度。
+  /// 从 [libraryStore] 同步脱敏小组件快照并刷新离线纪念日与时光胶囊到期提醒调度。
   Future<void> syncFromLibrary(AlbumLibraryStore libraryStore) async {
     final snapshot = buildWidgetSnapshot(libraryStore);
     final reminders = buildRemindersPayload(libraryStore);

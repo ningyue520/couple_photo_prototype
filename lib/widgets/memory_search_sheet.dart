@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
 import '../models/vision_cluster_model.dart';
+import '../pages/motion_moments_page.dart';
 import '../pages/vision_cluster_page.dart';
 import '../services/album_library_store.dart';
 import '../services/memory_interaction_store.dart';
@@ -11,6 +12,7 @@ import '../services/offline_vision_service.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
+import 'gallery_page_route.dart';
 import 'liquid_glass.dart';
 import 'spring_pressable.dart';
 
@@ -25,6 +27,7 @@ Future<void> showMemorySearchSheet(
   required ValueChanged<AlbumModel> onOpenAlbum,
   required void Function(List<LibraryPhotoEntry> entries, int index)
   onOpenPhoto,
+  VoidCallback? onOpenMotionMoments,
 }) {
   V3HapticsBridge.trigger('light_tap');
   return showModalBottomSheet<void>(
@@ -38,6 +41,7 @@ Future<void> showMemorySearchSheet(
         theme: theme,
         onOpenAlbum: onOpenAlbum,
         onOpenPhoto: onOpenPhoto,
+        onOpenMotionMoments: onOpenMotionMoments,
       );
     },
   );
@@ -50,6 +54,7 @@ class _MemorySearchSheetBody extends StatefulWidget {
     required this.theme,
     required this.onOpenAlbum,
     required this.onOpenPhoto,
+    this.onOpenMotionMoments,
   });
 
   final AlbumLibraryStore libraryStore;
@@ -57,6 +62,7 @@ class _MemorySearchSheetBody extends StatefulWidget {
   final AdaptivePhotoTheme theme;
   final ValueChanged<AlbumModel> onOpenAlbum;
   final void Function(List<LibraryPhotoEntry> entries, int index) onOpenPhoto;
+  final VoidCallback? onOpenMotionMoments;
 
   @override
   State<_MemorySearchSheetBody> createState() => _MemorySearchSheetBodyState();
@@ -221,6 +227,12 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     final visionClusters = trimmed.isEmpty
         ? _nonEmptyVisionClusters()
         : const <({VisionCategory category, List<LibraryPhotoEntry> entries})>[];
+    final motionEntries = trimmed.isEmpty && widget.libraryStore.motionPhotoCount > 0
+        ? widget.libraryStore.allMotionPhotoEntries()
+        : const <LibraryPhotoEntry>[];
+    final bool hasMotionCard = motionEntries.isNotEmpty;
+    final int totalClusterCards =
+        (hasMotionCard ? 1 : 0) + visionClusters.length;
 
     return Padding(
       padding: EdgeInsets.fromLTRB(10, 0, 10, media.viewInsets.bottom + 10),
@@ -331,7 +343,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: <Widget>[
-                            if (visionClusters.isNotEmpty) ...<Widget>[
+                            if (totalClusterCards > 0) ...<Widget>[
                               Text(
                                 '智能视觉聚落',
                                 key: const Key('search_vision_clusters_title'),
@@ -347,11 +359,170 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
                                   key: const Key('search_vision_clusters_strip'),
                                   scrollDirection: Axis.horizontal,
                                   physics: const BouncingScrollPhysics(),
-                                  itemCount: visionClusters.length,
+                                  itemCount: totalClusterCards,
                                   separatorBuilder: (_, _) =>
                                       const SizedBox(width: 10),
                                   itemBuilder: (context, index) {
-                                    final item = visionClusters[index];
+                                    // 首位补充「动态瞬间」小封面卡（当库内有实况/动图时）
+                                    if (hasMotionCard && index == 0) {
+                                      final cover = motionEntries.first.photo;
+                                      return SpringPressable(
+                                        key: const Key(
+                                          'search_vision_cluster_motion',
+                                        ),
+                                        onTap: () {
+                                          V3HapticsBridge.trigger('light_tap');
+                                          final navigator =
+                                              Navigator.of(context);
+                                          navigator.pop();
+                                          if (widget.onOpenMotionMoments !=
+                                              null) {
+                                            widget.onOpenMotionMoments!();
+                                          } else {
+                                            navigator.push<void>(
+                                              GalleryPageRoute<void>(
+                                                builder: (_) =>
+                                                    MotionMomentsPage(
+                                                  libraryStore:
+                                                      widget.libraryStore,
+                                                  interactionStore:
+                                                      widget.interactionStore,
+                                                ),
+                                              ),
+                                            );
+                                          }
+                                        },
+                                        borderRadius: 16,
+                                        rippleColor: theme.accent,
+                                        child: Container(
+                                          width: 96,
+                                          decoration: BoxDecoration(
+                                            borderRadius:
+                                                BorderRadius.circular(16),
+                                            color: theme.cardSurfaceBg,
+                                            border: Border.all(
+                                              color: theme.cardBorderColor,
+                                              width: theme.cardBorderWidth,
+                                            ),
+                                          ),
+                                          clipBehavior: Clip.antiAlias,
+                                          child: Stack(
+                                            fit: StackFit.expand,
+                                            children: <Widget>[
+                                              Image(
+                                                image: PhotoImageProviders
+                                                    .stillForTier(
+                                                  cover.assetPath,
+                                                  tier:
+                                                      PhotoDecodeTier.microGrid,
+                                                  logicalScreenWidth: 160,
+                                                  devicePixelRatio: dpr,
+                                                  isAnimated:
+                                                      cover.isAnimatedImage,
+                                                ),
+                                                fit: BoxFit.cover,
+                                                gaplessPlayback: true,
+                                                errorBuilder: (_, _, _) =>
+                                                    ColoredBox(
+                                                  color: theme.surfaceSecondary,
+                                                ),
+                                              ),
+                                              const IgnorePointer(
+                                                child: DecoratedBox(
+                                                  decoration: BoxDecoration(
+                                                    gradient: LinearGradient(
+                                                      begin:
+                                                          Alignment.topCenter,
+                                                      end: Alignment
+                                                          .bottomCenter,
+                                                      stops: <double>[
+                                                        0.35,
+                                                        1.0,
+                                                      ],
+                                                      colors: <Color>[
+                                                        Color(0x001E1B18),
+                                                        Color(0xB81E1B18),
+                                                      ],
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                              Positioned(
+                                                top: 6,
+                                                left: 6,
+                                                child: Container(
+                                                  padding: const EdgeInsets
+                                                      .symmetric(
+                                                    horizontal: 5,
+                                                    vertical: 2,
+                                                  ),
+                                                  decoration: BoxDecoration(
+                                                    borderRadius:
+                                                        BorderRadius.circular(
+                                                      6,
+                                                    ),
+                                                    color: const Color(
+                                                      0x991E1B18,
+                                                    ),
+                                                  ),
+                                                  child: const Text(
+                                                    'LIVE',
+                                                    style: TextStyle(
+                                                      color: Colors.white,
+                                                      fontSize: 8.5,
+                                                      fontWeight:
+                                                          FontWeight.w700,
+                                                      letterSpacing: 0.4,
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                              Positioned(
+                                                left: 8,
+                                                right: 8,
+                                                bottom: 7,
+                                                child: Column(
+                                                  crossAxisAlignment:
+                                                      CrossAxisAlignment.start,
+                                                  mainAxisSize:
+                                                      MainAxisSize.min,
+                                                  children: <Widget>[
+                                                    const Text(
+                                                      '动态瞬间',
+                                                      maxLines: 1,
+                                                      overflow:
+                                                          TextOverflow.ellipsis,
+                                                      style: TextStyle(
+                                                        color: Colors.white,
+                                                        fontSize: 12,
+                                                        fontWeight:
+                                                            FontWeight.w600,
+                                                      ),
+                                                    ),
+                                                    Text(
+                                                      '${motionEntries.length} 帧',
+                                                      style: TextStyle(
+                                                        color: Colors.white
+                                                            .withValues(
+                                                          alpha: 0.84,
+                                                        ),
+                                                        fontSize: 10.2,
+                                                        fontFeatures:
+                                                            ThemeTypography
+                                                                .tabularFigures,
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      );
+                                    }
+
+                                    final item = visionClusters[
+                                        hasMotionCard ? index - 1 : index];
                                     final cover = item.entries.first.photo;
                                     return SpringPressable(
                                       key: ValueKey<String>(

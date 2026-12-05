@@ -943,6 +943,11 @@ class MediaImportController(
         if (exifSummary != null) {
             record["exifSummary"] = exifSummary
         }
+        val latLong = extractValidGpsLatLong(exif)
+        if (latLong != null) {
+            record["latitude"] = latLong.first
+            record["longitude"] = latLong.second
+        }
         if (resolvedMediaType == MotionPhotoParser.MEDIA_TYPE_MOTION_PHOTO && validMotionVideoPath != null) {
             record["motionVideoPath"] = validMotionVideoPath
             val durationMs = motionMeta.motionDurationMs
@@ -1044,6 +1049,77 @@ class MediaImportController(
             else -> "GMT$trimmed"
         }
         return TimeZone.getTimeZone(tzId)
+    }
+
+    private fun extractValidGpsLatLong(exif: ExifInterface?): Pair<Double, Double>? {
+        if (exif == null) return null
+        return try {
+            val coords = exif.latLong ?: return null
+            if (coords.size < 2) return null
+            val lat = coords[0]
+            val lng = coords[1]
+            if (!lat.isFinite() || !lng.isFinite()) return null
+            if (lat < -90.0 || lat > 90.0 || lng < -180.0 || lng > 180.0) return null
+            if (lat == 0.0 && lng == 0.0) return null
+            lat to lng
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * 低优后台批量补读已有老照片的 EXIF GPS 经纬度（仅读 EXIF 头不解码像素，千图 < 1.5s）。
+     * 严守隐私隔离：仅允许读取本应用公开 `user_photos/` 目录内的单层照片文件，绝不触碰暗室或路径穿越。
+     */
+    fun backfillPhotoGpsBatch(paths: List<String>, result: MethodChannel.Result) {
+        val safeInputs = paths.mapNotNull { it.trim().takeIf { s -> s.isNotEmpty() } }.distinct().take(200)
+        if (safeInputs.isEmpty()) {
+            result.success(mapOf("results" to emptyMap<String, Any>()))
+            return
+        }
+        queryWorker.execute {
+            val out = LinkedHashMap<String, Map<String, Double>>()
+            val allowedPhotosCanon = try {
+                photosDir.canonicalPath.replace('\\', '/')
+            } catch (_: Exception) {
+                ""
+            }
+            for (rawPath in safeInputs) {
+                if (!VisionLabelMapper.isAllowedVisionPath(rawPath) ||
+                    VisionLabelMapper.isContentUri(rawPath) ||
+                    VisionLabelMapper.isFlutterAssetPath(rawPath)
+                ) {
+                    continue
+                }
+                val file = try {
+                    File(rawPath).canonicalFile
+                } catch (_: Exception) {
+                    continue
+                }
+                val canon = file.absolutePath.replace('\\', '/')
+                if (allowedPhotosCanon.isEmpty() || !canon.startsWith("$allowedPhotosCanon/")) {
+                    continue
+                }
+                if (!file.isFile || !file.canRead() || file.length() <= 0L) continue
+                val coords = try {
+                    extractValidGpsLatLong(ExifInterface(file.absolutePath))
+                } catch (_: Exception) {
+                    null
+                }
+                if (coords != null) {
+                    out[rawPath] = mapOf(
+                        "latitude" to coords.first,
+                        "longitude" to coords.second,
+                    )
+                }
+            }
+            main.post {
+                try {
+                    result.success(mapOf("results" to out))
+                } catch (_: Exception) {
+                }
+            }
+        }
     }
 
     private fun buildExifSummary(exif: ExifInterface?): String? {

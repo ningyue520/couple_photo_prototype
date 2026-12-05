@@ -311,19 +311,15 @@ void main() {
           reason: '$label 应展示最近纪念日名称',
         );
 
-        final motionEntry = find.byKey(const Key('home_motion_moments_entry'));
-        await tester.scrollUntilVisible(
-          motionEntry,
-          -120,
-          scrollable: find
-              .descendant(
-                of: find.byType(CustomScrollView).first,
-                matching: find.byType(Scrollable),
-              )
-              .first,
+        // V8.0-M4：彻底移除首页相册顶部「动态瞬间」大横条，改为从搜索页空态智能聚落首位进入
+        expect(find.byKey(const Key('home_motion_moments_entry')), findsNothing);
+        await tester.tap(find.byIcon(Icons.search_rounded));
+        await _pumpFrames(tester, 360);
+        final searchMotionCard = find.byKey(
+          const Key('search_vision_cluster_motion'),
         );
-        await _pumpFrames(tester, 180);
-        await tester.tap(motionEntry);
+        expect(searchMotionCard, findsOneWidget);
+        await tester.tap(searchMotionCard);
         await _pumpFrames(tester, 400);
         expect(find.byType(MotionMomentsPage), findsOneWidget);
 
@@ -676,21 +672,25 @@ void main() {
         find.descendant(of: mainStage, matching: find.text(secondTitle)),
         findsOneWidget,
       );
-      // 下方抽屉必须包含第 1 本且不重复展示当前桌立册
+      // 下方方式 C 分类叠牌抽屉必须展示包含第 1 本标题的分类合集摘要
       final scrollable = find
           .descendant(
             of: find.byType(CustomScrollView).first,
             matching: find.byType(Scrollable),
           )
           .first;
+      final firstInDrawer = find.textContaining(firstTitle);
       await tester.scrollUntilVisible(
-        find.text(firstTitle),
+        firstInDrawer,
         150,
         scrollable: scrollable,
       );
       await _pumpFrames(tester, 180);
-      expect(find.text(firstTitle), findsOneWidget);
-      expect(find.text(secondTitle), findsOneWidget);
+      expect(firstInDrawer, findsWidgets);
+      expect(
+        find.descendant(of: mainStage, matching: find.text(secondTitle)),
+        findsOneWidget,
+      );
 
       // 滚回顶部后，外部调用 createAlbum 新建「夜色星空露营」并包含超长 60 字图注
       tester.state<ScrollableState>(scrollable).position.jumpTo(0.0);

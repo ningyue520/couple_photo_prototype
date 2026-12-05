@@ -6,9 +6,11 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.system.Os
+import android.view.OrientationEventListener
 import android.view.Surface
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
@@ -90,14 +92,18 @@ class OverlayCameraController(
     private var cameraProvider: ProcessCameraProvider? = null
     private var activeCamera: Camera? = null
     private var activeImageCapture: ImageCapture? = null
+    private var activeSurfaceProducer: TextureRegistry.SurfaceProducer? = null
     private var activeTextureEntry: TextureRegistry.SurfaceTextureEntry? = null
     private var activeSurface: Surface? = null
+    private var orientationEventListener: OrientationEventListener? = null
     private var activeLensFacing: String = "back"
     private var activeAspectRatio: String = "4_3"
     private var activeFlashMode: Int = ImageCapture.FLASH_MODE_OFF
     private var lastBufferWidth: Int = 1200
     private var lastBufferHeight: Int = 1600
     private var lastRotationDegrees: Int = 0
+    private var lastSensorOrientation: Int = 90
+    private var activeHandlesCropAndRotation: Boolean = true
 
     private val captureInFlight = AtomicBoolean(false)
     @Volatile
@@ -229,6 +235,7 @@ class OverlayCameraController(
 
     /** 切后台或锁屏瞬间立刻解绑 CameraX 释放硬件，杜绝后台发热耗电。 */
     fun onHostPaused() {
+        disableOrientationListener()
         try {
             cameraProvider?.unbindAll()
         } catch (_: Exception) {
@@ -357,16 +364,31 @@ class OverlayCameraController(
                         .setAspectRatioStrategy(aspectStrategy)
                         .build()
 
-                    val textureEntry = activeTextureEntry ?: registry.createSurfaceTexture().also {
-                        activeTextureEntry = it
+                    val displaySurfaceRotation = currentDisplaySurfaceRotation()
+                    val displayRotationDeg = surfaceRotationToDegrees(displaySurfaceRotation)
+
+                    val surfaceProducer = activeSurfaceProducer ?: try {
+                        registry.createSurfaceProducer().also { activeSurfaceProducer = it }
+                    } catch (_: Throwable) {
+                        null
                     }
+                    val textureEntry = if (surfaceProducer == null) {
+                        activeTextureEntry ?: registry.createSurfaceTexture().also { activeTextureEntry = it }
+                    } else {
+                        null
+                    }
+                    val textureId = surfaceProducer?.id() ?: textureEntry!!.id()
+                    val handlesCropAndRotation = surfaceProducer?.handlesCropAndRotation() ?: true
+                    activeHandlesCropAndRotation = handlesCropAndRotation
 
                     val preview = Preview.Builder()
                         .setResolutionSelector(resolutionSelector)
+                        .setTargetRotation(displaySurfaceRotation)
                         .build()
                     val imageCapture = ImageCapture.Builder()
                         .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
                         .setResolutionSelector(resolutionSelector)
+                        .setTargetRotation(displaySurfaceRotation)
                         .setFlashMode(activeFlashMode)
                         .build()
 
@@ -382,21 +404,32 @@ class OverlayCameraController(
                                 isFrontMirror = activeLensFacing == "front",
                                 bufferWidth = res.width,
                                 bufferHeight = res.height,
+                                handlesCropAndRotation = activeHandlesCropAndRotation,
+                                sensorOrientation = lastSensorOrientation,
+                                displayRotation = surfaceRotationToDegrees(currentDisplaySurfaceRotation()),
                             )
                         }
 
-                        val st = textureEntry.surfaceTexture()
-                        st.setDefaultBufferSize(res.width, res.height)
-                        activeSurface?.release()
-                        val surface = Surface(st)
-                        activeSurface = surface
-                        request.provideSurface(surface, mainExecutor) {
-                            try {
-                                surface.release()
-                            } catch (_: Exception) {
+                        if (surfaceProducer != null) {
+                            surfaceProducer.setSize(res.width, res.height)
+                            val producerSurface = surfaceProducer.surface
+                            request.provideSurface(producerSurface, mainExecutor) {
+                                // SurfaceProducer 负责自身 Surface 生命周期，勿在此重复 release
                             }
-                            if (activeSurface === surface) {
-                                activeSurface = null
+                        } else {
+                            val st = textureEntry!!.surfaceTexture()
+                            st.setDefaultBufferSize(res.width, res.height)
+                            activeSurface?.release()
+                            val surface = Surface(st)
+                            activeSurface = surface
+                            request.provideSurface(surface, mainExecutor) {
+                                try {
+                                    surface.release()
+                                } catch (_: Exception) {
+                                }
+                                if (activeSurface === surface) {
+                                    activeSurface = null
+                                }
                             }
                         }
                     }
@@ -405,14 +438,17 @@ class OverlayCameraController(
                     val boundCamera = provider.bindToLifecycle(activity, selector, preview, imageCapture)
                     activeCamera = boundCamera
                     activeImageCapture = imageCapture
+                    enableOrientationListener()
 
                     val resInfo = preview.resolutionInfo
                     val previewWidth = resInfo?.resolution?.width ?: lastBufferWidth
                     val previewHeight = resInfo?.resolution?.height ?: lastBufferHeight
-                    val rotationDegrees = resInfo?.rotationDegrees ?: boundCamera.cameraInfo.sensorRotationDegrees
+                    val sensorOrientation = boundCamera.cameraInfo.sensorRotationDegrees
+                    val rotationDegrees = resInfo?.rotationDegrees ?: sensorOrientation
                     lastBufferWidth = previewWidth
                     lastBufferHeight = previewHeight
                     lastRotationDegrees = rotationDegrees
+                    lastSensorOrientation = sensorOrientation
 
                     val zoomState = boundCamera.cameraInfo.zoomState.value
                     val minZoom = (zoomState?.minZoomRatio ?: 1.0f).toDouble()
@@ -424,14 +460,20 @@ class OverlayCameraController(
                         isFrontMirror = resolvedLens == "front",
                         bufferWidth = previewWidth,
                         bufferHeight = previewHeight,
+                        handlesCropAndRotation = handlesCropAndRotation,
+                        sensorOrientation = sensorOrientation,
+                        displayRotation = displayRotationDeg,
                     )
 
                     result.success(
                         mapOf(
-                            "textureId" to textureEntry.id(),
+                            "textureId" to textureId,
                             "previewWidth" to previewWidth,
                             "previewHeight" to previewHeight,
                             "rotationDegrees" to rotationDegrees,
+                            "handlesCropAndRotation" to handlesCropAndRotation,
+                            "sensorOrientation" to sensorOrientation,
+                            "displayRotation" to displayRotationDeg,
                             "isFrontMirror" to (resolvedLens == "front"),
                             "hasFront" to hasFront,
                             "hasBack" to hasBack,
@@ -756,6 +798,7 @@ class OverlayCameraController(
     }
 
     private fun releaseCamera(clearCache: Boolean) {
+        disableOrientationListener()
         try {
             cameraProvider?.unbindAll()
         } catch (_: Exception) {
@@ -767,6 +810,11 @@ class OverlayCameraController(
         } catch (_: Exception) {
         }
         activeSurface = null
+        try {
+            activeSurfaceProducer?.release()
+        } catch (_: Exception) {
+        }
+        activeSurfaceProducer = null
         try {
             activeTextureEntry?.release()
         } catch (_: Exception) {
@@ -780,15 +828,70 @@ class OverlayCameraController(
         }
     }
 
+    private fun currentDisplaySurfaceRotation(): Int {
+        return try {
+            val rotation = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                activity.display?.rotation
+            } else {
+                @Suppress("DEPRECATION")
+                activity.windowManager.defaultDisplay?.rotation
+            }
+            rotation ?: Surface.ROTATION_0
+        } catch (_: Exception) {
+            Surface.ROTATION_0
+        }
+    }
+
+    private fun surfaceRotationToDegrees(surfaceRotation: Int): Int = when (surfaceRotation) {
+        Surface.ROTATION_90 -> 90
+        Surface.ROTATION_180 -> 180
+        Surface.ROTATION_270 -> 270
+        else -> 0
+    }
+
+    private fun enableOrientationListener() {
+        disableOrientationListener()
+        val listener = object : OrientationEventListener(activity) {
+            override fun onOrientationChanged(orientation: Int) {
+                if (orientation == ORIENTATION_UNKNOWN) return
+                val targetRotation = when {
+                    orientation >= 45 && orientation < 135 -> Surface.ROTATION_270
+                    orientation >= 135 && orientation < 225 -> Surface.ROTATION_180
+                    orientation >= 225 && orientation < 315 -> Surface.ROTATION_90
+                    else -> Surface.ROTATION_0
+                }
+                activeImageCapture?.targetRotation = targetRotation
+            }
+        }
+        if (listener.canDetectOrientation()) {
+            listener.enable()
+            orientationEventListener = listener
+        }
+    }
+
+    private fun disableOrientationListener() {
+        try {
+            orientationEventListener?.disable()
+        } catch (_: Exception) {
+        }
+        orientationEventListener = null
+    }
+
     private fun emitTransformEvent(
         rotationDegrees: Int,
         isFrontMirror: Boolean,
         bufferWidth: Int,
         bufferHeight: Int,
+        handlesCropAndRotation: Boolean = activeHandlesCropAndRotation,
+        sensorOrientation: Int = lastSensorOrientation,
+        displayRotation: Int = surfaceRotationToDegrees(currentDisplaySurfaceRotation()),
     ) {
         val payload = mapOf(
             "type" to "transform",
             "rotationDegrees" to rotationDegrees,
+            "handlesCropAndRotation" to handlesCropAndRotation,
+            "sensorOrientation" to sensorOrientation,
+            "displayRotation" to displayRotation,
             "isFrontMirror" to isFrontMirror,
             "bufferWidth" to bufferWidth,
             "bufferHeight" to bufferHeight,

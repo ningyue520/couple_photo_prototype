@@ -237,6 +237,54 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
           .scheduleIdleIndexing(_libraryStore, _interactionStore)
           .catchError((Object _) {}),
     );
+
+    if (!mounted || _disposed || _isStorageFrozen) return;
+
+    // 8. 空闲期低优分批补读历史旧照 EXIF 经纬度（仅限公开活跃相册本地文件，严禁触碰暗室与回收站）。
+    unawaited(_backfillLegacyPhotoGpsOnIdle());
+  }
+
+  Future<void> _backfillLegacyPhotoGpsOnIdle() async {
+    if (!mounted || _disposed || _isStorageFrozen) return;
+    try {
+      final candidates = <String>[];
+      final seen = <String>{};
+      for (final entry in _libraryStore.allPhotoEntries()) {
+        final photo = entry.photo;
+        if (!photo.isLocalFile ||
+            (photo.latitude != null && photo.longitude != null)) {
+          continue;
+        }
+        final path = photo.assetPath.trim();
+        final lower = path.toLowerCase();
+        if (path.isEmpty ||
+            lower.contains('private_vault') ||
+            lower.endsWith('.wyv')) {
+          continue;
+        }
+        if (seen.add(path)) {
+          candidates.add(path);
+        }
+      }
+      if (candidates.isEmpty) return;
+
+      const int batchSize = 48;
+      for (var i = 0; i < candidates.length; i += batchSize) {
+        if (!mounted || _disposed || _isStorageFrozen) return;
+        final end = (i + batchSize < candidates.length)
+            ? i + batchSize
+            : candidates.length;
+        final batch = candidates.sublist(i, end);
+        final results = await MediaImportService.instance
+            .backfillPhotoGpsBatch(batch);
+        if (!mounted || _disposed || _isStorageFrozen) return;
+        if (results.isNotEmpty) {
+          _libraryStore.applyPhotoGpsResults(results);
+        }
+      }
+    } catch (_) {
+      // 旧照 GPS 懒补读为纯增强任务，异常静默降级不影响主流程
+    }
   }
 
   @override

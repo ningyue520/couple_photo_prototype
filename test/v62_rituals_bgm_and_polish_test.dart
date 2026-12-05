@@ -498,18 +498,18 @@ void main() {
         await _pumpFrames(tester, 400);
 
         expect(find.byKey(const Key('home_memories_capsule')), findsNothing);
+        // V8.0-M4：彻底移除首页相册顶部「动态瞬间」大横条，无胶囊时顶格呈现主画报
         final motionEntryFinder = find.byKey(
           const Key('home_motion_moments_entry'),
         );
-        final featuredTitleFinder = find.text('纯动态置顶画册');
-        expect(motionEntryFinder, findsOneWidget);
-        expect(featuredTitleFinder, findsOneWidget);
-        expect(
-          tester.getTopLeft(motionEntryFinder).dy,
-          lessThan(tester.getTopLeft(featuredTitleFinder).dy),
+        final featuredTitleFinder = find.descendant(
+          of: find.byKey(const Key('desk_main_frame_stage')),
+          matching: find.text('纯动态置顶画册'),
         );
+        expect(motionEntryFinder, findsNothing);
+        expect(featuredTitleFinder, findsOneWidget);
 
-        // 2) 加入往年今日照片：胶囊占据画报上方唯一槽位，动态瞬间自动顺延至画报下方
+        // 2) 加入往年今日照片：胶囊占据画报上方唯一槽位
         storeNoCapsule.createAlbum(
           title: '往年相册',
           initialPhotos: <PhotoItem>[
@@ -527,12 +527,10 @@ void main() {
 
         final capsuleFinder = find.byKey(const Key('home_memories_capsule'));
         expect(capsuleFinder, findsOneWidget);
-        expect(motionEntryFinder, findsOneWidget);
+        expect(motionEntryFinder, findsNothing);
         final capsuleY = tester.getTopLeft(capsuleFinder).dy;
         final featuredY = tester.getTopLeft(featuredTitleFinder).dy;
-        final motionY = tester.getTopLeft(motionEntryFinder).dy;
         expect(capsuleY, lessThan(featuredY));
-        expect(motionY, greaterThan(featuredY));
 
         // 3) 收起胶囊 -> 变成紧凑折叠条；点折叠条重新展开
         await tester.tap(find.byKey(const Key('home_memories_capsule_dismiss')));

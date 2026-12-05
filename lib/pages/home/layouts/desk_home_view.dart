@@ -12,6 +12,7 @@ import '../../../theme/app_theme.dart';
 import '../../../theme/gallery_theme_pack.dart';
 import '../../../theme/theme_typography.dart';
 import '../../../utils/image_providers.dart';
+import '../../../widgets/card_swap_stack.dart';
 import '../../../widgets/framed_photo_shell.dart';
 import '../../../widgets/spring_pressable.dart';
 import '../home_album_cards.dart';
@@ -136,7 +137,7 @@ class DeskHomeCategoryPage extends StatefulWidget {
     required this.capsuleDismissed,
     required this.capsuleWidget,
     required this.motionEntries,
-    required this.motionEntryWidget,
+    this.motionEntryWidget,
     required this.onOpenAlbum,
     required this.onLongPressAlbum,
     this.onPlayAlbum,
@@ -146,6 +147,11 @@ class DeskHomeCategoryPage extends StatefulWidget {
     required this.onCapsuleQuickTap,
     required this.onScrollDelta,
     this.onFocusedAlbumChanged,
+    this.availableCategories = const <String>[],
+    this.isPageActive = true,
+    this.onSelectCategory,
+    this.onBrowseCategoryPhotos,
+    this.onHighlightNewConsumed,
   });
 
   final String category;
@@ -177,6 +183,11 @@ class DeskHomeCategoryPage extends StatefulWidget {
   final VoidCallback onCapsuleQuickTap;
   final void Function(double delta, double pixels) onScrollDelta;
   final ValueChanged<String?>? onFocusedAlbumChanged;
+  final List<String> availableCategories;
+  final bool isPageActive;
+  final ValueChanged<String>? onSelectCategory;
+  final ValueChanged<List<LibraryPhotoEntry>>? onBrowseCategoryPhotos;
+  final VoidCallback? onHighlightNewConsumed;
 
   @override
   State<DeskHomeCategoryPage> createState() => _DeskHomeCategoryPageState();
@@ -184,6 +195,8 @@ class DeskHomeCategoryPage extends StatefulWidget {
 
 class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
   final ValueNotifier<String?> _focusedAlbumId = ValueNotifier<String?>(null);
+  final ValueNotifier<int> _deckGlintEpoch = ValueNotifier<int>(0);
+  final ValueNotifier<bool> _mainFrameInView = ValueNotifier<bool>(true);
 
   @override
   void initState() {
@@ -200,6 +213,8 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
   @override
   void dispose() {
     _focusedAlbumId.dispose();
+    _deckGlintEpoch.dispose();
+    _mainFrameInView.dispose();
     super.dispose();
   }
 
@@ -257,13 +272,115 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
     if (albums.isEmpty) return;
     final safeIdx = index.clamp(0, albums.length - 1);
     final targetId = albums[safeIdx].albumId;
-    _setFocusedAlbumId(targetId);
+    if (_focusedAlbumId.value != targetId) {
+      _setFocusedAlbumId(targetId);
+      _deckGlintEpoch.value += 1;
+    }
+  }
+
+  Future<void> _showUncategorizedAlbumsSheet(
+    BuildContext context,
+    List<AlbumModel> uncategorizedAlbums,
+  ) async {
+    if (uncategorizedAlbums.isEmpty) return;
+    if (uncategorizedAlbums.length == 1) {
+      widget.onOpenAlbum(uncategorizedAlbums.first);
+      return;
+    }
+    final theme = widget.theme;
+    V3HapticsBridge.trigger('light_tap');
+    final selected = await showModalBottomSheet<AlbumModel>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (sheetCtx) {
+        final maxH =
+            (MediaQuery.sizeOf(sheetCtx).height * 0.72).clamp(240.0, 520.0);
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: maxH),
+              child: Container(
+                key: const Key('desk_uncategorized_picker_sheet'),
+                padding: const EdgeInsets.symmetric(vertical: 10),
+                decoration: BoxDecoration(
+                  color: theme.paperFrameBg,
+                  borderRadius: BorderRadius.circular(24),
+                  border: Border.all(
+                    color: theme.cardBorderColor,
+                    width: theme.cardBorderWidth,
+                  ),
+                ),
+                child: Material(
+                  type: MaterialType.transparency,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(20, 6, 20, 10),
+                        child: Text(
+                          '未分类相册（共 ${uncategorizedAlbums.length} 册）',
+                          style: ThemeTypography.sectionHeadingStyle(
+                            color: theme.textPrimary,
+                            fontSize: 15.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      Divider(height: 1, color: theme.dividerColor),
+                      Flexible(
+                        child: ListView.separated(
+                          shrinkWrap: true,
+                          itemCount: uncategorizedAlbums.length,
+                          separatorBuilder: (_, _) =>
+                              Divider(height: 1, color: theme.dividerColor),
+                          itemBuilder: (ctx, idx) {
+                            final album = uncategorizedAlbums[idx];
+                            return ListTile(
+                              title: Text(
+                                album.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(color: theme.textPrimary),
+                              ),
+                              subtitle: Text(
+                                '${album.date} · ${album.photos.length} 帧',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: theme.textSecondary,
+                                ),
+                              ),
+                              trailing: Icon(
+                                Icons.chevron_right_rounded,
+                                size: 18,
+                                color: theme.textSecondary,
+                              ),
+                              onTap: () => Navigator.of(sheetCtx).pop(album),
+                            );
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+    if (selected != null && mounted) {
+      widget.onOpenAlbum(selected);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final albums = widget.filteredAlbums;
     final theme = widget.theme;
+    final bool isAllCategory = widget.category == '全部';
     final screenSize = MediaQuery.sizeOf(context);
     final screenWidth = screenSize.width;
     final screenHeight = screenSize.height;
@@ -286,12 +403,17 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
 
     return NotificationListener<ScrollUpdateNotification>(
       onNotification: (notification) {
-        if (notification.metrics.axis == Axis.vertical &&
-            notification.scrollDelta != null) {
-          widget.onScrollDelta(
-            notification.scrollDelta!,
-            notification.metrics.pixels,
-          );
+        if (notification.metrics.axis == Axis.vertical) {
+          final bool inView = notification.metrics.pixels <= 180.0;
+          if (_mainFrameInView.value != inView) {
+            _mainFrameInView.value = inView;
+          }
+          if (notification.scrollDelta != null) {
+            widget.onScrollDelta(
+              notification.scrollDelta!,
+              notification.metrics.pixels,
+            );
+          }
         }
         return false;
       },
@@ -301,7 +423,73 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
           parent: AlwaysScrollableScrollPhysics(),
         ),
         slivers: <Widget>[
-          if (albums.isEmpty) ...<Widget>[
+          if (!isAllCategory) ...<Widget>[
+            // V8.0-M4 全子分类页统一升级「融合版」：彻底隐藏全局纪念日卡与旧版抽屉
+            if (albums.isEmpty)
+              SliverFillRemaining(
+                hasScrollBody: false,
+                fillOverscroll: false,
+                child: KeyedSubtree(
+                  key: const Key('desk_subcategory_empty_card'),
+                  child: HomeEmptyCategoryState(
+                    category: widget.category,
+                    theme: theme,
+                    safeBottom: widget.safeBottom,
+                    onCreateAlbum: widget.onCreateAlbum,
+                  ),
+                ),
+              )
+            else ...<Widget>[
+              if (!isCompactHeight)
+                const SliverToBoxAdapter(child: SizedBox(height: 6)),
+              // 上半区：分类光影总台 + 3D 切牌
+              SliverToBoxAdapter(
+                child: constrainStage(
+                  Padding(
+                    padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 18),
+                    child: _DeskSubcategoryOverviewCard(
+                      category: widget.category,
+                      albums: albums,
+                      theme: theme,
+                      screenWidth: screenWidth,
+                      dpr: dpr,
+                      nearestAnniversary: widget.category == '纪念日'
+                          ? widget.nearestAnniversary
+                          : null,
+                      onBrowseAllPhotos: (entries) {
+                        if (entries.isNotEmpty &&
+                            widget.onBrowseCategoryPhotos != null) {
+                          widget.onBrowseCategoryPhotos!(entries);
+                        } else if (albums.isNotEmpty) {
+                          widget.onOpenAlbum(albums.first);
+                        }
+                      },
+                      onOpenAlbum: widget.onOpenAlbum,
+                    ),
+                  ),
+                ),
+              ),
+              // 下半区：2 列精装分册网格 + 末尾虚线新建卡位
+              _DeskSubcategoryAlbumsGridSliver(
+                category: widget.category,
+                albums: albums,
+                theme: theme,
+                themeId: widget.themeId,
+                ambientTintEnabled: widget.ambientTintEnabled,
+                screenWidth: screenWidth,
+                dpr: dpr,
+                hPad: hPad,
+                isWide: isWide,
+                maxStageWidth: maxStageWidth,
+                onOpenAlbum: widget.onOpenAlbum,
+                onLongPressAlbum: widget.onLongPressAlbum,
+                onCreateAlbum: widget.onCreateAlbum,
+              ),
+              SliverToBoxAdapter(
+                child: SizedBox(height: widget.safeBottom + 104),
+              ),
+            ],
+          ] else if (albums.isEmpty) ...<Widget>[
             if (widget.capsuleWidget != null)
               SliverToBoxAdapter(
                 child: constrainStage(
@@ -345,8 +533,9 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
               ),
             ),
           ] else ...<Widget>[
-            if (!isCompactHeight) const SliverToBoxAdapter(child: SizedBox(height: 6)),
-            // 单槽位轻书签契约：有胶囊优先置于主相框上方；无胶囊有动态则动态入口置于主相框上方
+            if (!isCompactHeight)
+              const SliverToBoxAdapter(child: SizedBox(height: 6)),
+            // V8.0-M4：彻底移除首页顶部「动态瞬间」大横条；平时 0 遮挡顶格呈现主画报大相框，仅在真实往年今日显示回忆胶囊
             if (widget.capsuleWidget != null)
               SliverToBoxAdapter(
                 child: constrainStage(
@@ -355,26 +544,22 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
                     child: widget.capsuleWidget!,
                   ),
                 ),
-              )
-            else if (widget.motionEntryWidget != null)
-              SliverToBoxAdapter(
-                child: constrainStage(
-                  Padding(
-                    padding: EdgeInsets.fromLTRB(hPad, 0, hPad, sectionGap),
-                    child: widget.motionEntryWidget!,
-                  ),
-                ),
               ),
 
-            // 1. 中央立体装裱「桌立主相框」（局部订阅焦点变化，零整页重建）
+            // 1. 中央立体装裱「桌立主相框」（局部订阅焦点变化 + 实体相纸微光）
             SliverToBoxAdapter(
               child: constrainStage(
                 Padding(
                   padding: EdgeInsets.fromLTRB(hPad, 0, hPad, sectionGap),
-                  child: ValueListenableBuilder<String?>(
-                    valueListenable: _focusedAlbumId,
-                    builder: (context, focusedId, _) {
-                      final focusIdx = _resolveSafeFocusIndex(albums, focusedId);
+                  child: AnimatedBuilder(
+                    animation: Listenable.merge(<Listenable>[
+                      _focusedAlbumId,
+                      _deckGlintEpoch,
+                      _mainFrameInView,
+                    ]),
+                    builder: (context, _) {
+                      final focusIdx =
+                          _resolveSafeFocusIndex(albums, _focusedAlbumId.value);
                       final focusedAlbum = albums[focusIdx];
                       final focusedTheme = AdaptivePhotoTheme.fromAlbumWithPack(
                         focusedAlbum,
@@ -390,6 +575,10 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
                         tilt: widget.tilt,
                         highlightNew:
                             widget.recentlyAddedAlbumId == focusedAlbum.albumId,
+                        onHighlightNewConsumed: widget.onHighlightNewConsumed,
+                        deckChangeEpoch: _deckGlintEpoch.value,
+                        enableTiltGlint:
+                            widget.isPageActive && _mainFrameInView.value,
                         deckIndex: focusIdx,
                         deckTotal: albums.length,
                         compactHeight: isCompactHeight,
@@ -406,7 +595,6 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
             ),
 
             // 2. 桌面下半区「双把玩小物」：左 3D 可抽拉相纸叠 + 右方案 2 轻日历徽章分栏卡
-            // 右卡通过 ValueListenableBuilder.child 复用，拨动左叠切册零重建右卡
             SliverToBoxAdapter(
               child: constrainStage(
                 Padding(
@@ -450,26 +638,11 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
               ),
             ),
 
-            // 若胶囊已占顶部槽位且存在动态瞬间，将动态瞬间入口顺延放在主画框下方（满足绝对位置契约）
-            if (widget.capsuleWidget != null &&
-                widget.motionEntryWidget != null)
-              SliverToBoxAdapter(
-                child: constrainStage(
-                  Padding(
-                    padding: EdgeInsets.fromLTRB(hPad, 0, hPad, sectionGap),
-                    child: widget.motionEntryWidget!,
-                  ),
-                ),
-              ),
-
-            // 3. 桌面下方平滑滚出「全部桌面相册抽屉」（独立 Sliver 局部监听，不漏第 1 册且不重复）
-            _DeskDrawerSliverSection(
+            // 3. V8.0-M4「方式 C」：按非空分类折叠为带 3D 白边叠牌封面的横向合集卡
+            _DeskCategoryFolderStacksSliver(
               albums: albums,
-              focusedAlbumIdListenable: _focusedAlbumId,
+              availableCategories: widget.availableCategories,
               theme: theme,
-              themeId: widget.themeId,
-              ambientTintEnabled: widget.ambientTintEnabled,
-              recentlyAddedAlbumId: widget.recentlyAddedAlbumId,
               coupleSignature: widget.coupleSignature,
               screenWidth: screenWidth,
               dpr: dpr,
@@ -477,8 +650,10 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
               isWide: isWide,
               maxStageWidth: maxStageWidth,
               compactHeight: isCompactHeight,
-              onOpenAlbum: widget.onOpenAlbum,
-              onLongPressAlbum: widget.onLongPressAlbum,
+              onSelectCategory: (catName) =>
+                  widget.onSelectCategory?.call(catName),
+              onTapUncategorized: (uncatAlbums) =>
+                  _showUncategorizedAlbumsSheet(context, uncatAlbums),
               onCreateAlbum: widget.onCreateAlbum,
             ),
 
@@ -493,17 +668,37 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
   }
 }
 
-/// 抽屉区独立 Sliver 状态节点：
-/// 仅在 `_focusedAlbumId` 或相册列表变动时局部刷新抽屉，并过滤掉当前桌立相框展示的相册，
-/// 保证抽牌切换后第 1 本相册不会从目录失踪，也绝不会上下重复出现。
-class _DeskDrawerSliverSection extends StatefulWidget {
-  const _DeskDrawerSliverSection({
+class _CategoryFolderGroup {
+  const _CategoryFolderGroup({
+    required this.name,
     required this.albums,
-    required this.focusedAlbumIdListenable,
+    required this.isUncategorized,
+  });
+
+  final String name;
+  final List<AlbumModel> albums;
+  final bool isUncategorized;
+
+  int get totalPhotos {
+    var sum = 0;
+    for (final a in albums) {
+      sum += a.photos.length;
+    }
+    return sum;
+  }
+
+  String get albumSummary {
+    if (albums.isEmpty) return '';
+    return albums.map((a) => a.title.trim()).where((t) => t.isNotEmpty).join(' · ');
+  }
+}
+
+/// V8.0-M4「方式 C」：按非空分类折叠为带 3D 白边叠牌封面的横向合集卡（1:1 还原定稿视觉）。
+class _DeskCategoryFolderStacksSliver extends StatelessWidget {
+  const _DeskCategoryFolderStacksSliver({
+    required this.albums,
+    required this.availableCategories,
     required this.theme,
-    required this.themeId,
-    required this.ambientTintEnabled,
-    required this.recentlyAddedAlbumId,
     required this.coupleSignature,
     required this.screenWidth,
     required this.dpr,
@@ -511,17 +706,14 @@ class _DeskDrawerSliverSection extends StatefulWidget {
     required this.isWide,
     required this.maxStageWidth,
     required this.compactHeight,
-    required this.onOpenAlbum,
-    required this.onLongPressAlbum,
+    required this.onSelectCategory,
+    required this.onTapUncategorized,
     required this.onCreateAlbum,
   });
 
   final List<AlbumModel> albums;
-  final ValueNotifier<String?> focusedAlbumIdListenable;
+  final List<String> availableCategories;
   final AdaptivePhotoTheme theme;
-  final GalleryThemeId themeId;
-  final bool ambientTintEnabled;
-  final String? recentlyAddedAlbumId;
   final String coupleSignature;
   final double screenWidth;
   final double dpr;
@@ -529,130 +721,129 @@ class _DeskDrawerSliverSection extends StatefulWidget {
   final bool isWide;
   final double maxStageWidth;
   final bool compactHeight;
-  final ValueChanged<AlbumModel> onOpenAlbum;
-  final void Function(AlbumModel album, AdaptivePhotoTheme albumTheme)
-      onLongPressAlbum;
+  final ValueChanged<String> onSelectCategory;
+  final ValueChanged<List<AlbumModel>> onTapUncategorized;
   final VoidCallback onCreateAlbum;
 
-  @override
-  State<_DeskDrawerSliverSection> createState() =>
-      _DeskDrawerSliverSectionState();
-}
-
-class _DeskDrawerSliverSectionState extends State<_DeskDrawerSliverSection> {
-  @override
-  void initState() {
-    super.initState();
-    widget.focusedAlbumIdListenable.addListener(_onFocusChanged);
-  }
-
-  @override
-  void didUpdateWidget(covariant _DeskDrawerSliverSection oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.focusedAlbumIdListenable !=
-        widget.focusedAlbumIdListenable) {
-      oldWidget.focusedAlbumIdListenable.removeListener(_onFocusChanged);
-      widget.focusedAlbumIdListenable.addListener(_onFocusChanged);
-    }
-  }
-
-  @override
-  void dispose() {
-    widget.focusedAlbumIdListenable.removeListener(_onFocusChanged);
-    super.dispose();
-  }
-
-  void _onFocusChanged() {
-    if (mounted) setState(() {});
-  }
-
   Widget _constrainStage(Widget child) {
-    if (!widget.isWide) return child;
+    if (!isWide) return child;
     return Center(
       child: ConstrainedBox(
-        constraints: BoxConstraints(maxWidth: widget.maxStageWidth),
+        constraints: BoxConstraints(maxWidth: maxStageWidth),
         child: child,
       ),
     );
   }
 
+  List<_CategoryFolderGroup> _buildGroups() {
+    final grouped = <String, List<AlbumModel>>{};
+    final uncategorized = <AlbumModel>[];
+    final knownCats = availableCategories
+        .map((c) => c.trim())
+        .where((c) => c.isNotEmpty && c != '全部')
+        .toList(growable: false);
+    final knownSet = knownCats.toSet();
+
+    for (final album in albums) {
+      final cat = album.category.trim();
+      if (cat.isEmpty) {
+        uncategorized.add(album);
+      } else {
+        grouped.putIfAbsent(cat, () => <AlbumModel>[]).add(album);
+      }
+    }
+
+    final result = <_CategoryFolderGroup>[];
+    for (final cat in knownCats) {
+      final list = grouped.remove(cat);
+      if (list != null && list.isNotEmpty) {
+        result.add(
+          _CategoryFolderGroup(
+            name: cat,
+            albums: list,
+            isUncategorized: false,
+          ),
+        );
+      }
+    }
+    // 兜底保留尚未出现在 knownCats 中的非空分类
+    for (final entry in grouped.entries) {
+      if (entry.value.isNotEmpty) {
+        result.add(
+          _CategoryFolderGroup(
+            name: entry.key,
+            albums: entry.value,
+            isUncategorized: !knownSet.contains(entry.key),
+          ),
+        );
+      }
+    }
+    if (uncategorized.isNotEmpty) {
+      result.add(
+        _CategoryFolderGroup(
+          name: '未分类',
+          albums: uncategorized,
+          isUncategorized: true,
+        ),
+      );
+    }
+    return result;
+  }
+
   @override
   Widget build(BuildContext context) {
-    final albums = widget.albums;
-    final focusedId = widget.focusedAlbumIdListenable.value;
-    final effectiveFocusId =
-        (focusedId != null && albums.any((a) => a.albumId == focusedId))
-            ? focusedId
-            : (albums.isNotEmpty ? albums.first.albumId : null);
-
-    final List<AlbumModel> drawerAlbums = albums
-        .where((a) => a.albumId != effectiveFocusId)
-        .toList(growable: false);
-    final Map<String, int> drawerIndices = <String, int>{
-      for (int i = 0; i < drawerAlbums.length; i++) drawerAlbums[i].albumId: i,
-    };
+    final groups = _buildGroups();
 
     return SliverMainAxisGroup(
       slivers: <Widget>[
-        if (drawerAlbums.isNotEmpty || albums.length <= 2)
-          SliverToBoxAdapter(
-            child: _constrainStage(
-              Padding(
-                padding: EdgeInsets.fromLTRB(
-                  widget.hPad,
-                  0,
-                  widget.hPad,
-                  widget.compactHeight ? 0 : 8,
-                ),
-                child: _DeskDrawerSectionHeader(
-                  theme: widget.theme,
-                  drawerCount: drawerAlbums.length,
-                  totalCount: albums.length,
-                  compactHeight: widget.compactHeight,
-                ),
+        SliverToBoxAdapter(
+          child: _constrainStage(
+            Padding(
+              padding: EdgeInsets.fromLTRB(
+                hPad,
+                compactHeight ? 2 : 6,
+                hPad,
+                compactHeight ? 6 : 12,
+              ),
+              child: _DeskDrawerSectionHeader(
+                theme: theme,
+                categoryCount: groups.length,
+                totalCount: albums.length,
+                compactHeight: compactHeight,
               ),
             ),
           ),
-        if (drawerAlbums.isNotEmpty)
+        ),
+        if (groups.isNotEmpty)
           SliverPadding(
-            padding: EdgeInsets.symmetric(horizontal: widget.hPad),
+            padding: EdgeInsets.symmetric(horizontal: hPad),
             sliver: SliverList(
               delegate: SliverChildBuilderDelegate(
                 (context, index) {
-                  final album = drawerAlbums[index];
-                  final albumTheme = AdaptivePhotoTheme.fromAlbumWithPack(
-                    album,
-                    themeId: widget.themeId,
-                    ambientTintEnabled: widget.ambientTintEnabled,
-                  );
-                  return KeyedSubtree(
-                    key: ValueKey<String>(album.albumId),
-                    child: _constrainStage(
-                      Padding(
-                        padding: EdgeInsets.only(
-                          bottom: widget.compactHeight ? 8 : 14,
-                        ),
-                        child: HomeHorizontalAlbumCard(
-                          key: ValueKey<String>('h_card_${album.albumId}'),
-                          album: album,
-                          pageTheme: widget.theme,
-                          albumTheme: albumTheme,
-                          screenWidth: widget.screenWidth,
-                          dpr: widget.dpr,
-                          highlightNew:
-                              widget.recentlyAddedAlbumId == album.albumId,
-                          onOpenAlbum: () => widget.onOpenAlbum(album),
-                          onLongPress: () =>
-                              widget.onLongPressAlbum(album, albumTheme),
-                          showPlayButton: false,
-                        ),
+                  final group = groups[index];
+                  return _constrainStage(
+                    Padding(
+                      padding: EdgeInsets.only(
+                        bottom: compactHeight ? 10 : 14,
+                      ),
+                      child: _DeskCategoryFolderStackCard(
+                        group: group,
+                        theme: theme,
+                        screenWidth: screenWidth,
+                        dpr: dpr,
+                        onTap: () {
+                          V3HapticsBridge.trigger('light_tap');
+                          if (group.isUncategorized) {
+                            onTapUncategorized(group.albums);
+                          } else {
+                            onSelectCategory(group.name);
+                          }
+                        },
                       ),
                     ),
                   );
                 },
-                childCount: drawerAlbums.length,
-                findChildIndexCallback: (key) =>
-                    key is ValueKey<String> ? drawerIndices[key.value] : null,
+                childCount: groups.length,
               ),
             ),
           ),
@@ -661,15 +852,15 @@ class _DeskDrawerSliverSectionState extends State<_DeskDrawerSliverSection> {
             child: _constrainStage(
               Padding(
                 padding: EdgeInsets.fromLTRB(
-                  widget.hPad,
+                  hPad,
                   0,
-                  widget.hPad,
-                  widget.compactHeight ? 4 : 10,
+                  hPad,
+                  compactHeight ? 4 : 10,
                 ),
                 child: HomeCreateAlbumInlineTile(
-                  theme: widget.theme,
-                  coupleSignature: widget.coupleSignature,
-                  onTap: widget.onCreateAlbum,
+                  theme: theme,
+                  coupleSignature: coupleSignature,
+                  onTap: onCreateAlbum,
                 ),
               ),
             ),
@@ -679,8 +870,1058 @@ class _DeskDrawerSliverSectionState extends State<_DeskDrawerSliverSection> {
   }
 }
 
+class _DeskCategoryFolderStackCard extends StatelessWidget {
+  const _DeskCategoryFolderStackCard({
+    required this.group,
+    required this.theme,
+    required this.screenWidth,
+    required this.dpr,
+    required this.onTap,
+  });
+
+  final _CategoryFolderGroup group;
+  final AdaptivePhotoTheme theme;
+  final double screenWidth;
+  final double dpr;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final pack = theme.pack;
+    final bool narrow = screenWidth <= 345;
+    final double cardRadius = pack.cardRadius.clamp(18.0, 24.0);
+    final Color shadowInk =
+        theme.isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
+    final List<BoxShadow> shadows = pack.shadowStrength <= 0.01
+        ? const <BoxShadow>[]
+        : <BoxShadow>[
+            BoxShadow(
+              color: shadowInk.withValues(
+                alpha: (theme.isLight ? 0.05 : 0.22) * pack.shadowStrength,
+              ),
+              blurRadius: 8,
+              offset: const Offset(0, 2.5),
+            ),
+            BoxShadow(
+              color: shadowInk.withValues(
+                alpha: (theme.isLight ? 0.045 : 0.16) * pack.shadowStrength,
+              ),
+              blurRadius: 20,
+              offset: const Offset(0, 8),
+            ),
+          ];
+
+    // 优先抽取最多 3 张不同相册的封面
+    final List<PhotoItem> coverPhotos = <PhotoItem>[];
+    for (final a in group.albums) {
+      final c = a.coverPhotoOrNull;
+      if (c != null) {
+        coverPhotos.add(c);
+        if (coverPhotos.length >= 3) break;
+      }
+    }
+
+    return Semantics(
+      button: true,
+      label:
+          '${group.name}分类，${group.albums.length}册，${group.totalPhotos}帧，轻触查看',
+      child: SpringPressable(
+        key: ValueKey<String>('desk_folder_stack_card_${group.name}'),
+        onTap: onTap,
+        borderRadius: cardRadius,
+        pressedScale: 0.985,
+        rippleColor: theme.accent,
+        child: Container(
+          padding: EdgeInsets.fromLTRB(
+            narrow ? 12 : 14,
+            narrow ? 12 : 14,
+            narrow ? 10 : 14,
+            narrow ? 12 : 14,
+          ),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(cardRadius),
+            color: theme.paperFrameBg,
+            border: Border.all(
+              color: theme.cardBorderColor,
+              width: pack.cardBorderWidth,
+            ),
+            boxShadow: shadows,
+          ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: <Widget>[
+              _DeskCategoryCoverFanStack(
+                covers: coverPhotos,
+                theme: theme,
+                width: narrow ? 102 : 126,
+                height: narrow ? 84 : 100,
+                screenWidth: screenWidth,
+                dpr: dpr,
+              ),
+              SizedBox(width: narrow ? 12 : 15),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Text(
+                      group.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.sectionHeadingStyle(
+                        color: theme.textPrimary,
+                        fontSize: narrow ? 16.5 : 18.0,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 5),
+                    Text(
+                      group.albumSummary.isNotEmpty
+                          ? group.albumSummary
+                          : '${group.albums.length} 本专属分册',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.metaStyle(
+                        color: theme.textSecondary,
+                        fontSize: narrow ? 12.0 : 12.8,
+                        height: 1.38,
+                      ),
+                    ),
+                    const SizedBox(height: 9),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(999),
+                        color: theme.surfaceSecondary.withValues(
+                          alpha: theme.isLight ? 0.72 : 0.62,
+                        ),
+                      ),
+                      child: Text(
+                        '${group.albums.length} 册 · ${group.totalPhotos} 帧',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: ThemeTypography.metaStyle(
+                          color: theme.textSecondary,
+                          fontSize: 11.4,
+                          fontWeight: FontWeight.w500,
+                        ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 6),
+              Icon(
+                Icons.chevron_right_rounded,
+                size: 20,
+                color: theme.textSecondary.withValues(alpha: 0.62),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 方式 C 左侧 3D 白边叠牌封面组（1~3 张错落扇形白边拍立得相纸，1 张时配 2 层纯白空叠纸衬底）。
+class _DeskCategoryCoverFanStack extends StatelessWidget {
+  const _DeskCategoryCoverFanStack({
+    required this.covers,
+    required this.theme,
+    required this.width,
+    required this.height,
+    required this.screenWidth,
+    required this.dpr,
+  });
+
+  final List<PhotoItem> covers;
+  final AdaptivePhotoTheme theme;
+  final double width;
+  final double height;
+  final double screenWidth;
+  final double dpr;
+
+  Widget _buildPaperTile({
+    PhotoItem? photo,
+    required double tileW,
+    required double tileH,
+    bool blankBacking = false,
+  }) {
+    final Color shadowInk =
+        theme.isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
+    return Container(
+      width: tileW,
+      height: tileH,
+      padding: blankBacking ? EdgeInsets.zero : const EdgeInsets.fromLTRB(4.5, 4.5, 4.5, 7.5),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(10),
+        color: theme.paperFrameBg,
+        border: Border.all(
+          color: theme.cardBorderColor,
+          width: 0.6,
+        ),
+        boxShadow: <BoxShadow>[
+          BoxShadow(
+            color: shadowInk.withValues(alpha: theme.isLight ? 0.10 : 0.30),
+            blurRadius: 8,
+            offset: const Offset(0, 3),
+          ),
+        ],
+      ),
+      child: blankBacking
+          ? null
+          : ClipRRect(
+              borderRadius: BorderRadius.circular(6.5),
+              child: photo != null
+                  ? Image(
+                      image: PhotoImageProviders.stillForTier(
+                        photo.assetPath,
+                        tier: PhotoDecodeTier.microGrid,
+                        logicalScreenWidth: screenWidth * 0.3,
+                        devicePixelRatio: dpr,
+                        isAnimated: photo.isAnimatedImage,
+                      ),
+                      fit: BoxFit.cover,
+                      gaplessPlayback: true,
+                      errorBuilder: (_, _, _) => ColoredBox(
+                        color: theme.surfaceSecondary,
+                      ),
+                    )
+                  : ColoredBox(
+                      color: theme.surfaceSecondary.withValues(alpha: 0.72),
+                      child: Icon(
+                        Icons.photo_album_outlined,
+                        size: 20,
+                        color: theme.textSecondary,
+                      ),
+                    ),
+            ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final double tileW = (width * 0.64).clamp(64.0, 82.0);
+    final double tileH = (height * 0.86).clamp(68.0, 86.0);
+
+    final List<Widget> layers = <Widget>[];
+    if (covers.length >= 3) {
+      // 3 张封面扇形错落叠放
+      layers.add(
+        Positioned(
+          left: width - tileW - 2,
+          top: (height - tileH) * 0.62,
+          child: Transform.rotate(
+            angle: 0.11,
+            child: _buildPaperTile(photo: covers[2], tileW: tileW * 0.92, tileH: tileH * 0.92),
+          ),
+        ),
+      );
+      layers.add(
+        Positioned(
+          left: (width - tileW) * 0.52,
+          top: (height - tileH) * 0.36,
+          child: Transform.rotate(
+            angle: 0.035,
+            child: _buildPaperTile(photo: covers[1], tileW: tileW * 0.96, tileH: tileH * 0.96),
+          ),
+        ),
+      );
+      layers.add(
+        Positioned(
+          left: 2,
+          top: (height - tileH) * 0.45,
+          child: Transform.rotate(
+            angle: -0.045,
+            child: _buildPaperTile(photo: covers[0], tileW: tileW, tileH: tileH),
+          ),
+        ),
+      );
+    } else if (covers.length == 2) {
+      layers.add(
+        Positioned(
+          left: (width - tileW) * 0.68,
+          top: (height - tileH) * 0.48,
+          child: Transform.rotate(
+            angle: 0.075,
+            child: _buildPaperTile(photo: covers[1], tileW: tileW * 0.95, tileH: tileH * 0.95),
+          ),
+        ),
+      );
+      layers.add(
+        Positioned(
+          left: 4,
+          top: (height - tileH) * 0.42,
+          child: Transform.rotate(
+            angle: -0.04,
+            child: _buildPaperTile(photo: covers[0], tileW: tileW, tileH: tileH),
+          ),
+        ),
+      );
+    } else {
+      // 1 张封面（或 0 张空册）配 2 层纯白空叠纸衬底
+      layers.add(
+        Positioned(
+          left: (width - tileW) * 0.78,
+          top: (height - tileH) * 0.56,
+          child: Transform.rotate(
+            angle: 0.085,
+            child: _buildPaperTile(
+              tileW: tileW * 0.92,
+              tileH: tileH * 0.92,
+              blankBacking: true,
+            ),
+          ),
+        ),
+      );
+      layers.add(
+        Positioned(
+          left: (width - tileW) * 0.52,
+          top: (height - tileH) * 0.46,
+          child: Transform.rotate(
+            angle: 0.042,
+            child: _buildPaperTile(
+              tileW: tileW * 0.96,
+              tileH: tileH * 0.96,
+              blankBacking: true,
+            ),
+          ),
+        ),
+      );
+      layers.add(
+        Positioned(
+          left: 4,
+          top: (height - tileH) * 0.42,
+          child: Transform.rotate(
+            angle: -0.04,
+            child: _buildPaperTile(
+              photo: covers.isNotEmpty ? covers[0] : null,
+              tileW: tileW,
+              tileH: tileH,
+            ),
+          ),
+        ),
+      );
+    }
+
+    return SizedBox(
+      width: width,
+      height: height,
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: layers,
+      ),
+    );
+  }
+}
+
+/// V8.0-M4 子分类「融合版」上半区：纯白大圆角总览卡 + 左侧 3D 切牌叠（仅切本分类精选照）+ 右侧杂志排版。
+class _DeskSubcategoryOverviewCard extends StatefulWidget {
+  const _DeskSubcategoryOverviewCard({
+    required this.category,
+    required this.albums,
+    required this.theme,
+    required this.screenWidth,
+    required this.dpr,
+    this.nearestAnniversary,
+    required this.onBrowseAllPhotos,
+    required this.onOpenAlbum,
+  });
+
+  final String category;
+  final List<AlbumModel> albums;
+  final AdaptivePhotoTheme theme;
+  final double screenWidth;
+  final double dpr;
+  final ResolvedAnniversary? nearestAnniversary;
+  final ValueChanged<List<LibraryPhotoEntry>> onBrowseAllPhotos;
+  final ValueChanged<AlbumModel> onOpenAlbum;
+
+  @override
+  State<_DeskSubcategoryOverviewCard> createState() =>
+      _DeskSubcategoryOverviewCardState();
+}
+
+class _DeskSubcategoryOverviewCardState
+    extends State<_DeskSubcategoryOverviewCard> {
+  int _frontIndex = 0;
+
+  List<LibraryPhotoEntry> _collectAllCategoryEntries() {
+    final result = <LibraryPhotoEntry>[];
+    for (final album in widget.albums) {
+      for (final photo in album.photos) {
+        result.add(LibraryPhotoEntry(album: album, photo: photo));
+      }
+    }
+    return result;
+  }
+
+  /// 按相册轮询抽取本分类精选照片，确保多本分册封面都能在左侧 3D 切牌中轮流露面。
+  List<PhotoItem> _collectFeaturedPhotos() {
+    final result = <PhotoItem>[];
+    final seen = <String>{};
+    var round = 0;
+    while (result.length < 12) {
+      var addedAny = false;
+      for (final album in widget.albums) {
+        if (round < album.photos.length) {
+          final photo = album.photos[round];
+          if (seen.add(photo.id)) {
+            result.add(photo);
+            if (result.length >= 12) break;
+          }
+          addedAny = true;
+        }
+      }
+      if (!addedAny) break;
+      round += 1;
+    }
+    return result;
+  }
+
+  @override
+  void didUpdateWidget(covariant _DeskSubcategoryOverviewCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.category != widget.category ||
+        oldWidget.albums.length != widget.albums.length) {
+      _frontIndex = 0;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = widget.theme;
+    final pack = theme.pack;
+    final bool narrow = widget.screenWidth <= 345;
+    final allEntries = _collectAllCategoryEntries();
+    final featuredPhotos = _collectFeaturedPhotos();
+    final int totalFrames = allEntries.length;
+    final int safeIndex = featuredPhotos.isEmpty
+        ? 0
+        : _frontIndex.clamp(0, featuredPhotos.length - 1);
+    final Color shadowInk =
+        theme.isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
+    final List<BoxShadow> shadows = pack.shadowStrength <= 0.01
+        ? const <BoxShadow>[]
+        : <BoxShadow>[
+            BoxShadow(
+              color: shadowInk.withValues(
+                alpha: (theme.isLight ? 0.055 : 0.24) * pack.shadowStrength,
+              ),
+              blurRadius: 10,
+              offset: const Offset(0, 3),
+            ),
+            BoxShadow(
+              color: shadowInk.withValues(
+                alpha: (theme.isLight ? 0.045 : 0.18) * pack.shadowStrength,
+              ),
+              blurRadius: 24,
+              offset: const Offset(0, 10),
+            ),
+          ];
+
+    return Container(
+      key: const Key('desk_subcategory_overview_card'),
+      padding: EdgeInsets.fromLTRB(
+        narrow ? 12 : 16,
+        narrow ? 14 : 16,
+        narrow ? 12 : 16,
+        narrow ? 14 : 16,
+      ),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(pack.cardRadius),
+        color: theme.paperFrameBg,
+        border: Border.all(
+          color: theme.cardBorderColor,
+          width: pack.cardBorderWidth,
+        ),
+        boxShadow: shadows,
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: <Widget>[
+          // 左侧：本分类 3D 切牌叠 + 下方帧数计数
+          Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              CardSwapStack(
+                key: ValueKey<String>('subcat_swap_stack_${widget.category}'),
+                photos: featuredPhotos,
+                theme: theme,
+                screenWidth: widget.screenWidth,
+                devicePixelRatio: widget.dpr,
+                width: narrow ? 112 : 134,
+                height: narrow ? 114 : 130,
+                onSingleCardTap: () {
+                  if (allEntries.isNotEmpty) {
+                    widget.onBrowseAllPhotos(allEntries);
+                  } else if (widget.albums.isNotEmpty) {
+                    widget.onOpenAlbum(widget.albums.first);
+                  }
+                },
+                onFrontPhotoChanged: (idx) {
+                  if (!mounted || idx == _frontIndex) return;
+                  setState(() => _frontIndex = idx);
+                },
+              ),
+              const SizedBox(height: 8),
+              Text(
+                totalFrames > 0 ? '${safeIndex + 1} / $totalFrames 帧' : '0 帧',
+                maxLines: 1,
+                style: ThemeTypography.metaStyle(
+                  color: theme.textSecondary,
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w500,
+                ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+              ),
+            ],
+          ),
+          SizedBox(width: narrow ? 12 : 16),
+          // 右侧：杂志排版信息区
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 9,
+                    vertical: 3.5,
+                  ),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(8),
+                    color: theme.surfaceSecondary.withValues(
+                      alpha: theme.isLight ? 0.78 : 0.65,
+                    ),
+                  ),
+                  child: Text(
+                    '${widget.category}总览',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.metaStyle(
+                      color: theme.textPrimary,
+                      fontSize: 11.2,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 9),
+                Text(
+                  '${widget.category}光影集',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.sectionHeadingStyle(
+                    color: theme.textPrimary,
+                    fontSize: narrow ? 17.5 : 20.0,
+                    fontWeight: FontWeight.w700,
+                    height: 1.2,
+                  ),
+                ),
+                const SizedBox(height: 5),
+                Text(
+                  '${widget.albums.length} 本分册 · $totalFrames 帧',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.metaStyle(
+                    color: theme.textSecondary,
+                    fontSize: narrow ? 12.2 : 13.0,
+                    fontWeight: FontWeight.w500,
+                  ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+                ),
+                // 唯有「纪念日」分类额外带出一行最近纪念日倒数，其余分类绝不出现纪念日信息
+                if (widget.category == '纪念日' &&
+                    widget.nearestAnniversary != null) ...<Widget>[
+                  const SizedBox(height: 5),
+                  Text(
+                    '${widget.nearestAnniversary!.cardTitle} · ${widget.nearestAnniversary!.cardCountdownLabel}',
+                    key: const Key('desk_anniversary_category_countdown'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.metaStyle(
+                      color: theme.accent,
+                      fontSize: 11.8,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 4),
+                Text(
+                  '滑动左叠切换${widget.category}瞬间',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.metaStyle(
+                    color: theme.textSecondary.withValues(alpha: 0.78),
+                    fontSize: 11.5,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Semantics(
+                  button: true,
+                  label: '浏览全部${widget.category}照',
+                  child: GestureDetector(
+                    key: const Key('desk_subcategory_browse_all_btn'),
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () {
+                      V3HapticsBridge.trigger('light_tap');
+                      widget.onBrowseAllPhotos(allEntries);
+                    },
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 2),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Flexible(
+                            child: Text(
+                              '浏览全部${widget.category}照',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: ThemeTypography.bodyStyle(
+                                color: theme.textPrimary,
+                                fontSize: narrow ? 12.4 : 13.0,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 2),
+                          Icon(
+                            Icons.chevron_right_rounded,
+                            size: 16,
+                            color: theme.textSecondary,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// V8.0-M4 子分类「融合版」下半区：2 列精装竖版分册网格 + 末尾虚线边框「+ 新建<分类名>分册」卡位。
+class _DeskSubcategoryAlbumsGridSliver extends StatelessWidget {
+  const _DeskSubcategoryAlbumsGridSliver({
+    required this.category,
+    required this.albums,
+    required this.theme,
+    required this.themeId,
+    required this.ambientTintEnabled,
+    required this.screenWidth,
+    required this.dpr,
+    required this.hPad,
+    required this.isWide,
+    required this.maxStageWidth,
+    required this.onOpenAlbum,
+    required this.onLongPressAlbum,
+    required this.onCreateAlbum,
+  });
+
+  final String category;
+  final List<AlbumModel> albums;
+  final AdaptivePhotoTheme theme;
+  final GalleryThemeId themeId;
+  final bool ambientTintEnabled;
+  final double screenWidth;
+  final double dpr;
+  final double hPad;
+  final bool isWide;
+  final double maxStageWidth;
+  final ValueChanged<AlbumModel> onOpenAlbum;
+  final void Function(AlbumModel album, AdaptivePhotoTheme albumTheme)
+      onLongPressAlbum;
+  final VoidCallback onCreateAlbum;
+
+  Widget _constrainStage(Widget child) {
+    if (!isWide) return child;
+    return Center(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: maxStageWidth),
+        child: child,
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // 总格数 = 所有分册 + 1 枚末尾虚线新建卡位，按 2 列逐行配对，IntrinsicHeight 保证左右完美配平零溢出
+    final int totalSlots = albums.length + 1;
+    final int rowCount = (totalSlots + 1) ~/ 2;
+
+    Widget buildSlot(int slotIdx) {
+      if (slotIdx >= totalSlots) {
+        return const SizedBox.shrink();
+      }
+      if (slotIdx == albums.length) {
+        return _DeskSubcategoryCreateCard(
+          category: category,
+          theme: theme,
+          onTap: onCreateAlbum,
+        );
+      }
+      final album = albums[slotIdx];
+      final albumTheme = AdaptivePhotoTheme.fromAlbumWithPack(
+        album,
+        themeId: themeId,
+        ambientTintEnabled: ambientTintEnabled,
+      );
+      return _DeskSubcategoryAlbumGridCard(
+        album: album,
+        pageTheme: theme,
+        albumTheme: albumTheme,
+        screenWidth: screenWidth,
+        dpr: dpr,
+        onTap: () => onOpenAlbum(album),
+        onLongPress: () => onLongPressAlbum(album, albumTheme),
+      );
+    }
+
+    return SliverMainAxisGroup(
+      slivers: <Widget>[
+        SliverToBoxAdapter(
+          child: _constrainStage(
+            Padding(
+              padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 12),
+              child: Row(
+                children: <Widget>[
+                  Expanded(
+                    child: Text(
+                      '$category分册',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.sectionHeadingStyle(
+                        color: theme.textPrimary,
+                        fontSize: 17.0,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    '共 ${albums.length} 册',
+                    maxLines: 1,
+                    style: ThemeTypography.metaStyle(
+                      color: theme.textSecondary,
+                      fontSize: 12.5,
+                    ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        SliverPadding(
+          padding: EdgeInsets.symmetric(horizontal: hPad),
+          sliver: SliverList(
+            delegate: SliverChildBuilderDelegate(
+              (context, rowIdx) {
+                final leftIdx = rowIdx * 2;
+                final rightIdx = leftIdx + 1;
+                return _constrainStage(
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 12),
+                    child: IntrinsicHeight(
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: <Widget>[
+                          Expanded(child: buildSlot(leftIdx)),
+                          const SizedBox(width: 12),
+                          Expanded(child: buildSlot(rightIdx)),
+                        ],
+                      ),
+                    ),
+                  ),
+                );
+              },
+              childCount: rowCount,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _DeskSubcategoryAlbumGridCard extends StatelessWidget {
+  const _DeskSubcategoryAlbumGridCard({
+    required this.album,
+    required this.pageTheme,
+    required this.albumTheme,
+    required this.screenWidth,
+    required this.dpr,
+    required this.onTap,
+    required this.onLongPress,
+  });
+
+  final AlbumModel album;
+  final AdaptivePhotoTheme pageTheme;
+  final AdaptivePhotoTheme albumTheme;
+  final double screenWidth;
+  final double dpr;
+  final VoidCallback onTap;
+  final VoidCallback onLongPress;
+
+  String _compactDate(String raw) {
+    final clean = raw.trim();
+    final match = RegExp(r'(\d{4})[./-](\d{1,2})').firstMatch(clean);
+    if (match != null) {
+      return '${match.group(1)}.${match.group(2)!.padLeft(2, '0')}';
+    }
+    return clean;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final pack = pageTheme.pack;
+    final cover = album.coverPhotoOrNull;
+    final double cardRadius = (pack.cardRadius * 0.84).clamp(16.0, 20.0);
+    final double photoRadius = (pack.photoRadius * 0.84).clamp(11.0, 14.0);
+    final Color shadowInk =
+        pageTheme.isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
+    final List<BoxShadow> shadows = pack.shadowStrength <= 0.01
+        ? const <BoxShadow>[]
+        : <BoxShadow>[
+            BoxShadow(
+              color: shadowInk.withValues(
+                alpha: (pageTheme.isLight ? 0.048 : 0.22) * pack.shadowStrength,
+              ),
+              blurRadius: 8,
+              offset: const Offset(0, 2.5),
+            ),
+            BoxShadow(
+              color: shadowInk.withValues(
+                alpha: (pageTheme.isLight ? 0.04 : 0.16) * pack.shadowStrength,
+              ),
+              blurRadius: 18,
+              offset: const Offset(0, 7),
+            ),
+          ];
+
+    return GestureDetector(
+      onLongPress: onLongPress,
+      child: SpringPressable(
+        key: ValueKey<String>('subcat_album_card_${album.albumId}'),
+        onTap: onTap,
+        borderRadius: cardRadius,
+        pressedScale: 0.98,
+        rippleColor: albumTheme.accent,
+        child: Container(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(cardRadius),
+            color: pageTheme.paperFrameBg,
+            border: Border.all(
+              color: pageTheme.cardBorderColor,
+              width: pack.cardBorderWidth,
+            ),
+            boxShadow: shadows,
+          ),
+          padding: const EdgeInsets.fromLTRB(7.5, 7.5, 7.5, 11),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              ClipRRect(
+                borderRadius: BorderRadius.circular(photoRadius),
+                child: AspectRatio(
+                  aspectRatio: 1.48,
+                  child: cover != null
+                      ? Image(
+                          image: PhotoImageProviders.stillForTier(
+                            cover.assetPath,
+                            tier: PhotoDecodeTier.editorialCard,
+                            logicalScreenWidth: screenWidth * 0.46,
+                            devicePixelRatio: dpr,
+                            isAnimated: cover.isAnimatedImage,
+                          ),
+                          fit: BoxFit.cover,
+                          alignment: const Alignment(0, -0.18),
+                          gaplessPlayback: true,
+                          errorBuilder: (_, _, _) => ColoredBox(
+                            color: pageTheme.surfaceSecondary,
+                          ),
+                        )
+                      : Container(
+                          color: pageTheme.surfaceSecondary.withValues(
+                            alpha: 0.65,
+                          ),
+                          alignment: Alignment.center,
+                          child: Icon(
+                            Icons.photo_album_outlined,
+                            size: 24,
+                            color: pageTheme.textSecondary,
+                          ),
+                        ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Text(
+                      album.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.sectionHeadingStyle(
+                        color: pageTheme.textPrimary,
+                        fontSize: 15.0,
+                        fontWeight: FontWeight.w600,
+                        height: 1.25,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      '${_compactDate(album.date)} · ${album.photos.length} 帧',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.metaStyle(
+                        color: pageTheme.textSecondary,
+                        fontSize: 11.6,
+                      ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _DeskSubcategoryCreateCard extends StatelessWidget {
+  const _DeskSubcategoryCreateCard({
+    required this.category,
+    required this.theme,
+    required this.onTap,
+  });
+
+  final String category;
+  final AdaptivePhotoTheme theme;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final double radius = (theme.cardRadius * 0.84).clamp(16.0, 20.0);
+    return Semantics(
+      button: true,
+      label: '新建$category分册',
+      child: SpringPressable(
+        key: const Key('desk_subcategory_create_album_card'),
+        onTap: onTap,
+        borderRadius: radius,
+        pressedScale: 0.98,
+        rippleColor: theme.accent,
+        child: CustomPaint(
+          painter: _DashedRoundedRectPainter(
+            radius: radius,
+            color: theme.textSecondary.withValues(
+              alpha: theme.isLight ? 0.28 : 0.34,
+            ),
+            strokeWidth: 1.1,
+            dashLength: 5.5,
+            gapLength: 4.5,
+          ),
+          child: Container(
+            constraints: const BoxConstraints(minHeight: 156),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 18),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(radius),
+              color: theme.paperFrameBg.withValues(
+                alpha: theme.isLight ? 0.38 : 0.24,
+              ),
+            ),
+            alignment: Alignment.center,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Icon(
+                  Icons.add_rounded,
+                  size: 28,
+                  color: theme.textSecondary.withValues(alpha: 0.72),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  '新建$category分册',
+                  textAlign: TextAlign.center,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.metaStyle(
+                    color: theme.textSecondary,
+                    fontSize: 13.0,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _DashedRoundedRectPainter extends CustomPainter {
+  const _DashedRoundedRectPainter({
+    required this.radius,
+    required this.color,
+    this.strokeWidth = 1.1,
+    this.dashLength = 5.5,
+    this.gapLength = 4.5,
+  });
+
+  final double radius;
+  final Color color;
+  final double strokeWidth;
+  final double dashLength;
+  final double gapLength;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
+    final rrect = RRect.fromRectAndRadius(
+      Offset.zero & size,
+      Radius.circular(radius),
+    ).deflate(strokeWidth * 0.5);
+    final path = Path()..addRRect(rrect);
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = strokeWidth
+      ..strokeCap = StrokeCap.round;
+
+    for (final metric in path.computeMetrics()) {
+      var distance = 0.0;
+      while (distance < metric.length) {
+        final double next = math.min(distance + dashLength, metric.length);
+        canvas.drawPath(metric.extractPath(distance, next), paint);
+        distance += dashLength + gapLength;
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _DashedRoundedRectPainter oldDelegate) {
+    return oldDelegate.radius != radius ||
+        oldDelegate.color != color ||
+        oldDelegate.strokeWidth != strokeWidth ||
+        oldDelegate.dashLength != dashLength ||
+        oldDelegate.gapLength != gapLength;
+  }
+}
+
 /// 中央极净「桌立主相框」包装层：
-/// 为 [HomeFeaturedAlbumCard] 提供纯白柔光浮卡切册过渡动效与克制轻分页计数。
+/// 为 [HomeFeaturedAlbumCard] 提供纯白柔光浮卡切册过渡动效、实体相纸微光与克制轻分页计数。
 class _DeskMainFrameStage extends StatelessWidget {
   const _DeskMainFrameStage({
     required this.album,
@@ -695,6 +1936,9 @@ class _DeskMainFrameStage extends StatelessWidget {
     required this.compactHeight,
     required this.onOpenAlbum,
     required this.onLongPress,
+    this.onHighlightNewConsumed,
+    this.deckChangeEpoch = 0,
+    this.enableTiltGlint = false,
   });
 
   final AlbumModel album;
@@ -709,6 +1953,9 @@ class _DeskMainFrameStage extends StatelessWidget {
   final bool compactHeight;
   final VoidCallback onOpenAlbum;
   final VoidCallback onLongPress;
+  final VoidCallback? onHighlightNewConsumed;
+  final int deckChangeEpoch;
+  final bool enableTiltGlint;
 
   @override
   Widget build(BuildContext context) {
@@ -756,6 +2003,9 @@ class _DeskMainFrameStage extends StatelessWidget {
                   dpr: dpr,
                   tilt: tilt,
                   highlightNew: highlightNew,
+                  onHighlightNewConsumed: onHighlightNewConsumed,
+                  deckChangeEpoch: deckChangeEpoch,
+                  enableTiltGlint: enableTiltGlint,
                   coverAspectRatio: compactHeight ? 2.35 : null,
                   onOpenAlbum: onOpenAlbum,
                   onLongPress: onLongPress,
@@ -2088,25 +3338,25 @@ class DeskCalendarMemoCard extends StatelessWidget {
   }
 }
 
-/// 桌面下方「全部桌面相册抽屉」拉手标题栏。
+/// 桌面下方「全部桌面相册抽屉」拉手标题栏（方式 C：X 个分类 · 共 Y 册）。
 class _DeskDrawerSectionHeader extends StatelessWidget {
   const _DeskDrawerSectionHeader({
     required this.theme,
-    required this.drawerCount,
+    required this.categoryCount,
     required this.totalCount,
     this.compactHeight = false,
   });
 
   final AdaptivePhotoTheme theme;
-  final int drawerCount;
+  final int categoryCount;
   final int totalCount;
   final bool compactHeight;
 
   @override
   Widget build(BuildContext context) {
-    final String countText = drawerCount == 0
-        ? '共 $totalCount 册'
-        : '其余 $drawerCount · 共 $totalCount 册';
+    final String countText = categoryCount > 0
+        ? '$categoryCount 个分类 · 共 $totalCount 册'
+        : '共 $totalCount 册';
     return Row(
       children: <Widget>[
         Container(
@@ -2115,7 +3365,7 @@ class _DeskDrawerSectionHeader extends StatelessWidget {
           margin: const EdgeInsets.only(right: 8),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(999),
-            color: theme.accent.withValues(alpha: 0.55),
+            color: theme.textPrimary.withValues(alpha: 0.78),
           ),
         ),
         Expanded(
@@ -2125,22 +3375,22 @@ class _DeskDrawerSectionHeader extends StatelessWidget {
             overflow: TextOverflow.ellipsis,
             style: ThemeTypography.sectionHeadingStyle(
               color: theme.textPrimary,
-              fontSize: compactHeight ? 12.5 : 14,
-              fontWeight: FontWeight.w600,
+              fontSize: compactHeight ? 13.0 : 15.0,
+              fontWeight: FontWeight.w700,
             ),
           ),
         ),
         const SizedBox(width: 8),
         ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 136),
+          constraints: const BoxConstraints(maxWidth: 150),
           child: Text(
             countText,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: ThemeTypography.metaStyle(
               color: theme.textSecondary,
-              fontSize: 11.5,
-            ),
+              fontSize: 12.0,
+            ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
           ),
         ),
       ],

@@ -640,45 +640,22 @@ void main() {
               reason: '$label: 时光胶囊必须位于置顶大画报上方',
             );
 
-            final motionEntry = find.byKey(
-              const Key('home_motion_moments_entry'),
-            );
-            final scrollControllerPos = tester
-                .state<ScrollableState>(
-                  find
-                      .descendant(
-                        of: find.byType(CustomScrollView).first,
-                        matching: find.byType(Scrollable),
-                      )
-                      .first,
-                )
-                .position;
-            final featuredAbsY = featuredY + scrollControllerPos.pixels;
-            await tester.scrollUntilVisible(
-              motionEntry,
-              140,
-              scrollable: find
-                  .descendant(
-                    of: find.byType(CustomScrollView).first,
-                    matching: find.byType(Scrollable),
-                  )
-                  .first,
-            );
-            await _pumpFrames(tester, 180);
-            expect(motionEntry, findsOneWidget);
-            final motionAbsY =
-                tester.getTopLeft(motionEntry).dy + scrollControllerPos.pixels;
+            // V8.0-M4：彻底移除首页顶部「动态瞬间」大横条；长按主画报验证相册上下文菜单零溢出
             expect(
-              motionAbsY,
-              greaterThan(featuredAbsY),
-              reason: '$label: 有胶囊时动态瞬间入口必须顺延至置顶大画报下方',
+              find.byKey(const Key('home_motion_moments_entry')),
+              findsNothing,
             );
+            await tester.longPress(featured);
+            await _pumpFrames(tester, 360);
+            expect(find.text('删除此相册').hitTestable(), findsOneWidget);
+            Navigator.of(tester.element(find.text('删除此相册'))).pop();
+            await _pumpFrames(tester, 240);
 
-            // 滚动到 CardSwap 3D 叠牌宽卡并验证零溢出 + 长按弹出相册上下文菜单零溢出
-            final horizontalCard = find.byType(HomeHorizontalAlbumCard);
+            // 滚动到方式 C 分类叠牌合集卡并验证零溢出
+            final drawerHeader = find.text('全部桌面相册抽屉');
             await tester.scrollUntilVisible(
-              horizontalCard,
-              200,
+              drawerHeader,
+              180,
               scrollable: find
                   .descendant(
                     of: find.byType(CustomScrollView).first,
@@ -687,14 +664,7 @@ void main() {
                   .first,
             );
             await _pumpFrames(tester, 200);
-            expect(horizontalCard, findsOneWidget);
-
-            await tester.longPress(horizontalCard);
-            await _pumpFrames(tester, 360);
-            expect(find.text('删除此相册').hitTestable(), findsOneWidget);
-            Navigator.of(tester.element(find.text('删除此相册'))).pop();
-            await _pumpFrames(tester, 240);
-            expect(find.byType(CardSwapStack), findsOneWidget);
+            expect(drawerHeader, findsOneWidget);
 
             // 滚回顶部测试胶囊收起 → 折叠态 → 再展开
             await tester.drag(

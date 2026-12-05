@@ -91,6 +91,7 @@ class MainActivity : FlutterFragmentActivity() {
         )
     }
     private val vaultController by lazy { VaultSecurityController(this, storageGate) }
+    private val waxEnvelope by lazy { WaxEnvelopeController(this, storageGate, vaultController) }
     private var motionPlayer: MotionVideoPlayerController? = null
 
     private var tiltEvents: EventChannel.EventSink? = null
@@ -181,6 +182,8 @@ class MainActivity : FlutterFragmentActivity() {
         }
         mediaImport.restore(savedInstanceState)
         ritualsWidget.captureDeepLinkFromIntent(intent)
+        waxEnvelope.captureEnvelopeIntent(intent)
+        waxEnvelope.purgeExpiredCaches()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
             window.decorView.setRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_HIGH)
         }
@@ -428,6 +431,10 @@ class MainActivity : FlutterFragmentActivity() {
                 "exitStorageFreeze" -> dispatchExitStorageFreeze(result)
                 "getDeviceMemoryTier" -> result.success(MediaFingerprintAndThumbEngine.getDeviceMemoryTier(this).toMap())
                 "runStorageHealthAudit" -> dispatchStorageHealthAudit(call, result)
+                "backfillPhotoGpsBatch" -> {
+                    val paths = call.argument<List<*>>("paths")?.mapNotNull { it as? String } ?: emptyList()
+                    mediaImport.backfillPhotoGpsBatch(paths, result)
+                }
                 else -> result.notImplemented()
             }
         }
@@ -533,6 +540,10 @@ class MainActivity : FlutterFragmentActivity() {
                 "enterStorageFreeze" -> dispatchEnterStorageFreeze(result)
                 "exitStorageFreeze" -> dispatchExitStorageFreeze(result)
                 "runStorageHealthAudit" -> dispatchStorageHealthAudit(call, result)
+                "backfillPhotoGpsBatch" -> {
+                    val paths = call.argument<List<*>>("paths")?.mapNotNull { it as? String } ?: emptyList()
+                    mediaImport.backfillPhotoGpsBatch(paths, result)
+                }
                 else -> result.notImplemented()
             }
         }
@@ -591,6 +602,9 @@ class MainActivity : FlutterFragmentActivity() {
         }
         MethodChannel(messenger, OfflineVisionIndexController.METHOD_CHANNEL).setMethodCallHandler { call, result ->
             offlineVision.onMethodCall(call, result)
+        }
+        MethodChannel(messenger, WaxEnvelopeController.METHOD_CHANNEL).setMethodCallHandler { call, result ->
+            waxEnvelope.onMethodCall(call, result)
         }
         overlayCamera.attachTextureRegistry(flutterEngine.renderer)
         MethodChannel(messenger, OverlayCameraController.METHOD_CHANNEL).setMethodCallHandler { call, result ->
@@ -772,6 +786,7 @@ class MainActivity : FlutterFragmentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         ritualsWidget.captureDeepLinkFromIntent(intent)
+        waxEnvelope.captureEnvelopeIntent(intent)
     }
 
     override fun onRequestPermissionsResult(
@@ -793,7 +808,8 @@ class MainActivity : FlutterFragmentActivity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (!mediaImport.onActivityResult(requestCode, resultCode, data) &&
-            !backupArchive.onActivityResult(requestCode, resultCode, data)
+            !backupArchive.onActivityResult(requestCode, resultCode, data) &&
+            !waxEnvelope.onActivityResult(requestCode, resultCode, data)
         ) {
             audioImport.onActivityResult(requestCode, resultCode, data)
         }
@@ -1179,6 +1195,7 @@ class MainActivity : FlutterFragmentActivity() {
         audioImport.dispose()
         postcardExport.dispose()
         backupArchive.dispose()
+        waxEnvelope.dispose()
         vaultController.dispose()
         motionPlayer?.disposeAll()
         motionPlayer = null

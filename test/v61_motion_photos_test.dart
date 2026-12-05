@@ -1070,11 +1070,15 @@ void main() {
       await _pumpFrames(tester, 350);
 
       expect(library.categories, isNot(contains('动态瞬间')));
-      expect(find.byKey(const Key('home_motion_moments_entry')), findsOneWidget);
-      expect(find.text('2 帧会动的回忆 · 实况与动图聚合'), findsOneWidget);
+      // V8.0-M4：彻底移除首页相册顶部「动态瞬间」大横条，改由搜索页空态智能聚落首位承接
+      expect(find.byKey(const Key('home_motion_moments_entry')), findsNothing);
 
-      // 点进 MotionMomentsPage
-      await tester.tap(find.byKey(const Key('home_motion_moments_entry')));
+      // 点搜索按钮 -> 空态智能聚落首位「动态瞬间」小封面卡 -> 点进 MotionMomentsPage
+      await tester.tap(find.byIcon(Icons.search_rounded));
+      await _pumpFrames(tester, 400);
+      expect(find.byKey(const Key('search_vision_cluster_motion')), findsOneWidget);
+      expect(find.text('动态瞬间'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('search_vision_cluster_motion')));
       await _pumpFrames(tester, 450);
       expect(find.byType(MotionMomentsPage), findsOneWidget);
       expect(find.text('全部动态 (2)'), findsOneWidget);

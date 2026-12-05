@@ -25,6 +25,7 @@ import '../widgets/photo_zoom_route.dart';
 import '../widgets/silk_shader_canvas.dart';
 import '../widgets/spring_pressable.dart';
 import '../widgets/surface_texture_layer.dart';
+import '../widgets/wax_envelope_export_sheet.dart';
 import 'album/desk_album_layout.dart';
 import 'editorial_collage_studio_page.dart';
 import 'local_media_picker_page.dart';
@@ -372,6 +373,28 @@ class _AlbumPageState extends State<AlbumPage> {
                       ),
                       Divider(height: 1, color: theme.dividerColor),
                       ListTile(
+                        key: const Key('album_more_wax_envelope_tile'),
+                        leading: Icon(
+                          Icons.mark_email_unread_outlined,
+                          color: theme.accent,
+                        ),
+                        title: Text(
+                          '封缄寄给 TA（火漆信封）',
+                          style: TextStyle(color: theme.textPrimary),
+                        ),
+                        subtitle: Text(
+                          '打包本册照片、悄悄话与配乐离线分享',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: theme.textSecondary,
+                          ),
+                        ),
+                        onTap: () => Navigator.of(sheetCtx).pop('wax_envelope'),
+                      ),
+                      Divider(height: 1, color: theme.dividerColor),
+                      ListTile(
                         key: const Key('album_quick_triage_tile'),
                         leading: Icon(Icons.bolt_rounded, color: theme.accent),
                         title: Text('闪电筛图',
@@ -425,6 +448,24 @@ class _AlbumPageState extends State<AlbumPage> {
       await _showAlbumBgmSheet(album, theme);
     } else if (action == 'play') {
       await _playMemory(album);
+    } else if (action == 'wax_envelope') {
+      final latestAlbum = widget.libraryStore.albumById(album.albumId) ?? album;
+      if (latestAlbum.photos.isEmpty) {
+        GlassToast.show(
+          context,
+          '请先往这本相册里添加照片后再封缄寄出哦',
+          theme: theme,
+          icon: Icons.photo_library_outlined,
+        );
+        return;
+      }
+      await showWaxEnvelopeExportSheet(
+        context,
+        theme: theme,
+        album: latestAlbum,
+        libraryStore: widget.libraryStore,
+        interactionStore: widget.interactionStore,
+      );
     } else if (action == 'triage') {
       await _openQuickTriage(album, theme);
     } else if (action == 'select') {

@@ -325,9 +325,10 @@ object WidgetSnapshotSupport {
         today: LunarCalendarEngine.SolarDate,
     ): List<DueReminder> {
         val coupleLabel = remindersJson.optString("coupleLabel", "与你同框").trim().ifEmpty { "与你同框" }
-        val list = remindersJson.optJSONArray("anniversaries") ?: return emptyList()
+        val list = remindersJson.optJSONArray("anniversaries")
         val due = mutableListOf<DueReminder>()
-        for (i in 0 until list.length()) {
+        if (list != null) {
+            for (i in 0 until list.length()) {
             val item = list.optJSONObject(i) ?: continue
             if (!optBooleanSafe(item, "reminderEnabled", false)) continue
             val id = item.optString("id", "").trim()
@@ -382,6 +383,41 @@ object WidgetSnapshotSupport {
                         notificationBody = notifBody,
                     ),
                 )
+            }
+        }
+        }
+
+        // V8.0-M4: 离线时光胶囊信到期日提醒（当日到期即触发本地离线通知）
+        val capsules = remindersJson.optJSONArray("capsules")
+        if (capsules != null) {
+            val cal = java.util.Calendar.getInstance()
+            for (i in 0 until capsules.length()) {
+                val cap = capsules.optJSONObject(i) ?: continue
+                val id = cap.optString("id", "").trim()
+                val title = cap.optString("title", "").trim().ifEmpty { "一封时光胶囊信" }
+                val unlockAtMs = cap.optLong("unlockAtMs", 0L)
+                if (id.isEmpty() || unlockAtMs <= 0L) continue
+                cal.timeInMillis = unlockAtMs
+                val unlockDate = LunarCalendarEngine.SolarDate(
+                    year = cal.get(java.util.Calendar.YEAR),
+                    month = cal.get(java.util.Calendar.MONTH) + 1,
+                    day = cal.get(java.util.Calendar.DAY_OF_MONTH),
+                )
+                val daysUntil = (unlockDate.toEpochDay() - today.toEpochDay()).toInt()
+                if (daysUntil <= 0 && daysUntil >= -7) {
+                    val dedupKey = "capsule:$id:${unlockDate.toStorageString()}"
+                    due.add(
+                        DueReminder(
+                            anniversaryId = "capsule_$id",
+                            title = title,
+                            daysUntil = 0,
+                            targetSolarDate = unlockDate,
+                            dedupKey = dedupKey,
+                            notificationTitle = "有一封时光胶囊信今日可启封",
+                            notificationBody = "$coupleLabel · 《$title》已到约定启封日，点击打开火漆信封",
+                        ),
+                    )
+                }
             }
         }
         return due.sortedBy { it.daysUntil }

@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../pages/trash_bin_page.dart';
 import '../pages/vault_gate_page.dart';
+import '../pages/wax_envelope_unseal_page.dart';
 import '../services/album_library_store.dart';
 import '../services/backup_archive_service.dart';
 import '../services/diagnostic_log_service.dart';
@@ -40,6 +41,7 @@ Future<void> showGallerySettingsSheet(
   VoidCallback? onOpenTrashBin,
   VoidCallback? onOpenVault,
   VoidCallback? onOpenWidgetStudio,
+  VoidCallback? onOpenWaxEnvelopeUnseal,
 }) {
   V3HapticsBridge.trigger('light_tap');
   return showModalBottomSheet<void>(
@@ -61,6 +63,7 @@ Future<void> showGallerySettingsSheet(
         onOpenTrashBin: onOpenTrashBin,
         onOpenVault: onOpenVault,
         onOpenWidgetStudio: onOpenWidgetStudio,
+        onOpenWaxEnvelopeUnseal: onOpenWaxEnvelopeUnseal,
       );
     },
   );
@@ -80,6 +83,7 @@ class _GallerySettingsSheetContent extends StatefulWidget {
     this.onOpenTrashBin,
     this.onOpenVault,
     this.onOpenWidgetStudio,
+    this.onOpenWaxEnvelopeUnseal,
   });
 
   final BuildContext hostContext;
@@ -94,6 +98,7 @@ class _GallerySettingsSheetContent extends StatefulWidget {
   final VoidCallback? onOpenTrashBin;
   final VoidCallback? onOpenVault;
   final VoidCallback? onOpenWidgetStudio;
+  final VoidCallback? onOpenWaxEnvelopeUnseal;
 
   @override
   State<_GallerySettingsSheetContent> createState() =>
@@ -494,6 +499,52 @@ class _GallerySettingsSheetContentState
         ),
       ),
     );
+  }
+
+  Future<void> _handleOpenWaxEnvelopeUnseal() async {
+    if (_busy || _popped) return;
+    V3HapticsBridge.trigger('light_tap');
+    final hostCtx = widget.hostContext;
+    final navigator = Navigator.of(context);
+    _popped = true;
+    navigator.pop();
+    if (widget.onOpenWaxEnvelopeUnseal != null) {
+      widget.onOpenWaxEnvelopeUnseal!();
+      return;
+    }
+    if (!hostCtx.mounted) return;
+    final provided = widget.ritualsStore;
+    if (provided != null) {
+      await openWaxEnvelopeUnsealPage(
+        hostCtx,
+        theme: widget.theme,
+        libraryStore: widget.libraryStore,
+        interactionStore: widget.interactionStore,
+        ritualsStore: provided,
+        vaultStore: widget.vaultStore,
+      );
+      return;
+    }
+    final fallbackStore = RitualsStore();
+    try {
+      await fallbackStore.load().catchError((Object _) {});
+      if (!hostCtx.mounted) return;
+      await openWaxEnvelopeUnsealPage(
+        hostCtx,
+        theme: widget.theme,
+        libraryStore: widget.libraryStore,
+        interactionStore: widget.interactionStore,
+        ritualsStore: fallbackStore,
+        vaultStore: widget.vaultStore,
+      );
+    } finally {
+      unawaited(
+        Future<void>.delayed(
+          const Duration(milliseconds: 500),
+          fallbackStore.dispose,
+        ),
+      );
+    }
   }
 
   Future<void> _handleOpenWidgetStudio() async {
@@ -1264,6 +1315,16 @@ class _GallerySettingsSheetContentState
                                 theme: theme,
                                 disabled: _busy,
                                 onTap: _handleRestoreBackup,
+                              ),
+                              const SizedBox(height: 8),
+                              _buildActionTile(
+                                key: const Key('settings_unseal_envelope_btn'),
+                                icon: Icons.mark_email_read_outlined,
+                                title: '拆封火漆信封',
+                                subtitle: '选择 .withyou-album 或 .withyou-capsule 破蜡收录',
+                                theme: theme,
+                                disabled: _busy,
+                                onTap: _handleOpenWaxEnvelopeUnseal,
                               ),
                               const SizedBox(height: 14),
                               _buildSectionTitle('离线智能识图', theme),

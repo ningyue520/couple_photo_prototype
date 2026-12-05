@@ -363,13 +363,14 @@ void main() {
         addTearDown(stores.mem.dispose);
         addTearDown(stores.rit.dispose);
 
-        // 预置一条暗室路径点亮记录，验证渲染「已点亮 · 暗室珍藏」抽象印章零泄密
+        // 预置一条昨日的暗室路径点亮记录（不占用今日每日限 1 件名额），验证渲染「已点亮 · 暗室珍藏」抽象印章零泄密
         await stores.rit.completeBucketItem(
           itemId: 'bucket_002',
           photoId: 'vault_secret_1',
           albumId: '__vault__',
           photoPathSnapshot: '/data/user/0/app/files/private_vault/secret.wyv',
           note: '私密回忆',
+          completedDayKey: '2025-05-20',
         );
 
         final theme = AdaptivePhotoTheme.fromGalleryTheme(
@@ -416,13 +417,23 @@ void main() {
         await tester.tap(
           find.byKey(const ValueKey<String>('bucket_rec_photo_p_sunset_couple')),
         );
-        await _pumpFrames(tester, 120);
+        await _pumpFrames(tester, 160);
+        // V8.0-M4 百事志 2.0：选图 -> 进入点亮见证卡 -> 写见证语 -> 长按 0.8s 盖章点亮
+        await tester.tap(find.byKey(const Key('bucket_picker_next_witness_btn')));
+        await _pumpFrames(tester, 320);
+        expect(find.byKey(const Key('bucket_witness_card_step')), findsOneWidget);
         await tester.enterText(
           find.byKey(const Key('bucket_picker_note_input')),
           '橘子海超温柔',
         );
-        await tester.tap(find.byKey(const Key('bucket_picker_confirm_btn')));
-        await _pumpFrames(tester, 420);
+        await _pumpFrames(tester, 120);
+        final stampBtn = find.byKey(const Key('bucket_witness_hold_stamp_btn'));
+        await tester.ensureVisible(stampBtn);
+        await _pumpFrames(tester, 120);
+        final gesture = await tester.startGesture(tester.getCenter(stampBtn));
+        await _pumpFrames(tester, 950);
+        await gesture.up();
+        await _pumpFrames(tester, 520);
         expect(find.text('已点亮 2 / 100'), findsOneWidget);
 
         // 软删绑定照片 p_sunset_couple 至回收站 -> 自动退化为温润文字态「已纪念 · 待补选照片」

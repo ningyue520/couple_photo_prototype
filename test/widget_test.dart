@@ -136,14 +136,17 @@ void main() {
       expect(find.bySemanticsLabel('搜索回忆'), findsOneWidget);
       expect(find.bySemanticsLabel('切换主题氛围'), findsOneWidget);
       expect(find.bySemanticsLabel('新建或导入'), findsOneWidget);
-      expect(find.text('海边那天'), findsOneWidget);
+      final featuredTitle = find.descendant(
+        of: find.byKey(const Key('desk_main_frame_stage')),
+        matching: find.text('海边那天'),
+      );
+      expect(featuredTitle, findsOneWidget);
       expect(find.text('相册'), findsOneWidget);
       expect(find.text('照片'), findsOneWidget);
       expect(find.text('拾光'), findsOneWidget);
 
       // V8.0 首页减负：彻底移除相册卡片右下角深色大圆 ▶ 播放按钮
       expect(find.bySemanticsLabel('放映回忆'), findsNothing);
-      final featuredTitle = find.text('海边那天');
       expect(
         tester.getRect(featuredTitle).bottom,
         lessThanOrEqualTo(config.size.height),
@@ -189,7 +192,13 @@ void main() {
     );
     await pumpFrames(tester, 300);
     expect(find.text('只属于两个人的光影画册'), findsNothing);
-    expect(find.text('海边那天'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('desk_main_frame_stage')),
+        matching: find.text('海边那天'),
+      ),
+      findsOneWidget,
+    );
   });
 
   testWidgets('左右滑动切换分类栏目、主题氛围切换、情侣档案与全局搜索闭环', (tester) async {
@@ -209,15 +218,18 @@ void main() {
     );
     await pumpFrames(tester, 450);
 
-    // 1. 预先创建一本「日常」分类的相册，检验全部页全宽横向画册卡及分类滑动
+    // 1. 预先创建一本「日常」分类的相册，检验方式 C 分类合集卡及分类滑动
     libraryStore.createAlbum(
       title: '周末咖啡馆',
       subtitle: '拉花与晴天午后',
       category: '日常',
     );
     await pumpFrames(tester, 300);
-    expect(find.text('周末咖啡馆'), findsOneWidget);
-    expect(find.text('拉花与晴天午后'), findsOneWidget);
+    expect(find.text('周末咖啡馆'), findsWidgets);
+    expect(
+      find.byKey(const ValueKey<String>('desk_folder_stack_card_日常')),
+      findsOneWidget,
+    );
 
     // 2. 向左滑动 PageView 切到「旅行」，只展示海边那天
     await tester.drag(find.byType(PageView), const Offset(-320, 0));
@@ -437,7 +449,12 @@ void main() {
     await pumpFrames(tester, 500);
 
     // 点进「海边那天」大画报卡
-    await tester.tap(find.text('海边那天'));
+    await tester.tap(
+      find.descendant(
+        of: find.byKey(const Key('desk_main_frame_stage')),
+        matching: find.text('海边那天'),
+      ),
+    );
     await pumpFrames(tester, 500);
     expect(find.byType(AlbumPage), findsOneWidget);
 
@@ -541,7 +558,12 @@ void main() {
     await tester.pumpWidget(buildAppWithViewport(size: const Size(390, 844)));
     await pumpFrames(tester, 500);
 
-    await tester.tap(find.text('海边那天'));
+    await tester.tap(
+      find.descendant(
+        of: find.byKey(const Key('desk_main_frame_stage')),
+        matching: find.text('海边那天'),
+      ),
+    );
     await pumpFrames(tester, 500);
 
     // V8.0 相册页减负：撤掉封面大圆播片钮与页脚剧场大卡，保留右上角「更多」→「放映这本相册」
@@ -595,28 +617,33 @@ void main() {
     libraryStore.createAlbum(title: '冬日火锅', category: '美食');
     await pumpFrames(tester, 400);
 
-    // 确认超过 3 本相册后依然全部展示 CardSwapStack 横向宽卡，不退回双列网格
+    // V8.0-M4：点击「日常」方式 C 分类合集卡进入「日常」融合版，验证左侧 CardSwapStack 在 360dp @1.3x 抽牌联动零溢出
+    final dailyFolderCard = find.byKey(
+      const ValueKey<String>('desk_folder_stack_card_日常'),
+    );
+    final galleryScroll = find.byWidgetPredicate(
+      (widget) => widget is Scrollable && widget.axisDirection == AxisDirection.down,
+    ).first;
+    await tester.scrollUntilVisible(
+      dailyFolderCard,
+      120,
+      scrollable: galleryScroll,
+    );
+    await pumpFrames(tester, 240);
+    await tester.tap(dailyFolderCard);
+    await pumpFrames(tester, 520);
+
     final previewStack = find.byWidgetPredicate(
       (widget) =>
           widget is CardSwapStack &&
           widget.photos.length == 2 &&
           widget.photos.first.id == twoPhotos.first.id,
     );
-    final galleryScroll = find.byWidgetPredicate(
-      (widget) => widget is Scrollable && widget.axisDirection == AxisDirection.down,
-    ).first;
-    await tester.scrollUntilVisible(
-      previewStack,
-      120,
-      scrollable: galleryScroll,
-    );
-    await Scrollable.ensureVisible(tester.element(previewStack), alignment: 0.4);
-    await pumpFrames(tester, 300);
-    expect(find.byType(CardSwapStack), findsWidgets);
+    expect(previewStack, findsOneWidget);
     expect(find.text('1 / 2 帧'), findsOneWidget);
-    expect(find.text(twoPhotos[0].caption), findsOneWidget);
+    expect(find.text('日常光影集'), findsOneWidget);
 
-    // 轻点 CardSwap 叠牌切换下一张照片，右侧序号与短句实时联动
+    // 轻点 CardSwap 叠牌切换下一张照片，下方帧数序号实时联动
     await tester.tap(
       find.descendant(
         of: previewStack,
@@ -625,7 +652,6 @@ void main() {
     );
     await pumpFrames(tester, 700);
     expect(find.text('2 / 2 帧'), findsOneWidget);
-    expect(find.text(twoPhotos[1].caption), findsOneWidget);
 
     expect(tester.takeException(), isNull);
   });

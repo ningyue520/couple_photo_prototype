@@ -203,6 +203,9 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
             isFrontMirror: event.isFrontMirror,
             previewWidth: event.bufferWidth > 0 ? event.bufferWidth : null,
             previewHeight: event.bufferHeight > 0 ? event.bufferHeight : null,
+            handlesCropAndRotation: event.handlesCropAndRotation,
+            sensorOrientation: event.sensorOrientation,
+            displayRotation: event.displayRotation,
           );
         });
       });
@@ -630,14 +633,27 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
     final session = _session!;
     final ref = _referencePhoto;
     final outlinePath = ref != null ? _outlineCache[ref.assetPath] : null;
-    final quarterTurns = ((session.rotationDegrees % 360) + 360) % 360 ~/ 90;
-    final isSwappedDims = quarterTurns.isOdd;
-    final displayW =
-        (isSwappedDims ? session.previewHeight : session.previewWidth)
-            .toDouble();
-    final displayH =
-        (isSwappedDims ? session.previewWidth : session.previewHeight)
-            .toDouble();
+    final geometry = CameraPreviewGeometry.resolve(session);
+    Widget textureContent = SizedBox(
+      key: const Key('camera_preview_sized_box'),
+      width: geometry.textureWidth,
+      height: geometry.textureHeight,
+      child: Texture(textureId: session.textureId),
+    );
+    if (geometry.compensationQuarterTurns != 0) {
+      textureContent = RotatedBox(
+        key: const Key('camera_preview_rotated_box'),
+        quarterTurns: geometry.compensationQuarterTurns,
+        child: textureContent,
+      );
+    }
+    if (geometry.applyDartFrontMirror) {
+      textureContent = Transform.flip(
+        key: const Key('camera_preview_front_mirror'),
+        flipX: true,
+        child: textureContent,
+      );
+    }
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -684,23 +700,13 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
                     child: Stack(
                       fit: StackFit.expand,
                       children: <Widget>[
-                        // 1. CameraX 120Hz 零拷贝纹理 + 旋转与前摄镜像校正
+                        // 1. CameraX 120Hz 零拷贝纹理（严格尊重 handlesCropAndRotation，避免硬件已转正时二次旋转/拉伸）
                         ColoredBox(
                           color: const Color(0xFF141312),
                           child: FittedBox(
                             fit: BoxFit.cover,
                             clipBehavior: Clip.hardEdge,
-                            child: SizedBox(
-                              width: displayW > 0 ? displayW : 1080,
-                              height: displayH > 0 ? displayH : 1440,
-                              child: Transform.flip(
-                                flipX: session.isFrontMirror,
-                                child: RotatedBox(
-                                  quarterTurns: quarterTurns,
-                                  child: Texture(textureId: session.textureId),
-                                ),
-                              ),
-                            ),
+                            child: textureContent,
                           ),
                         ),
                         // 2. 叠影旧照或 Sobel 白色轮廓层

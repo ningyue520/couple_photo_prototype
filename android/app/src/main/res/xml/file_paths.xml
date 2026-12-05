@@ -9,4 +9,7 @@
     <cache-path
         name="shared_exports"
         path="shared_exports/" />
+    <cache-path
+        name="shared_envelopes"
+        path="shared_envelopes/" />
 </paths>
