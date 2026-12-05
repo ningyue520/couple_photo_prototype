@@ -430,7 +430,7 @@ class _GallerySettingsSheetContentState
       await Future.wait<void>(<Future<void>>[
         widget.libraryStore.reloadFromDisk(),
         widget.interactionStore.reloadFromDisk(),
-        if (widget.ritualsStore != null) widget.ritualsStore!.load(),
+        if (widget.ritualsStore != null) widget.ritualsStore!.reloadFromDisk(),
       ]);
       if (widget.ritualsStore != null) {
         unawaited(
@@ -519,7 +519,13 @@ class _GallerySettingsSheetContentState
         ritualsStore: fallbackStore,
       );
     } finally {
-      fallbackStore.dispose();
+      // 等待底部弹窗退场动画帧完全结束再释放兜底 Store，杜绝 used-after-dispose
+      unawaited(
+        Future<void>.delayed(
+          const Duration(milliseconds: 500),
+          fallbackStore.dispose,
+        ),
+      );
     }
   }
 

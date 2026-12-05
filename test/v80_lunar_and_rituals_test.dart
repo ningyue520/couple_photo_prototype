@@ -400,6 +400,23 @@ void main() {
       expect(persisted['bucketList'], isNotNull);
       expect(persisted['timeCapsules'], isNotEmpty);
 
+      // 验证 reloadFromDisk 在备份恢复后强制重读磁盘新配置
+      storageFiles['rituals_state.json'] = jsonEncode(<String, dynamic>{
+        'schemaVersion': 1,
+        'widgetPreference': <String, dynamic>{
+          'sourceMode': 'recent',
+          'themeOverride': 'porcelain',
+          'refreshHours': 3,
+          'privacyTextOnly': false,
+          'showTogetherDays': false,
+        },
+      });
+      await ritualsStore.reloadFromDisk();
+      expect(ritualsStore.widgetPreference.themeOverride, 'porcelain');
+      expect(ritualsStore.widgetPreference.refreshHours, 3);
+      expect(ritualsStore.widgetPreference.privacyTextOnly, isFalse);
+      expect(ritualsStore.widgetPreference.showTogetherDays, isFalse);
+
       // 深链、固定添桌与通知权限 API 验证
       final deepLink = await ritualsStore.consumePendingDeepLink();
       expect(deepLink?['albumId'], 'album_public');
@@ -822,6 +839,175 @@ void main() {
       expect(lib.anniversaries.single.isLunar, isTrue);
       expect(lib.anniversaries.single.reminderEnabled, isTrue);
       expect(remindersScheduledCount, greaterThan(beforeCount));
+    });
+
+    testWidgets('红队对抗：分页 hasMore 零 build 期 setState 异常、320×568 @1.5x 零溢出、畸形通道安全降级', (
+      tester,
+    ) async {
+      var listMediaCalls = 0;
+      var openSettingsCalled = false;
+      messenger.setMockMethodCallHandler(_storageChannel, (call) async {
+        // 模拟损坏 JSON 字符串
+        if (call.method == 'readDetailed') {
+          return <String, dynamic>{
+            'ok': true,
+            'exists': true,
+            'content': '{broken-json',
+          };
+        }
+        if (call.method == 'read') return null;
+        return true;
+      });
+      messenger.setMockMethodCallHandler(_ritualsWidgetChannel, (call) async {
+        // 模拟原生返回非预期类型，验证 TypeError 兜底不崩
+        if (call.method == 'consumePendingDeepLink') return 'unexpected_string';
+        if (call.method == 'requestPinWidget') return 12345;
+        if (call.method == 'requestNotificationPermission') return 'yes';
+        return true;
+      });
+      messenger.setMockMethodCallHandler(_localGalleryChannel, (call) async {
+        switch (call.method) {
+          case 'checkPermission':
+            return <String, dynamic>{'status': 'granted'};
+          case 'listBuckets':
+            return <String, dynamic>{
+              'buckets': <Map<String, dynamic>>[
+                <String, dynamic>{
+                  'id': '__all__',
+                  'name': '全部照片',
+                  'count': 2,
+                  'coverId': 'p1',
+                },
+              ],
+            };
+          case 'listMedia':
+            listMediaCalls++;
+            if (listMediaCalls == 1) {
+              return <String, dynamic>{
+                'hasMore': true,
+                'items': <Map<String, dynamic>>[
+                  <String, dynamic>{
+                    'id': 'p1',
+                    'uri': 'content://media/external/images/media/1',
+                    'displayName': 'a.jpg',
+                    'mimeType': 'image/jpeg',
+                    'width': double.nan,
+                    'height': double.infinity,
+                    'dateModifiedSec': 1700000100,
+                    'quickMediaKind': 'motion_photo',
+                  },
+                ],
+              };
+            }
+            return <String, dynamic>{
+              'hasMore': false,
+              'items': <Map<String, dynamic>>[
+                <String, dynamic>{
+                  'id': 'p2',
+                  'uri': 'content://media/external/images/media/2',
+                  'displayName': 'b.jpg',
+                  'mimeType': 'image/jpeg',
+                  'width': 1000,
+                  'height': 1000,
+                  'dateModifiedSec': 1700000200,
+                  'quickMediaKind': 'still',
+                },
+              ],
+            };
+          case 'loadThumbnail':
+            return _kTinyPng;
+          case 'probeAnimatedBatch':
+            return <String, dynamic>{'kinds': <String, String>{}};
+          case 'openAppSettings':
+            openSettingsCalled = true;
+            return true;
+          default:
+            return null;
+        }
+      });
+      messenger.setMockMethodCallHandler(_mediaChannel, (call) async {
+        if (call.method == 'listPendingImports') return <Object?>[];
+        return null;
+      });
+
+      tester.view.physicalSize = const Size(320, 568);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final rituals = RitualsStore();
+      final lib = AlbumLibraryStore();
+      addTearDown(rituals.dispose);
+      addTearDown(lib.dispose);
+      await rituals.load();
+      await lib.load();
+      expect(await rituals.consumePendingDeepLink(), isNull);
+      expect((await rituals.requestPinWidget('2x2')).supported, isFalse);
+      expect(await rituals.requestNotificationPermission(), isFalse);
+
+      final theme = AdaptivePhotoTheme.fromGalleryTheme(
+        themeId: GalleryThemeId.warmPaper,
+        ambientTintEnabled: false,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.buildTheme(),
+          builder: (ctx, child) => MediaQuery(
+            data: MediaQuery.of(ctx).copyWith(
+              textScaler: const TextScaler.linear(1.5),
+            ),
+            child: child!,
+          ),
+          home: LocalMediaPickerPage(
+            theme: theme,
+            libraryStore: lib,
+          ),
+        ),
+      );
+      await _pumpFrames(tester, 500);
+
+      // 触发 hasMore 第二页加载无 build 期 setState 异常，且 320dp @1.5x 零溢出
+      expect(listMediaCalls, greaterThanOrEqualTo(2));
+      expect(find.byKey(const ValueKey<String>('local_picker_tile_p2')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey<String>('local_picker_tile_p1')));
+      await _pumpFrames(tester, 200);
+      expect(tester.takeException(), isNull);
+
+      // 320×568 @1.5x 下校验 WidgetStudioSheet 零溢出
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.buildTheme(),
+          builder: (ctx, child) => MediaQuery(
+            data: MediaQuery.of(ctx).copyWith(
+              textScaler: const TextScaler.linear(1.5),
+            ),
+            child: child!,
+          ),
+          home: Builder(
+            builder: (context) => Scaffold(
+              body: ElevatedButton(
+                key: const Key('narrow_widget_studio'),
+                onPressed: () => showWidgetStudioSheet(
+                  context,
+                  theme: theme,
+                  libraryStore: lib,
+                  ritualsStore: rituals,
+                ),
+                child: const Text('Open'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.byKey(const Key('narrow_widget_studio')));
+      await _pumpFrames(tester, 400);
+      expect(find.byKey(const Key('widget_studio_sheet')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      // 验证 openAppSettings 封装
+      expect(await LocalMediaGalleryService.instance.openAppSettings(), isTrue);
+      expect(openSettingsCalled, isTrue);
     });
   });
 }

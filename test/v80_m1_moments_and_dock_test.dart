@@ -676,4 +676,90 @@ void main() {
       expect(widgetStudioTriggered, isTrue);
     });
   });
+
+  testWidgets('6. 红队对抗：脏时间戳/非法日期/畸形深链/320dp@1.5x 拾光与放映室零崩溃零溢出', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(320, 568);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await _runZeroError(tester, 'RedteamMomentsAndTheater320', () async {
+      final lib = AlbumLibraryStore();
+      final mem = MemoryInteractionStore();
+      final rit = RitualsStore();
+      addTearDown(lib.dispose);
+      addTearDown(mem.dispose);
+      addTearDown(rit.dispose);
+      await lib.load();
+      await mem.load();
+      await rit.load();
+
+      lib.updateCoupleProfile(
+        coupleLabel: '星辰小满与海风阿泽的超级漫长情侣档案名测试',
+        anniversaryDate: '2024.02.29',
+        signature: '对抗压测签名',
+      );
+      lib.createAlbum(
+        title: '极端脏日期与时间戳对抗测试相册标题非常非常长',
+        subtitle: '边界压测',
+        date: '2026.02.31', // 非法日期应被安全忽略不漂移崩溃
+        category: '旅行',
+        initialPhotos: <PhotoItem>[
+          PhotoItem(
+            id: 'p_dirty_ts',
+            assetPath: photoPath,
+            timeLabel: '99:99',
+            dateLabel: '2026.02.31',
+            caption: '越界时间戳测试',
+            aspectHint: 'portrait',
+            createdAtMs: 99999999999999999, // 远超 DateTime 上限
+          ),
+        ],
+      );
+
+      // 注入畸形非 String 深链 extra，不应抛 TypeError
+      nextDeepLink = <String, Object?>{
+        'tab': 12345,
+        'albumId': true,
+        'photoId': <String>['bad'],
+      };
+
+      await tester.pumpWidget(
+        _wrapViewport(
+          size: const Size(320, 568),
+          textScale: 1.5,
+          child: HomeShellPage(
+            libraryStore: lib,
+            interactionStore: mem,
+            ritualsStore: rit,
+          ),
+        ),
+      );
+      await _pumpFrames(tester, 450);
+
+      // 切换到「拾光」Tab：320x568 @1.5x + 越界时间戳 + 非法日期 零红屏零溢出
+      await tester.tap(find.byKey(const Key('dock_tab_moments')));
+      await _pumpFrames(tester, 420);
+      expect(find.byType(HomeMomentsTab), findsOneWidget);
+
+      // 滚动并进入「拾光放映室」：320x568 @1.5x 零溢出零崩溃
+      final scrollable = find
+          .descendant(
+            of: find.byKey(const Key('home_moments_tab')),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('moments_card_theater')),
+        120,
+        scrollable: scrollable,
+      );
+      await _pumpFrames(tester, 240);
+      await tester.tap(find.byKey(const Key('moments_card_theater')));
+      await _pumpFrames(tester, 450);
+      expect(find.byType(MomentsTheaterHubPage), findsOneWidget);
+    });
+  });
 }

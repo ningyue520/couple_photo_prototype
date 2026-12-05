@@ -68,6 +68,7 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
   Timer? _maintenanceTimer;
   Timer? _widgetSyncDebounceTimer;
   bool _introFinished = false;
+  bool _storesLoaded = false;
   bool _maintenanceCompleted = false;
   bool _disposed = false;
 
@@ -96,7 +97,7 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
   }
 
   void _onLibraryChangedForWidgetSync() {
-    if (_disposed || _isStorageFrozen) return;
+    if (_disposed || !_storesLoaded || _isStorageFrozen) return;
     _widgetSyncDebounceTimer?.cancel();
     _widgetSyncDebounceTimer = Timer(const Duration(milliseconds: 600), () {
       _widgetSyncDebounceTimer = null;
@@ -116,6 +117,7 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
       _libraryStore.load(initialSeedAlbum: widget.albumOverride),
       _ritualsStore.load().catchError((Object _) {}),
     ]);
+    _storesLoaded = true;
     unawaited(
       _ritualsStore.syncFromLibrary(_libraryStore).catchError((Object _) {}),
     );

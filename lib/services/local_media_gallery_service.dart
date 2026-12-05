@@ -162,17 +162,14 @@ class LocalMediaAsset {
     if (id.isEmpty || uri.isEmpty) return null;
     final displayName = raw['displayName']?.toString().trim() ?? '';
     final mimeType = raw['mimeType']?.toString().trim() ?? 'image/jpeg';
-    final width = (raw['width'] is num) ? (raw['width'] as num).toInt() : 0;
-    final height = (raw['height'] is num) ? (raw['height'] as num).toInt() : 0;
-    final dateModifiedSec = (raw['dateModifiedSec'] is num)
-        ? (raw['dateModifiedSec'] as num).toInt()
-        : 0;
-    final dateTakenMs = (raw['dateTakenMs'] is num)
-        ? (raw['dateTakenMs'] as num).toInt()
+    final width = _safeInt(raw['width'], fallback: 0, min: 0);
+    final height = _safeInt(raw['height'], fallback: 0, min: 0);
+    final dateModifiedSec = _safeInt(raw['dateModifiedSec'], fallback: 0, min: 0);
+    final rawDateTaken = raw['dateTakenMs'];
+    final dateTakenMs = rawDateTaken is num && rawDateTaken.isFinite
+        ? rawDateTaken.toInt()
         : null;
-    final sizeBytes = (raw['sizeBytes'] is num)
-        ? (raw['sizeBytes'] as num).toInt()
-        : 0;
+    final sizeBytes = _safeInt(raw['sizeBytes'], fallback: 0, min: 0);
     final quickMediaKind = normalizeMediaKind(
       raw['quickMediaKind']?.toString(),
     );
@@ -239,6 +236,8 @@ class LocalMediaGalleryService {
       return LocalGalleryPermissionStatus.denied;
     } on PlatformException {
       return LocalGalleryPermissionStatus.denied;
+    } on TypeError {
+      return LocalGalleryPermissionStatus.denied;
     }
   }
 
@@ -251,6 +250,22 @@ class LocalMediaGalleryService {
       return LocalGalleryPermissionStatus.denied;
     } on PlatformException {
       return LocalGalleryPermissionStatus.denied;
+    } on TypeError {
+      return LocalGalleryPermissionStatus.denied;
+    }
+  }
+
+  /// 引导永久拒权用户前往系统应用权限设置页。
+  Future<bool> openAppSettings() async {
+    try {
+      final raw = await _channel.invokeMethod<Object?>('openAppSettings');
+      return raw == true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    } on TypeError {
+      return false;
     }
   }
 
@@ -273,6 +288,8 @@ class LocalMediaGalleryService {
     } on MissingPluginException {
       return const <LocalMediaBucket>[];
     } on PlatformException {
+      return const <LocalMediaBucket>[];
+    } on TypeError {
       return const <LocalMediaBucket>[];
     }
   }
@@ -309,6 +326,8 @@ class LocalMediaGalleryService {
       return LocalMediaPage.empty;
     } on PlatformException {
       return LocalMediaPage.empty;
+    } on TypeError {
+      return LocalMediaPage.empty;
     }
   }
 
@@ -327,7 +346,7 @@ class LocalMediaGalleryService {
       return cached;
     }
     try {
-      final bytes = await _channel.invokeMethod<Uint8List>(
+      final raw = await _channel.invokeMethod<Object?>(
         'loadThumbnail',
         <String, dynamic>{
           'id': cleanId,
@@ -335,6 +354,14 @@ class LocalMediaGalleryService {
           'height': height.clamp(64, 1024),
         },
       );
+      final Uint8List? bytes;
+      if (raw is Uint8List) {
+        bytes = raw;
+      } else if (raw is List<int>) {
+        bytes = Uint8List.fromList(raw);
+      } else {
+        bytes = null;
+      }
       if (bytes == null || bytes.isEmpty) return null;
       _thumbCache[key] = bytes;
       while (_thumbCache.length > _maxThumbCacheEntries) {
@@ -344,6 +371,8 @@ class LocalMediaGalleryService {
     } on MissingPluginException {
       return null;
     } on PlatformException {
+      return null;
+    } on TypeError {
       return null;
     }
   }
@@ -377,6 +406,15 @@ class LocalMediaGalleryService {
       return const <String, String>{};
     } on PlatformException {
       return const <String, String>{};
+    } on TypeError {
+      return const <String, String>{};
     }
   }
+}
+
+int _safeInt(Object? raw, {required int fallback, int? min}) {
+  if (raw is! num || !raw.isFinite) return fallback;
+  final value = raw.toInt();
+  if (min != null && value < min) return min;
+  return value;
 }

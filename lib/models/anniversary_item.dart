@@ -199,7 +199,10 @@ class AnniversaryItem {
     final List<int> parsedLeadDays;
     if (rawLeadDays is List) {
       parsedLeadDays = normalizeLeadDays(
-        rawLeadDays.whereType<num>().map((n) => n.toInt()),
+        rawLeadDays
+            .whereType<num>()
+            .where((n) => n.isFinite)
+            .map((n) => n.toInt()),
       );
     } else {
       parsedLeadDays = defaultLeadDays;

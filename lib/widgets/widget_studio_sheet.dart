@@ -486,12 +486,13 @@ class _WidgetStudioSheetState extends State<_WidgetStudioSheet> {
                         ),
                         const SizedBox(height: 12),
                         // 刷新周期
-                        Row(
+                        _sectionLabel('自动轮播间隔', theme),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
                           children: <Widget>[
-                            _sectionLabel('自动轮播间隔', theme),
-                            const Spacer(),
-                            for (final h in const <int>[3, 6, 12, 24]) ...<Widget>[
-                              const SizedBox(width: 6),
+                            for (final h in const <int>[3, 6, 12, 24])
                               _modeChip(
                                 chipKey: ValueKey<String>('widget_refresh_$h'),
                                 label: '${h}h',
@@ -502,7 +503,6 @@ class _WidgetStudioSheetState extends State<_WidgetStudioSheet> {
                                   _updatePref(pref.copyWith(refreshHours: h)),
                                 ),
                               ),
-                            ],
                           ],
                         ),
                         const SizedBox(height: 18),
@@ -818,22 +818,25 @@ class _WidgetLivePreviewCard extends StatelessWidget {
     final double cardWidth = is2x2 ? 156 : 264;
     final double cardHeight = is2x2 ? 156 : (is4x4 ? 236 : 126);
 
-    return AnimatedContainer(
-      key: ValueKey<String>('widget_preview_$size'),
-      duration: pack.effectiveSwitchDuration(context),
-      width: cardWidth,
-      height: cardHeight,
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: pack.cardSurface,
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: pack.cardBorder, width: 0.6),
+    return ConstrainedBox(
+      constraints: BoxConstraints(maxWidth: cardWidth),
+      child: AnimatedContainer(
+        key: ValueKey<String>('widget_preview_$size'),
+        duration: pack.effectiveSwitchDuration(context),
+        width: double.infinity,
+        height: cardHeight,
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: pack.cardSurface,
+          borderRadius: BorderRadius.circular(20),
+          border: Border.all(color: pack.cardBorder, width: 0.6),
+        ),
+        child: pref.privacyTextOnly
+            ? _buildTextOnlyLayout(couple, days, nearest, is2x2: is2x2)
+            : (size == '4x2'
+                  ? _buildHorizontalLayout(couple, days, nearest)
+                  : _buildVerticalLayout(couple, days, nearest, is2x2: is2x2)),
       ),
-      child: pref.privacyTextOnly
-          ? _buildTextOnlyLayout(couple, days, nearest, is2x2: is2x2)
-          : (size == '4x2'
-                ? _buildHorizontalLayout(couple, days, nearest)
-                : _buildVerticalLayout(couple, days, nearest, is2x2: is2x2)),
     );
   }
 

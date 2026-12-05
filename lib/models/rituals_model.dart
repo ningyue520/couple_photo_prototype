@@ -200,7 +200,8 @@ class RitualsState {
   factory RitualsState.fromJson(Object? raw) {
     if (raw is! Map) return const RitualsState();
     final rawVersion = raw['schemaVersion'];
-    final version = rawVersion is num && rawVersion.toInt() > 0
+    final version =
+        rawVersion is num && rawVersion.isFinite && rawVersion.toInt() > 0
         ? rawVersion.toInt()
         : currentSchemaVersion;
     final rawBucket = raw['bucketList'];

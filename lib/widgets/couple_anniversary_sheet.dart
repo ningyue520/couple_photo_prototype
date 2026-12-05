@@ -1424,49 +1424,58 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
                                 fontWeight: FontWeight.w500,
                               ),
                             ),
-                            const Spacer(),
-                            Container(
-                              padding: const EdgeInsets.all(3),
-                              decoration: BoxDecoration(
-                                color: isLight
-                                    ? theme.surfaceSecondary
-                                    : theme.canvasBase,
-                                borderRadius: BorderRadius.circular(999),
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: <Widget>[
-                                  _SegmentPillButton(
-                                    buttonKey: const Key(
-                                      'anniversary_calendar_solar',
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Align(
+                                alignment: Alignment.centerRight,
+                                child: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  alignment: Alignment.centerRight,
+                                  child: Container(
+                                    padding: const EdgeInsets.all(3),
+                                    decoration: BoxDecoration(
+                                      color: isLight
+                                          ? theme.surfaceSecondary
+                                          : theme.canvasBase,
+                                      borderRadius: BorderRadius.circular(999),
                                     ),
-                                    label: '公历',
-                                    selected: !_isLunar,
-                                    activeBg: isLight
-                                        ? theme.paperFrameBg
-                                        : theme.surfaceSecondary,
-                                    theme: theme,
-                                    compact: true,
-                                    onTap: () => _switchCalendarType(
-                                      AnniversaryItem.calendarTypeSolar,
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: <Widget>[
+                                        _SegmentPillButton(
+                                          buttonKey: const Key(
+                                            'anniversary_calendar_solar',
+                                          ),
+                                          label: '公历',
+                                          selected: !_isLunar,
+                                          activeBg: isLight
+                                              ? theme.paperFrameBg
+                                              : theme.surfaceSecondary,
+                                          theme: theme,
+                                          compact: true,
+                                          onTap: () => _switchCalendarType(
+                                            AnniversaryItem.calendarTypeSolar,
+                                          ),
+                                        ),
+                                        _SegmentPillButton(
+                                          buttonKey: const Key(
+                                            'anniversary_calendar_lunar',
+                                          ),
+                                          label: '农历',
+                                          selected: _isLunar,
+                                          activeBg: isLight
+                                              ? theme.paperFrameBg
+                                              : theme.surfaceSecondary,
+                                          theme: theme,
+                                          compact: true,
+                                          onTap: () => _switchCalendarType(
+                                            AnniversaryItem.calendarTypeLunar,
+                                          ),
+                                        ),
+                                      ],
                                     ),
                                   ),
-                                  _SegmentPillButton(
-                                    buttonKey: const Key(
-                                      'anniversary_calendar_lunar',
-                                    ),
-                                    label: '农历',
-                                    selected: _isLunar,
-                                    activeBg: isLight
-                                        ? theme.paperFrameBg
-                                        : theme.surfaceSecondary,
-                                    theme: theme,
-                                    compact: true,
-                                    onTap: () => _switchCalendarType(
-                                      AnniversaryItem.calendarTypeLunar,
-                                    ),
-                                  ),
-                                ],
+                                ),
                               ),
                             ),
                           ],

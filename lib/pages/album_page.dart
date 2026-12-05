@@ -160,15 +160,34 @@ class _AlbumPageState extends State<AlbumPage> {
       );
       if (result == null || result.records.isEmpty || !mounted) return;
       final store = widget.libraryStore;
-      await store.addPhotosToAlbum(result.targetAlbumId, result.records);
-      if (mounted &&
-          await saveImportedPhotos(
-            context,
-            store,
-            result.records,
-            theme: theme,
-          )) {
-        V3HapticsBridge.trigger('heart_bloom');
+      if (store.albumById(result.targetAlbumId) == null) {
+        GlassToast.show(
+          context,
+          '该相册已移除，未能写入照片',
+          theme: theme,
+          icon: Icons.info_outline_rounded,
+        );
+        return;
+      }
+      try {
+        await store.addPhotosToAlbum(result.targetAlbumId, result.records);
+        if (mounted &&
+            await saveImportedPhotos(
+              context,
+              store,
+              result.records,
+              theme: theme,
+            )) {
+          V3HapticsBridge.trigger('heart_bloom');
+        }
+      } catch (error) {
+        if (!mounted) return;
+        GlassToast.show(
+          context,
+          _describeTrashFailure(error, fallback: '收录照片失败，请稍后重试'),
+          theme: theme,
+          icon: Icons.error_outline_rounded,
+        );
       }
     } finally {
       _importFlowBusy = false;

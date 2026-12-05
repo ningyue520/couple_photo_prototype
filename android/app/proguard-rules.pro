@@ -8,7 +8,7 @@
 -dontwarn io.flutter.embedding.**
 -dontwarn io.flutter.plugin.**
 
-# 本应用 Activity 与原生通道控制器保活
+# 本应用 Activity、原生通道控制器、桌面小组件、Worker 与广播接收器保活
 -keep class com.withyou.couple_photo_prototype.MainActivity { *; }
 -keep class com.withyou.couple_photo_prototype.VaultMediaDataSource { *; }
 -keep class com.withyou.couple_photo_prototype.VaultSecurityController { *; }
@@ -17,6 +17,28 @@
 -keep class com.withyou.couple_photo_prototype.AudioImportController { *; }
 -keep class com.withyou.couple_photo_prototype.PostcardExportController { *; }
 -keep class com.withyou.couple_photo_prototype.MotionVideoPlayerController { *; }
+-keep class com.withyou.couple_photo_prototype.LocalMediaGalleryController { *; }
+-keep class com.withyou.couple_photo_prototype.RitualsWidgetController { *; }
+-keep class com.withyou.couple_photo_prototype.RitualReminderWorker { *; }
+-keep class com.withyou.couple_photo_prototype.BootCompletedReceiver { *; }
+-keep class com.withyou.couple_photo_prototype.BaseWithYouAppWidgetProvider { *; }
+-keep class com.withyou.couple_photo_prototype.WithYouWidget2x2Provider { *; }
+-keep class com.withyou.couple_photo_prototype.WithYouWidget4x2Provider { *; }
+-keep class com.withyou.couple_photo_prototype.WithYouWidget4x4Provider { *; }
+
+# AndroidX Room / WorkManager / App Startup 保活（彻底防御 AGP 9.x R8 Full Mode 裁删反射构造器与 Worker/DAO 实现）
+-keep class * extends androidx.room.RoomDatabase { *; }
+-keep class androidx.work.impl.WorkDatabase { *; }
+-keep class androidx.work.impl.WorkDatabase_Impl { *; }
+-keep class androidx.work.impl.WorkDatabase_AutoMigration* { *; }
+-keep class androidx.work.impl.model.** { *; }
+-keep class * extends androidx.work.ListenableWorker { *; }
+-keep class * extends androidx.work.InputMerger { *; }
+-keep class androidx.work.WorkerParameters { *; }
+-keep class androidx.work.WorkManagerInitializer { *; }
+-keep class androidx.startup.InitializationProvider { *; }
+-keep class androidx.startup.Initializer { *; }
+-keep class * extends androidx.startup.Initializer { *; }
 
 # AndroidX BiometricPrompt & Fragment 反射保活
 -keep class androidx.biometric.** { *; }

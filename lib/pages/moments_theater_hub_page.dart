@@ -57,11 +57,16 @@ class _MomentsTheaterHubPageState extends State<MomentsTheaterHubPage> {
     if (normalizedPhotoDate != null) return normalizedPhotoDate;
     final normalizedAlbumDate = _extractDateKey(album.date);
     if (normalizedAlbumDate != null) return normalizedAlbumDate;
-    if (photo.createdAtMs > 0) {
-      final dt = DateTime.fromMillisecondsSinceEpoch(photo.createdAtMs);
-      return '${dt.year.toString().padLeft(4, '0')}.'
-          '${dt.month.toString().padLeft(2, '0')}.'
-          '${dt.day.toString().padLeft(2, '0')}';
+    final ms = photo.createdAtMs;
+    if (ms > 0 && ms <= 4102444800000) {
+      try {
+        final dt = DateTime.fromMillisecondsSinceEpoch(ms);
+        return '${dt.year.toString().padLeft(4, '0')}.'
+            '${dt.month.toString().padLeft(2, '0')}.'
+            '${dt.day.toString().padLeft(2, '0')}';
+      } catch (_) {
+        return '';
+      }
     }
     return '';
   }
@@ -76,7 +81,19 @@ class _MomentsTheaterHubPageState extends State<MomentsTheaterHubPage> {
     final y = int.tryParse(match.group(1)!);
     final m = int.tryParse(match.group(2)!);
     final d = int.tryParse(match.group(3)!);
-    if (y == null || m == null || d == null || m < 1 || m > 12 || d < 1 || d > 31) {
+    if (y == null ||
+        m == null ||
+        d == null ||
+        y < 1900 ||
+        y > 2100 ||
+        m < 1 ||
+        m > 12 ||
+        d < 1 ||
+        d > 31) {
+      return null;
+    }
+    final dt = DateTime(y, m, d);
+    if (dt.year != y || dt.month != m || dt.day != d) {
       return null;
     }
     return '${y.toString().padLeft(4, '0')}.'

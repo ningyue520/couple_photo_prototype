@@ -75,7 +75,8 @@ class LocalMediaPickerPage extends StatefulWidget {
   State<LocalMediaPickerPage> createState() => _LocalMediaPickerPageState();
 }
 
-class _LocalMediaPickerPageState extends State<LocalMediaPickerPage> {
+class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
+    with WidgetsBindingObserver {
   static const int _pageSize = 60;
   static const int _probeBatchSize = 24;
 
@@ -88,6 +89,8 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage> {
   bool _loadingPage = false;
   bool _importing = false;
   bool _hasMore = false;
+  bool _awaitingSettingsReturn = false;
+  bool _nextPageScheduled = false;
   int _nextOffset = 0;
   int _loadEpoch = 0;
 
@@ -112,6 +115,7 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _gallery = widget.galleryService ?? LocalMediaGalleryService.instance;
     _targetAlbumId = _resolveInitialAlbumId();
     _scrollController.addListener(_onScroll);
@@ -121,10 +125,28 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _progressSub?.cancel();
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && _awaitingSettingsReturn) {
+      _awaitingSettingsReturn = false;
+      unawaited(_recheckPermissionAfterSettings());
+    }
+  }
+
+  Future<void> _recheckPermissionAfterSettings() async {
+    final status = await _gallery.checkPermission();
+    if (!mounted) return;
+    setState(() => _permissionStatus = status);
+    if (status.canReadMedia && _assets.isEmpty) {
+      await _loadBucketsAndFirstPage();
+    }
   }
 
   String? _resolveInitialAlbumId() {
@@ -203,6 +225,12 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage> {
 
   Future<void> _requestGalleryPermission() async {
     V3HapticsBridge.trigger('light_tap');
+    if (_permissionStatus == LocalGalleryPermissionStatus.permanentlyDenied) {
+      _awaitingSettingsReturn = true;
+      final opened = await _gallery.openAppSettings();
+      if (opened || !mounted) return;
+      _awaitingSettingsReturn = false;
+    }
     setState(() => _checkingPermission = true);
     final status = await _gallery.requestPermission();
     if (!mounted) return;
@@ -917,31 +945,44 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage> {
       padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
       child: Row(
         children: <Widget>[
-          _FilterCapsule(
-            chipKey: const Key('local_picker_filter_all'),
-            label: '全部',
-            selected: _filter == _PickerMediaFilter.all,
-            theme: theme,
-            onTap: () {
-              if (_filter == _PickerMediaFilter.all) return;
-              V3HapticsBridge.trigger('light_tap');
-              setState(() => _filter = _PickerMediaFilter.all);
-            },
+          Expanded(
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: <Widget>[
+                  _FilterCapsule(
+                    chipKey: const Key('local_picker_filter_all'),
+                    label: '全部',
+                    selected: _filter == _PickerMediaFilter.all,
+                    theme: theme,
+                    onTap: () {
+                      if (_filter == _PickerMediaFilter.all) return;
+                      V3HapticsBridge.trigger('light_tap');
+                      setState(() => _filter = _PickerMediaFilter.all);
+                    },
+                  ),
+                  const SizedBox(width: 8),
+                  _FilterCapsule(
+                    chipKey: const Key('local_picker_filter_animated'),
+                    label: animatedCount > 0
+                        ? '实况与动图 ($animatedCount)'
+                        : '实况与动图',
+                    selected: _filter == _PickerMediaFilter.animatedOnly,
+                    theme: theme,
+                    onTap: () {
+                      if (_filter == _PickerMediaFilter.animatedOnly) return;
+                      V3HapticsBridge.trigger('light_tap');
+                      setState(
+                        () => _filter = _PickerMediaFilter.animatedOnly,
+                      );
+                    },
+                  ),
+                ],
+              ),
+            ),
           ),
-          const SizedBox(width: 8),
-          _FilterCapsule(
-            chipKey: const Key('local_picker_filter_animated'),
-            label: animatedCount > 0 ? '实况与动图 ($animatedCount)' : '实况与动图',
-            selected: _filter == _PickerMediaFilter.animatedOnly,
-            theme: theme,
-            onTap: () {
-              if (_filter == _PickerMediaFilter.animatedOnly) return;
-              V3HapticsBridge.trigger('light_tap');
-              setState(() => _filter = _PickerMediaFilter.animatedOnly);
-            },
-          ),
-          const Spacer(),
-          if (_selectedIds.isNotEmpty)
+          if (_selectedIds.isNotEmpty) ...<Widget>[
+            const SizedBox(width: 6),
             TextButton(
               key: const Key('local_picker_clear_selection_btn'),
               onPressed: () {
@@ -965,6 +1006,7 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage> {
                 ),
               ),
             ),
+          ],
         ],
       ),
     );
@@ -1078,8 +1120,14 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage> {
       itemCount: visible.length + (_hasMore ? 1 : 0),
       itemBuilder: (context, index) {
         if (index >= visible.length) {
-          if (!_loadingPage) {
-            unawaited(_loadNextPage());
+          if (!_loadingPage && !_nextPageScheduled) {
+            _nextPageScheduled = true;
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              _nextPageScheduled = false;
+              if (mounted && _hasMore && !_loadingPage) {
+                unawaited(_loadNextPage());
+              }
+            });
           }
           return Center(
             child: SizedBox(
@@ -1180,7 +1228,7 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage> {
                     ),
                     alignment: Alignment.center,
                     child: Text(
-                      isPermanent ? '重新请求权限' : '授予相册权限',
+                      isPermanent ? '前往系统设置开启' : '授予相册权限',
                       style: ThemeTypography.bodyStyle(
                         color: theme.controlActiveFg,
                         fontSize: 14,
@@ -1614,6 +1662,7 @@ class _GalleryThumbImageState extends State<_GalleryThumbImage> {
           return Image.memory(
             bytes,
             fit: widget.fit,
+            cacheWidth: widget.width,
             gaplessPlayback: true,
             errorBuilder: (_, _, _) => _placeholder(),
           );

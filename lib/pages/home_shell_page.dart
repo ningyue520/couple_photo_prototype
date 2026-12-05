@@ -577,11 +577,16 @@ class _HomeShellPageState extends State<HomeShellPage>
 
   Future<void> _openWidgetStudio(AdaptivePhotoTheme theme) async {
     if (!mounted) return;
+    final rituals = _effectiveRitualsStore;
+    if (!rituals.isLoaded) {
+      await rituals.load().catchError((Object _) {});
+      if (!mounted) return;
+    }
     await showWidgetStudioSheet(
       context,
       theme: theme,
       libraryStore: widget.libraryStore,
-      ritualsStore: _effectiveRitualsStore,
+      ritualsStore: rituals,
     );
   }
 
@@ -633,9 +638,15 @@ class _HomeShellPageState extends State<HomeShellPage>
       final link = await _effectiveRitualsStore.consumePendingDeepLink();
       if (!mounted || link == null || link.isEmpty) return;
 
-      final String? tab = (link['tab'] as String?)?.trim();
-      final String? albumId = (link['albumId'] as String?)?.trim();
-      final String? photoId = (link['photoId'] as String?)?.trim();
+      String? readStringField(Object? raw) {
+        if (raw is! String) return null;
+        final trimmed = raw.trim();
+        return trimmed.isEmpty ? null : trimmed;
+      }
+
+      final String? tab = readStringField(link['tab']);
+      final String? albumId = readStringField(link['albumId']);
+      final String? photoId = readStringField(link['photoId']);
       final bool requireVault = link['requireVaultUnlock'] == true;
 
       // 若全局隐私保护锁开启，先经过 VaultGatePage 验证通过后再进入目标页
@@ -806,15 +817,37 @@ class _HomeShellPageState extends State<HomeShellPage>
     );
     if (result == null || result.records.isEmpty || !mounted) return;
     final store = widget.libraryStore;
-    await store.addPhotosToAlbum(result.targetAlbumId, result.records);
-    if (mounted &&
-        await saveImportedPhotos(
-          context,
-          store,
-          result.records,
-          theme: theme,
-        )) {
-      V3HapticsBridge.trigger('heart_bloom');
+    final String? safeTargetId = store.albumById(result.targetAlbumId) != null
+        ? result.targetAlbumId
+        : store.albums.firstOrNull?.albumId;
+    if (safeTargetId == null) {
+      GlassToast.show(
+        context,
+        '目标相册已移除，请先新建相册后再导入',
+        theme: theme,
+        icon: Icons.info_outline_rounded,
+      );
+      return;
+    }
+    try {
+      await store.addPhotosToAlbum(safeTargetId, result.records);
+      if (mounted &&
+          await saveImportedPhotos(
+            context,
+            store,
+            result.records,
+            theme: theme,
+          )) {
+        V3HapticsBridge.trigger('heart_bloom');
+      }
+    } catch (error) {
+      if (!mounted) return;
+      GlassToast.show(
+        context,
+        _describeTrashFailure(error, fallback: '收录照片失败，请稍后重试'),
+        theme: theme,
+        icon: Icons.error_outline_rounded,
+      );
     }
   }
 
@@ -847,16 +880,30 @@ class _HomeShellPageState extends State<HomeShellPage>
       );
       targetAlbumId = created?.albumId;
     }
-    if (targetAlbumId == null || !mounted) return;
-    await store.addPhotosToAlbum(targetAlbumId, result.photos);
-    if (mounted &&
-        await saveImportedPhotos(
-          context,
-          store,
-          result.photos,
-          theme: theme,
-        )) {
-      V3HapticsBridge.trigger('heart_bloom');
+    if (targetAlbumId == null ||
+        store.albumById(targetAlbumId) == null ||
+        !mounted) {
+      return;
+    }
+    try {
+      await store.addPhotosToAlbum(targetAlbumId, result.photos);
+      if (mounted &&
+          await saveImportedPhotos(
+            context,
+            store,
+            result.photos,
+            theme: theme,
+          )) {
+        V3HapticsBridge.trigger('heart_bloom');
+      }
+    } catch (error) {
+      if (!mounted) return;
+      GlassToast.show(
+        context,
+        _describeTrashFailure(error, fallback: '保存拍摄照片失败，请稍后重试'),
+        theme: theme,
+        icon: Icons.error_outline_rounded,
+      );
     }
   }
 

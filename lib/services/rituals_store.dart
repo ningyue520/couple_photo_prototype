@@ -59,6 +59,25 @@ class RitualsStore extends ChangeNotifier {
     });
   }
 
+  /// 强制从磁盘重新加载 `rituals_state.json`（用于 `.withyou` 整库备份恢复后同步最新配置）。
+  Future<void> reloadFromDisk() async {
+    _debounce?.cancel();
+    _debounce = null;
+    final inFlightWrite = _writeFuture;
+    if (inFlightWrite != null) {
+      try {
+        await inFlightWrite;
+      } catch (_) {}
+    }
+    _version = 0;
+    _persistedVersion = 0;
+    _state = const RitualsState();
+    _loaded = false;
+    final future = _readFromStorage();
+    _loadFuture = future;
+    await future;
+  }
+
   Future<void> _readFromStorage() async {
     String? raw;
     try {
@@ -74,6 +93,8 @@ class RitualsStore extends ChangeNotifier {
           fallback: 'io_error',
         ),
       );
+      raw = null;
+    } on TypeError {
       raw = null;
     }
 
@@ -159,7 +180,12 @@ class RitualsStore extends ChangeNotifier {
         continue;
       }
       final targetVersion = _version;
-      final payload = jsonEncode(_state.toJson());
+      final String payload;
+      try {
+        payload = jsonEncode(_state.toJson());
+      } catch (_) {
+        break;
+      }
       final writeTask = _writeRaw(payload, targetVersion);
       _writeFuture = writeTask;
       final ok = await writeTask;
@@ -200,6 +226,8 @@ class RitualsStore extends ChangeNotifier {
       }
       return false;
     } on MissingPluginException {
+      return false;
+    } on TypeError {
       return false;
     } on PlatformException catch (error) {
       DiagnosticLogService.instance.record(
@@ -361,6 +389,8 @@ class RitualsStore extends ChangeNotifier {
       );
     } on MissingPluginException {
       // 纯 Dart / 桌面测试安全忽略
+    } on TypeError {
+      // 防御异常返回类型
     } on PlatformException catch (error) {
       DiagnosticLogService.instance.record(
         module: 'rituals_widget',
@@ -379,6 +409,8 @@ class RitualsStore extends ChangeNotifier {
       );
     } on MissingPluginException {
       // 纯 Dart / 桌面测试安全忽略
+    } on TypeError {
+      // 防御异常返回类型
     } on PlatformException catch (error) {
       DiagnosticLogService.instance.record(
         module: 'rituals_widget',
@@ -398,12 +430,18 @@ class RitualsStore extends ChangeNotifier {
         'consumePendingDeepLink',
       );
       if (raw is! Map || raw.isEmpty) return null;
-      return raw.map(
-        (key, value) => MapEntry<String, dynamic>(key.toString(), value),
-      );
+      final result = <String, dynamic>{};
+      for (final entry in raw.entries) {
+        final key = entry.key?.toString().trim() ?? '';
+        if (key.isEmpty) continue;
+        result[key] = entry.value;
+      }
+      return result.isEmpty ? null : result;
     } on MissingPluginException {
       return null;
     } on PlatformException {
+      return null;
+    } on TypeError {
       return null;
     }
   }
@@ -437,6 +475,8 @@ class RitualsStore extends ChangeNotifier {
       return (supported: false, requested: false);
     } on PlatformException {
       return (supported: false, requested: false);
+    } on TypeError {
+      return (supported: false, requested: false);
     }
   }
 
@@ -452,6 +492,8 @@ class RitualsStore extends ChangeNotifier {
     } on MissingPluginException {
       return false;
     } on PlatformException {
+      return false;
+    } on TypeError {
       return false;
     }
   }

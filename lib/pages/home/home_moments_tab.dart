@@ -78,10 +78,22 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
     final y = int.tryParse(match.group(1)!);
     final m = int.tryParse(match.group(2)!);
     final d = int.tryParse(match.group(3)!);
-    if (y == null || m == null || d == null || m < 1 || m > 12 || d < 1 || d > 31) {
+    if (y == null ||
+        m == null ||
+        d == null ||
+        y < 1900 ||
+        y > 2100 ||
+        m < 1 ||
+        m > 12 ||
+        d < 1 ||
+        d > 31) {
       return null;
     }
-    return DateTime(y, m, d);
+    final dt = DateTime(y, m, d);
+    if (dt.year != y || dt.month != m || dt.day != d) {
+      return null;
+    }
+    return dt;
   }
 
   static DateTime? _resolvePhotoDate(LibraryPhotoEntry entry) {
@@ -89,9 +101,14 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
     if (fromPhoto != null) return fromPhoto;
     final fromAlbum = _parseDateString(entry.album.date);
     if (fromAlbum != null) return fromAlbum;
-    if (entry.photo.createdAtMs > 0) {
-      final dt = DateTime.fromMillisecondsSinceEpoch(entry.photo.createdAtMs);
-      return DateTime(dt.year, dt.month, dt.day);
+    final ms = entry.photo.createdAtMs;
+    if (ms > 0 && ms <= 4102444800000) {
+      try {
+        final dt = DateTime.fromMillisecondsSinceEpoch(ms);
+        return DateTime(dt.year, dt.month, dt.day);
+      } catch (_) {
+        return null;
+      }
     }
     return null;
   }
@@ -136,11 +153,14 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
 
   void _shiftMonth(int deltaMonths) {
     V3HapticsBridge.trigger('light_tap');
-    final nextMonth = DateTime(
+    final candidate = DateTime(
       _displayMonth.year,
       _displayMonth.month + deltaMonths,
       1,
     );
+    final nextMonth = candidate.year < 1900
+        ? DateTime(1900, 1, 1)
+        : (candidate.year > 2100 ? DateTime(2100, 12, 1) : candidate);
     final maxDay = DateTime(nextMonth.year, nextMonth.month + 1, 0).day;
     setState(() {
       _displayMonth = nextMonth;

@@ -10,6 +10,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
@@ -39,14 +40,16 @@ class RitualReminderWorker(
         private const val DEDUP_PREFS_NAME = "withyou_ritual_reminder_dedup"
         private const val MAX_DEDUP_KEYS = 200
 
-        /** 按小时注册/更新 WorkManager 周期刷新与每日提醒检查（最小间隔 1 小时，零联网约束）。 */
+        /** 按小时注册/更新 WorkManager 周期刷新与每日提醒检查（最小间隔 1 小时，显式零联网约束）。 */
         fun schedulePeriodic(context: Context, refreshHours: Int = 6) {
             try {
                 val intervalHours = refreshHours.coerceIn(1, 24).toLong()
                 val request = PeriodicWorkRequestBuilder<RitualReminderWorker>(
                     intervalHours,
                     TimeUnit.HOURS,
-                ).build()
+                )
+                    .setConstraints(Constraints.NONE)
+                    .build()
                 WorkManager.getInstance(context.applicationContext).enqueueUniquePeriodicWork(
                     PERIODIC_WORK_NAME,
                     ExistingPeriodicWorkPolicy.UPDATE,
@@ -56,10 +59,12 @@ class RitualReminderWorker(
             }
         }
 
-        /** 触发一次即时离线检查与小组件刷新。 */
+        /** 触发一次即时离线检查与小组件刷新（显式零联网约束）。 */
         fun enqueueImmediate(context: Context) {
             try {
-                val request = OneTimeWorkRequestBuilder<RitualReminderWorker>().build()
+                val request = OneTimeWorkRequestBuilder<RitualReminderWorker>()
+                    .setConstraints(Constraints.NONE)
+                    .build()
                 WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
                     IMMEDIATE_WORK_NAME,
                     ExistingWorkPolicy.REPLACE,
