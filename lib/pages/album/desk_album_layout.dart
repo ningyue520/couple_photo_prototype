@@ -7,12 +7,166 @@ import '../../services/memory_interaction_store.dart';
 import '../../theme/app_motion.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/theme_typography.dart';
+import '../../utils/album_day_chapters.dart';
 import '../../utils/image_providers.dart';
 import '../../widgets/framed_photo_shell.dart';
 import '../../widgets/gallery_photo_card.dart';
 
-/// 分支 E（`ui-v7-desk`）V7.2 极净 Apple / Muji 相册详情画廊流：
+/// 相册按天分章极净章节头（V9.0-M3 `N5`，画册流与网格双版式复用）：
+/// `DAY 01 · 10.01 · 大理`（等宽 `monoMetaStyle` 编号 + `0.6px` 细线），轻点标题可编辑当日小标题。
+class AlbumDayChapterHeader extends StatelessWidget {
+  const AlbumDayChapterHeader({
+    super.key,
+    required this.chapter,
+    required this.theme,
+    this.anchorKey,
+    this.onEditTitle,
+    this.horizontalPadding = 20.0,
+    this.topPadding = 18.0,
+    this.bottomPadding = 10.0,
+  });
+
+  final AlbumDayChapter chapter;
+  final AdaptivePhotoTheme theme;
+  final GlobalKey? anchorKey;
+  final ValueChanged<AlbumDayChapter>? onEditTitle;
+  final double horizontalPadding;
+  final double topPadding;
+  final double bottomPadding;
+
+  @override
+  Widget build(BuildContext context) {
+    final String resolvedTitle = chapter.headerTitle.trim();
+    final bool hasTitle = resolvedTitle.isNotEmpty;
+    final String displayTitle = hasTitle ? resolvedTitle : '轻点添加当日小标题';
+
+    final Widget inner = Padding(
+      padding: EdgeInsets.fromLTRB(
+        horizontalPadding,
+        topPadding,
+        horizontalPadding,
+        bottomPadding,
+      ),
+      child: Container(
+        key: Key('album_day_chapter_header_${chapter.dateKey}'),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            GestureDetector(
+              key: Key('album_day_chapter_edit_${chapter.dateKey}'),
+              behavior: HitTestBehavior.opaque,
+              onTap: onEditTitle == null ? null : () => onEditTitle!(chapter),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 3),
+                child: Row(
+                  children: <Widget>[
+                    Text(
+                      chapter.displayTag,
+                      maxLines: 1,
+                      softWrap: false,
+                      style: ThemeTypography.monoMetaStyle(
+                        color: theme.accent,
+                        fontSize: 12.0,
+                        letterSpacing: 0.6,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    if (chapter.shortDateLabel.isNotEmpty) ...<Widget>[
+                      const SizedBox(width: 6),
+                      Text(
+                        '·',
+                        style: ThemeTypography.monoMetaStyle(
+                          color: theme.textSecondary,
+                          fontSize: 11.5,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        chapter.shortDateLabel,
+                        maxLines: 1,
+                        softWrap: false,
+                        style: ThemeTypography.monoMetaStyle(
+                          color: theme.textSecondary,
+                          fontSize: 11.5,
+                          letterSpacing: 0.3,
+                        ),
+                      ),
+                    ],
+                    const SizedBox(width: 6),
+                    Text(
+                      '·',
+                      style: ThemeTypography.monoMetaStyle(
+                        color: theme.textSecondary,
+                        fontSize: 11.5,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Row(
+                        children: <Widget>[
+                          Flexible(
+                            child: Text(
+                              displayTitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: ThemeTypography.sectionHeadingStyle(
+                                color: hasTitle
+                                    ? theme.textPrimary
+                                    : theme.textSecondary.withValues(
+                                        alpha: 0.65,
+                                      ),
+                                fontSize: 13.8,
+                                fontWeight: hasTitle
+                                    ? FontWeight.w500
+                                    : FontWeight.w400,
+                                height: 1.25,
+                              ),
+                            ),
+                          ),
+                          if (onEditTitle != null) ...<Widget>[
+                            const SizedBox(width: 5),
+                            Icon(
+                              Icons.edit_outlined,
+                              size: 12.5,
+                              color: theme.textSecondary.withValues(alpha: 0.65),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      '${chapter.photos.length} 帧',
+                      maxLines: 1,
+                      softWrap: false,
+                      style: ThemeTypography.monoMetaStyle(
+                        color: theme.textSecondary,
+                        fontSize: 10.8,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 6),
+            Container(
+              height: 0.6,
+              color: theme.dividerColor.withValues(alpha: 0.78),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (anchorKey == null) return inner;
+    return KeyedSubtree(key: anchorKey, child: inner);
+  }
+}
+
+/// 分支 E（`ui-v7-desk`）V7.2 / V9.0-M3 极净 Apple / Muji 相册详情画廊流：
 /// 彻底零胶带、零卡片歪斜（全 0° 端正陈列），纯白大留白相片卡 + 清晰底部序号/日期/图注，
+/// 支持按天分章 `DAY 01 · MM.DD · 地名/自定义小标题`（可轻点编辑），
 /// 严守 `SliverList.builder` 懒加载、`FramedPhotoShell(animateThemeTransition: false)` 与
 /// `GalleryPhotoCard(suppressShadow: true)` 高刷零卡顿性能。
 class DeskAlbumSpreadSliver extends StatelessWidget {
@@ -29,6 +183,9 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
     required this.keyForPhoto,
     required this.onPhotoTap,
     required this.onPhotoLongPress,
+    this.dayChapters,
+    this.keyForChapter,
+    this.onEditChapterTitle,
   });
 
   final AlbumModel album;
@@ -42,6 +199,9 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
   final GlobalKey Function(String photoId) keyForPhoto;
   final void Function(int index) onPhotoTap;
   final void Function(PhotoItem photo) onPhotoLongPress;
+  final List<AlbumDayChapter>? dayChapters;
+  final GlobalKey Function(String dateKey)? keyForChapter;
+  final ValueChanged<AlbumDayChapter>? onEditChapterTitle;
 
   static double _aspectRatioForHint(String hint) {
     final parsed = double.tryParse(hint);
@@ -65,13 +225,29 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
     final bool isWide = screenWidth >= 520;
     final double maxContentWidth = isWide ? 560.0 : double.infinity;
 
+    final bool useDayChapters =
+        dayChapters != null && dayChapters!.isNotEmpty;
+    final Map<int, AlbumDayChapter> dayChapterStarts = <int, AlbumDayChapter>{};
+    if (useDayChapters) {
+      var cursor = 0;
+      for (final chapter in dayChapters!) {
+        if (chapter.photos.isEmpty) continue;
+        if (cursor < photos.length) {
+          dayChapterStarts[cursor] = chapter;
+        }
+        cursor += chapter.photos.length;
+      }
+    }
+
     final chapterStarts = <int>{};
     final photoIndices = <String, int>{};
     String lastChapterTag = '';
     for (var i = 0; i < photos.length; i++) {
       final photo = photos[i];
       photoIndices[photo.id] = i;
-      if (photo.chapterTag.isNotEmpty && photo.chapterTag != lastChapterTag) {
+      if (!useDayChapters &&
+          photo.chapterTag.isNotEmpty &&
+          photo.chapterTag != lastChapterTag) {
         lastChapterTag = photo.chapterTag;
         chapterStarts.add(i);
       }
@@ -88,6 +264,7 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
         final isRecentlyAdded = libraryStore.isRecentlyAddedPhoto(photo.id);
         final String frameIndexStr = (i + 1).toString().padLeft(2, '0');
         final pack = theme.pack;
+        final AlbumDayChapter? startingDayChapter = dayChapterStarts[i];
 
         final provider = PhotoImageProviders.stillForTier(
           photo.assetPath,
@@ -223,7 +400,16 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
           key: ValueKey<String>(photo.id),
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
-            if (chapterStarts.contains(i))
+            if (startingDayChapter != null)
+              AlbumDayChapterHeader(
+                chapter: startingDayChapter,
+                theme: theme,
+                anchorKey: keyForChapter?.call(startingDayChapter.dateKey),
+                onEditTitle: onEditChapterTitle,
+                topPadding: i == 0 ? 16 : 24,
+                bottomPadding: 10,
+              )
+            else if (chapterStarts.contains(i))
               Padding(
                 padding: EdgeInsets.fromLTRB(20, i == 0 ? 18 : 30, 20, 12),
                 child: _DeskChapterHeading(

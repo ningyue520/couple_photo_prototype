@@ -1,15 +1,19 @@
 import 'dart:async';
+import 'dart:convert';
 
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import '../models/album_model.dart';
 import '../models/vault_model.dart';
+import '../models/voice_note_model.dart';
 import '../utils/image_providers.dart';
 import '../utils/vault_image_provider.dart';
 import 'album_library_store.dart';
 import 'media_import_service.dart';
 import 'memory_interaction_store.dart';
 import 'vault_service.dart';
+import 'voice_note_service.dart';
 
 /// 暗室全局状态作用域：方便任意页面通过 `VaultScope.maybeOf(context)` 获取 [VaultStore]，
 /// 无需破坏 `HomeShellPage` / `AlbumPage` 等既有页面构造函数签名。
@@ -54,14 +58,19 @@ class VaultStore extends ChangeNotifier {
   VaultStore({
     VaultService? service,
     MediaImportService? mediaService,
+    MethodChannel? voiceVaultChannel,
   }) : _service = service ?? VaultService.instance,
-       _mediaService = mediaService ?? MediaImportService.instance;
+       _mediaService = mediaService ?? MediaImportService.instance,
+       _voiceVaultChannel = voiceVaultChannel ?? VaultService.defaultChannel;
 
   final VaultService _service;
   final MediaImportService _mediaService;
+  final MethodChannel _voiceVaultChannel;
 
   VaultStatus _status = VaultStatus.uninitialized;
   List<VaultPhotoItem> _items = const <VaultPhotoItem>[];
+  Map<String, VoiceNoteAttachment> _voiceNotes =
+      const <String, VoiceNoteAttachment>{};
   List<VaultPendingTransfer> _pendingTransfers = const <VaultPendingTransfer>[];
   List<String> _pendingVaultMediaDeletions = const <String>[];
   List<VaultTransferJournalEntry> _journalEntries =
@@ -81,6 +90,11 @@ class VaultStore extends ChangeNotifier {
   VaultService get service => _service;
   VaultStatus get status => _status;
   List<VaultPhotoItem> get items => List<VaultPhotoItem>.unmodifiable(_items);
+  VoiceNoteAttachment? voiceNoteFor(String vaultItemId) =>
+      _voiceNotes[vaultItemId];
+  bool hasVoiceNote(String vaultItemId) => _voiceNotes.containsKey(vaultItemId);
+  Map<String, VoiceNoteAttachment> get voiceNotesSnapshot =>
+      Map<String, VoiceNoteAttachment>.unmodifiable(_voiceNotes);
   List<VaultPendingTransfer> get pendingTransfers =>
       List<VaultPendingTransfer>.unmodifiable(_pendingTransfers);
   List<String> get pendingVaultMediaDeletions =>
@@ -230,6 +244,7 @@ class VaultStore extends ChangeNotifier {
         await _autoResumeBoundStoresBestEffort(unlockedEpoch);
       } else {
         _items = const <VaultPhotoItem>[];
+        _voiceNotes = const <String, VoiceNoteAttachment>{};
         _pendingTransfers = const <VaultPendingTransfer>[];
         _pendingVaultMediaDeletions = const <String>[];
       }
@@ -309,9 +324,10 @@ class VaultStore extends ChangeNotifier {
     });
   }
 
-  /// 主动锁定暗室：立即清零内存条目、递增 [sessionEpoch]、清空图片缓存并通知原生销毁 DEK。
+  /// 主动锁定暗室：立即清零内存条目、递增 [sessionEpoch]、清空图片缓存、停播语音并通知原生销毁 DEK。
   Future<void> lock() async {
     _clearDecryptedMemory(clearImageCache: true);
+    unawaited(VoiceNoteService.instance.stopPlayback());
     final lockEpoch = _sessionEpoch;
     _status = _status.copyWith(unlocked: false, mode: VaultMode.none);
     _lastError = null;
@@ -676,11 +692,12 @@ class VaultStore extends ChangeNotifier {
           ];
           _assertSessionActive(opEpoch);
           final wrotePending = await _service.writeVaultState(
-            VaultStateSnapshot(
+            _encodeVaultStateJson(
               items: previousItems,
               pendingTransfers: nextPending,
               pendingVaultMediaDeletions: _pendingVaultMediaDeletions,
-            ).toJsonString(),
+              voiceNotes: _voiceNotes,
+            ),
           );
           if (!wrotePending) {
             throw const VaultException(code: 'io_error');
@@ -894,7 +911,10 @@ class VaultStore extends ChangeNotifier {
         final targetIds = targets.map((e) => e.id).toList(growable: false);
         final opId = _nextTransferOpId('out');
         final nowMs = DateTime.now().millisecondsSinceEpoch;
-        final interactionsSnapshot = _buildRestoreInteractionsSnapshot(targets);
+        final interactionsSnapshot = _buildRestoreInteractionsSnapshot(
+          targets,
+          voiceNotes: _voiceNotes,
+        );
         final vaultCleanupNames = _collectVaultFileNames(targets);
 
         final stagedPaths = <String>[];
@@ -950,11 +970,12 @@ class VaultStore extends ChangeNotifier {
             pendingTx,
           ];
           final wroteIntent = await _service.writeVaultState(
-            VaultStateSnapshot(
+            _encodeVaultStateJson(
               items: snapshotItems,
               pendingTransfers: pendingListStep1,
               pendingVaultMediaDeletions: _pendingVaultMediaDeletions,
-            ).toJsonString(),
+              voiceNotes: _voiceNotes,
+            ),
           );
           if (!wroteIntent) {
             throw const VaultException(code: 'io_error');
@@ -1068,11 +1089,12 @@ class VaultStore extends ChangeNotifier {
           ];
           _assertSessionActive(opEpoch);
           final wroteTargetMap = await _service.writeVaultState(
-            VaultStateSnapshot(
+            _encodeVaultStateJson(
               items: snapshotItems,
               pendingTransfers: pendingListStep2,
               pendingVaultMediaDeletions: _pendingVaultMediaDeletions,
-            ).toJsonString(),
+              voiceNotes: _voiceNotes,
+            ),
           );
           if (!wroteTargetMap) {
             throw const VaultException(code: 'io_error');
@@ -1446,11 +1468,12 @@ class VaultStore extends ChangeNotifier {
             .where((item) => item.opId != tx.opId)
             .toList(growable: false);
         final wrote = await _service.writeVaultState(
-          VaultStateSnapshot(
+          _encodeVaultStateJson(
             items: _items,
             pendingTransfers: remainingPending,
             pendingVaultMediaDeletions: _pendingVaultMediaDeletions,
-          ).toJsonString(),
+            voiceNotes: _voiceNotes,
+          ),
         );
         if (wrote && !_disposed && _sessionEpoch == opEpoch && isUnlocked) {
           _pendingTransfers = List<VaultPendingTransfer>.unmodifiable(
@@ -1613,20 +1636,34 @@ class VaultStore extends ChangeNotifier {
     }
     _assertSessionActive(opEpoch);
 
+    final incomingVoiceNotes = _extractVoiceNotesFromSnapshot(
+      tx.interactionsSnapshot,
+    );
+    for (final entry in incomingVoiceNotes.entries) {
+      _assertSessionActive(opEpoch);
+      await _encryptVoiceToVaultBestEffort(
+        voiceFileName: entry.value.voiceFileName,
+        vaultId: entry.key,
+      );
+    }
+
     final movedIdSet = movedIds.toSet();
     final publishedItems = <VaultPhotoItem>[
       ...tx.stagedItems,
       ..._items.where((existing) => !movedIdSet.contains(existing.id)),
     ];
+    final publishedVoiceNotes = Map<String, VoiceNoteAttachment>.of(_voiceNotes)
+      ..addAll(incomingVoiceNotes);
     final remainingPending = _pendingTransfers
         .where((item) => item.opId != tx.opId)
         .toList(growable: false);
     final persistedState = await _service.writeVaultState(
-      VaultStateSnapshot(
+      _encodeVaultStateJson(
         items: publishedItems,
         pendingTransfers: remainingPending,
         pendingVaultMediaDeletions: _pendingVaultMediaDeletions,
-      ).toJsonString(),
+        voiceNotes: publishedVoiceNotes,
+      ),
     );
     if (!persistedState) {
       throw const VaultException(code: 'io_error');
@@ -1634,9 +1671,23 @@ class VaultStore extends ChangeNotifier {
 
     if (!_disposed && _sessionEpoch == opEpoch && isUnlocked) {
       _items = List<VaultPhotoItem>.unmodifiable(publishedItems);
+      _voiceNotes = Map<String, VoiceNoteAttachment>.unmodifiable(
+        publishedVoiceNotes,
+      );
       _pendingTransfers = List<VaultPendingTransfer>.unmodifiable(
         remainingPending,
       );
+    }
+    if (incomingVoiceNotes.isNotEmpty) {
+      final remainingPublicVoiceFiles = interactionStore.allVoiceFileNames;
+      for (final voice in incomingVoiceNotes.values) {
+        unawaited(
+          VoiceNoteService.instance.deleteVoiceFileIfUnreferenced(
+            voice.voiceFileName,
+            referencedFileNames: remainingPublicVoiceFiles,
+          ),
+        );
+      }
     }
     _evictAllImageCaches();
 
@@ -1725,7 +1776,17 @@ class VaultStore extends ChangeNotifier {
       } catch (_) {}
     }
 
-    // Step 4: 按原始 ID 与 opId 严格幂等合并去重公开互动（重放多次绝不双倍加心动或复制悄悄话）。
+    // Step 4: 按原始 ID 与 opId 严格幂等合并去重公开互动（先解密还原附带留声文件至 user_voice/，重放绝不重复）。
+    final restoringVoiceNotes = _extractVoiceNotesFromSnapshot(
+      tx.interactionsSnapshot,
+    );
+    for (final entry in restoringVoiceNotes.entries) {
+      _assertSessionActive(opEpoch);
+      await _decryptVoiceFromVaultToPublicBestEffort(
+        vaultId: entry.key,
+        voiceFileName: entry.value.voiceFileName,
+      );
+    }
     if (tx.interactionsSnapshot.isNotEmpty) {
       await interactionStore.importInteractions(
         tx.interactionsSnapshot,
@@ -1733,13 +1794,15 @@ class VaultStore extends ChangeNotifier {
       );
     }
 
-    // Step 5: 双方状态确认前先在单次 writeVaultState 原子移除已迁出条目与 pendingTransfer，
+    // Step 5: 双方状态确认前先在单次 writeVaultState 原子移除已迁出条目、附带语音元数据与 pendingTransfer，
     // 并将不再被剩余条目或挂起迁移引用的原 .wyvm 持久化入 pendingVaultMediaDeletions 队列。
     _assertSessionActive(opEpoch);
     final migratedIds = tx.stagedItems.map((e) => e.id).toSet();
     final remainingItems = _items
         .where((item) => !migratedIds.contains(item.id))
         .toList(growable: false);
+    final remainingVoiceNotes = Map<String, VoiceNoteAttachment>.of(_voiceNotes)
+      ..removeWhere((key, _) => migratedIds.contains(key));
     final remainingPendingWithoutTx = _pendingTransfers
         .where((item) => item.opId != tx.opId)
         .toList(growable: false);
@@ -1762,23 +1825,32 @@ class VaultStore extends ChangeNotifier {
     }
 
     final persisted = await _service.writeVaultState(
-      VaultStateSnapshot(
+      _encodeVaultStateJson(
         items: remainingItems,
         pendingTransfers: remainingPendingWithoutTx,
         pendingVaultMediaDeletions: nextPendingDeletions,
-      ).toJsonString(),
+        voiceNotes: remainingVoiceNotes,
+      ),
     );
     if (!persisted) {
       throw const VaultException(code: 'io_error');
     }
     if (!_disposed && _sessionEpoch == opEpoch && isUnlocked) {
       _items = List<VaultPhotoItem>.unmodifiable(remainingItems);
+      _voiceNotes = Map<String, VoiceNoteAttachment>.unmodifiable(
+        remainingVoiceNotes,
+      );
       _pendingTransfers = List<VaultPendingTransfer>.unmodifiable(
         remainingPendingWithoutTx,
       );
       _pendingVaultMediaDeletions = List<String>.unmodifiable(
         nextPendingDeletions,
       );
+    }
+    for (final vaultId in restoringVoiceNotes.keys) {
+      if (!remainingVoiceNotes.containsKey(vaultId)) {
+        await _deleteVaultVoiceBestEffort(vaultId);
+      }
     }
 
     try {
@@ -1881,11 +1953,12 @@ class VaultStore extends ChangeNotifier {
     if (changed && !_disposed && _sessionEpoch == opEpoch && isUnlocked) {
       try {
         final persisted = await _service.writeVaultState(
-          VaultStateSnapshot(
+          _encodeVaultStateJson(
             items: _items,
             pendingTransfers: _pendingTransfers,
             pendingVaultMediaDeletions: remaining,
-          ).toJsonString(),
+            voiceNotes: _voiceNotes,
+          ),
         );
         if (persisted && !_disposed && _sessionEpoch == opEpoch && isUnlocked) {
           _pendingVaultMediaDeletions = List<String>.unmodifiable(remaining);
@@ -1932,11 +2005,12 @@ class VaultStore extends ChangeNotifier {
         isUnlocked) {
       try {
         final rolledBack = await _service.writeVaultState(
-          VaultStateSnapshot(
+          _encodeVaultStateJson(
             items: previousItems,
             pendingTransfers: previousPending,
             pendingVaultMediaDeletions: _pendingVaultMediaDeletions,
-          ).toJsonString(),
+            voiceNotes: _voiceNotes,
+          ),
         );
         if (rolledBack) {
           _pendingTransfers = List<VaultPendingTransfer>.unmodifiable(
@@ -1972,11 +2046,12 @@ class VaultStore extends ChangeNotifier {
         isUnlocked) {
       try {
         final rolledBack = await _service.writeVaultState(
-          VaultStateSnapshot(
+          _encodeVaultStateJson(
             items: previousItems,
             pendingTransfers: previousPending,
             pendingVaultMediaDeletions: _pendingVaultMediaDeletions,
-          ).toJsonString(),
+            voiceNotes: _voiceNotes,
+          ),
         );
         if (rolledBack) {
           _pendingTransfers = List<VaultPendingTransfer>.unmodifiable(
@@ -2025,6 +2100,10 @@ class VaultStore extends ChangeNotifier {
 
       final rawHearts = interactionsSnapshot?['hearts'];
       final rawWhispers = interactionsSnapshot?['whispers'];
+      final incomingEnvelopeVoices = _extractVoiceNotesFromSnapshot(
+        interactionsSnapshot ?? const <String, dynamic>{},
+      );
+      final mappedVaultVoices = <String, VoiceNoteAttachment>{};
 
       String? resolveMappedFile(
         String original,
@@ -2114,6 +2193,10 @@ class VaultStore extends ChangeNotifier {
         if (sha != null && sha.isNotEmpty) {
           existingShas.add(sha);
         }
+        final voice = incomingEnvelopeVoices[photo.id];
+        if (voice != null) {
+          mappedVaultVoices[nextId] = voice;
+        }
 
         newVaultItems.add(
           VaultPhotoItem(
@@ -2169,19 +2252,31 @@ class VaultStore extends ChangeNotifier {
       }
 
       _assertSessionActive(opEpoch);
+      for (final entry in mappedVaultVoices.entries) {
+        await _encryptVoiceToVaultBestEffort(
+          voiceFileName: entry.value.voiceFileName,
+          vaultId: entry.key,
+        );
+      }
       final nextItems = List<VaultPhotoItem>.unmodifiable(<VaultPhotoItem>[
         ...newVaultItems,
         ..._items,
       ]);
+      final nextVoiceNotes = Map<String, VoiceNoteAttachment>.of(_voiceNotes)
+        ..addAll(mappedVaultVoices);
       final persisted = await _service.writeVaultState(
-        VaultStateSnapshot(
+        _encodeVaultStateJson(
           items: nextItems,
           pendingTransfers: _pendingTransfers,
           pendingVaultMediaDeletions: _pendingVaultMediaDeletions,
-        ).toJsonString(),
+          voiceNotes: nextVoiceNotes,
+        ),
       );
       if (!persisted) {
         await _rollbackCreatedVaultFiles(createdFiles);
+        for (final vaultId in mappedVaultVoices.keys) {
+          await _deleteVaultVoiceBestEffort(vaultId);
+        }
         throw const VaultException(
           code: 'io_error',
           message: '写入暗室加密索引失败',
@@ -2189,6 +2284,9 @@ class VaultStore extends ChangeNotifier {
       }
       _assertSessionActive(opEpoch);
       _items = nextItems;
+      _voiceNotes = Map<String, VoiceNoteAttachment>.unmodifiable(
+        nextVoiceNotes,
+      );
       _lastError = null;
       _safeNotify();
       return (
@@ -2216,12 +2314,19 @@ class VaultStore extends ChangeNotifier {
       final remaining = snapshotItems
           .where((item) => !idSet.contains(item.id))
           .toList(growable: false);
+      final removedVoiceIds = <String>[
+        for (final item in removed)
+          if (_voiceNotes.containsKey(item.id)) item.id,
+      ];
+      final remainingVoiceNotes = Map<String, VoiceNoteAttachment>.of(_voiceNotes)
+        ..removeWhere((key, _) => idSet.contains(key));
       final persisted = await _service.writeVaultState(
-        VaultStateSnapshot(
+        _encodeVaultStateJson(
           items: remaining,
           pendingTransfers: _pendingTransfers,
           pendingVaultMediaDeletions: _pendingVaultMediaDeletions,
-        ).toJsonString(),
+          voiceNotes: remainingVoiceNotes,
+        ),
       );
       if (!persisted) {
         throw const VaultException(code: 'io_error');
@@ -2229,12 +2334,18 @@ class VaultStore extends ChangeNotifier {
 
       if (!_disposed && _sessionEpoch == opEpoch && isUnlocked) {
         _items = List<VaultPhotoItem>.unmodifiable(remaining);
+        _voiceNotes = Map<String, VoiceNoteAttachment>.unmodifiable(
+          remainingVoiceNotes,
+        );
       }
       await _deleteUnreferencedVaultMedia(
         removed: removed,
         remaining: remaining,
         remainingPending: _pendingTransfers,
       );
+      for (final vaultId in removedVoiceIds) {
+        await _deleteVaultVoiceBestEffort(vaultId);
+      }
       _evictAllImageCaches();
       _lastError = null;
       return removed.length;
@@ -2247,9 +2358,13 @@ class VaultStore extends ChangeNotifier {
     final hadSensitiveSession =
         isUnlocked ||
         _items.isNotEmpty ||
+        _voiceNotes.isNotEmpty ||
         _pendingTransfers.isNotEmpty ||
         _pendingVaultMediaDeletions.isNotEmpty;
     _clearDecryptedMemory(clearImageCache: hadSensitiveSession);
+    if (hadSensitiveSession) {
+      unawaited(VoiceNoteService.instance.stopPlayback());
+    }
     final lockEpoch = _sessionEpoch;
     if (_status.unlocked || _status.mode != VaultMode.none) {
       _status = _status.copyWith(unlocked: false, mode: VaultMode.none);
@@ -2309,6 +2424,7 @@ class VaultStore extends ChangeNotifier {
     }
     if (rawJson == null || rawJson.trim().isEmpty) {
       _items = const <VaultPhotoItem>[];
+      _voiceNotes = const <String, VoiceNoteAttachment>{};
       _pendingTransfers = const <VaultPendingTransfer>[];
       _pendingVaultMediaDeletions = const <String>[];
       return;
@@ -2316,6 +2432,7 @@ class VaultStore extends ChangeNotifier {
     try {
       final snapshot = VaultStateSnapshot.fromJsonString(rawJson);
       _items = List<VaultPhotoItem>.unmodifiable(snapshot.items);
+      _voiceNotes = _parseVaultStateVoiceNotes(rawJson);
       _pendingTransfers = List<VaultPendingTransfer>.unmodifiable(
         snapshot.pendingTransfers,
       );
@@ -2324,6 +2441,7 @@ class VaultStore extends ChangeNotifier {
       );
     } on FormatException {
       _items = const <VaultPhotoItem>[];
+      _voiceNotes = const <String, VoiceNoteAttachment>{};
       _pendingTransfers = const <VaultPendingTransfer>[];
       _pendingVaultMediaDeletions = const <String>[];
     }
@@ -2367,11 +2485,83 @@ class VaultStore extends ChangeNotifier {
 
   void _clearDecryptedMemory({required bool clearImageCache}) {
     _items = const <VaultPhotoItem>[];
+    _voiceNotes = const <String, VoiceNoteAttachment>{};
     _pendingTransfers = const <VaultPendingTransfer>[];
     _pendingVaultMediaDeletions = const <String>[];
     _bumpSessionEpoch();
     if (clearImageCache) {
       _clearImageCacheOnly();
+    }
+  }
+
+  MethodChannel get _resolvedVoiceVaultChannel => _voiceVaultChannel;
+
+  Future<bool> _encryptVoiceToVaultBestEffort({
+    required String voiceFileName,
+    required String vaultId,
+  }) async {
+    if (!VoiceNoteAttachment.isValidFileName(voiceFileName) ||
+        vaultId.trim().isEmpty) {
+      return false;
+    }
+    try {
+      final raw = await _resolvedVoiceVaultChannel.invokeMethod<Object?>(
+        'encryptVoiceToVault',
+        <String, dynamic>{
+          'voiceFileName': voiceFileName,
+          'vaultId': vaultId.trim(),
+        },
+      );
+      if (raw is bool) return raw;
+      if (raw is Map) return raw['ok'] == true;
+      return raw != null;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  Future<bool> _decryptVoiceFromVaultToPublicBestEffort({
+    required String vaultId,
+    required String voiceFileName,
+  }) async {
+    if (!VoiceNoteAttachment.isValidFileName(voiceFileName) ||
+        vaultId.trim().isEmpty) {
+      return false;
+    }
+    try {
+      final raw = await _resolvedVoiceVaultChannel.invokeMethod<Object?>(
+        'decryptVoiceFromVaultToPublic',
+        <String, dynamic>{
+          'vaultId': vaultId.trim(),
+          'voiceFileName': voiceFileName,
+        },
+      );
+      if (raw is bool) return raw;
+      if (raw is Map) return raw['ok'] == true;
+      return raw != null;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  Future<bool> _deleteVaultVoiceBestEffort(String vaultId) async {
+    if (vaultId.trim().isEmpty) return false;
+    try {
+      final raw = await _resolvedVoiceVaultChannel.invokeMethod<Object?>(
+        'deleteVaultVoice',
+        <String, dynamic>{'vaultId': vaultId.trim()},
+      );
+      if (raw is bool) return raw;
+      if (raw is Map) return raw['ok'] == true;
+      return raw != null;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
     }
   }
 
@@ -2449,6 +2639,7 @@ class VaultStore extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _items = const <VaultPhotoItem>[];
+    _voiceNotes = const <String, VoiceNoteAttachment>{};
     _pendingTransfers = const <VaultPendingTransfer>[];
     _pendingVaultMediaDeletions = const <String>[];
     _journalEntries = const <VaultTransferJournalEntry>[];
@@ -2514,10 +2705,13 @@ List<String> _collectVaultFileNames(List<VaultPhotoItem> items) {
 }
 
 Map<String, dynamic> _buildRestoreInteractionsSnapshot(
-  List<VaultPhotoItem> targets,
-) {
+  List<VaultPhotoItem> targets, {
+  Map<String, VoiceNoteAttachment> voiceNotes =
+      const <String, VoiceNoteAttachment>{},
+}) {
   final hearts = <String, int>{};
   final whispers = <String, List<Map<String, dynamic>>>{};
+  final restoredVoices = <String, Map<String, dynamic>>{};
   for (final item in targets) {
     final heartsCount = item.extraHearts > 0
         ? item.extraHearts
@@ -2530,14 +2724,73 @@ Map<String, dynamic> _buildRestoreInteractionsSnapshot(
           .map((w) => w.toJson())
           .toList(growable: false);
     }
+    final voice = voiceNotes[item.id];
+    if (voice != null) {
+      restoredVoices[item.id] = voice.toJson();
+    }
   }
-  if (hearts.isEmpty && whispers.isEmpty) {
+  if (hearts.isEmpty && whispers.isEmpty && restoredVoices.isEmpty) {
     return const <String, dynamic>{};
   }
   return <String, dynamic>{
     'hearts': hearts,
     'whispers': whispers,
+    if (restoredVoices.isNotEmpty) 'voiceNotes': restoredVoices,
   };
+}
+
+String _encodeVaultStateJson({
+  required List<VaultPhotoItem> items,
+  required List<VaultPendingTransfer> pendingTransfers,
+  required List<String> pendingVaultMediaDeletions,
+  required Map<String, VoiceNoteAttachment> voiceNotes,
+}) {
+  final map = VaultStateSnapshot(
+    items: items,
+    pendingTransfers: pendingTransfers,
+    pendingVaultMediaDeletions: pendingVaultMediaDeletions,
+  ).toJson();
+  if (voiceNotes.isNotEmpty) {
+    map['voiceNotes'] = voiceNotes.map(
+      (key, value) => MapEntry(key, value.toJson()),
+    );
+  }
+  return jsonEncode(map);
+}
+
+Map<String, VoiceNoteAttachment> _parseVaultStateVoiceNotes(String rawJson) {
+  try {
+    final decoded = jsonDecode(rawJson);
+    if (decoded is! Map) return const <String, VoiceNoteAttachment>{};
+    return _extractVoiceNotesFromSnapshot(
+      decoded.map((k, v) => MapEntry(k.toString(), v)),
+    );
+  } catch (_) {
+    return const <String, VoiceNoteAttachment>{};
+  }
+}
+
+Map<String, VoiceNoteAttachment> _extractVoiceNotesFromSnapshot(
+  Map<String, dynamic> snapshot,
+) {
+  final rawVoiceNotes = snapshot['voiceNotes'];
+  if (rawVoiceNotes is! Map || rawVoiceNotes.isEmpty) {
+    return const <String, VoiceNoteAttachment>{};
+  }
+  final parsed = <String, VoiceNoteAttachment>{};
+  for (final entry in rawVoiceNotes.entries) {
+    final id = entry.key?.toString().trim() ?? '';
+    if (id.isEmpty) continue;
+    final VoiceNoteAttachment? note = entry.value is VoiceNoteAttachment
+        ? entry.value as VoiceNoteAttachment
+        : VoiceNoteAttachment.fromJson(entry.value);
+    if (note != null) {
+      parsed[id] = note;
+    }
+  }
+  return parsed.isEmpty
+      ? const <String, VoiceNoteAttachment>{}
+      : Map<String, VoiceNoteAttachment>.unmodifiable(parsed);
 }
 
 String? _extractErrorCode(Object error) {

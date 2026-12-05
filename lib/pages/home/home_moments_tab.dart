@@ -38,6 +38,7 @@ class HomeMomentsTab extends StatefulWidget {
     this.onOpenBucketList,
     this.onOpenFootprintAndAnnual,
     this.onOpenTimeCapsules,
+    this.onOpenMilestones,
     this.onTapDayCapsule,
     this.initialFocusMonth,
     this.initialCalendarExpanded = false,
@@ -59,6 +60,7 @@ class HomeMomentsTab extends StatefulWidget {
   final VoidCallback? onOpenBucketList;
   final VoidCallback? onOpenFootprintAndAnnual;
   final VoidCallback? onOpenTimeCapsules;
+  final VoidCallback? onOpenMilestones;
   final ValueChanged<TimeCapsuleEntry>? onTapDayCapsule;
   final DateTime? initialFocusMonth;
   final bool initialCalendarExpanded;
@@ -652,87 +654,169 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
               ),
             ),
 
-            // 3. 底部极简入口条：桌面杂志小组件
+            // 3. 底部极简入口区：我们的里程碑 + 桌面杂志小组件（零红点、零数字徽章）
             SliverToBoxAdapter(
               child: constrainStage(
                 Padding(
                   padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 0),
-                  child: SpringPressable(
-                    key: const Key('moments_widget_studio_entry'),
-                    onTap: () {
-                      V3HapticsBridge.trigger('light_tap');
-                      widget.onOpenWidgetStudio();
-                    },
-                    borderRadius: theme.cardRadius - 4,
-                    pressedScale: 0.985,
-                    rippleColor: theme.accent,
-                    child: Container(
-                      padding: const EdgeInsets.fromLTRB(14, 12, 12, 12),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(
-                          theme.cardRadius - 4,
-                        ),
-                        color: theme.cardSurfaceBg,
-                        border: Border.all(
-                          color: theme.cardBorderColor,
-                          width: theme.cardBorderWidth,
-                        ),
-                      ),
-                      child: Row(
-                        children: <Widget>[
-                          Container(
-                            width: 34,
-                            height: 34,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              color: theme.accent.withValues(
-                                alpha: theme.isLight ? 0.12 : 0.22,
+                  child: Column(
+                    children: <Widget>[
+                      SpringPressable(
+                        key: const Key('moments_milestones_entry'),
+                        onTap: () {
+                          V3HapticsBridge.trigger('light_tap');
+                          widget.onOpenMilestones?.call();
+                        },
+                        borderRadius: theme.cardRadius - 4,
+                        pressedScale: 0.985,
+                        rippleColor: theme.accent,
+                        child: Container(
+                          padding: const EdgeInsets.fromLTRB(14, 12, 12, 12),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(
+                              theme.cardRadius - 4,
+                            ),
+                            color: theme.cardSurfaceBg,
+                            border: Border.all(
+                              color: theme.cardBorderColor,
+                              width: theme.cardBorderWidth,
+                            ),
+                          ),
+                          child: Row(
+                            children: <Widget>[
+                              Container(
+                                width: 34,
+                                height: 34,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: theme.accent.withValues(
+                                    alpha: theme.isLight ? 0.12 : 0.22,
+                                  ),
+                                ),
+                                child: Icon(
+                                  Icons.timeline_rounded,
+                                  size: 18,
+                                  color: theme.accent,
+                                ),
                               ),
-                            ),
-                            child: Icon(
-                              Icons.widgets_outlined,
-                              size: 18,
-                              color: theme.accent,
-                            ),
-                          ),
-                          const SizedBox(width: 11),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              mainAxisSize: MainAxisSize.min,
-                              children: <Widget>[
-                                Text(
-                                  '桌面杂志小组件',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: ThemeTypography.bodyStyle(
-                                    color: theme.textPrimary,
-                                    fontSize: 14,
-                                    fontWeight: FontWeight.w600,
-                                  ),
+                              const SizedBox(width: 11),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    Text(
+                                      '我们的里程碑',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: ThemeTypography.bodyStyle(
+                                        color: theme.textPrimary,
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 1.5),
+                                    Text(
+                                      '时光纵轴 · 自动收录重要时刻',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: ThemeTypography.metaStyle(
+                                        color: theme.textSecondary,
+                                        fontSize: 11.4,
+                                      ),
+                                    ),
+                                  ],
                                 ),
-                                const SizedBox(height: 1.5),
-                                Text(
-                                  '2×2 / 4×2 / 4×4 纯色皮肤预览与一键添桌',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: ThemeTypography.metaStyle(
-                                    color: theme.textSecondary,
-                                    fontSize: 11.4,
-                                  ),
-                                ),
-                              ],
-                            ),
+                              ),
+                              const SizedBox(width: 6),
+                              Icon(
+                                Icons.chevron_right_rounded,
+                                size: 19,
+                                color: theme.textSecondary,
+                              ),
+                            ],
                           ),
-                          const SizedBox(width: 6),
-                          Icon(
-                            Icons.chevron_right_rounded,
-                            size: 19,
-                            color: theme.textSecondary,
-                          ),
-                        ],
+                        ),
                       ),
-                    ),
+                      const SizedBox(height: 10),
+                      SpringPressable(
+                        key: const Key('moments_widget_studio_entry'),
+                        onTap: () {
+                          V3HapticsBridge.trigger('light_tap');
+                          widget.onOpenWidgetStudio();
+                        },
+                        borderRadius: theme.cardRadius - 4,
+                        pressedScale: 0.985,
+                        rippleColor: theme.accent,
+                        child: Container(
+                          padding: const EdgeInsets.fromLTRB(14, 12, 12, 12),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(
+                              theme.cardRadius - 4,
+                            ),
+                            color: theme.cardSurfaceBg,
+                            border: Border.all(
+                              color: theme.cardBorderColor,
+                              width: theme.cardBorderWidth,
+                            ),
+                          ),
+                          child: Row(
+                            children: <Widget>[
+                              Container(
+                                width: 34,
+                                height: 34,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: theme.accent.withValues(
+                                    alpha: theme.isLight ? 0.12 : 0.22,
+                                  ),
+                                ),
+                                child: Icon(
+                                  Icons.widgets_outlined,
+                                  size: 18,
+                                  color: theme.accent,
+                                ),
+                              ),
+                              const SizedBox(width: 11),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    Text(
+                                      '桌面杂志小组件',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: ThemeTypography.bodyStyle(
+                                        color: theme.textPrimary,
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 1.5),
+                                    Text(
+                                      '2×2 / 4×2 / 4×4 纯色皮肤预览与一键添桌',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: ThemeTypography.metaStyle(
+                                        color: theme.textSecondary,
+                                        fontSize: 11.4,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              Icon(
+                                Icons.chevron_right_rounded,
+                                size: 19,
+                                color: theme.textSecondary,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ),

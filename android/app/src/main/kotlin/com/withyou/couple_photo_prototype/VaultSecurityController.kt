@@ -199,12 +199,23 @@ internal object VaultCryptoEngine {
     const val ERR_FILE_NOT_FOUND = "file_not_found"
     const val ERR_CORRUPT_VAULT = "corrupt_vault"
 
+    // 暗室留声语音常量（自洽声明，避免破坏既有单独编译本文件的原生 JVM 测试脚本）
+    const val USER_VOICE_DIR_NAME = "user_voice"
+    const val VAULT_VOICE_TEMP_DIR_NAME = "vault_voice_tmp"
+    const val MAX_VOICE_FILE_BYTES = 2 * 1024 * 1024
+
     private val WYVM_MAGIC = byteArrayOf(0x57, 0x59, 0x56, 0x4D) // "WYVM"
     private val WYVS_MAGIC = byteArrayOf(0x57, 0x59, 0x56, 0x53) // "WYVS"
     private val PIN_REGEX = Regex("""^[0-9]{4,8}$""")
     private val SAFE_VAULT_FILE_REGEX = Regex("""^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$""")
+    private val SAFE_VAULT_VOICE_ID_REGEX = Regex("""^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$""")
+    private val VALID_PUBLIC_VOICE_FILE_REGEX = Regex("""^vn_[a-zA-Z0-9_-]{8,64}\.m4a$""")
+    private val ALLOWED_VOICE_M4A_BRANDS = setOf(
+        "m4a ", "m4b ", "m4p ", "m4v ", "mp4a", "mp41", "mp42",
+        "isom", "iso2", "iso5", "iso6", "dash", "3gp4", "3gp5", "3gp6", "3g2a", "qt  ",
+    )
     private val SAFE_EXT_REGEX = Regex("""^[a-zA-Z0-9]{1,10}$""")
-    private val ALLOWED_RESTORE_DIRS = setOf("user_photos", "user_audio")
+    private val ALLOWED_RESTORE_DIRS = setOf("user_photos", "user_audio", "user_voice")
 
     private val secureRandom = SecureRandom()
 
@@ -306,12 +317,294 @@ internal object VaultCryptoEngine {
         return SAFE_VAULT_FILE_REGEX.matches(raw)
     }
 
+    fun isValidPublicVoiceFileName(raw: String?): Boolean {
+        if (raw.isNullOrEmpty()) return false
+        if (raw.contains("..") || raw.contains('/') || raw.contains('\\') || raw.indexOf('\u0000') >= 0) return false
+        return VALID_PUBLIC_VOICE_FILE_REGEX.matches(raw)
+    }
+
+    fun isSafeVaultVoiceId(raw: String?): Boolean {
+        if (raw.isNullOrBlank()) return false
+        if (raw.contains("..") || raw.contains('/') || raw.contains('\\') || raw.indexOf('\u0000') >= 0) return false
+        return SAFE_VAULT_VOICE_ID_REGEX.matches(raw)
+    }
+
+    /** 将逻辑 `vaultId`（或已有 `.wyvm` 密文名）规范化为暗室语音密文文件名。 */
+    fun resolveVaultVoiceFileName(vaultId: String): String {
+        val trimmed = vaultId.trim()
+        if (!isSafeVaultVoiceId(trimmed)) {
+            throw VaultException(ERR_INVALID_ARGUMENT, "Invalid vaultId for voice note.")
+        }
+        return if (trimmed.endsWith(".wyvm")) trimmed else "vv_${trimmed}.voice.wyvm"
+    }
+
+    fun isValidM4aHeaderBytes(bytes: ByteArray): Boolean {
+        if (bytes.size < 12) return false
+        if (bytes[4] != 'f'.code.toByte() ||
+            bytes[5] != 't'.code.toByte() ||
+            bytes[6] != 'y'.code.toByte() ||
+            bytes[7] != 'p'.code.toByte()
+        ) {
+            return false
+        }
+        val boxSize = ((bytes[0].toInt() and 0xFF) shl 24) or
+            ((bytes[1].toInt() and 0xFF) shl 16) or
+            ((bytes[2].toInt() and 0xFF) shl 8) or
+            (bytes[3].toInt() and 0xFF)
+        if (boxSize != 0 && (boxSize < 12 || boxSize > 4096)) return false
+        fun fourCc(off: Int): String? {
+            if (off < 0 || off + 4 > bytes.size) return null
+            val cs = CharArray(4)
+            for (i in 0 until 4) {
+                val c = bytes[off + i].toInt() and 0xFF
+                if (c < 0x20 || c > 0x7E) return null
+                cs[i] = c.toChar().lowercaseChar()
+            }
+            return String(cs)
+        }
+        val major = fourCc(8) ?: return false
+        if (major in ALLOWED_VOICE_M4A_BRANDS) return true
+        val scanEnd = minOf(bytes.size, if (boxSize > 0) boxSize else bytes.size)
+        var offset = 16
+        while (offset + 4 <= scanEnd) {
+            val brand = fourCc(offset)
+            if (brand != null && brand in ALLOWED_VOICE_M4A_BRANDS) return true
+            offset += 4
+        }
+        return false
+    }
+
+    fun isValidM4aVoiceFile(file: File): Boolean {
+        if (!file.isFile || !file.canRead()) return false
+        val len = file.length()
+        if (len < 12L || len > MAX_VOICE_FILE_BYTES.toLong()) return false
+        return try {
+            val probeLen = minOf(len, 64L).toInt()
+            val header = ByteArray(probeLen)
+            FileInputStream(file).use { input ->
+                var read = 0
+                while (read < probeLen) {
+                    val n = input.read(header, read, probeLen - read)
+                    if (n <= 0) return false
+                    read += n
+                }
+            }
+            isValidM4aHeaderBytes(header)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** 覆写零字节并删除明文语音文件，彻底杜绝明文残影。 */
+    fun secureDeletePlainFile(file: File): Boolean {
+        if (!file.exists()) return false
+        try {
+            if (file.isFile) {
+                val len = file.length().coerceAtMost(MAX_VOICE_FILE_BYTES.toLong())
+                if (len > 0L) {
+                    val zeros = ByteArray(minOf(len, 16 * 1024L).toInt())
+                    FileOutputStream(file).use { out ->
+                        var remaining = len
+                        while (remaining > 0L) {
+                            val chunk = minOf(remaining, zeros.size.toLong()).toInt()
+                            out.write(zeros, 0, chunk)
+                            remaining -= chunk.toLong()
+                        }
+                        out.flush()
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return file.delete()
+    }
+
+    /**
+     * 将公开 `filesDir/user_voice/<voiceFileName>` 以暗室 DEK AES-256-GCM 加密写入 `vault_media/<mode>/`，
+     * 并在加密落盘后立即覆写抹除公开明文文件（绝不留 `user_voice/` 明文残留）。
+     */
+    fun encryptVoiceToVault(
+        filesDir: File,
+        mode: VaultMode,
+        dek: ByteArray,
+        voiceFileName: String,
+        vaultId: String,
+        deleteSource: Boolean = true,
+        atomicRename: (File, File) -> Unit = ::defaultJvmRename,
+    ): String {
+        if (mode == VaultMode.NONE) {
+            throw VaultException(ERR_VAULT_LOCKED, "Vault is locked.")
+        }
+        val cleanName = voiceFileName.trim()
+        if (!isValidPublicVoiceFileName(cleanName)) {
+            throw VaultException(ERR_INVALID_ARGUMENT, "Invalid public voiceFileName.")
+        }
+        val vaultVoiceName = resolveVaultVoiceFileName(vaultId)
+        val vaultDir = File(File(filesDir, "vault_media"), mode.wireValue).apply { mkdirs() }
+        val destFile = File(vaultDir, vaultVoiceName).canonicalFile
+        if (destFile.parentFile != vaultDir.canonicalFile) {
+            throw VaultException(ERR_INVALID_ARGUMENT, "Vault voice target escapes vault_media directory.")
+        }
+        val voiceDir = File(filesDir, USER_VOICE_DIR_NAME).canonicalFile
+        val sourceFile = File(voiceDir, cleanName).canonicalFile
+        if (sourceFile.parentFile != voiceDir) {
+            throw VaultException(ERR_INVALID_ARGUMENT, "Voice source escapes user_voice directory.")
+        }
+        if (!sourceFile.isFile) {
+            // 兼容火漆信封直入暗室：信封解包阶段已零明文预加密落盘为 vv_<cleanName>.voice.wyvm，此处原子绑定至 vaultId
+            val preEncryptedName = resolveVaultVoiceFileName(cleanName)
+            val preEncryptedFile = File(vaultDir, preEncryptedName).canonicalFile
+            if (preEncryptedFile.parentFile == vaultDir.canonicalFile && preEncryptedFile.isFile) {
+                if (preEncryptedFile != destFile) {
+                    atomicRename(preEncryptedFile, destFile)
+                }
+                return vaultVoiceName
+            }
+            if (destFile.isFile) {
+                return vaultVoiceName
+            }
+            throw VaultException(ERR_FILE_NOT_FOUND, "Public voice file does not exist.")
+        }
+        if (!isValidM4aVoiceFile(sourceFile)) {
+            throw VaultException(ErrorClassifier.CODE_UNSUPPORTED_AUDIO, "Invalid or oversized M4A voice file.")
+        }
+        encryptFileToWyvm(
+            sourceFile = sourceFile,
+            destFile = destFile,
+            dek = dek,
+            chunkSize = WYVM_DEFAULT_CHUNK_SIZE,
+            atomicRename = atomicRename,
+        )
+        if (deleteSource) {
+            secureDeletePlainFile(sourceFile)
+        }
+        return vaultVoiceName
+    }
+
+    /**
+     * 将暗室语音密文解密还原回公开 `filesDir/user_voice/<voiceFileName>`，默认同步删除原暗室密文。
+     */
+    fun decryptVoiceFromVaultToPublic(
+        filesDir: File,
+        mode: VaultMode,
+        dek: ByteArray,
+        vaultId: String,
+        voiceFileName: String,
+        deleteVaultFile: Boolean = true,
+        atomicRename: (File, File) -> Unit = ::defaultJvmRename,
+    ): File {
+        if (mode == VaultMode.NONE) {
+            throw VaultException(ERR_VAULT_LOCKED, "Vault is locked.")
+        }
+        val cleanName = voiceFileName.trim()
+        if (!isValidPublicVoiceFileName(cleanName)) {
+            throw VaultException(ERR_INVALID_ARGUMENT, "Invalid target voiceFileName.")
+        }
+        val vaultVoiceName = resolveVaultVoiceFileName(vaultId)
+        val vaultDir = File(File(filesDir, "vault_media"), mode.wireValue).canonicalFile
+        val sourceWyvm = File(vaultDir, vaultVoiceName).canonicalFile
+        if (sourceWyvm.parentFile != vaultDir || !sourceWyvm.isFile) {
+            throw VaultException(ERR_FILE_NOT_FOUND, "Vault voice ciphertext not found.")
+        }
+        val voiceDir = File(filesDir, USER_VOICE_DIR_NAME).apply { mkdirs() }.canonicalFile
+        val destFile = File(voiceDir, cleanName).canonicalFile
+        if (destFile.parentFile != voiceDir) {
+            throw VaultException(ERR_INVALID_ARGUMENT, "Target voice file escapes user_voice directory.")
+        }
+        try {
+            decryptWyvmToFile(
+                sourceWyvmFile = sourceWyvm,
+                destFile = destFile,
+                dek = dek,
+                atomicRename = atomicRename,
+            )
+        } catch (error: AEADBadTagException) {
+            throw VaultException(ERR_CORRUPT_VAULT, "Vault voice authentication failed.", cause = error)
+        }
+        if (deleteVaultFile) {
+            sourceWyvm.delete()
+        }
+        return destFile
+    }
+
+    /**
+     * 受控临时解密暗室语音至 `cacheDir/vault_voice_tmp/` 供播放器瞬态播放，
+     * 必须在停播、锁暗室或退后台时由 [purgeVaultVoiceTemp] 立即彻底抹除。
+     */
+    fun decryptVoiceToTempForPlayback(
+        filesDir: File,
+        mode: VaultMode,
+        dek: ByteArray,
+        vaultId: String,
+        cacheDir: File,
+        atomicRename: (File, File) -> Unit = ::defaultJvmRename,
+    ): File {
+        if (mode == VaultMode.NONE) {
+            throw VaultException(ERR_VAULT_LOCKED, "Vault is locked.")
+        }
+        val vaultVoiceName = resolveVaultVoiceFileName(vaultId)
+        val vaultDir = File(File(filesDir, "vault_media"), mode.wireValue).canonicalFile
+        val sourceWyvm = File(vaultDir, vaultVoiceName).canonicalFile
+        if (sourceWyvm.parentFile != vaultDir || !sourceWyvm.isFile) {
+            throw VaultException(ERR_FILE_NOT_FOUND, "Vault voice ciphertext not found.")
+        }
+        val tempDir = File(cacheDir, VAULT_VOICE_TEMP_DIR_NAME).apply { mkdirs() }.canonicalFile
+        val tempFile = File(tempDir, "play_${UUID.randomUUID().toString().replace("-", "")}.m4a")
+        try {
+            decryptWyvmToFile(
+                sourceWyvmFile = sourceWyvm,
+                destFile = tempFile,
+                dek = dek,
+                atomicRename = atomicRename,
+            )
+        } catch (error: AEADBadTagException) {
+            secureDeletePlainFile(tempFile)
+            throw VaultException(ERR_CORRUPT_VAULT, "Vault voice authentication failed.", cause = error)
+        }
+        return tempFile
+    }
+
+    /** 彻底覆写并清除 `cacheDir/vault_voice_tmp/` 下的全部临时明文语音文件与目录。 */
+    fun purgeVaultVoiceTemp(cacheDir: File): Int {
+        val tempDir = File(cacheDir, VAULT_VOICE_TEMP_DIR_NAME)
+        if (!tempDir.exists()) return 0
+        var deleted = 0
+        tempDir.listFiles()?.forEach { child ->
+            if (child.isFile) {
+                if (secureDeletePlainFile(child)) deleted++
+            } else if (child.isDirectory) {
+                child.walkBottomUp().forEach { sub ->
+                    if (sub.isFile) {
+                        if (secureDeletePlainFile(sub)) deleted++
+                    } else {
+                        sub.delete()
+                    }
+                }
+            }
+        }
+        tempDir.delete()
+        return deleted
+    }
+
+    /** 删除指定 `vaultId` 对应的暗室语音密文文件。 */
+    fun deleteVaultVoice(filesDir: File, mode: VaultMode, vaultId: String): Boolean {
+        if (mode == VaultMode.NONE) {
+            throw VaultException(ERR_VAULT_LOCKED, "Vault is locked.")
+        }
+        val vaultVoiceName = resolveVaultVoiceFileName(vaultId)
+        val vaultDir = File(File(filesDir, "vault_media"), mode.wireValue).canonicalFile
+        val target = File(vaultDir, vaultVoiceName).canonicalFile
+        if (target.parentFile != vaultDir || !target.isFile) return false
+        return target.delete()
+    }
+
     fun isAllowedRestoreTargetDir(targetDir: String?): Boolean =
         targetDir != null && targetDir in ALLOWED_RESTORE_DIRS
 
     /**
      * 严格校验待加密入暗室的明文源文件路径（P0-3 防御）：
-     * 仅允许 `filesDir/user_photos/<safeFileName>` 或 `filesDir/user_audio/<safeFileName>` 单层合法文件，
+     * 仅允许 `filesDir/user_photos/<safeFileName>`、`filesDir/user_audio/<safeFileName>` 或
+     * `filesDir/user_voice/<validVoiceFileName>` 单层合法文件，
      * 彻底阻断任何跨分舱（如 `decoy` 读删 `vault_media/primary/<file>`）、状态文件或 `cacheDir` 越权访问。
      */
     fun isAllowedEncryptSourceFile(sourceFile: File, filesDir: File): Boolean {
@@ -321,10 +614,12 @@ internal object VaultCryptoEngine {
             val parentCanon = canonFile.parentFile?.canonicalPath ?: return false
             val photosCanon = File(filesDir, "user_photos").canonicalPath
             val audioCanon = File(filesDir, "user_audio").canonicalPath
-            if (parentCanon != photosCanon && parentCanon != audioCanon) {
-                return false
+            val voiceCanon = File(filesDir, USER_VOICE_DIR_NAME).canonicalPath
+            when (parentCanon) {
+                photosCanon, audioCanon -> isSafeVaultFileName(canonFile.name)
+                voiceCanon -> isValidPublicVoiceFileName(canonFile.name)
+                else -> false
             }
-            isSafeVaultFileName(canonFile.name)
         } catch (_: IOException) {
             false
         }
@@ -355,6 +650,9 @@ internal object VaultCryptoEngine {
         val cleaned = rawExt?.trim()?.trimStart('.')?.lowercase().orEmpty()
         if (targetDir == "user_photos" && cleaned == "motion.mp4") {
             return "motion.mp4"
+        }
+        if (targetDir == USER_VOICE_DIR_NAME) {
+            return "m4a"
         }
         if (cleaned.isNotEmpty() && SAFE_EXT_REGEX.matches(cleaned)) {
             return cleaned
@@ -1621,6 +1919,7 @@ internal object VaultTransferJournalEngine {
     const val ROLE_PHOTO = "photo"
     const val ROLE_MOTION = "motion"
     const val ROLE_BGM = "bgm"
+    const val ROLE_VOICE = "voice"
 
     const val STAGED_VAULT_FILE_PREFIX = "vt_"
     const val STAGED_RESTORE_FILE_PREFIX = "vr_"
@@ -1629,7 +1928,7 @@ internal object VaultTransferJournalEngine {
     private val ALLOWED_DIRECTIONS = setOf(DIRECTION_TO_VAULT, DIRECTION_FROM_VAULT)
     private val ALLOWED_MODES = setOf(VaultMode.PRIMARY.wireValue, VaultMode.DECOY.wireValue)
     private val ALLOWED_PHASES = setOf(PHASE_STAGING, PHASE_COMMITTED, PHASE_COMPLETED)
-    private val ALLOWED_ROLES = setOf(ROLE_PHOTO, ROLE_MOTION, ROLE_BGM)
+    private val ALLOWED_ROLES = setOf(ROLE_PHOTO, ROLE_MOTION, ROLE_BGM, ROLE_VOICE)
 
     fun isSafeOpId(opId: String?): Boolean =
         opId != null && OP_ID_REGEX.matches(opId)
@@ -1792,10 +2091,14 @@ internal object VaultTransferJournalEngine {
         }
         val photosCanon = File(filesDir, "user_photos").canonicalFile
         val audioCanon = File(filesDir, "user_audio").canonicalFile
-        if (candidate.parentFile != photosCanon && candidate.parentFile != audioCanon) {
+        val voiceCanon = File(filesDir, VaultCryptoEngine.USER_VOICE_DIR_NAME).canonicalFile
+        if (candidate.parentFile != photosCanon &&
+            candidate.parentFile != audioCanon &&
+            candidate.parentFile != voiceCanon
+        ) {
             throw VaultException(
                 ErrorClassifier.CODE_PERMISSION_DENIED,
-                "targetPath must be a direct file inside user_photos or user_audio.",
+                "targetPath must be a direct file inside user_photos, user_audio, or user_voice.",
             )
         }
         if (candidate.name != expectedFileName || !VaultCryptoEngine.isSafeVaultFileName(candidate.name)) {
@@ -1807,17 +2110,20 @@ internal object VaultTransferJournalEngine {
         return candidate
     }
 
-    /** 仅校验源路径是否位于 `user_photos/` 或 `user_audio/` 单层合法路径（不要求文件此时必须仍存在）。 */
+    /** 仅校验源路径是否位于 `user_photos/`、`user_audio/` 或 `user_voice/` 单层合法路径（不要求文件此时必须仍存在）。 */
     fun isAllowedEncryptSourcePath(sourceFile: File, filesDir: File): Boolean {
         return try {
             val canonFile = sourceFile.canonicalFile
             val parentCanon = canonFile.parentFile?.canonicalPath ?: return false
             val photosCanon = File(filesDir, "user_photos").canonicalPath
             val audioCanon = File(filesDir, "user_audio").canonicalPath
-            if (parentCanon != photosCanon && parentCanon != audioCanon) {
-                return false
+            val voiceCanon = File(filesDir, VaultCryptoEngine.USER_VOICE_DIR_NAME).canonicalPath
+            when (parentCanon) {
+                photosCanon, audioCanon -> VaultCryptoEngine.isSafeVaultFileName(canonFile.name)
+                voiceCanon -> VaultCryptoEngine.isValidPublicVoiceFileName(canonFile.name) ||
+                    VaultCryptoEngine.isSafeVaultFileName(canonFile.name)
+                else -> false
             }
-            VaultCryptoEngine.isSafeVaultFileName(canonFile.name)
         } catch (_: IOException) {
             false
         }
@@ -2782,6 +3088,8 @@ class VaultSecurityController(
     private var activeAudioSession: AudioPlayerSession? = null
     private var activeBiometricPrompt: BiometricPrompt? = null
     @Volatile
+    private var onVaultLockedListener: (() -> Unit)? = null
+    @Volatile
     private var lastAppliedScreenSecureFlag: Boolean? = null
     @Volatile
     private var cachedStatusSnapshot: Map<String, Any>? = null
@@ -2801,6 +3109,11 @@ class VaultSecurityController(
         if (shouldApplyScreenSecureFlag()) {
             applyScreenSecureFlagOnMainThread(true)
         }
+    }
+
+    /** 绑定暗室锁定回调（供 `MainActivity` 通知 `VoiceNoteController` 立即停播并清空临时明文语音）。 */
+    fun setOnVaultLockedListener(listener: (() -> Unit)?) {
+        onVaultLockedListener = listener
     }
 
     /**
@@ -2832,6 +3145,8 @@ class VaultSecurityController(
      */
     fun onAppBackgrounded() {
         clearInMemoryKeyAndLock()
+        try { onVaultLockedListener?.invoke() } catch (_: Exception) {}
+        purgeVaultVoiceTemp(appContext.cacheDir)
         runOnMainThread {
             cancelActiveBiometricPrompt()
             releaseVideoSessionLocked("Vault locked due to app backgrounding")
@@ -2844,6 +3159,9 @@ class VaultSecurityController(
         disposed = true
         mainHandler.removeCallbacks(pendingScreenSecureSyncRunnable)
         clearInMemoryKeyAndLock()
+        try { onVaultLockedListener?.invoke() } catch (_: Exception) {}
+        purgeVaultVoiceTemp(appContext.cacheDir)
+        onVaultLockedListener = null
         methodChannel?.setMethodCallHandler(null)
         methodChannel = null
         textureRegistry = null
@@ -2883,6 +3201,8 @@ class VaultSecurityController(
             }
             "lockVault" -> {
                 clearInMemoryKeyAndLock()
+                try { onVaultLockedListener?.invoke() } catch (_: Exception) {}
+                purgeVaultVoiceTemp(appContext.cacheDir)
                 runOnMainThread {
                     cancelActiveBiometricPrompt()
                     releaseVideoSessionLocked("Vault locked")
@@ -3075,6 +3395,33 @@ class VaultSecurityController(
                 val rawFiles = call.argument<Any>("files")
                 submitVaultTask(result, "commit_restored") {
                     handleCommitStagedRestoredFiles(opId, rawFiles)
+                }
+            }
+            "encryptVoiceToVault" -> {
+                val voiceFileName = call.argument<String>("voiceFileName").orEmpty()
+                val vaultId = call.argument<String>("vaultId").orEmpty()
+                val deleteSource = call.argument<Boolean>("deleteSource") ?: true
+                submitVaultTask(result, "encrypt_voice") {
+                    encryptVoiceToVault(voiceFileName, vaultId, deleteSource)
+                }
+            }
+            "decryptVoiceFromVaultToPublic" -> {
+                val vaultId = call.argument<String>("vaultId").orEmpty()
+                val voiceFileName = call.argument<String>("voiceFileName").orEmpty()
+                val deleteVaultFile = call.argument<Boolean>("deleteVaultFile") ?: true
+                submitVaultTask(result, "decrypt_voice") {
+                    decryptVoiceFromVaultToPublic(vaultId, voiceFileName, deleteVaultFile)
+                }
+            }
+            "deleteVaultVoice" -> {
+                val vaultId = call.argument<String>("vaultId").orEmpty()
+                submitVaultTask(result, "delete_voice") {
+                    deleteVaultVoice(vaultId)
+                }
+            }
+            "purgeVaultVoiceTemp" -> {
+                submitVaultTask(result, "purge_voice_tmp") {
+                    purgeVaultVoiceTemp(appContext.cacheDir)
                 }
             }
             else -> result.notImplemented()
@@ -3842,6 +4189,124 @@ class VaultSecurityController(
             val file = resolveVaultMediaFile(mode, vaultFileName!!)
             return storageGate.withSharedAccess {
                 if (!file.isFile) false else file.delete()
+            }
+        } finally {
+            Arrays.fill(dek, 0.toByte())
+        }
+    }
+
+    // =========================================================================
+    // V9.0 暗室留声语音 AES-256-GCM 同步加密迁移、受控临时解密与彻底抹除
+    // =========================================================================
+
+    /**
+     * 将公开 `filesDir/user_voice/<voiceFileName>` 加密移入暗室当前分舱，
+     * 加密落盘后立即抹除公开明文，杜绝 `user_voice/` 残留。
+     */
+    fun encryptVoiceToVault(
+        voiceFileName: String,
+        vaultId: String,
+        deleteSource: Boolean = true,
+    ): Map<String, Any> {
+        val (dek, mode, epoch) = copyActiveUnlockedSession()
+        try {
+            val vaultFileName = storageGate.withSharedAccess {
+                ensureFreeSpace(VaultCryptoEngine.MIN_FREE_SPACE_BYTES + VaultCryptoEngine.MAX_VOICE_FILE_BYTES.toLong())
+                ensureSessionUnchanged(epoch)
+                VaultCryptoEngine.encryptVoiceToVault(
+                    filesDir = filesDir,
+                    mode = mode,
+                    dek = dek,
+                    voiceFileName = voiceFileName,
+                    vaultId = vaultId,
+                    deleteSource = deleteSource,
+                    atomicRename = ::androidAtomicRename,
+                )
+            }
+            ErrorClassifier.DiagnosticRing.record("vault", "encrypt_voice", "ok")
+            return mapOf(
+                "ok" to true,
+                "vaultFileName" to vaultFileName,
+                "vaultId" to vaultId,
+            )
+        } finally {
+            Arrays.fill(dek, 0.toByte())
+        }
+    }
+
+    /**
+     * 将暗室语音密文解密还原回公开 `filesDir/user_voice/<voiceFileName>`，默认同步删除原密文。
+     */
+    fun decryptVoiceFromVaultToPublic(
+        vaultId: String,
+        voiceFileName: String,
+        deleteVaultFile: Boolean = true,
+    ): Map<String, Any> {
+        val (dek, mode, epoch) = copyActiveUnlockedSession()
+        try {
+            val restoredFile = storageGate.withSharedAccess {
+                ensureFreeSpace(VaultCryptoEngine.MIN_FREE_SPACE_BYTES + VaultCryptoEngine.MAX_VOICE_FILE_BYTES.toLong())
+                ensureSessionUnchanged(epoch)
+                VaultCryptoEngine.decryptVoiceFromVaultToPublic(
+                    filesDir = filesDir,
+                    mode = mode,
+                    dek = dek,
+                    vaultId = vaultId,
+                    voiceFileName = voiceFileName,
+                    deleteVaultFile = deleteVaultFile,
+                    atomicRename = ::androidAtomicRename,
+                )
+            }
+            ErrorClassifier.DiagnosticRing.record("vault", "decrypt_voice", "ok")
+            return mapOf(
+                "ok" to true,
+                "voiceFileName" to restoredFile.name,
+                "restoredPath" to restoredFile.absolutePath,
+                "fileSizeBytes" to restoredFile.length(),
+            )
+        } finally {
+            Arrays.fill(dek, 0.toByte())
+        }
+    }
+
+    /**
+     * 受控解密暗室语音至 `cacheDir/vault_voice_tmp/` 供 `VoiceNoteController` 瞬态播放。
+     */
+    fun decryptVoiceToTempForPlayback(
+        vaultId: String,
+        cacheDir: File = appContext.cacheDir,
+    ): File {
+        val (dek, mode, epoch) = copyActiveUnlockedSession()
+        try {
+            ensureSessionUnchanged(epoch)
+            val tempFile = VaultCryptoEngine.decryptVoiceToTempForPlayback(
+                filesDir = filesDir,
+                mode = mode,
+                dek = dek,
+                vaultId = vaultId,
+                cacheDir = cacheDir,
+                atomicRename = ::androidAtomicRename,
+            )
+            if (disposed || sessionEpoch.get() != epoch) {
+                VaultCryptoEngine.secureDeletePlainFile(tempFile)
+                throw VaultException(VaultCryptoEngine.ERR_VAULT_LOCKED, "Vault locked during voice decryption.")
+            }
+            return tempFile
+        } finally {
+            Arrays.fill(dek, 0.toByte())
+        }
+    }
+
+    /** 立即覆写并清空 `cacheDir/vault_voice_tmp/` 下全部临时解密语音明文。 */
+    fun purgeVaultVoiceTemp(cacheDir: File = appContext.cacheDir): Int =
+        VaultCryptoEngine.purgeVaultVoiceTemp(cacheDir)
+
+    /** 删除暗室当前分舱内指定 `vaultId` 对应的语音密文文件。 */
+    fun deleteVaultVoice(vaultId: String): Boolean {
+        val (dek, mode, _) = copyActiveUnlockedSession()
+        try {
+            return storageGate.withSharedAccess {
+                VaultCryptoEngine.deleteVaultVoice(filesDir, mode, vaultId)
             }
         } finally {
             Arrays.fill(dek, 0.toByte())

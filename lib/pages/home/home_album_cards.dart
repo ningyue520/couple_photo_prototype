@@ -8,6 +8,7 @@ import '../../theme/app_motion.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/theme_typography.dart';
 import '../../utils/image_providers.dart';
+import '../../widgets/album_cover_crop_sheet.dart';
 import '../../widgets/card_swap_stack.dart';
 import '../../widgets/framed_photo_shell.dart';
 import '../../widgets/liquid_glass.dart';
@@ -586,7 +587,8 @@ class HomeFeaturedAlbumCard extends StatelessWidget {
                 fit: StackFit.expand,
                 children: <Widget>[
                   if (cover != null)
-                    Image(
+                    AlbumCoverCropImage(
+                      album: album,
                       image: PhotoImageProviders.stillForTier(
                         cover.assetPath,
                         tier: PhotoDecodeTier.fullHero,
@@ -594,9 +596,6 @@ class HomeFeaturedAlbumCard extends StatelessWidget {
                         devicePixelRatio: dpr,
                         isAnimated: cover.isAnimatedImage,
                       ),
-                      fit: BoxFit.cover,
-                      alignment: const Alignment(0, -0.22),
-                      gaplessPlayback: true,
                     )
                   else
                     HomeEmptyCoverPlaceholder(

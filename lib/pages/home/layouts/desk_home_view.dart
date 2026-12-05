@@ -12,6 +12,7 @@ import '../../../theme/app_theme.dart';
 import '../../../theme/gallery_theme_pack.dart';
 import '../../../theme/theme_typography.dart';
 import '../../../utils/image_providers.dart';
+import '../../../widgets/album_cover_crop_sheet.dart';
 import '../../../widgets/card_swap_stack.dart';
 import '../../../widgets/framed_photo_shell.dart';
 import '../../../widgets/optical_surface_card.dart';
@@ -895,13 +896,14 @@ class _DeskCategoryFolderStackCard extends StatelessWidget {
     final double cardRadius = pack.cardRadius.clamp(18.0, 24.0);
     final List<BoxShadow> shadows = theme.opticalCardShadows(compact: true);
 
-    // 优先抽取最多 3 张不同相册的封面
-    final List<PhotoItem> coverPhotos = <PhotoItem>[];
+    // 优先抽取最多 3 张不同相册的封面（同步保留所属相册自定义构图）
+    final List<({AlbumModel album, PhotoItem photo})> coverEntries =
+        <({AlbumModel album, PhotoItem photo})>[];
     for (final a in group.albums) {
       final c = a.coverPhotoOrNull;
       if (c != null) {
-        coverPhotos.add(c);
-        if (coverPhotos.length >= 3) break;
+        coverEntries.add((album: a, photo: c));
+        if (coverEntries.length >= 3) break;
       }
     }
 
@@ -938,7 +940,7 @@ class _DeskCategoryFolderStackCard extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.center,
             children: <Widget>[
               _DeskCategoryCoverFanStack(
-                covers: coverPhotos,
+                covers: coverEntries,
                 theme: theme,
                 width: narrow ? 102 : 126,
                 height: narrow ? 84 : 100,
@@ -1026,7 +1028,7 @@ class _DeskCategoryCoverFanStack extends StatelessWidget {
     required this.dpr,
   });
 
-  final List<PhotoItem> covers;
+  final List<({AlbumModel album, PhotoItem photo})> covers;
   final AdaptivePhotoTheme theme;
   final double width;
   final double height;
@@ -1034,13 +1036,14 @@ class _DeskCategoryCoverFanStack extends StatelessWidget {
   final double dpr;
 
   Widget _buildPaperTile({
-    PhotoItem? photo,
+    ({AlbumModel album, PhotoItem photo})? cover,
     required double tileW,
     required double tileH,
     bool blankBacking = false,
   }) {
     final Color shadowInk =
         theme.isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
+    final photo = cover?.photo;
     return Container(
       width: tileW,
       height: tileH,
@@ -1064,8 +1067,10 @@ class _DeskCategoryCoverFanStack extends StatelessWidget {
           ? null
           : ClipRRect(
               borderRadius: BorderRadius.circular(6.5),
-              child: photo != null
-                  ? Image(
+              child: cover != null && photo != null
+                  ? AlbumCoverCropImage(
+                      album: cover.album,
+                      defaultAlignment: Alignment.center,
                       image: PhotoImageProviders.stillForTier(
                         photo.assetPath,
                         tier: PhotoDecodeTier.microGrid,
@@ -1073,8 +1078,6 @@ class _DeskCategoryCoverFanStack extends StatelessWidget {
                         devicePixelRatio: dpr,
                         isAnimated: photo.isAnimatedImage,
                       ),
-                      fit: BoxFit.cover,
-                      gaplessPlayback: true,
                       errorBuilder: (_, _, _) => ColoredBox(
                         color: theme.surfaceSecondary,
                       ),
@@ -1105,7 +1108,7 @@ class _DeskCategoryCoverFanStack extends StatelessWidget {
           top: (height - tileH) * 0.62,
           child: Transform.rotate(
             angle: 0.11,
-            child: _buildPaperTile(photo: covers[2], tileW: tileW * 0.92, tileH: tileH * 0.92),
+            child: _buildPaperTile(cover: covers[2], tileW: tileW * 0.92, tileH: tileH * 0.92),
           ),
         ),
       );
@@ -1115,7 +1118,7 @@ class _DeskCategoryCoverFanStack extends StatelessWidget {
           top: (height - tileH) * 0.36,
           child: Transform.rotate(
             angle: 0.035,
-            child: _buildPaperTile(photo: covers[1], tileW: tileW * 0.96, tileH: tileH * 0.96),
+            child: _buildPaperTile(cover: covers[1], tileW: tileW * 0.96, tileH: tileH * 0.96),
           ),
         ),
       );
@@ -1125,7 +1128,7 @@ class _DeskCategoryCoverFanStack extends StatelessWidget {
           top: (height - tileH) * 0.45,
           child: Transform.rotate(
             angle: -0.045,
-            child: _buildPaperTile(photo: covers[0], tileW: tileW, tileH: tileH),
+            child: _buildPaperTile(cover: covers[0], tileW: tileW, tileH: tileH),
           ),
         ),
       );
@@ -1136,7 +1139,7 @@ class _DeskCategoryCoverFanStack extends StatelessWidget {
           top: (height - tileH) * 0.48,
           child: Transform.rotate(
             angle: 0.075,
-            child: _buildPaperTile(photo: covers[1], tileW: tileW * 0.95, tileH: tileH * 0.95),
+            child: _buildPaperTile(cover: covers[1], tileW: tileW * 0.95, tileH: tileH * 0.95),
           ),
         ),
       );
@@ -1146,7 +1149,7 @@ class _DeskCategoryCoverFanStack extends StatelessWidget {
           top: (height - tileH) * 0.42,
           child: Transform.rotate(
             angle: -0.04,
-            child: _buildPaperTile(photo: covers[0], tileW: tileW, tileH: tileH),
+            child: _buildPaperTile(cover: covers[0], tileW: tileW, tileH: tileH),
           ),
         ),
       );
@@ -1187,7 +1190,7 @@ class _DeskCategoryCoverFanStack extends StatelessWidget {
           child: Transform.rotate(
             angle: -0.04,
             child: _buildPaperTile(
-              photo: covers.isNotEmpty ? covers[0] : null,
+              cover: covers.isNotEmpty ? covers[0] : null,
               tileW: tileW,
               tileH: tileH,
             ),
@@ -1705,7 +1708,9 @@ class _DeskSubcategoryAlbumGridCard extends StatelessWidget {
                 child: AspectRatio(
                   aspectRatio: 1.48,
                   child: cover != null
-                      ? Image(
+                      ? AlbumCoverCropImage(
+                          album: album,
+                          defaultAlignment: const Alignment(0, -0.18),
                           image: PhotoImageProviders.stillForTier(
                             cover.assetPath,
                             tier: PhotoDecodeTier.editorialCard,
@@ -1713,9 +1718,6 @@ class _DeskSubcategoryAlbumGridCard extends StatelessWidget {
                             devicePixelRatio: dpr,
                             isAnimated: cover.isAnimatedImage,
                           ),
-                          fit: BoxFit.cover,
-                          alignment: const Alignment(0, -0.18),
-                          gaplessPlayback: true,
                           errorBuilder: (_, _, _) => ColoredBox(
                             color: pageTheme.surfaceSecondary,
                           ),
@@ -2526,6 +2528,9 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
     final double innerPhotoRadius = math.min(pack.photoRadius, 14.0);
     final String sig =
         '${cover?.assetPath ?? ''}|${cover?.isAnimatedImage ?? false}|'
+        '${album.coverAlignmentX.toStringAsFixed(3)}|'
+        '${album.coverAlignmentY.toStringAsFixed(3)}|'
+        '${album.coverScale.toStringAsFixed(3)}|'
         '${pack.id.name}|${theme.isLight}|${widget.screenWidth.round()}|'
         '${widget.devicePixelRatio.toStringAsFixed(2)}';
 
@@ -2538,7 +2543,8 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
     final Widget built = ClipRRect(
       borderRadius: BorderRadius.circular(innerPhotoRadius),
       child: cover != null
-          ? Image(
+          ? AlbumCoverCropImage(
+              album: album,
               image: PhotoImageProviders.stillForTier(
                 cover.assetPath,
                 tier: PhotoDecodeTier.microGrid,
@@ -2546,9 +2552,6 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
                 devicePixelRatio: widget.devicePixelRatio,
                 isAnimated: cover.isAnimatedImage,
               ),
-              fit: BoxFit.cover,
-              alignment: const Alignment(0, -0.22),
-              gaplessPlayback: true,
               errorBuilder: (context, _, _) => ColoredBox(
                 color: theme.surfaceSecondary,
               ),

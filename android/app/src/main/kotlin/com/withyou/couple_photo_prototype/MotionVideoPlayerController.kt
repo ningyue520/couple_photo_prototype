@@ -55,6 +55,7 @@ internal class MotionVideoPlayerController(
         val textureId: Long = textureEntry.id()
         var prepared: Boolean = false
         var disposed: Boolean = false
+        var firstFrameEmitted: Boolean = false
         var displayWidth: Int = 0
         var displayHeight: Int = 0
         var durationMs: Int = 0
@@ -259,7 +260,8 @@ internal class MotionVideoPlayerController(
 
             mediaPlayer.setOnInfoListener { mp, what, _ ->
                 if (activeSession !== session || session.disposed) return@setOnInfoListener false
-                if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
+                if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START && !session.firstFrameEmitted) {
+                    session.firstFrameEmitted = true
                     if (session.displayWidth <= 0 || session.displayHeight <= 0) {
                         val resolved = resolveDisplaySize(session, mp.videoWidth, mp.videoHeight)
                         session.displayWidth = resolved.first
@@ -271,6 +273,7 @@ internal class MotionVideoPlayerController(
                     emitEvent(
                         mapOf(
                             "textureId" to session.textureId,
+                            "playerId" to session.textureId,
                             "type" to "first_frame",
                             "width" to session.displayWidth,
                             "height" to session.displayHeight,

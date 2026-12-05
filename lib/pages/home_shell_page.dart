@@ -49,6 +49,7 @@ import 'home/home_types.dart';
 import 'home/layouts/desk_home_view.dart';
 import 'local_media_picker_page.dart';
 import 'love_bucket_list_page.dart';
+import 'love_milestones_page.dart';
 import 'memory_player_page.dart';
 import 'moments_theater_hub_page.dart';
 import 'motion_moments_page.dart';
@@ -891,6 +892,24 @@ class _HomeShellPageState extends State<HomeShellPage>
       ritualsStore: rituals,
       initialTabIndex: initialTabIndex,
       highlightCapsuleId: highlightCapsuleId,
+    );
+  }
+
+  Future<void> _openMilestones() async {
+    if (!mounted) return;
+    final rituals = _effectiveRitualsStore;
+    if (!rituals.isLoaded) {
+      await rituals.load().catchError((Object _) {});
+      if (!mounted) return;
+    }
+    await Navigator.of(context).push<void>(
+      GalleryPageRoute<void>(
+        builder: (_) => LoveMilestonesPage(
+          libraryStore: widget.libraryStore,
+          interactionStore: widget.interactionStore,
+          ritualsStore: rituals,
+        ),
+      ),
     );
   }
 
@@ -2664,6 +2683,7 @@ class _HomeShellPageState extends State<HomeShellPage>
                           ),
                           onOpenTimeCapsules: () =>
                               _openTimeCapsules(theme),
+                          onOpenMilestones: _openMilestones,
                           onTapDayCapsule: (capsule) =>
                               _handleTapMomentsDayCapsule(theme, capsule),
                           onOpenAnniversaries: () =>

@@ -86,11 +86,19 @@ class MainActivity : FlutterFragmentActivity() {
                 MediaFingerprintAndThumbEngine.clearThumbCache(this)
                 ritualsWidget.onBackupRestored()
                 offlineVision.clearSearchIndex()
+                voiceNote.onVaultLocked()
+                VaultCryptoEngine.purgeVaultVoiceTemp(cacheDir)
             },
-            onVaultReplaced = { runOnUiThread { vaultController.onVaultReplacedByBackupRestore() } },
+            onVaultReplaced = {
+                runOnUiThread {
+                    voiceNote.onVaultLocked()
+                    vaultController.onVaultReplacedByBackupRestore()
+                }
+            },
         )
     }
     private val vaultController by lazy { VaultSecurityController(this, storageGate) }
+    private val voiceNote by lazy { VoiceNoteController(this, storageGate, vaultController) }
     private val waxEnvelope by lazy { WaxEnvelopeController(this, storageGate, vaultController) }
     private var motionPlayer: MotionVideoPlayerController? = null
 
@@ -150,6 +158,7 @@ class MainActivity : FlutterFragmentActivity() {
         storageExecutor.execute {
             try {
                 BackupArchiveController.purgeDecryptedStagingFiles(appCacheDir, includeExportTemp = true)
+                VaultCryptoEngine.purgeVaultVoiceTemp(appCacheDir)
                 if (File(appFilesDir, BackupArchiveEngine.RESTORE_TX_FILE_NAME).isFile) {
                     val outcome = storageGate.withExclusiveAccess {
                         BackupArchiveController.recoverIncompleteRestoreDetailed(appFilesDir)
@@ -593,7 +602,19 @@ class MainActivity : FlutterFragmentActivity() {
                 motionController.setEventSink(null)
             }
         })
+        vaultController.setOnVaultLockedListener { voiceNote.onVaultLocked() }
         vaultController.register(messenger, flutterEngine.renderer)
+        MethodChannel(messenger, VoiceNoteController.METHOD_CHANNEL).setMethodCallHandler { call, result ->
+            voiceNote.onMethodCall(call, result)
+        }
+        EventChannel(messenger, VoiceNoteController.EVENT_CHANNEL).setStreamHandler(object : EventChannel.StreamHandler {
+            override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                voiceNote.setEventSink(events)
+            }
+            override fun onCancel(arguments: Any?) {
+                voiceNote.setEventSink(null)
+            }
+        })
         MethodChannel(messenger, LocalMediaGalleryController.METHOD_CHANNEL).setMethodCallHandler { call, result ->
             localGallery.onMethodCall(call, result)
         }
@@ -796,6 +817,7 @@ class MainActivity : FlutterFragmentActivity() {
         if (localGallery.onRequestPermissionsResult(requestCode, permissions, grantResults)) return
         if (ritualsWidget.onRequestPermissionsResult(requestCode, permissions, grantResults)) return
         if (overlayCamera.onRequestPermissionsResult(requestCode, permissions, grantResults)) return
+        if (voiceNote.onRequestPermissionsResult(requestCode, permissions, grantResults)) return
         postcardExport.onRequestPermissionsResult(requestCode, grantResults)
     }
 
@@ -1166,6 +1188,7 @@ class MainActivity : FlutterFragmentActivity() {
         unregisterTilt()
         interruptPlayback()
         motionPlayer?.pauseActive()
+        voiceNote.onHostPause()
         overlayCamera.onHostPaused()
         offlineVision.onHostPaused()
         mediaImport.onHostPaused()
@@ -1177,6 +1200,7 @@ class MainActivity : FlutterFragmentActivity() {
     override fun onStop() {
         // 仅在真正进入后台（onStop）时锁定并清零暗室内存 DEK，防止弹出 BiometricPrompt/通知栏触发 onPause 误取消认证
         vaultController.onAppBackgrounded()
+        voiceNote.onVaultLocked()
         val appCacheDir = applicationContext.cacheDir
         storageExecutor.execute {
             try {
@@ -1196,6 +1220,7 @@ class MainActivity : FlutterFragmentActivity() {
         postcardExport.dispose()
         backupArchive.dispose()
         waxEnvelope.dispose()
+        voiceNote.dispose()
         vaultController.dispose()
         motionPlayer?.disposeAll()
         motionPlayer = null

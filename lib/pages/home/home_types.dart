@@ -1,5 +1,20 @@
 enum HomeTab { albums, timeline, moments }
 
+enum TimelineZoomLevel {
+  day('日'),
+  month('月'),
+  year('年');
+
+  const TimelineZoomLevel(this.label);
+  final String label;
+
+  TimelineZoomLevel get nextCycle => switch (this) {
+    TimelineZoomLevel.day => TimelineZoomLevel.month,
+    TimelineZoomLevel.month => TimelineZoomLevel.year,
+    TimelineZoomLevel.year => TimelineZoomLevel.day,
+  };
+}
+
 enum TimelineFilter {
   all('全部'),
   coupleTogether('双人合照'),

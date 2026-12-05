@@ -1,5 +1,8 @@
+import 'dart:convert';
+
 import 'package:flutter/services.dart';
 
+import '../models/voice_note_model.dart';
 import '../models/wax_envelope_model.dart';
 import 'diagnostic_log_service.dart';
 
@@ -24,13 +27,15 @@ class WaxEnvelopeService {
 
   final MethodChannel _channel;
 
-  /// 封缄并导出单册 `.withyou-album` 火漆信封。
+  /// 封缄并导出单册 `.withyou-album` 火漆信封（自动兼容透传 `whispersJson` 与显式声明的离线留声文件与元数据）。
   Future<WaxEnvelopeExportResult> exportSingleAlbum({
     required String albumPayloadJson,
     required String whispersJson,
     required List<String> photoPaths,
     List<String> motionPaths = const <String>[],
     String? audioPath,
+    List<String> voiceFileNames = const <String>[],
+    Map<String, VoiceNoteAttachment>? voiceNotes,
     String greeting = '',
     String senderLabel = '',
     String themeId = 'warm_paper',
@@ -41,15 +46,26 @@ class WaxEnvelopeService {
     try {
       final cleanPassphrase = passphrase?.trim();
       final cleanAudio = audioPath?.trim();
+      final resolvedWhispersJson = _mergeVoiceNotesIntoWhispersJson(
+        whispersJson,
+        voiceNotes,
+      );
+      final resolvedVoiceFiles = _collectAlbumVoiceFileNames(
+        whispersJson: resolvedWhispersJson,
+        explicitFileNames: voiceFileNames,
+        explicitVoiceNotes: voiceNotes,
+      );
       final raw = await _channel.invokeMethod<Object?>(
         'exportSingleAlbum',
         <String, dynamic>{
           'albumPayloadJson': albumPayloadJson,
-          'whispersJson': whispersJson,
+          'whispersJson': resolvedWhispersJson,
           'photoPaths': photoPaths,
           'motionPaths': motionPaths,
           if (cleanAudio != null && cleanAudio.isNotEmpty)
             'audioPath': cleanAudio,
+          if (resolvedVoiceFiles.isNotEmpty)
+            'voiceFileNames': resolvedVoiceFiles,
           'greeting': greeting.trim(),
           'senderLabel': senderLabel.trim(),
           'themeId': themeId.trim().isEmpty ? 'warm_paper' : themeId.trim(),
@@ -79,10 +95,12 @@ class WaxEnvelopeService {
     }
   }
 
-  /// 封缄并导出 `.withyou-capsule` 时光胶囊信，寄给 TA 后同样锁定等待到期日。
+  /// 封缄并导出 `.withyou-capsule` 时光胶囊信，寄给 TA 后同样锁定等待到期日（自动透传伴信留声）。
   Future<WaxEnvelopeExportResult> exportTimeCapsule({
     required String capsulePayloadJson,
     List<String> photoPaths = const <String>[],
+    VoiceNoteAttachment? voiceNote,
+    String? voiceFileName,
     String greeting = '',
     String senderLabel = '',
     String themeId = 'warm_paper',
@@ -93,11 +111,24 @@ class WaxEnvelopeService {
   }) async {
     try {
       final cleanPassphrase = passphrase?.trim();
+      final resolvedPayloadJson = _mergeVoiceNoteIntoCapsuleJson(
+        capsulePayloadJson,
+        voiceNote,
+      );
+      final resolvedVoiceFileName = _resolveCapsuleVoiceFileName(
+        capsulePayloadJson: resolvedPayloadJson,
+        explicitVoiceNote: voiceNote,
+        explicitVoiceFileName: voiceFileName,
+      );
       final raw = await _channel.invokeMethod<Object?>(
         'exportTimeCapsule',
         <String, dynamic>{
-          'capsulePayloadJson': capsulePayloadJson,
+          'capsulePayloadJson': resolvedPayloadJson,
           'photoPaths': photoPaths,
+          if (resolvedVoiceFileName != null) ...<String, dynamic>{
+            'voiceFileName': resolvedVoiceFileName,
+            'voiceFileNames': <String>[resolvedVoiceFileName],
+          },
           'greeting': greeting.trim(),
           'senderLabel': senderLabel.trim(),
           'themeId': themeId.trim().isEmpty ? 'warm_paper' : themeId.trim(),
@@ -250,6 +281,144 @@ class WaxEnvelopeService {
     } on PlatformException {
       return false;
     }
+  }
+
+  /// 从拆封后的单册 `whispersJson` 中提取全部合法的离线留声元数据映射（`photoId -> VoiceNoteAttachment`）。
+  static Map<String, VoiceNoteAttachment> extractAlbumVoiceNotes(
+    String? whispersJson,
+  ) {
+    if (whispersJson == null || whispersJson.trim().isEmpty) {
+      return const <String, VoiceNoteAttachment>{};
+    }
+    try {
+      final decoded = jsonDecode(whispersJson);
+      if (decoded is! Map) return const <String, VoiceNoteAttachment>{};
+      final rawVoices = decoded['voiceNotes'];
+      if (rawVoices is! Map) return const <String, VoiceNoteAttachment>{};
+      final result = <String, VoiceNoteAttachment>{};
+      for (final entry in rawVoices.entries) {
+        final photoId = entry.key?.toString().trim() ?? '';
+        if (photoId.isEmpty) continue;
+        final parsed = VoiceNoteAttachment.fromJson(entry.value);
+        if (parsed != null) {
+          result[photoId] = parsed;
+        }
+      }
+      return result.isEmpty
+          ? const <String, VoiceNoteAttachment>{}
+          : Map<String, VoiceNoteAttachment>.unmodifiable(result);
+    } catch (_) {
+      return const <String, VoiceNoteAttachment>{};
+    }
+  }
+
+  /// 从拆封后的时光胶囊 `capsulePayloadJson` 中提取合法的伴信留声附件元数据。
+  static VoiceNoteAttachment? extractCapsuleVoiceNote(
+    String? capsulePayloadJson,
+  ) {
+    if (capsulePayloadJson == null || capsulePayloadJson.trim().isEmpty) {
+      return null;
+    }
+    try {
+      final decoded = jsonDecode(capsulePayloadJson);
+      if (decoded is! Map) return null;
+      return VoiceNoteAttachment.fromJson(decoded['voiceNote']);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static String _mergeVoiceNotesIntoWhispersJson(
+    String whispersJson,
+    Map<String, VoiceNoteAttachment>? voiceNotes,
+  ) {
+    if (voiceNotes == null || voiceNotes.isEmpty) return whispersJson;
+    final validEntries = <String, Map<String, dynamic>>{};
+    for (final entry in voiceNotes.entries) {
+      final photoId = entry.key.trim();
+      if (photoId.isEmpty) continue;
+      if (VoiceNoteAttachment.isValidFileName(entry.value.voiceFileName)) {
+        validEntries[photoId] = entry.value.toJson();
+      }
+    }
+    if (validEntries.isEmpty) return whispersJson;
+    try {
+      final decoded = whispersJson.trim().isEmpty
+          ? <String, dynamic>{}
+          : jsonDecode(whispersJson);
+      if (decoded is! Map) return whispersJson;
+      final merged = decoded.map((k, v) => MapEntry(k.toString(), v));
+      final existingRaw = merged['voiceNotes'];
+      final nextVoices = <String, dynamic>{
+        if (existingRaw is Map)
+          for (final e in existingRaw.entries) e.key.toString(): e.value,
+        ...validEntries,
+      };
+      merged['voiceNotes'] = nextVoices;
+      return jsonEncode(merged);
+    } catch (_) {
+      return whispersJson;
+    }
+  }
+
+  static List<String> _collectAlbumVoiceFileNames({
+    required String whispersJson,
+    required List<String> explicitFileNames,
+    required Map<String, VoiceNoteAttachment>? explicitVoiceNotes,
+  }) {
+    final names = <String>{};
+    for (final raw in explicitFileNames) {
+      if (VoiceNoteAttachment.isValidFileName(raw)) {
+        names.add(raw);
+      }
+    }
+    if (explicitVoiceNotes != null) {
+      for (final note in explicitVoiceNotes.values) {
+        if (VoiceNoteAttachment.isValidFileName(note.voiceFileName)) {
+          names.add(note.voiceFileName);
+        }
+      }
+    }
+    final fromJson = extractAlbumVoiceNotes(whispersJson);
+    for (final note in fromJson.values) {
+      names.add(note.voiceFileName);
+    }
+    return List<String>.unmodifiable(names);
+  }
+
+  static String _mergeVoiceNoteIntoCapsuleJson(
+    String capsulePayloadJson,
+    VoiceNoteAttachment? voiceNote,
+  ) {
+    if (voiceNote == null ||
+        !VoiceNoteAttachment.isValidFileName(voiceNote.voiceFileName)) {
+      return capsulePayloadJson;
+    }
+    try {
+      final decoded = jsonDecode(capsulePayloadJson);
+      if (decoded is! Map) return capsulePayloadJson;
+      final merged = decoded.map((k, v) => MapEntry(k.toString(), v));
+      merged['voiceNote'] = voiceNote.toJson();
+      return jsonEncode(merged);
+    } catch (_) {
+      return capsulePayloadJson;
+    }
+  }
+
+  static String? _resolveCapsuleVoiceFileName({
+    required String capsulePayloadJson,
+    required VoiceNoteAttachment? explicitVoiceNote,
+    required String? explicitVoiceFileName,
+  }) {
+    if (explicitVoiceFileName != null &&
+        VoiceNoteAttachment.isValidFileName(explicitVoiceFileName)) {
+      return explicitVoiceFileName;
+    }
+    if (explicitVoiceNote != null &&
+        VoiceNoteAttachment.isValidFileName(explicitVoiceNote.voiceFileName)) {
+      return explicitVoiceNote.voiceFileName;
+    }
+    return extractCapsuleVoiceNote(capsulePayloadJson)?.voiceFileName;
   }
 
   /// 消费从微信/系统文件管理器外部点击 `.withyou-album`/`.withyou-capsule` 唤起时暂存的 URI。

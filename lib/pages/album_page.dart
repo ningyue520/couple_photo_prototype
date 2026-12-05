@@ -1,25 +1,32 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
 import '../services/album_library_store.dart';
 import '../services/diagnostic_log_service.dart';
+import '../services/haptics_service.dart';
 import '../services/media_import_service.dart';
 import '../services/memory_interaction_store.dart';
 import '../services/photo_warmup_service.dart';
 import '../services/vault_service.dart';
 import '../services/vault_store.dart';
+import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
+import '../utils/album_day_chapters.dart';
 import '../utils/image_providers.dart';
 import '../widgets/album_action_sheets.dart';
+import '../widgets/album_chapter_toc_sheet.dart';
+import '../widgets/album_cover_crop_sheet.dart';
 import '../widgets/create_album_sheet.dart';
 import '../widgets/gallery_photo_card.dart';
 import '../widgets/glass_toast.dart';
 import '../widgets/liquid_glass.dart';
+import '../widgets/optical_surface_card.dart';
 import '../widgets/photo_zoom_route.dart';
 import '../widgets/silk_shader_canvas.dart';
 import '../widgets/spring_pressable.dart';
@@ -35,6 +42,8 @@ import 'quick_triage_page.dart';
 import 'vault_gate_page.dart';
 
 enum AlbumLayoutMode { editorial, grid }
+
+enum _AlbumPhotoFilter { all, featured, motion }
 
 /// 页面一：沉浸式相册内页（V4）：
 /// - 45% 屏高杂志级无框封面 + 自适应主题联动 JewelPlayButton
@@ -61,9 +70,13 @@ class _AlbumPageState extends State<AlbumPage> {
   final ScrollController _scrollController = ScrollController();
   final ValueNotifier<String?> _hiddenSourcePhotoId = ValueNotifier<String?>(null);
   final Map<String, GlobalKey> _itemKeys = <String, GlobalKey>{};
+  final Map<String, GlobalKey> _chapterKeys = <String, GlobalKey>{};
+  final ValueNotifier<int> _activeChapterIndex = ValueNotifier<int>(0);
+  late final Listenable _storeListenable;
+  List<AlbumDayChapter> _lastChapters = const <AlbumDayChapter>[];
 
   AlbumLayoutMode _layoutMode = AlbumLayoutMode.editorial;
-  bool _onlyMotionFilter = false;
+  _AlbumPhotoFilter _photoFilter = _AlbumPhotoFilter.all;
   final ValueNotifier<double> _scrollRatio = ValueNotifier<double>(0.0);
   double _lastHeroHeight = 320.0;
   bool _isHeaderPinned = false;
@@ -77,6 +90,10 @@ class _AlbumPageState extends State<AlbumPage> {
   @override
   void initState() {
     super.initState();
+    _storeListenable = Listenable.merge(<Listenable>[
+      widget.libraryStore,
+      widget.interactionStore,
+    ]);
     _scrollController.addListener(_onScroll);
     widget.libraryStore.prioritizeAlbumPalette(widget.albumId);
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -95,6 +112,7 @@ class _AlbumPageState extends State<AlbumPage> {
       ..dispose();
     _scrollRatio.dispose();
     _hiddenSourcePhotoId.dispose();
+    _activeChapterIndex.dispose();
     super.dispose();
   }
 
@@ -112,6 +130,391 @@ class _AlbumPageState extends State<AlbumPage> {
         _isHeaderPinned = pinned;
       });
     }
+    _updateActiveChapterFromScroll();
+  }
+
+  GlobalKey _keyForChapter(String dateKey) {
+    return _chapterKeys.putIfAbsent(dateKey, GlobalKey.new);
+  }
+
+  void _updateActiveChapterFromScroll() {
+    if (!mounted || _lastChapters.length < 2) return;
+    final topPad = MediaQuery.paddingOf(context).top;
+    final double thresholdY = topPad + 112.0;
+    int? detectedIndex;
+    for (var i = 0; i < _lastChapters.length; i++) {
+      final ctx = _chapterKeys[_lastChapters[i].dateKey]?.currentContext;
+      if (ctx == null || !ctx.mounted) continue;
+      final renderObj = ctx.findRenderObject();
+      if (renderObj is! RenderBox || !renderObj.hasSize) continue;
+      final top = renderObj.localToGlobal(Offset.zero).dy;
+      if (top <= thresholdY) {
+        detectedIndex = i;
+      } else if (detectedIndex == null) {
+        detectedIndex = i;
+        break;
+      }
+    }
+    if (detectedIndex != null && detectedIndex != _activeChapterIndex.value) {
+      _activeChapterIndex.value = detectedIndex;
+    }
+  }
+
+  Future<void> _openCoverCropSheet(
+    AlbumModel album,
+    AdaptivePhotoTheme theme,
+  ) async {
+    final cover = album.coverPhotoOrNull;
+    if (cover == null) {
+      GlassToast.show(
+        context,
+        '请先往这本相册里添加照片后再调整封面构图',
+        theme: theme,
+        icon: Icons.photo_library_outlined,
+      );
+      return;
+    }
+    final result = await showAlbumCoverCropSheet(
+      context,
+      theme: theme,
+      album: album,
+    );
+    if (!mounted || result == null) return;
+    widget.libraryStore.updateAlbumCoverCrop(
+      album.albumId,
+      coverAssetPath: cover.assetPath,
+      alignmentX: result.alignmentX,
+      alignmentY: result.alignmentY,
+      scale: result.scale,
+    );
+    GlassToast.show(
+      context,
+      '已保存封面构图',
+      theme: theme,
+      icon: Icons.crop_rounded,
+    );
+  }
+
+  Future<void> _openChapterTocSheet(
+    AlbumModel album,
+    List<AlbumDayChapter> chapters,
+    List<PhotoItem> orderedPhotos,
+    AdaptivePhotoTheme theme,
+  ) async {
+    if (chapters.length < 2) return;
+    final selected = await showAlbumChapterTocSheet(
+      context,
+      theme: theme,
+      album: album,
+      chapters: chapters,
+      activeChapterIndex: _activeChapterIndex.value,
+    );
+    if (!mounted || selected == null) return;
+    _jumpToChapter(selected, chapters, orderedPhotos);
+  }
+
+  void _jumpToChapter(
+    AlbumDayChapter target,
+    List<AlbumDayChapter> chapters,
+    List<PhotoItem> orderedPhotos,
+  ) {
+    final targetIdx = chapters.indexWhere((c) => c.dateKey == target.dateKey);
+    if (targetIdx < 0) return;
+    _activeChapterIndex.value = targetIdx;
+    final reduceMotion = AppMotion.reduceMotionOf(context);
+    final duration = reduceMotion
+        ? Duration.zero
+        : const Duration(milliseconds: 280);
+
+    final ctx = _chapterKeys[target.dateKey]?.currentContext;
+    if (ctx != null && ctx.mounted) {
+      unawaited(
+        Scrollable.ensureVisible(
+          ctx,
+          alignment: 0.08,
+          duration: duration,
+          curve: Curves.easeOutCubic,
+        ),
+      );
+      return;
+    }
+
+    if (!_scrollController.hasClients) return;
+    int photosBefore = 0;
+    for (var i = 0; i < targetIdx; i++) {
+      photosBefore += chapters[i].photos.length;
+    }
+    final maxExtent = _scrollController.position.maxScrollExtent;
+    final double ratio = orderedPhotos.isEmpty
+        ? 0.0
+        : (photosBefore / orderedPhotos.length).clamp(0.0, 1.0);
+    final double bodyScrollable = math.max(0.0, maxExtent - _lastHeroHeight);
+    final double approxOffset = (targetIdx == 0
+            ? _lastHeroHeight
+            : (_lastHeroHeight + ratio * bodyScrollable))
+        .clamp(0.0, maxExtent);
+
+    if (reduceMotion) {
+      _scrollController.jumpTo(approxOffset);
+    } else {
+      unawaited(
+        _scrollController
+            .animateTo(
+              approxOffset,
+              duration: duration,
+              curve: Curves.easeOutCubic,
+            )
+            .whenComplete(() {
+              if (!mounted) return;
+              final lateCtx = _chapterKeys[target.dateKey]?.currentContext;
+              if (lateCtx != null && lateCtx.mounted) {
+                unawaited(
+                  Scrollable.ensureVisible(
+                    lateCtx,
+                    alignment: 0.08,
+                    duration: const Duration(milliseconds: 160),
+                    curve: Curves.easeOutCubic,
+                  ),
+                );
+              }
+            }),
+      );
+    }
+  }
+
+  Future<void> _editDayChapterTitle(
+    AlbumModel album,
+    AlbumDayChapter chapter,
+    AdaptivePhotoTheme theme,
+  ) async {
+    HapticsService.instance.trigger(HapticCue.lightTap);
+    final controller = TextEditingController(text: chapter.customTitle ?? '');
+    String? nextValue;
+    try {
+      nextValue = await showModalBottomSheet<String>(
+        context: context,
+        isScrollControlled: true,
+        backgroundColor: Colors.transparent,
+        builder: (sheetCtx) {
+          final bottomInset = MediaQuery.viewInsetsOf(sheetCtx).bottom;
+          final narrow = MediaQuery.sizeOf(sheetCtx).width <= 345;
+          return MediaQuery.withClampedTextScaling(
+            maxScaleFactor: 1.15,
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(
+                narrow ? 12 : 16,
+                0,
+                narrow ? 12 : 16,
+                bottomInset + MediaQuery.paddingOf(sheetCtx).bottom + 14,
+              ),
+              child: OpticalRimOverlay(
+                theme: theme,
+                borderRadius: 22,
+                child: Container(
+                  key: const Key('album_chapter_title_sheet'),
+                  padding: EdgeInsets.fromLTRB(
+                    narrow ? 14 : 18,
+                    14,
+                    narrow ? 14 : 18,
+                    14,
+                  ),
+                  decoration: BoxDecoration(
+                    color: theme.paperFrameBg,
+                    borderRadius: BorderRadius.circular(22),
+                    border: Border.all(
+                      color: theme.cardBorderColor,
+                      width: 0.6,
+                    ),
+                    boxShadow: theme.opticalCardShadows(),
+                  ),
+                  child: Material(
+                    type: MaterialType.transparency,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        Row(
+                          children: <Widget>[
+                            Text(
+                              chapter.displayTag,
+                              style: ThemeTypography.monoMetaStyle(
+                                color: theme.accent,
+                                fontSize: 12.0,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            if (chapter.shortDateLabel.isNotEmpty) ...<Widget>[
+                              const SizedBox(width: 6),
+                              Text(
+                                '· ${chapter.shortDateLabel}',
+                                style: ThemeTypography.monoMetaStyle(
+                                  color: theme.textSecondary,
+                                  fontSize: 11.5,
+                                ),
+                              ),
+                            ],
+                            const Spacer(),
+                            Text(
+                              '编辑当日小标题',
+                              style: ThemeTypography.metaStyle(
+                                color: theme.textSecondary,
+                                fontSize: 11.8,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        TextField(
+                          key: const Key('album_chapter_title_input'),
+                          controller: controller,
+                          maxLength: 24,
+                          autofocus: true,
+                          textInputAction: TextInputAction.done,
+                          style: ThemeTypography.bodyStyle(
+                            color: theme.textPrimary,
+                            fontSize: 14.5,
+                          ),
+                          decoration: InputDecoration(
+                            hintText: chapter.defaultLocation.isNotEmpty
+                                ? '默认：${chapter.defaultLocation}（留空可恢复默认）'
+                                : '写一句当日小标题（最多 24 字）',
+                            hintStyle: ThemeTypography.metaStyle(
+                              color: theme.textSecondary.withValues(alpha: 0.7),
+                              fontSize: 13.0,
+                            ),
+                            filled: true,
+                            fillColor: theme.surfaceSecondary.withValues(
+                              alpha: theme.isLight ? 0.65 : 0.55,
+                            ),
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 10,
+                            ),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(14),
+                              borderSide: BorderSide(
+                                color: theme.cardBorderColor,
+                                width: 0.6,
+                              ),
+                            ),
+                            enabledBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(14),
+                              borderSide: BorderSide(
+                                color: theme.cardBorderColor,
+                                width: 0.6,
+                              ),
+                            ),
+                            focusedBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(14),
+                              borderSide: BorderSide(
+                                color: theme.accent,
+                                width: 1.0,
+                              ),
+                            ),
+                          ),
+                          onSubmitted: (val) {
+                            if (ModalRoute.of(sheetCtx)?.isCurrent != true) {
+                              return;
+                            }
+                            Navigator.of(sheetCtx).pop(val);
+                          },
+                        ),
+                        const SizedBox(height: 8),
+                        Row(
+                          children: <Widget>[
+                            TextButton(
+                              onPressed: () {
+                                if (ModalRoute.of(sheetCtx)?.isCurrent !=
+                                    true) {
+                                  return;
+                                }
+                                Navigator.of(sheetCtx).pop('');
+                              },
+                              child: Text(
+                                '恢复默认',
+                                style: TextStyle(
+                                  color: theme.textSecondary,
+                                  fontSize: 13,
+                                ),
+                              ),
+                            ),
+                            const Spacer(),
+                            TextButton(
+                              onPressed: () {
+                                if (ModalRoute.of(sheetCtx)?.isCurrent !=
+                                    true) {
+                                  return;
+                                }
+                                Navigator.of(sheetCtx).pop(null);
+                              },
+                              child: Text(
+                                '取消',
+                                style: TextStyle(
+                                  color: theme.textSecondary,
+                                  fontSize: 13,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            SpringPressable(
+                              key: const Key('album_chapter_title_save_btn'),
+                              onTap: () {
+                                if (ModalRoute.of(sheetCtx)?.isCurrent !=
+                                    true) {
+                                  return;
+                                }
+                                Navigator.of(sheetCtx).pop(controller.text);
+                              },
+                              borderRadius: 999,
+                              rippleColor: theme.accent,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 16,
+                                  vertical: 8,
+                                ),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(999),
+                                  color: theme.controlActiveBg,
+                                ),
+                                child: Text(
+                                  '保存',
+                                  style: TextStyle(
+                                    color: theme.controlActiveFg,
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
+      );
+    } finally {
+      controller.dispose();
+    }
+
+    if (!mounted || nextValue == null) return;
+    final trimmed = nextValue.trim();
+    widget.libraryStore.setAlbumDayChapterTitle(
+      album.albumId,
+      chapter.dateKey,
+      trimmed,
+    );
+    HapticsService.instance.trigger(HapticCue.lightTap);
+    GlassToast.show(
+      context,
+      trimmed.isEmpty ? '已恢复默认章节名' : '已更新 ${chapter.displayTag} 标题',
+      theme: theme,
+      icon: Icons.check_circle_outline_rounded,
+    );
   }
 
   void _syncHeaderPinnedFromPosition() {
@@ -339,6 +742,33 @@ class _AlbumPageState extends State<AlbumPage> {
                             style: TextStyle(color: theme.textPrimary)),
                         onTap: () => Navigator.of(sheetCtx).pop('edit'),
                       ),
+                      if (album.coverPhotoOrNull != null) ...<Widget>[
+                        Divider(height: 1, color: theme.dividerColor),
+                        ListTile(
+                          key: const Key('album_cover_crop_action'),
+                          leading: Icon(
+                            Icons.crop_rounded,
+                            color: theme.accent,
+                          ),
+                          title: Text(
+                            '调整封面构图',
+                            style: TextStyle(color: theme.textPrimary),
+                          ),
+                          subtitle: Text(
+                            album.hasCustomCoverCrop
+                                ? '已自定义构图 · 轻点拖动微调'
+                                : '拖动与缩放，无损对齐主画报与分册封面',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: theme.textSecondary,
+                            ),
+                          ),
+                          onTap: () =>
+                              Navigator.of(sheetCtx).pop('cover_crop'),
+                        ),
+                      ],
                       Divider(height: 1, color: theme.dividerColor),
                       ListTile(
                         key: const Key('album_more_bgm_tile'),
@@ -443,6 +873,8 @@ class _AlbumPageState extends State<AlbumPage> {
         theme: theme,
         existingAlbum: album,
       );
+    } else if (action == 'cover_crop') {
+      await _openCoverCropSheet(album, theme);
     } else if (action == 'bgm') {
       await _showAlbumBgmSheet(album, theme);
     } else if (action == 'play') {
@@ -587,9 +1019,9 @@ class _AlbumPageState extends State<AlbumPage> {
         : widget.libraryStore
               .photosInAlbumFiltered(album.albumId, onlyMotion: true)
               .length;
-    if (_onlyMotionFilter && remainingMotion == 0) {
+    if (_photoFilter == _AlbumPhotoFilter.motion && remainingMotion == 0) {
       setState(() {
-        _onlyMotionFilter = false;
+        _photoFilter = _AlbumPhotoFilter.all;
       });
     }
     _showTrashUndoBar(
@@ -654,8 +1086,8 @@ class _AlbumPageState extends State<AlbumPage> {
       if (_selectedPhotoIds.isEmpty) {
         _isSelecting = false;
       }
-      if (_onlyMotionFilter && remainingMotion == 0) {
-        _onlyMotionFilter = false;
+      if (_photoFilter == _AlbumPhotoFilter.motion && remainingMotion == 0) {
+        _photoFilter = _AlbumPhotoFilter.all;
       }
     });
     V3HapticsBridge.trigger('glass_switch');
@@ -762,8 +1194,8 @@ class _AlbumPageState extends State<AlbumPage> {
       setState(() {
         _selectedPhotoIds.clear();
         _isSelecting = false;
-        if (_onlyMotionFilter && remainingMotion == 0) {
-          _onlyMotionFilter = false;
+        if (_photoFilter == _AlbumPhotoFilter.motion && remainingMotion == 0) {
+          _photoFilter = _AlbumPhotoFilter.all;
         }
       });
     } on VaultException catch (error) {
@@ -1125,8 +1557,8 @@ class _AlbumPageState extends State<AlbumPage> {
     setState(() {
       _selectedPhotoIds.clear();
       _isSelecting = false;
-      if (_onlyMotionFilter && remainingMotion == 0) {
-        _onlyMotionFilter = false;
+      if (_photoFilter == _AlbumPhotoFilter.motion && remainingMotion == 0) {
+        _photoFilter = _AlbumPhotoFilter.all;
       }
     });
     _scheduleSyncHeaderPinned();
@@ -1254,8 +1686,8 @@ class _AlbumPageState extends State<AlbumPage> {
       setState(() {
         _selectedPhotoIds.clear();
         _isSelecting = false;
-        if (_onlyMotionFilter && remainingMotion == 0) {
-          _onlyMotionFilter = false;
+        if (_photoFilter == _AlbumPhotoFilter.motion && remainingMotion == 0) {
+          _photoFilter = _AlbumPhotoFilter.all;
         }
       });
       _scheduleSyncHeaderPinned();
@@ -1286,7 +1718,7 @@ class _AlbumPageState extends State<AlbumPage> {
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
-      animation: widget.libraryStore,
+      animation: _storeListenable,
       builder: (context, _) {
         final album = widget.libraryStore.albumById(widget.albumId);
         if (album == null) {
@@ -1311,20 +1743,54 @@ class _AlbumPageState extends State<AlbumPage> {
           album.albumId,
           onlyMotion: true,
         );
+        final featuredPhotos = album.photos
+            .where((p) => widget.interactionStore.isFeaturedPhoto(p.id))
+            .toList(growable: false);
         final motionCount = motionPhotos.length;
-        final effectiveOnlyMotion = _onlyMotionFilter && motionCount > 0;
-        if (_onlyMotionFilter && motionCount == 0) {
+        final featuredCount = featuredPhotos.length;
+        final effectiveFilter =
+            (_photoFilter == _AlbumPhotoFilter.motion && motionCount == 0)
+            ? _AlbumPhotoFilter.all
+            : _photoFilter;
+        if (_photoFilter == _AlbumPhotoFilter.motion && motionCount == 0) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (mounted && _onlyMotionFilter) {
+            if (mounted && _photoFilter == _AlbumPhotoFilter.motion) {
               setState(() {
-                _onlyMotionFilter = false;
+                _photoFilter = _AlbumPhotoFilter.all;
                 _selectedPhotoIds.clear();
               });
             }
           });
         }
-        final displayPhotos = effectiveOnlyMotion ? motionPhotos : album.photos;
-        if (displayPhotos.isEmpty && (_isSelecting || _isHeaderPinned)) {
+        final List<PhotoItem> filteredPhotos = switch (effectiveFilter) {
+          _AlbumPhotoFilter.all => album.photos,
+          _AlbumPhotoFilter.featured => featuredPhotos,
+          _AlbumPhotoFilter.motion => motionPhotos,
+        };
+        final bool chapterByDayEnabled = album.chapterByDayEnabled;
+        final List<AlbumDayChapter> dayChapters =
+            (chapterByDayEnabled && filteredPhotos.isNotEmpty)
+            ? AlbumDayChapterBuilder.build(
+                album,
+                photosOverride: filteredPhotos,
+              )
+            : const <AlbumDayChapter>[];
+        _lastChapters = dayChapters;
+        if (dayChapters.isEmpty) {
+          if (_activeChapterIndex.value != 0) {
+            _activeChapterIndex.value = 0;
+          }
+        } else if (_activeChapterIndex.value >= dayChapters.length) {
+          _activeChapterIndex.value = dayChapters.length - 1;
+        }
+        final List<PhotoItem> displayPhotos =
+            (chapterByDayEnabled && dayChapters.isNotEmpty)
+            ? <PhotoItem>[
+                for (final chapter in dayChapters) ...chapter.photos,
+              ]
+            : filteredPhotos;
+
+        if (album.photos.isEmpty && (_isSelecting || _isHeaderPinned)) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (!mounted) return;
             final latestAlbum = widget.libraryStore.albumById(widget.albumId);
@@ -1341,6 +1807,15 @@ class _AlbumPageState extends State<AlbumPage> {
               _syncHeaderPinnedFromPosition();
             }
           });
+        } else if (displayPhotos.isEmpty && _isSelecting) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted && _isSelecting) {
+              setState(() {
+                _isSelecting = false;
+                _selectedPhotoIds.clear();
+              });
+            }
+          });
         } else if (_isHeaderPinned) {
           _scheduleSyncHeaderPinned();
         }
@@ -1349,7 +1824,7 @@ class _AlbumPageState extends State<AlbumPage> {
         final heroHeight = (screenSize.height * 0.45).clamp(245.0, 385.0);
         _lastHeroHeight = heroHeight;
 
-        final bool effectivePinned = displayPhotos.isNotEmpty && _isHeaderPinned;
+        final bool effectivePinned = album.photos.isNotEmpty && _isHeaderPinned;
         final bool useLightStatusBar =
             !effectivePinned && album.coverPhotoOrNull != null;
         return AnnotatedRegion<SystemUiOverlayStyle>(
@@ -1418,7 +1893,7 @@ class _AlbumPageState extends State<AlbumPage> {
                       ),
                     ),
 
-                    // 2. 封面下方极克制吸顶「画册 | 网格」与按需「全部 | 动态」切换栏（安全避让状态栏）
+                    // 2. 封面下方极克制吸顶工具轻栏：画册/网格 + 全部/精选/动态 + 按天分章开关与章节目录胶囊
                     SliverPersistentHeader(
                       pinned: true,
                       delegate: _AlbumModeHeaderDelegate(
@@ -1428,8 +1903,12 @@ class _AlbumPageState extends State<AlbumPage> {
                         isPinned: effectivePinned,
                         isSelecting: _isSelecting && displayPhotos.isNotEmpty,
                         layoutMode: _layoutMode,
+                        photoFilter: effectiveFilter,
                         motionCount: motionCount,
-                        onlyMotionFilter: effectiveOnlyMotion,
+                        featuredCount: featuredCount,
+                        chapterByDayEnabled: chapterByDayEnabled,
+                        dayChapters: dayChapters,
+                        activeChapterIndexNotifier: _activeChapterIndex,
                         interactionStore: widget.interactionStore,
                         onBack: () => Navigator.of(context).pop(),
                         onToggleSelecting: displayPhotos.isEmpty
@@ -1448,31 +1927,64 @@ class _AlbumPageState extends State<AlbumPage> {
                             setState(() => _layoutMode = mode);
                           }
                         },
-                        onOnlyMotionChanged: (onlyMotion) {
-                          if (_onlyMotionFilter != onlyMotion) {
+                        onFilterChanged: (nextFilter) {
+                          if (_photoFilter != nextFilter) {
                             V3HapticsBridge.trigger('light_tap');
                             setState(() {
-                              _onlyMotionFilter = onlyMotion;
+                              _photoFilter = nextFilter;
                               _selectedPhotoIds.clear();
                             });
                             _scheduleSyncHeaderPinned();
                           }
                         },
+                        onToggleChapterByDay: () {
+                          HapticsService.instance.trigger(
+                            HapticCue.glassSwitch,
+                          );
+                          widget.libraryStore.setAlbumChapterByDayEnabled(
+                            album.albumId,
+                            !chapterByDayEnabled,
+                          );
+                        },
+                        onOpenChapterToc: dayChapters.length >= 2
+                            ? () => _openChapterTocSheet(
+                                album,
+                                dayChapters,
+                                displayPhotos,
+                                theme,
+                              )
+                            : null,
                       ),
                     ),
 
-                    // 3. 内容体：空引导 / 错落画册流 / 三列网格
-                    if (displayPhotos.isEmpty)
+                    // 3. 内容体：空相册引导 / 空精选提示 / 错落画册流 / 三列网格
+                    if (album.photos.isEmpty)
                       SliverFillRemaining(
                         hasScrollBody: false,
                         fillOverscroll: false,
                         child: _buildEmptyAlbumState(album, theme),
                       )
+                    else if (displayPhotos.isEmpty)
+                      SliverFillRemaining(
+                        hasScrollBody: false,
+                        fillOverscroll: false,
+                        child: _buildEmptyFeaturedState(album, theme),
+                      )
                     else ...<Widget>[
                       if (_layoutMode == AlbumLayoutMode.editorial)
-                        _buildEditorialSliver(album, displayPhotos, theme)
+                        _buildEditorialSliver(
+                          album,
+                          displayPhotos,
+                          dayChapters,
+                          theme,
+                        )
                       else
-                        _buildGridSliver(album, displayPhotos, theme),
+                        ..._buildGridSlivers(
+                          album,
+                          displayPhotos,
+                          dayChapters,
+                          theme,
+                        ),
                       // 4. 极净章末收束留白（剧场入口已收敛至右上角「更多」与「拾光放映室」）
                       SliverToBoxAdapter(
                         child: _buildClosingFooter(album, theme),
@@ -1532,9 +2044,10 @@ class _AlbumPageState extends State<AlbumPage> {
       child: Stack(
         fit: StackFit.expand,
         children: <Widget>[
-          // 全幅高清封面（偏上构图保护人脸不切顶，彻底消除浅色漂白）
+          // 全幅高清封面（统一应用非破坏性自定义构图，默认偏上保护人脸不切顶）
           cover != null
-              ? Image(
+              ? AlbumCoverCropImage(
+                  album: album,
                   image: PhotoImageProviders.stillForTier(
                     cover.assetPath,
                     tier: PhotoDecodeTier.fullHero,
@@ -1542,9 +2055,6 @@ class _AlbumPageState extends State<AlbumPage> {
                     devicePixelRatio: dpr,
                     isAnimated: cover.isAnimatedImage,
                   ),
-                  fit: BoxFit.cover,
-                  alignment: const Alignment(0, -0.22),
-                  gaplessPlayback: true,
                 )
               : Container(
                   color: theme.surfaceSecondary,
@@ -1838,6 +2348,7 @@ class _AlbumPageState extends State<AlbumPage> {
   Widget _buildEditorialSliver(
     AlbumModel album,
     List<PhotoItem> photos,
+    List<AlbumDayChapter> dayChapters,
     AdaptivePhotoTheme theme,
   ) {
     return DeskAlbumSpreadSliver(
@@ -1850,6 +2361,12 @@ class _AlbumPageState extends State<AlbumPage> {
       isSelecting: _isSelecting,
       selectedPhotoIds: _selectedPhotoIds,
       keyForPhoto: _keyForPhoto,
+      dayChapters: album.chapterByDayEnabled && dayChapters.isNotEmpty
+          ? dayChapters
+          : null,
+      keyForChapter: _keyForChapter,
+      onEditChapterTitle: (chapter) =>
+          _editDayChapterTitle(album, chapter, theme),
       onPhotoTap: (i) {
         final photo = photos[i];
         if (_isSelecting) {
@@ -1873,66 +2390,206 @@ class _AlbumPageState extends State<AlbumPage> {
     );
   }
 
-  Widget _buildGridSliver(
+  List<Widget> _buildGridSlivers(
     AlbumModel album,
     List<PhotoItem> photos,
+    List<AlbumDayChapter> dayChapters,
     AdaptivePhotoTheme theme,
   ) {
     final screenWidth = MediaQuery.sizeOf(context).width;
     final dpr = MediaQuery.devicePixelRatioOf(context);
-    return SliverPadding(
-      padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
-      sliver: SliverGrid(
-        delegate: SliverChildBuilderDelegate(
-          (context, index) {
-            final photo = photos[index];
-            final provider = PhotoImageProviders.stillForTier(
-              photo.assetPath,
-              tier: PhotoDecodeTier.microGrid,
-              logicalScreenWidth: screenWidth / 3,
-              devicePixelRatio: dpr,
-              isAnimated: photo.isAnimatedImage,
-            );
-            final isCover = photo.id == album.coverPhotoId;
-            return GalleryPhotoCard(
-              photo: photo,
-              provider: provider,
+
+    Widget buildGridTile(PhotoItem photo, int globalIndex) {
+      final provider = PhotoImageProviders.stillForTier(
+        photo.assetPath,
+        tier: PhotoDecodeTier.microGrid,
+        logicalScreenWidth: screenWidth / 3,
+        devicePixelRatio: dpr,
+        isAnimated: photo.isAnimatedImage,
+      );
+      final isCover = photo.id == album.coverPhotoId;
+      return GalleryPhotoCard(
+        photo: photo,
+        provider: provider,
+        theme: theme,
+        lightweight: true,
+        sourceKey: _keyForPhoto(photo.id),
+        hiddenPhotoIdListenable: _hiddenSourcePhotoId,
+        borderRadius: 11,
+        selectionMode: _isSelecting,
+        isSelected: _selectedPhotoIds.contains(photo.id),
+        badgeText: isCover ? '封面' : null,
+        onTap: () {
+          if (_isSelecting) {
+            V3HapticsBridge.trigger('light_tap');
+            setState(() {
+              if (!_selectedPhotoIds.remove(photo.id)) {
+                _selectedPhotoIds.add(photo.id);
+              }
+            });
+          } else {
+            _openViewer(album, photos, globalIndex);
+          }
+        },
+        onLongPress: () {
+          V3HapticsBridge.trigger('light_tap');
+          setState(() {
+            _isSelecting = true;
+            _selectedPhotoIds.add(photo.id);
+          });
+        },
+      );
+    }
+
+    if (album.chapterByDayEnabled && dayChapters.isNotEmpty) {
+      final slivers = <Widget>[];
+      var offset = 0;
+      for (var cIdx = 0; cIdx < dayChapters.length; cIdx++) {
+        final chapter = dayChapters[cIdx];
+        final int startOffset = offset;
+        offset += chapter.photos.length;
+        slivers.add(
+          SliverToBoxAdapter(
+            child: AlbumDayChapterHeader(
+              chapter: chapter,
               theme: theme,
-              lightweight: true,
-              sourceKey: _keyForPhoto(photo.id),
-              hiddenPhotoIdListenable: _hiddenSourcePhotoId,
-              borderRadius: 11,
-              selectionMode: _isSelecting,
-              isSelected: _selectedPhotoIds.contains(photo.id),
-              badgeText: isCover ? '封面' : null,
-              onTap: () {
-                if (_isSelecting) {
-                  V3HapticsBridge.trigger('light_tap');
-                  setState(() {
-                    if (!_selectedPhotoIds.remove(photo.id)) {
-                      _selectedPhotoIds.add(photo.id);
-                    }
-                  });
-                } else {
-                  _openViewer(album, photos, index);
-                }
-              },
-              onLongPress: () {
-                V3HapticsBridge.trigger('light_tap');
-                setState(() {
-                  _isSelecting = true;
-                  _selectedPhotoIds.add(photo.id);
-                });
-              },
-            );
-          },
-          childCount: photos.length,
+              anchorKey: _keyForChapter(chapter.dateKey),
+              onEditTitle: (c) => _editDayChapterTitle(album, c, theme),
+              horizontalPadding: 16,
+              topPadding: cIdx == 0 ? 14 : 20,
+              bottomPadding: 10,
+            ),
+          ),
+        );
+        slivers.add(
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            sliver: SliverGrid(
+              delegate: SliverChildBuilderDelegate(
+                (context, idx) =>
+                    buildGridTile(chapter.photos[idx], startOffset + idx),
+                childCount: chapter.photos.length,
+              ),
+              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: 3,
+                crossAxisSpacing: 8,
+                mainAxisSpacing: 8,
+                childAspectRatio: 0.92,
+              ),
+            ),
+          ),
+        );
+      }
+      return slivers;
+    }
+
+    return <Widget>[
+      SliverPadding(
+        padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
+        sliver: SliverGrid(
+          delegate: SliverChildBuilderDelegate(
+            (context, index) => buildGridTile(photos[index], index),
+            childCount: photos.length,
+          ),
+          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: 3,
+            crossAxisSpacing: 8,
+            mainAxisSpacing: 8,
+            childAspectRatio: 0.92,
+          ),
         ),
-        gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-          crossAxisCount: 3,
-          crossAxisSpacing: 8,
-          mainAxisSpacing: 8,
-          childAspectRatio: 0.92,
+      ),
+    ];
+  }
+
+  Widget _buildEmptyFeaturedState(AlbumModel album, AdaptivePhotoTheme theme) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 32),
+      child: Center(
+        child: OpticalRimOverlay(
+          theme: theme,
+          borderRadius: theme.cardRadius,
+          child: Container(
+            key: const Key('album_featured_empty_state'),
+            padding: const EdgeInsets.fromLTRB(20, 22, 20, 22),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(theme.cardRadius),
+              color: theme.paperFrameBg,
+              border: Border.all(color: theme.cardBorderColor, width: 0.6),
+              boxShadow: theme.opticalCardShadows(compact: true),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Container(
+                  width: 54,
+                  height: 54,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: theme.accent.withValues(
+                      alpha: theme.isLight ? 0.10 : 0.16,
+                    ),
+                  ),
+                  child: Icon(
+                    Icons.auto_awesome_outlined,
+                    size: 25,
+                    color: theme.accent,
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  '这册还没有精选瞬间',
+                  textAlign: TextAlign.center,
+                  style: AppTheme.chapterQuoteStyle.copyWith(
+                    fontSize: 16,
+                    color: theme.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '给照片点亮心动、写下悄悄话或录一段留声，都会自动收录到精选里',
+                  textAlign: TextAlign.center,
+                  style: AppTheme.secondaryMetaStyle.copyWith(
+                    fontSize: 12.5,
+                    height: 1.45,
+                    color: theme.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 18),
+                SpringPressable(
+                  key: const Key('album_featured_empty_reset_btn'),
+                  onTap: () {
+                    V3HapticsBridge.trigger('light_tap');
+                    setState(() {
+                      _photoFilter = _AlbumPhotoFilter.all;
+                      _selectedPhotoIds.clear();
+                    });
+                    _scheduleSyncHeaderPinned();
+                  },
+                  borderRadius: 999,
+                  rippleColor: theme.accent,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 20,
+                      vertical: 10,
+                    ),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(999),
+                      color: theme.controlActiveBg,
+                    ),
+                    child: Text(
+                      '回看全部照片',
+                      style: TextStyle(
+                        color: theme.controlActiveFg,
+                        fontSize: 13.2,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
         ),
       ),
     );
@@ -2560,14 +3217,20 @@ class _AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
     required this.isPinned,
     required this.isSelecting,
     required this.layoutMode,
+    required this.photoFilter,
     required this.motionCount,
-    required this.onlyMotionFilter,
+    required this.featuredCount,
+    required this.chapterByDayEnabled,
+    required this.dayChapters,
+    required this.activeChapterIndexNotifier,
     required this.interactionStore,
     required this.onBack,
     required this.onToggleSelecting,
     required this.onMoreTap,
     required this.onModeChanged,
-    required this.onOnlyMotionChanged,
+    required this.onFilterChanged,
+    required this.onToggleChapterByDay,
+    required this.onOpenChapterToc,
   });
 
   final AlbumModel album;
@@ -2576,20 +3239,28 @@ class _AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
   final bool isPinned;
   final bool isSelecting;
   final AlbumLayoutMode layoutMode;
+  final _AlbumPhotoFilter photoFilter;
   final int motionCount;
-  final bool onlyMotionFilter;
+  final int featuredCount;
+  final bool chapterByDayEnabled;
+  final List<AlbumDayChapter> dayChapters;
+  final ValueListenable<int> activeChapterIndexNotifier;
   final MemoryInteractionStore interactionStore;
   final VoidCallback onBack;
   final VoidCallback? onToggleSelecting;
   final VoidCallback onMoreTap;
   final ValueChanged<AlbumLayoutMode> onModeChanged;
-  final ValueChanged<bool> onOnlyMotionChanged;
+  final ValueChanged<_AlbumPhotoFilter> onFilterChanged;
+  final VoidCallback onToggleChapterByDay;
+  final VoidCallback? onOpenChapterToc;
+
+  bool get _showSecondaryBar => album.photos.isNotEmpty;
 
   @override
-  double get minExtent => topPadding + 54;
+  double get minExtent => topPadding + (_showSecondaryBar ? 84.0 : 54.0);
 
   @override
-  double get maxExtent => topPadding + 54;
+  double get maxExtent => topPadding + (_showSecondaryBar ? 84.0 : 54.0);
 
   @override
   Widget build(
@@ -2600,13 +3271,16 @@ class _AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
     final pinned = isPinned || overlapsContent || shrinkOffset > 0;
     final hasMotion = motionCount > 0;
     final compact = MediaQuery.sizeOf(context).width <= 350;
+    final bool showTocButton =
+        chapterByDayEnabled && dayChapters.length >= 2 && onOpenChapterToc != null;
+
     final Widget layoutToggle = LiquidGlassContainer(
       theme: theme,
       borderRadius: 999,
       blurSigma: 0,
       enableBlur: false,
       fillColor: theme.glassFillElevated,
-      padding: const EdgeInsets.all(3),
+      padding: const EdgeInsets.all(2.5),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
@@ -2615,10 +3289,51 @@ class _AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
         ],
       ),
     );
+
+    final Widget filterToggle = LiquidGlassContainer(
+      key: hasMotion
+          ? const Key('album_motion_filter_toggle')
+          : const Key('album_featured_filter_toggle'),
+      theme: theme,
+      borderRadius: 999,
+      blurSigma: 0,
+      enableBlur: false,
+      fillColor: theme.glassFillElevated,
+      padding: const EdgeInsets.all(2.5),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          _buildFilterSegment(
+            key: const Key('album_filter_all'),
+            label: '全部',
+            active: photoFilter == _AlbumPhotoFilter.all,
+            compact: compact,
+            onTap: () => onFilterChanged(_AlbumPhotoFilter.all),
+          ),
+          _buildFilterSegment(
+            key: const Key('album_filter_featured'),
+            label: featuredCount > 0 ? '精选 ($featuredCount)' : '精选',
+            active: photoFilter == _AlbumPhotoFilter.featured,
+            compact: compact,
+            onTap: () => onFilterChanged(_AlbumPhotoFilter.featured),
+          ),
+          if (hasMotion)
+            _buildFilterSegment(
+              key: const Key('album_filter_motion'),
+              label: '动态 ($motionCount)',
+              active: photoFilter == _AlbumPhotoFilter.motion,
+              showMotionIcon: true,
+              compact: compact,
+              onTap: () => onFilterChanged(_AlbumPhotoFilter.motion),
+            ),
+        ],
+      ),
+    );
+
     final Widget bar = MediaQuery.withClampedTextScaling(
       maxScaleFactor: 1.15,
       child: Container(
-        height: topPadding + 54,
+        height: minExtent,
         padding: EdgeInsets.fromLTRB(
           compact ? 12 : 18,
           topPadding,
@@ -2627,174 +3342,263 @@ class _AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
         ),
         decoration: BoxDecoration(
           color: pinned
-              ? theme.surfacePrimary.withValues(alpha: 0.94)
+              ? theme.surfacePrimary.withValues(alpha: 0.95)
               : Colors.transparent,
           border: Border(
             bottom: BorderSide(
-              color: theme.dividerColor.withValues(alpha: pinned ? 0.65 : 0.22),
+              color: theme.dividerColor.withValues(alpha: pinned ? 0.65 : 0.24),
               width: 0.5,
             ),
           ),
         ),
-        child: Row(
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
           children: <Widget>[
-            if (pinned)
-              SpringPressable(
-                onTap: onBack,
-                borderRadius: 999,
-                rippleColor: theme.accent,
-                child: Padding(
-                  padding: EdgeInsets.only(
-                    right: compact ? 6 : 10,
-                    top: 6,
-                    bottom: 6,
-                  ),
-                  child: Icon(
-                    Icons.arrow_back_ios_new_rounded,
-                    size: 17,
-                    color: theme.textPrimary,
-                  ),
-                ),
-              ),
-            if (hasMotion)
-              Expanded(
-                child: LayoutBuilder(
-                  builder: (context, constraints) {
-                    return SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      physics: const BouncingScrollPhysics(),
-                      child: ConstrainedBox(
-                        constraints: BoxConstraints(
-                          maxWidth: constraints.maxWidth,
+            SizedBox(
+              height: _showSecondaryBar ? 46.0 : 52.0,
+              child: Row(
+                children: <Widget>[
+                  if (pinned)
+                    SpringPressable(
+                      onTap: onBack,
+                      borderRadius: 999,
+                      rippleColor: theme.accent,
+                      child: Padding(
+                        padding: EdgeInsets.only(
+                          right: compact ? 6 : 10,
+                          top: 6,
+                          bottom: 6,
                         ),
-                        child: Align(
-                          alignment: Alignment.centerLeft,
-                          child: FittedBox(
-                            fit: BoxFit.scaleDown,
-                            alignment: Alignment.centerLeft,
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: <Widget>[
-                                layoutToggle,
-                                SizedBox(width: compact ? 5 : 8),
-                                LiquidGlassContainer(
-                                  key: const Key('album_motion_filter_toggle'),
-                                  theme: theme,
-                                  borderRadius: 999,
-                                  blurSigma: 0,
-                                  enableBlur: false,
-                                  fillColor: theme.glassFillElevated,
-                                  padding: const EdgeInsets.all(3),
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: <Widget>[
-                                      _buildMotionSegment(
-                                        key: const Key('album_filter_all'),
-                                        label: '全部',
-                                        active: !onlyMotionFilter,
-                                        compact: compact,
-                                        onTap: () => onOnlyMotionChanged(false),
-                                      ),
-                                      _buildMotionSegment(
-                                        key: const Key('album_filter_motion'),
-                                        label: '动态 ($motionCount)',
-                                        active: onlyMotionFilter,
-                                        showIcon: true,
-                                        compact: compact,
-                                        onTap: () => onOnlyMotionChanged(true),
-                                      ),
-                                    ],
-                                  ),
+                        child: Icon(
+                          Icons.arrow_back_ios_new_rounded,
+                          size: 17,
+                          color: theme.textPrimary,
+                        ),
+                      ),
+                    ),
+                  Expanded(
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: Alignment.centerLeft,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            layoutToggle,
+                            SizedBox(width: compact ? 5 : 8),
+                            filterToggle,
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                  if (isPinned) ...<Widget>[
+                    SizedBox(width: compact ? 5 : 8),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        SpringPressable(
+                          onTap: onToggleSelecting,
+                          borderRadius: 999,
+                          rippleColor: theme.accent,
+                          child: Opacity(
+                            opacity: onToggleSelecting == null ? 0.42 : 1.0,
+                            child: LiquidGlassContainer(
+                              theme: theme,
+                              borderRadius: 999,
+                              blurSigma: 0,
+                              enableBlur: false,
+                              fillColor: isSelecting
+                                  ? theme.accent.withValues(alpha: 0.25)
+                                  : theme.glassFillElevated,
+                              padding: EdgeInsets.symmetric(
+                                horizontal: compact ? 8.5 : 10.5,
+                                vertical: 5.5,
+                              ),
+                              child: Text(
+                                isSelecting ? '完成' : '管理',
+                                style: TextStyle(
+                                  fontSize: compact ? 11.5 : 12,
+                                  color: isSelecting
+                                      ? theme.accent
+                                      : theme.textPrimary,
                                 ),
-                              ],
+                              ),
                             ),
                           ),
                         ),
+                        SizedBox(width: compact ? 4 : 6),
+                        SpringPressable(
+                          onTap: onMoreTap,
+                          borderRadius: 999,
+                          rippleColor: theme.accent,
+                          child: LiquidGlassContainer(
+                            theme: theme,
+                            borderRadius: 999,
+                            blurSigma: 0,
+                            enableBlur: false,
+                            fillColor: theme.glassFillElevated,
+                            padding: EdgeInsets.all(compact ? 6 : 7),
+                            child: Icon(
+                              Icons.more_horiz_rounded,
+                              size: 16,
+                              color: theme.textPrimary,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ] else if (!_showSecondaryBar) ...<Widget>[
+                    const SizedBox(width: 8),
+                    Text(
+                      '0 帧',
+                      style: ThemeTypography.monoMetaStyle(
+                        fontSize: 11.5,
+                        color: theme.textSecondary,
                       ),
-                    );
-                  },
-                ),
-              )
-            else ...<Widget>[
-              layoutToggle,
-              const Spacer(),
-            ],
-            if (hasMotion) SizedBox(width: compact ? 6 : 8),
-            if (isPinned)
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  SpringPressable(
-                    onTap: onToggleSelecting,
-                    borderRadius: 999,
-                    rippleColor: theme.accent,
-                    child: LiquidGlassContainer(
-                      theme: theme,
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            if (_showSecondaryBar)
+              SizedBox(
+                height: 36.0,
+                child: Row(
+                  children: <Widget>[
+                    // 按天分章极克制开关胶囊
+                    SpringPressable(
+                      key: const Key('album_chapter_toggle'),
+                      onTap: onToggleChapterByDay,
                       borderRadius: 999,
-                      blurSigma: 0,
-                      enableBlur: false,
-                      fillColor: isSelecting
-                          ? theme.accent.withValues(alpha: 0.25)
-                          : theme.glassFillElevated,
-                      padding: EdgeInsets.symmetric(
-                        horizontal: compact ? 8.5 : 10.5,
-                        vertical: 5.5,
-                      ),
-                      child: Text(
-                        isSelecting ? '完成' : '管理',
-                        style: TextStyle(
-                          fontSize: compact ? 11.5 : 12,
-                          color: isSelecting ? theme.accent : theme.textPrimary,
+                      rippleColor: theme.accent,
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 180),
+                        curve: Curves.easeOutCubic,
+                        padding: EdgeInsets.symmetric(
+                          horizontal: compact ? 8 : 10,
+                          vertical: 4.5,
+                        ),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(999),
+                          color: chapterByDayEnabled
+                              ? theme.controlActiveBg
+                              : theme.cardSurfaceBg,
+                          border: Border.all(
+                            color: chapterByDayEnabled
+                                ? theme.controlActiveBg
+                                : theme.cardBorderColor,
+                            width: 0.6,
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            Icon(
+                              Icons.view_day_outlined,
+                              size: 12,
+                              color: chapterByDayEnabled
+                                  ? theme.controlActiveFg
+                                  : theme.textSecondary,
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              '按天分章',
+                              maxLines: 1,
+                              softWrap: false,
+                              style: ThemeTypography.metaStyle(
+                                fontSize: compact ? 10.8 : 11.4,
+                                fontWeight: chapterByDayEnabled
+                                    ? FontWeight.w600
+                                    : FontWeight.w500,
+                                color: chapterByDayEnabled
+                                    ? theme.controlActiveFg
+                                    : theme.textPrimary,
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                     ),
-                  ),
-                  SizedBox(width: compact ? 4 : 6),
-                  SpringPressable(
-                    onTap: onMoreTap,
-                    borderRadius: 999,
-                    rippleColor: theme.accent,
-                    child: LiquidGlassContainer(
-                      theme: theme,
-                      borderRadius: 999,
-                      blurSigma: 0,
-                      enableBlur: false,
-                      fillColor: theme.glassFillElevated,
-                      padding: EdgeInsets.all(compact ? 6 : 7),
-                      child: Icon(
-                        Icons.more_horiz_rounded,
-                        size: 16,
-                        color: theme.textPrimary,
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: ValueListenableBuilder<int>(
+                        valueListenable:
+                            interactionStore.totalExtraHeartsNotifier,
+                        builder: (context, _, _) {
+                          final hearts = interactionStore.totalHearts(album);
+                          final String text = switch (photoFilter) {
+                            _AlbumPhotoFilter.motion => '$motionCount 帧动态',
+                            _AlbumPhotoFilter.featured =>
+                              '精选 $featuredCount 帧',
+                            _AlbumPhotoFilter.all =>
+                              compact && showTocButton
+                                  ? '${album.photos.length} 帧'
+                                  : '${album.photos.length} 帧 · $hearts 心动',
+                          };
+                          return Text(
+                            text,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.monoMetaStyle(
+                              fontSize: compact ? 10.8 : 11.4,
+                              color: theme.textSecondary,
+                            ),
+                          );
+                        },
                       ),
                     ),
-                  ),
-                ],
-              )
-            else
-              ConstrainedBox(
-                constraints: BoxConstraints(
-                  maxWidth:
-                      hasMotion ? (compact ? 66 : 104) : (compact ? 116 : 160),
-                ),
-                child: ValueListenableBuilder<int>(
-                  valueListenable: interactionStore.totalExtraHeartsNotifier,
-                  builder: (context, _, _) {
-                    final hearts = interactionStore.totalHearts(album);
-                    final text = onlyMotionFilter
-                        ? '$motionCount 帧动态'
-                        : (compact && hasMotion
-                            ? '${album.photos.length} 帧'
-                            : '${album.photos.length} 帧 · $hearts 心动');
-                    return Text(
-                      text,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: AppTheme.secondaryMetaStyle.copyWith(
-                        fontSize: compact ? 11 : 12,
-                        color: theme.textSecondary,
+                    if (showTocButton) ...<Widget>[
+                      const SizedBox(width: 6),
+                      ValueListenableBuilder<int>(
+                        valueListenable: activeChapterIndexNotifier,
+                        builder: (context, activeIdx, _) {
+                          final safeIdx = activeIdx.clamp(
+                            0,
+                            dayChapters.length - 1,
+                          );
+                          final activeChapter = dayChapters[safeIdx];
+                          return SpringPressable(
+                            key: const Key('album_chapter_toc_btn'),
+                            onTap: onOpenChapterToc,
+                            borderRadius: 999,
+                            rippleColor: theme.accent,
+                            child: Container(
+                              padding: EdgeInsets.symmetric(
+                                horizontal: compact ? 8 : 10,
+                                vertical: 4.5,
+                              ),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(999),
+                                color: theme.paperFrameBg,
+                                border: Border.all(
+                                  color: theme.cardBorderColor,
+                                  width: 0.6,
+                                ),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  Text(
+                                    '${activeChapter.displayTag} ▾',
+                                    maxLines: 1,
+                                    softWrap: false,
+                                    style: ThemeTypography.monoMetaStyle(
+                                      color: theme.accent,
+                                      fontSize: compact ? 10.6 : 11.2,
+                                      fontWeight: FontWeight.w600,
+                                      letterSpacing: 0.4,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        },
                       ),
-                    );
-                  },
+                    ],
+                  ],
                 ),
               ),
           ],
@@ -2817,8 +3621,8 @@ class _AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
         duration: const Duration(milliseconds: 220),
         curve: Curves.easeOutCubic,
         padding: EdgeInsets.symmetric(
-          horizontal: compact ? 9.5 : 13,
-          vertical: 5,
+          horizontal: compact ? 9.0 : 12.5,
+          vertical: 4.5,
         ),
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(999),
@@ -2827,7 +3631,7 @@ class _AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
         child: Text(
           label,
           style: TextStyle(
-            fontSize: compact ? 11.5 : 12.5,
+            fontSize: compact ? 11.2 : 12.2,
             fontWeight: active ? FontWeight.w600 : FontWeight.w400,
             color: active ? theme.controlActiveFg : theme.textSecondary,
           ),
@@ -2836,13 +3640,13 @@ class _AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
     );
   }
 
-  Widget _buildMotionSegment({
+  Widget _buildFilterSegment({
     required Key key,
     required String label,
     required bool active,
     required VoidCallback onTap,
     required bool compact,
-    bool showIcon = false,
+    bool showMotionIcon = false,
   }) {
     return GestureDetector(
       key: key,
@@ -2851,8 +3655,8 @@ class _AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
         duration: const Duration(milliseconds: 220),
         curve: Curves.easeOutCubic,
         padding: EdgeInsets.symmetric(
-          horizontal: compact ? 7.5 : 10,
-          vertical: 5,
+          horizontal: compact ? 7.0 : 9.5,
+          vertical: 4.5,
         ),
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(999),
@@ -2861,10 +3665,10 @@ class _AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
-            if (showIcon) ...<Widget>[
+            if (showMotionIcon) ...<Widget>[
               Icon(
                 Icons.motion_photos_on_rounded,
-                size: compact ? 11 : 12,
+                size: compact ? 10.5 : 11.5,
                 color: active ? theme.controlActiveFg : theme.accent,
               ),
               SizedBox(width: compact ? 2 : 3),
@@ -2872,7 +3676,7 @@ class _AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
             Text(
               label,
               style: TextStyle(
-                fontSize: compact ? 11.2 : 12,
+                fontSize: compact ? 11.0 : 11.8,
                 fontWeight: active ? FontWeight.w600 : FontWeight.w400,
                 color: active ? theme.controlActiveFg : theme.textSecondary,
               ),
@@ -2890,8 +3694,11 @@ class _AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
         oldDelegate.isPinned != isPinned ||
         oldDelegate.isSelecting != isSelecting ||
         oldDelegate.layoutMode != layoutMode ||
+        oldDelegate.photoFilter != photoFilter ||
         oldDelegate.motionCount != motionCount ||
-        oldDelegate.onlyMotionFilter != onlyMotionFilter ||
+        oldDelegate.featuredCount != featuredCount ||
+        oldDelegate.chapterByDayEnabled != chapterByDayEnabled ||
+        oldDelegate.dayChapters.length != dayChapters.length ||
         oldDelegate.theme.accent != theme.accent ||
         oldDelegate.theme.isLight != theme.isLight;
   }

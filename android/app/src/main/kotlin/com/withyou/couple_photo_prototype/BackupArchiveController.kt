@@ -683,6 +683,8 @@ internal object BackupArchiveEngine {
     const val ENTRY_VAULT_STATE_DECOY = "vault_state_decoy.enc"
     const val USER_PHOTOS_PREFIX = "user_photos/"
     const val USER_AUDIO_PREFIX = "user_audio/"
+    const val USER_VOICE_PREFIX = "user_voice/"
+    const val MAX_VOICE_FILE_BYTES = 2 * 1024 * 1024
     const val VAULT_MEDIA_PREFIX = "vault_media/"
     const val VAULT_MEDIA_PRIMARY_PREFIX = "vault_media/primary/"
     const val VAULT_MEDIA_DECOY_PREFIX = "vault_media/decoy/"
@@ -716,6 +718,11 @@ internal object BackupArchiveEngine {
     private const val MAX_ARCHIVE_ENTRIES = 50_000
     private val WYVM_MAGIC = byteArrayOf('W'.code.toByte(), 'Y'.code.toByte(), 'V'.code.toByte(), 'M'.code.toByte())
     private val SAFE_MEDIA_NAME_REGEX = Regex("""^[A-Za-z0-9._-]+$""")
+    private val VALID_VOICE_NAME_REGEX = Regex("""^vn_[a-zA-Z0-9_-]{8,64}\.m4a$""")
+    private val ALLOWED_VOICE_M4A_BRANDS = setOf(
+        "m4a ", "m4b ", "m4p ", "m4v ", "mp4a", "mp41", "mp42",
+        "isom", "iso2", "iso5", "iso6", "dash", "3gp4", "3gp5", "3gp6", "3g2a", "qt  ",
+    )
     private val ALLOWED_AUDIO_EXTENSIONS = setOf(
         "mp3", "m4a", "ogg", "aac", "flac", "wav", "opus", "audio",
     )
@@ -758,6 +765,8 @@ internal object BackupArchiveEngine {
         val hasVault: Boolean = false,
         val vaultItemCount: Int = 0,
         val vaultAlbumCount: Int = 0,
+        val voiceNoteCount: Int = 0,
+        val voiceNoteBytes: Long = 0L,
     )
 
     data class InspectSummary(
@@ -774,6 +783,8 @@ internal object BackupArchiveEngine {
         val vaultItemCount: Int = 0,
         val vaultAlbumCount: Int = 0,
         val schemaVersion: Int = SCHEMA_VERSION,
+        val voiceNoteCount: Int = 0,
+        val voiceNoteBytes: Long = 0L,
     )
 
     private data class RecordedFile(
@@ -821,8 +832,14 @@ internal object BackupArchiveEngine {
         return name.endsWith(".wyvm")
     }
 
+    fun isAllowedVoiceFileName(name: String): Boolean {
+        if (name.isEmpty() || name == "." || name == "..") return false
+        if (name.contains('/') || name.contains('\\') || name.contains("..") || name.indexOf('\u0000') >= 0) return false
+        return VALID_VOICE_NAME_REGEX.matches(name)
+    }
+
     /**
-     * 严防 Zip Slip 路径穿越与非法条目：仅放行白名单状态文件、`user_photos/`、`user_audio/` 与暗室密文条目。
+     * 严防 Zip Slip 路径穿越与非法条目：仅放行白名单状态文件、`user_photos/`、`user_audio/`、`user_voice/` 与暗室密文条目。
      */
     fun isSafeArchiveEntryPath(entryName: String): Boolean {
         if (entryName.isEmpty()) return false
@@ -849,6 +866,10 @@ internal object BackupArchiveEngine {
             val fileName = entryName.removePrefix(USER_AUDIO_PREFIX)
             return isAllowedAudioFileName(fileName)
         }
+        if (entryName.startsWith(USER_VOICE_PREFIX)) {
+            val fileName = entryName.removePrefix(USER_VOICE_PREFIX)
+            return isAllowedVoiceFileName(fileName)
+        }
         if (entryName.startsWith(VAULT_MEDIA_PRIMARY_PREFIX)) {
             val fileName = entryName.removePrefix(VAULT_MEDIA_PRIMARY_PREFIX)
             return isAllowedVaultMediaFileName(fileName)
@@ -863,6 +884,7 @@ internal object BackupArchiveEngine {
     fun isSafeArchiveDirectoryPath(entryName: String): Boolean =
         entryName == USER_PHOTOS_PREFIX ||
             entryName == USER_AUDIO_PREFIX ||
+            entryName == USER_VOICE_PREFIX ||
             entryName == VAULT_MEDIA_PREFIX ||
             entryName == VAULT_MEDIA_PRIMARY_PREFIX ||
             entryName == VAULT_MEDIA_DECOY_PREFIX
@@ -967,6 +989,147 @@ internal object BackupArchiveEngine {
         }
     }
 
+    /**
+     * 汇总活跃库（含回收站）、互动记录与时光胶囊引用的全部合法公开语音文件名（不打包孤儿语音）。
+     * 仅依赖基础 JSONObject/JSONArray 接口，兼容轻量 JVM 测试桩。
+     */
+    fun collectReferencedVoiceFileNames(
+        libraryBytes: ByteArray?,
+        memoriesBytes: ByteArray?,
+        ritualsBytes: ByteArray?,
+    ): Set<String> {
+        val result = LinkedHashSet<String>()
+
+        fun extractCandidate(raw: String?): String? {
+            val trimmed = raw?.trim() ?: return null
+            if (trimmed.isEmpty() || trimmed.contains("..") || trimmed.contains('\\') || trimmed.indexOf('\u0000') >= 0) {
+                return null
+            }
+            if (isAllowedVoiceFileName(trimmed)) return trimmed
+            if (trimmed.startsWith(USER_VOICE_PREFIX)) {
+                val leaf = trimmed.removePrefix(USER_VOICE_PREFIX)
+                return if (isAllowedVoiceFileName(leaf)) leaf else null
+            }
+            val marker = "/$USER_VOICE_PREFIX"
+            if (trimmed.contains(marker)) {
+                val leaf = trimmed.substringAfterLast(marker)
+                return if (isAllowedVoiceFileName(leaf)) leaf else null
+            }
+            return null
+        }
+
+        fun addName(raw: String?) {
+            extractCandidate(raw)?.let(result::add)
+        }
+
+        fun collectVoiceAttachmentObj(obj: JSONObject?) {
+            if (obj == null) return
+            if (obj.has("voiceFileName") && !obj.isNull("voiceFileName")) {
+                addName(obj.optString("voiceFileName", ""))
+            }
+            if (obj.has("fileName") && !obj.isNull("fileName")) {
+                addName(obj.optString("fileName", ""))
+            }
+        }
+
+        fun collectVoiceMap(mapObj: JSONObject?) {
+            if (mapObj == null) return
+            val keys = mapObj.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                if (mapObj.isNull(key)) continue
+                val childObj = mapObj.optJSONObject(key)
+                if (childObj != null) {
+                    collectVoiceAttachmentObj(childObj)
+                } else {
+                    addName(mapObj.optString(key, ""))
+                }
+            }
+        }
+
+        fun collectPhotoVoice(photo: JSONObject?) {
+            if (photo == null) return
+            if (photo.has("voiceFileName") && !photo.isNull("voiceFileName")) {
+                addName(photo.optString("voiceFileName", ""))
+            }
+            if (photo.has("voiceNote") && !photo.isNull("voiceNote")) {
+                val vnObj = photo.optJSONObject("voiceNote")
+                if (vnObj != null) {
+                    collectVoiceAttachmentObj(vnObj)
+                } else {
+                    addName(photo.optString("voiceNote", ""))
+                }
+            }
+        }
+
+        fun collectAlbumVoice(album: JSONObject?) {
+            if (album == null) return
+            if (album.has("voiceNote") && !album.isNull("voiceNote")) {
+                collectVoiceAttachmentObj(album.optJSONObject("voiceNote"))
+            }
+            collectVoiceMap(album.optJSONObject("voiceNotes"))
+            val photos = album.optJSONArray("photos") ?: return
+            for (i in 0 until photos.length()) {
+                collectPhotoVoice(photos.optJSONObject(i))
+            }
+        }
+
+        if (libraryBytes != null) {
+            try {
+                val lib = JSONObject(String(libraryBytes, StandardCharsets.UTF_8))
+                val albums = lib.optJSONArray("albums")
+                if (albums != null) {
+                    for (i in 0 until albums.length()) {
+                        collectAlbumVoice(albums.optJSONObject(i))
+                    }
+                }
+                val trashItems = lib.optJSONArray("trashItems")
+                if (trashItems != null) {
+                    for (i in 0 until trashItems.length()) {
+                        val entry = trashItems.optJSONObject(i) ?: continue
+                        collectPhotoVoice(entry.optJSONObject("photo"))
+                        collectAlbumVoice(entry.optJSONObject("album"))
+                        collectPhotoVoice(entry)
+                        collectVoiceMap(entry.optJSONObject("voiceNotes"))
+                        val interactions = entry.optJSONObject("interactions")
+                        if (interactions != null) {
+                            collectVoiceMap(interactions.optJSONObject("voiceNotes"))
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        if (memoriesBytes != null) {
+            try {
+                val mem = JSONObject(String(memoriesBytes, StandardCharsets.UTF_8))
+                collectVoiceMap(mem.optJSONObject("voiceNotes"))
+                if (mem.has("voiceNote") && !mem.isNull("voiceNote")) {
+                    collectVoiceAttachmentObj(mem.optJSONObject("voiceNote"))
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        if (ritualsBytes != null) {
+            try {
+                val rit = JSONObject(String(ritualsBytes, StandardCharsets.UTF_8))
+                for (arrKey in listOf("timeCapsules", "capsules")) {
+                    val capsules = rit.optJSONArray(arrKey) ?: continue
+                    for (i in 0 until capsules.length()) {
+                        val cap = capsules.optJSONObject(i) ?: continue
+                        collectPhotoVoice(cap)
+                    }
+                }
+                collectVoiceMap(rit.optJSONObject("voiceNotes"))
+            } catch (_: Exception) {
+            }
+        }
+
+        return result
+    }
+
     fun exportArchive(
         libraryBytes: ByteArray?,
         memoriesBytes: ByteArray?,
@@ -980,6 +1143,8 @@ internal object BackupArchiveEngine {
         requiredPhotoNames: Set<String>? = null,
         requiredAudioNames: Set<String>? = null,
         afterIndexCollectedHook: (() -> Unit)? = null,
+        voiceFiles: List<File> = emptyList(),
+        requiredVoiceNames: Set<String>? = null,
     ): ExportSummary {
         val validMedia = photoFiles
             .filter { it.isFile && it.canRead() && isAllowedMediaFileName(it.name) }
@@ -987,6 +1152,10 @@ internal object BackupArchiveEngine {
             .sortedBy { it.name }
         val validAudio = audioFiles
             .filter { it.isFile && it.canRead() && isAllowedAudioFileName(it.name) }
+            .distinctBy { it.name }
+            .sortedBy { it.name }
+        val validVoice = voiceFiles
+            .filter { it.isFile && it.canRead() && isAllowedVoiceFileName(it.name) && it.length() <= MAX_VOICE_FILE_BYTES.toLong() }
             .distinctBy { it.name }
             .sortedBy { it.name }
         val validVaultPrimary = vaultFiles?.primaryMediaFiles
@@ -1000,7 +1169,7 @@ internal object BackupArchiveEngine {
             ?.sortedBy { it.name }
             ?: emptyList()
 
-        // 核对必需文件集合（覆盖主图、实况视频、自定义 BGM 与回收站引用），缺失任一文件立即失败绝不静默略过。
+        // 核对必需文件集合（覆盖主图、实况视频、自定义 BGM、留声语音与回收站引用），缺失任一文件立即失败绝不静默略过。
         val inferredRefs = if (requiredPhotoNames == null && requiredAudioNames == null && libraryBytes != null) {
             collectReferencedMediaAndAudioNames(libraryBytes)
         } else {
@@ -1008,6 +1177,7 @@ internal object BackupArchiveEngine {
         }
         val expectedPhotos = requiredPhotoNames ?: inferredRefs?.first
         val expectedAudio = requiredAudioNames ?: inferredRefs?.second
+        val expectedVoices = requiredVoiceNames ?: collectReferencedVoiceFileNames(libraryBytes, memoriesBytes, ritualsBytes)
         if (expectedPhotos != null) {
             val presentPhotos = validMedia.map { it.name }.toSet()
             val missingPhoto = expectedPhotos.firstOrNull { it !in presentPhotos }
@@ -1028,6 +1198,16 @@ internal object BackupArchiveEngine {
                 )
             }
         }
+        if (expectedVoices.isNotEmpty()) {
+            val presentVoices = validVoice.map { it.name }.toSet()
+            val missingVoice = expectedVoices.firstOrNull { it !in presentVoices }
+            if (missingVoice != null) {
+                throw BackupException(
+                    ErrorClassifier.CODE_MISSING_MEDIA_FILE,
+                    "Missing required voice file referenced by snapshot: $missingVoice",
+                )
+            }
+        }
 
         // 测试同步点：索引与必需媒体集合采集核对完毕，即将读取媒体写入归档流。
         afterIndexCollectedHook?.invoke()
@@ -1043,9 +1223,10 @@ internal object BackupArchiveEngine {
             (if (vaultFiles?.headerBytes != null) 1 else 0) +
             (if (vaultFiles?.primaryStateBytes != null) 1 else 0) +
             (if (vaultFiles?.decoyStateBytes != null) 1 else 0) +
-            validMedia.size + validAudio.size + validVaultPrimary.size + validVaultDecoy.size + 1
+            validMedia.size + validAudio.size + validVoice.size + validVaultPrimary.size + validVaultDecoy.size + 1
         var processed = 0
         var customAudioBytes = 0L
+        var voiceNoteBytes = 0L
         val recordedFiles = mutableListOf<RecordedFile>()
 
         onProgress(0, totalUnits)
@@ -1100,6 +1281,14 @@ internal object BackupArchiveEngine {
                 processed++
                 onProgress(processed, totalUnits)
             }
+            for (voiceFile in validVoice) {
+                val entryPath = USER_VOICE_PREFIX + voiceFile.name
+                val rec = writeFileEntryStreaming(zos, entryPath, voiceFile)
+                recordedFiles.add(rec)
+                voiceNoteBytes += rec.size
+                processed++
+                onProgress(processed, totalUnits)
+            }
             for (vaultFile in validVaultPrimary) {
                 val entryPath = VAULT_MEDIA_PRIMARY_PREFIX + vaultFile.name
                 recordedFiles.add(writeFileEntryStreaming(zos, entryPath, vaultFile))
@@ -1124,6 +1313,8 @@ internal object BackupArchiveEngine {
                 put("trashCount", stats.trashCount)
                 put("customAudioCount", validAudio.size)
                 put("customAudioBytes", customAudioBytes)
+                put("voiceNoteCount", validVoice.size)
+                put("voiceNoteBytes", voiceNoteBytes)
                 put("hasVault", hasVault)
                 put("vaultItemCount", vaultItemCount)
                 put("vaultAlbumCount", vaultAlbumCount)
@@ -1167,6 +1358,8 @@ internal object BackupArchiveEngine {
             hasVault = hasVault,
             vaultItemCount = vaultItemCount,
             vaultAlbumCount = vaultAlbumCount,
+            voiceNoteCount = validVoice.size,
+            voiceNoteBytes = voiceNoteBytes,
         )
     }
 
@@ -1195,6 +1388,7 @@ internal object BackupArchiveEngine {
             runExclusiveSnapshot {
                 val photosDir = File(filesDir, "user_photos")
                 val audioDir = File(filesDir, "user_audio")
+                val voiceDir = File(filesDir, "user_voice")
 
                 val libraryBytes = readHealthyStateBytesStrict(filesDir, ENTRY_LIBRARY)
                 val memoriesBytes = readHealthyStateBytesStrict(filesDir, ENTRY_MEMORIES)
@@ -1247,6 +1441,20 @@ internal object BackupArchiveEngine {
                         ?: emptyList()
                 }
 
+                // 精确收集被引用的公开语音文件，绝不打包 user_voice/ 下的孤儿语音
+                val referencedVoices = collectReferencedVoiceFileNames(libraryBytes, memoriesBytes, ritualsBytes)
+                val voiceFiles = mutableListOf<File>()
+                for (voiceName in referencedVoices.sorted()) {
+                    val vf = File(voiceDir, voiceName)
+                    if (!vf.isFile || !vf.canRead()) {
+                        throw BackupException(
+                            ErrorClassifier.CODE_MISSING_MEDIA_FILE,
+                            "Missing required voice file: $voiceName",
+                        )
+                    }
+                    voiceFiles.add(vf)
+                }
+
                 val vaultFiles = if (includeVault) collectVaultExportFilesFromDir(filesDir) else null
                 val estimatedPayloadBytes = computeEstimatedExportBytes(
                     libraryBytes = libraryBytes,
@@ -1254,6 +1462,7 @@ internal object BackupArchiveEngine {
                     ritualsBytes = ritualsBytes,
                     mediaFiles = mediaFiles,
                     audioFiles = audioFiles,
+                    voiceFiles = voiceFiles,
                     vaultFiles = vaultFiles,
                 )
                 val requiredSpace = if (estimatedPayloadBytes > Long.MAX_VALUE - SPACE_SAFETY_MARGIN_BYTES) {
@@ -1282,12 +1491,14 @@ internal object BackupArchiveEngine {
                         ritualsBytes = ritualsBytes,
                         photoFiles = mediaFiles,
                         audioFiles = audioFiles,
+                        voiceFiles = voiceFiles,
                         vaultFiles = vaultFiles,
                         outputStream = targetOut,
                         exportedAtMs = exportedAtMs,
                         onProgress = onProgress,
                         requiredPhotoNames = requiredPhotos,
                         requiredAudioNames = requiredAudio,
+                        requiredVoiceNames = referencedVoices,
                         afterIndexCollectedHook = afterIndexCollectedHook,
                     )
                     if (isEncrypted) {
@@ -1345,6 +1556,7 @@ internal object BackupArchiveEngine {
         ritualsBytes: ByteArray?,
         mediaFiles: List<File>,
         audioFiles: List<File>,
+        voiceFiles: List<File> = emptyList(),
         vaultFiles: VaultExportFiles?,
     ): Long {
         var total = 0L
@@ -1357,6 +1569,7 @@ internal object BackupArchiveEngine {
         ritualsBytes?.let { addSafe(it.size.toLong()) }
         mediaFiles.forEach { addSafe(it.length()) }
         audioFiles.forEach { addSafe(it.length()) }
+        voiceFiles.forEach { addSafe(it.length()) }
         if (vaultFiles != null) {
             vaultFiles.headerBytes?.let { addSafe(it.size.toLong()) }
             vaultFiles.primaryStateBytes?.let { addSafe(it.size.toLong()) }
@@ -1440,6 +1653,8 @@ internal object BackupArchiveEngine {
             var estimatedBytes = 0L
             var actualAudioCount = 0
             var actualAudioBytes = 0L
+            var actualVoiceCount = 0
+            var actualVoiceBytes = 0L
             val vaultPrimaryNames = mutableListOf<String>()
             var processed = 1
             onProgress(processed, totalSteps)
@@ -1462,6 +1677,9 @@ internal object BackupArchiveEngine {
                     if (name.startsWith(USER_AUDIO_PREFIX)) {
                         actualAudioCount++
                         actualAudioBytes += effectiveSize
+                    } else if (name.startsWith(USER_VOICE_PREFIX)) {
+                        actualVoiceCount++
+                        actualVoiceBytes += effectiveSize
                     } else if (name.startsWith(VAULT_MEDIA_PRIMARY_PREFIX)) {
                         vaultPrimaryNames.add(name.removePrefix(VAULT_MEDIA_PRIMARY_PREFIX))
                     }
@@ -1531,6 +1749,16 @@ internal object BackupArchiveEngine {
             } else {
                 actualAudioBytes
             }
+            val voiceNoteCount = if (manifest.has("voiceNoteCount") && !manifest.isNull("voiceNoteCount")) {
+                manifest.optInt("voiceNoteCount", actualVoiceCount).coerceAtLeast(0)
+            } else {
+                actualVoiceCount
+            }
+            val voiceNoteBytes = if (manifest.has("voiceNoteBytes") && !manifest.isNull("voiceNoteBytes")) {
+                manifest.optLong("voiceNoteBytes", actualVoiceBytes).coerceAtLeast(0L)
+            } else {
+                actualVoiceBytes
+            }
             val detectedVault = entries.containsKey(ENTRY_VAULT_HEADER) ||
                 entries.containsKey(ENTRY_VAULT_STATE_PRIMARY) ||
                 entries.keys.any { it.startsWith(VAULT_MEDIA_PREFIX) }
@@ -1561,6 +1789,8 @@ internal object BackupArchiveEngine {
                 vaultItemCount = vaultItemCount,
                 vaultAlbumCount = vaultAlbumCount,
                 schemaVersion = schemaVersion,
+                voiceNoteCount = voiceNoteCount,
+                voiceNoteBytes = voiceNoteBytes,
             )
         }
     }
@@ -1584,6 +1814,7 @@ internal object BackupArchiveEngine {
         onVaultReplaced: () -> Unit = {},
         rollbackItemFailureHook: ((String) -> Boolean)? = null,
         simulateCrashAfterRolledBackMarker: Boolean = false,
+        voiceValidator: (File) -> Boolean = ::isReadableVoiceFile,
     ) {
         // 先复用全量包体、白名单路径、manifest 与空间校验。
         inspectArchive(
@@ -1599,8 +1830,10 @@ internal object BackupArchiveEngine {
         if (sandboxDir.exists()) sandboxDir.deleteRecursively()
         val sandboxPhotosDir = File(sandboxDir, "user_photos")
         val sandboxAudioDir = File(sandboxDir, "user_audio")
+        val sandboxVoiceDir = File(sandboxDir, "user_voice")
         if ((!sandboxPhotosDir.mkdirs() && !sandboxPhotosDir.isDirectory) ||
-            (!sandboxAudioDir.mkdirs() && !sandboxAudioDir.isDirectory)
+            (!sandboxAudioDir.mkdirs() && !sandboxAudioDir.isDirectory) ||
+            (!sandboxVoiceDir.mkdirs() && !sandboxVoiceDir.isDirectory)
         ) {
             throw BackupException("io_error", "Could not create restore sandbox directory")
         }
@@ -1755,6 +1988,15 @@ internal object BackupArchiveEngine {
                     }
                     if (!audioValidator(audio)) {
                         throw BackupException("unreadable_media", "Unreadable audio in archive: ${audio.name}")
+                    }
+                }
+                val extractedVoice = sandboxVoiceDir.listFiles()?.filter { it.isFile } ?: emptyList()
+                for (voice in extractedVoice) {
+                    if (!isAllowedVoiceFileName(voice.name)) {
+                        throw BackupException("corrupt_archive", "Unexpected voice file: ${voice.name}")
+                    }
+                    if (!voiceValidator(voice)) {
+                        throw BackupException("unreadable_media", "Unreadable voice note in archive: ${voice.name}")
                     }
                 }
 
@@ -1974,6 +2216,7 @@ internal object BackupArchiveEngine {
 
         try { File(filesDir, "user_photos").mkdirs() } catch (_: Exception) {}
         try { File(filesDir, "user_audio").mkdirs() } catch (_: Exception) {}
+        try { File(filesDir, "user_voice").mkdirs() } catch (_: Exception) {}
         try { stagingTmpRoot.deleteRecursively() } catch (_: Exception) {}
 
         if (failedItems.isNotEmpty()) {
@@ -2278,6 +2521,58 @@ internal object BackupArchiveEngine {
     fun isReadableAudioFile(file: File): Boolean =
         file.isFile && file.length() > 0L && file.canRead()
 
+    fun isReadableVoiceFile(file: File): Boolean {
+        if (!file.isFile || !file.canRead()) return false
+        val len = file.length()
+        if (len < 12L || len > MAX_VOICE_FILE_BYTES.toLong()) return false
+        return try {
+            val probeLen = minOf(len, 64L).toInt()
+            val header = ByteArray(probeLen)
+            FileInputStream(file).use { input ->
+                var read = 0
+                while (read < probeLen) {
+                    val n = input.read(header, read, probeLen - read)
+                    if (n <= 0) return false
+                    read += n
+                }
+            }
+            if (header[4] != 'f'.code.toByte() ||
+                header[5] != 't'.code.toByte() ||
+                header[6] != 'y'.code.toByte() ||
+                header[7] != 'p'.code.toByte()
+            ) {
+                return false
+            }
+            val boxSize = ((header[0].toInt() and 0xFF) shl 24) or
+                ((header[1].toInt() and 0xFF) shl 16) or
+                ((header[2].toInt() and 0xFF) shl 8) or
+                (header[3].toInt() and 0xFF)
+            if (boxSize != 0 && (boxSize < 12 || boxSize > 4096)) return false
+            fun fourCc(off: Int): String? {
+                if (off < 0 || off + 4 > header.size) return null
+                val cs = CharArray(4)
+                for (i in 0 until 4) {
+                    val c = header[off + i].toInt() and 0xFF
+                    if (c < 0x20 || c > 0x7E) return null
+                    cs[i] = c.toChar().lowercaseChar()
+                }
+                return String(cs)
+            }
+            val major = fourCc(8) ?: return false
+            if (major in ALLOWED_VOICE_M4A_BRANDS) return true
+            val scanEnd = minOf(header.size, if (boxSize > 0) boxSize else header.size)
+            var off = 16
+            while (off + 4 <= scanEnd) {
+                val brand = fourCc(off)
+                if (brand != null && brand in ALLOWED_VOICE_M4A_BRANDS) return true
+                off += 4
+            }
+            false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     fun isReadableVaultMediaFile(file: File): Boolean {
         if (!file.isFile || file.length() < 48L || !file.canRead()) return false
         return try {
@@ -2385,6 +2680,7 @@ internal object BackupArchiveEngine {
         "$ENTRY_RITUALS.bak",
         "user_photos",
         "user_audio",
+        "user_voice",
         ENTRY_VAULT_HEADER,
         ENTRY_VAULT_STATE_PRIMARY,
         ENTRY_VAULT_STATE_DECOY,
@@ -2416,6 +2712,7 @@ internal object BackupArchiveEngine {
             "$ENTRY_RITUALS.bak",
             "user_photos",
             "user_audio",
+            "user_voice",
         )
         if (replaceVault) {
             managedItems.add(ENTRY_VAULT_HEADER)
@@ -2485,6 +2782,14 @@ internal object BackupArchiveEngine {
                 moveReplace(newAudio, liveAudio)
             } else {
                 liveAudio.mkdirs()
+            }
+
+            val newVoice = File(sandboxDir, "user_voice")
+            val liveVoice = File(filesDir, "user_voice")
+            if (newVoice.isDirectory) {
+                moveReplace(newVoice, liveVoice)
+            } else {
+                liveVoice.mkdirs()
             }
 
             if (replaceVault) {
@@ -2779,7 +3084,7 @@ internal object BackupArchiveEngine {
         countLogicalVaultItemNames(files.map { it.name })
 
     private fun countLogicalVaultItemNames(names: List<String>): Int =
-        names.count { it.endsWith(".wyvm") && !it.endsWith(".motion.wyvm") }
+        names.count { it.endsWith(".wyvm") && !it.endsWith(".motion.wyvm") && !it.endsWith(".voice.wyvm") }
 
     private fun computeStats(
         libraryBytes: ByteArray?,
@@ -3558,6 +3863,8 @@ internal class BackupArchiveController(
                     "motionPhotoCount" to summary.motionPhotoCount,
                     "whisperCount" to summary.whisperCount,
                     "customAudioCount" to summary.customAudioCount,
+                    "voiceNoteCount" to summary.voiceNoteCount,
+                    "voiceNoteBytes" to summary.voiceNoteBytes,
                     "isEncrypted" to isEncrypted,
                     "encrypted" to isEncrypted,
                     "hasVault" to summary.hasVault,
@@ -3677,6 +3984,8 @@ internal class BackupArchiveController(
         "whisperCount" to summary.whisperCount,
         "customAudioCount" to summary.customAudioCount,
         "customAudioBytes" to summary.customAudioBytes,
+        "voiceNoteCount" to summary.voiceNoteCount,
+        "voiceNoteBytes" to summary.voiceNoteBytes,
         "exportedAtMs" to summary.exportedAtMs,
         "estimatedBytes" to summary.estimatedBytes,
         "trashCount" to summary.trashCount,

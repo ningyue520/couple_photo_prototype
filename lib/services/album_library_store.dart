@@ -3521,8 +3521,102 @@ class AlbumLibraryStore extends ChangeNotifier {
   void setAlbumCover({required String albumId, required String photoId}) {
     final idx = _albums.indexWhere((a) => a.albumId == albumId);
     if (idx < 0) return;
-    if (!_albums[idx].photos.any((p) => p.id == photoId)) return;
-    _albums[idx] = _albums[idx].copyWith(coverPhotoId: photoId);
+    final current = _albums[idx];
+    if (!current.photos.any((p) => p.id == photoId)) return;
+    final coverChanged = current.coverPhotoId != photoId;
+    _albums[idx] = current.copyWith(
+      coverPhotoId: photoId,
+      coverAlignmentX: coverChanged ? 0.0 : null,
+      coverAlignmentY: coverChanged ? 0.0 : null,
+      coverScale: coverChanged ? 1.0 : null,
+    );
+    notifyListeners();
+    _scheduleWrite();
+  }
+
+  /// 开关指定相册的「按天分章」展示模式并持久化。
+  void setAlbumChapterByDayEnabled(String albumId, bool enabled) {
+    final idx = _albums.indexWhere((a) => a.albumId == albumId);
+    if (idx < 0) return;
+    final current = _albums[idx];
+    if (current.chapterByDayEnabled == enabled) return;
+    _albums[idx] = current.copyWith(chapterByDayEnabled: enabled);
+    notifyListeners();
+    _scheduleWrite();
+  }
+
+  /// 设置或移除指定相册某一自然日章节的自定义小标题（trim 后最多 24 字，空串移除键）。
+  void setAlbumDayChapterTitle(String albumId, String dateKey, String title) {
+    final idx = _albums.indexWhere((a) => a.albumId == albumId);
+    if (idx < 0) return;
+    final cleanKey = dateKey.trim();
+    if (cleanKey.isEmpty) return;
+    final current = _albums[idx];
+    final cleanedTitle = AlbumModel.sanitizeDayChapterTitle(title);
+    final nextTitles = Map<String, String>.of(current.dayChapterTitles);
+    final dotAlias = cleanKey.contains('-')
+        ? cleanKey.replaceAll('-', '.')
+        : null;
+    var changed = false;
+    if (cleanedTitle.isEmpty) {
+      if (nextTitles.remove(cleanKey) != null) changed = true;
+      if (dotAlias != null && nextTitles.remove(dotAlias) != null) {
+        changed = true;
+      }
+    } else {
+      if (nextTitles[cleanKey] != cleanedTitle) {
+        nextTitles[cleanKey] = cleanedTitle;
+        changed = true;
+      }
+      if (dotAlias != null && nextTitles.remove(dotAlias) != null) {
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    _albums[idx] = current.copyWith(dayChapterTitles: nextTitles);
+    notifyListeners();
+    _scheduleWrite();
+  }
+
+  /// 更新指定相册的非破坏性封面构图参数（对齐钳位 `[-1.0, 1.0]`，缩放钳位 `[1.0, 2.5]`）。
+  void updateAlbumCoverCrop(
+    String albumId, {
+    String? coverAssetPath,
+    required double alignmentX,
+    required double alignmentY,
+    required double scale,
+  }) {
+    final idx = _albums.indexWhere((a) => a.albumId == albumId);
+    if (idx < 0) return;
+    final current = _albums[idx];
+    final clampedX = AlbumModel.clampCoverAlignment(alignmentX);
+    final clampedY = AlbumModel.clampCoverAlignment(alignmentY);
+    final clampedScale = AlbumModel.clampCoverScale(scale);
+
+    var nextCoverPhotoId = current.coverPhotoId;
+    final cleanAsset = coverAssetPath?.trim();
+    if (cleanAsset != null && cleanAsset.isNotEmpty) {
+      for (final photo in current.photos) {
+        if (photo.assetPath == cleanAsset || photo.id == cleanAsset) {
+          nextCoverPhotoId = photo.id;
+          break;
+        }
+      }
+    }
+
+    final unchanged =
+        nextCoverPhotoId == current.coverPhotoId &&
+        (clampedX - current.coverAlignmentX).abs() < 1e-6 &&
+        (clampedY - current.coverAlignmentY).abs() < 1e-6 &&
+        (clampedScale - current.coverScale).abs() < 1e-6;
+    if (unchanged) return;
+
+    _albums[idx] = current.copyWith(
+      coverPhotoId: nextCoverPhotoId,
+      coverAlignmentX: clampedX,
+      coverAlignmentY: clampedY,
+      coverScale: clampedScale,
+    );
     notifyListeners();
     _scheduleWrite();
   }

@@ -7,9 +7,11 @@ import '../data/love_bucket_list_catalog.dart';
 import '../models/bucket_list_model.dart';
 import '../models/rituals_model.dart';
 import '../models/time_capsule_model.dart';
+import '../models/voice_note_model.dart';
 import '../utils/background_json_codec.dart';
 import 'album_library_store.dart';
 import 'diagnostic_log_service.dart';
+import 'voice_note_service.dart';
 
 /// 「拾光」仪式感、恋爱百事志 2.0、火漆时光胶囊、桌面杂志小组件与离线纪念日提醒独立状态仓库。
 ///
@@ -503,6 +505,45 @@ class RitualsStore extends ChangeNotifier {
     }
   }
 
+  /// 全部时光胶囊所引用的合法离线语音文件名集合。
+  Set<String> get allCapsuleVoiceFileNames {
+    final names = <String>{};
+    for (final capsule in _state.parsedTimeCapsules) {
+      final fileName = capsule.voiceNote?.voiceFileName;
+      if (fileName != null && VoiceNoteAttachment.isValidFileName(fileName)) {
+        names.add(fileName);
+      }
+    }
+    return Set<String>.unmodifiable(names);
+  }
+
+  /// 新建并火漆封存一封时光胶囊信（兼容 `createTimeCapsule` 别名，自动过滤暗室路径）。
+  Future<TimeCapsuleEntry> createTimeCapsule({
+    required String title,
+    required String body,
+    required DateTime unlockAt,
+    WaxSealStyle sealStyle = WaxSealStyle.amberHearts,
+    String senderLabel = '',
+    List<String> attachedPhotoPaths = const <String>[],
+    String? linkedAnniversaryTitle,
+    bool isFromPartner = false,
+    DateTime? createdAt,
+    AlbumLibraryStore? libraryStore,
+    VoiceNoteAttachment? voiceNote,
+  }) => addTimeCapsule(
+    title: title,
+    body: body,
+    unlockAt: unlockAt,
+    sealStyle: sealStyle,
+    senderLabel: senderLabel,
+    attachedPhotoPaths: attachedPhotoPaths,
+    linkedAnniversaryTitle: linkedAnniversaryTitle,
+    isFromPartner: isFromPartner,
+    createdAt: createdAt,
+    libraryStore: libraryStore,
+    voiceNote: voiceNote,
+  );
+
   /// 新建并火漆封存一封时光胶囊信（自动过滤暗室路径）。
   Future<TimeCapsuleEntry> addTimeCapsule({
     required String title,
@@ -515,6 +556,7 @@ class RitualsStore extends ChangeNotifier {
     bool isFromPartner = false,
     DateTime? createdAt,
     AlbumLibraryStore? libraryStore,
+    VoiceNoteAttachment? voiceNote,
   }) async {
     final cleanTitle = title.trim();
     if (cleanTitle.isEmpty) {
@@ -525,6 +567,11 @@ class RitualsStore extends ChangeNotifier {
         .map((p) => p.trim())
         .where((p) => p.isNotEmpty && _isPublicSafePhotoPath(p))
         .toList(growable: false);
+    final safeVoiceNote =
+        voiceNote != null &&
+            VoiceNoteAttachment.isValidFileName(voiceNote.voiceFileName)
+        ? voiceNote
+        : null;
     final existing = _state.parsedTimeCapsules;
     final entry = TimeCapsuleEntry(
       id: 'capsule_${nowDt.millisecondsSinceEpoch}_${existing.length}',
@@ -540,6 +587,7 @@ class RitualsStore extends ChangeNotifier {
       linkedAnniversaryTitle: linkedAnniversaryTitle?.trim().isEmpty == true
           ? null
           : linkedAnniversaryTitle?.trim(),
+      voiceNote: safeVoiceNote,
     );
     await _updateTimeCapsules(
       <TimeCapsuleEntry>[entry, ...existing],
@@ -571,18 +619,39 @@ class RitualsStore extends ChangeNotifier {
     return updated;
   }
 
-  /// 删除指定时光胶囊信。
+  /// 删除指定时光胶囊信，并在对应语音文件不再被其他胶囊或外部引用时安全清理。
   Future<bool> deleteTimeCapsule(
     String id, {
     AlbumLibraryStore? libraryStore,
+    Set<String> externalReferencedVoiceFileNames = const <String>{},
   }) async {
     final cleanId = id.trim();
     final existing = _state.parsedTimeCapsules;
-    final next = existing
-        .where((c) => c.id != cleanId)
-        .toList(growable: false);
-    if (next.length == existing.length) return false;
+    TimeCapsuleEntry? removed;
+    final next = <TimeCapsuleEntry>[];
+    for (final capsule in existing) {
+      if (capsule.id == cleanId) {
+        removed = capsule;
+      } else {
+        next.add(capsule);
+      }
+    }
+    if (removed == null) return false;
     await _updateTimeCapsules(next, libraryStore: libraryStore);
+    final removedVoiceFileName = removed.voiceNote?.voiceFileName;
+    if (removedVoiceFileName != null &&
+        VoiceNoteAttachment.isValidFileName(removedVoiceFileName)) {
+      final stillReferenced = <String>{
+        ...allCapsuleVoiceFileNames,
+        ...externalReferencedVoiceFileNames,
+      };
+      unawaited(
+        VoiceNoteService.instance.deleteVoiceFileIfUnreferenced(
+          removedVoiceFileName,
+          referencedFileNames: stillReferenced,
+        ),
+      );
+    }
     return true;
   }
 

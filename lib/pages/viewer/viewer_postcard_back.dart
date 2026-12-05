@@ -3,9 +3,12 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 
 import '../../models/album_model.dart';
+import '../../models/voice_note_model.dart';
+import '../../services/voice_note_service.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/theme_typography.dart';
 import '../../widgets/spring_pressable.dart';
+import '../../widgets/voice_note_bar.dart';
 
 /// 背面「悬浮磨砂水晶明信片」：自适应明暗 + 顶部下拉翻回引导 + 杂志引文体悄悄话 + 细下划线输入栏。
 /// 采用固定拓扑 `Column(Expanded(CustomScrollView) + InputBar)`，确保软键盘弹起/收起压缩高度时
@@ -27,6 +30,11 @@ class FloatingCrystalPostcard extends StatelessWidget {
     required this.onSubmit,
     required this.onFlipBack,
     required this.onExportPostcard,
+    this.voiceNote,
+    this.voiceTargetKey,
+    this.voiceNoteService,
+    this.onVoiceNoteSaved,
+    this.onVoiceNoteDeleted,
   });
 
   final PhotoItem photo;
@@ -43,12 +51,18 @@ class FloatingCrystalPostcard extends StatelessWidget {
   final VoidCallback onSubmit;
   final VoidCallback onFlipBack;
   final VoidCallback onExportPostcard;
+  final VoiceNoteAttachment? voiceNote;
+  final String? voiceTargetKey;
+  final VoiceNoteService? voiceNoteService;
+  final ValueChanged<VoiceNoteAttachment>? onVoiceNoteSaved;
+  final VoidCallback? onVoiceNoteDeleted;
 
   @override
   Widget build(BuildContext context) {
     final media = MediaQuery.of(context);
     final bool compactViewport =
         media.size.height < 640 || media.size.width <= 340;
+    final bool showVoiceSection = onVoiceNoteSaved != null || voiceNote != null;
     final String nextAuthor = authorOptions.length >= 2
         ? (activeAuthor == authorOptions[0]
               ? authorOptions[1]
@@ -293,24 +307,42 @@ class FloatingCrystalPostcard extends StatelessWidget {
                               ),
                             ),
                             if (whispers.isEmpty)
-                              SliverFillRemaining(
-                                hasScrollBody: false,
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(
-                                    vertical: 12,
-                                  ),
-                                  child: Center(
-                                    child: Text(
-                                      '写下这一刻想告诉对方的话吧',
-                                      style: AppTheme.secondaryMetaStyle
-                                          .copyWith(
-                                            fontStyle: FontStyle.italic,
-                                            color: theme.textSecondary,
+                              showVoiceSection
+                                  ? SliverToBoxAdapter(
+                                      child: Padding(
+                                        padding: EdgeInsets.symmetric(
+                                          vertical: compactViewport ? 14 : 24,
+                                        ),
+                                        child: Center(
+                                          child: Text(
+                                            '写下这一刻想告诉对方的话吧',
+                                            style: AppTheme.secondaryMetaStyle
+                                                .copyWith(
+                                                  fontStyle: FontStyle.italic,
+                                                  color: theme.textSecondary,
+                                                ),
                                           ),
-                                    ),
-                                  ),
-                                ),
-                              )
+                                        ),
+                                      ),
+                                    )
+                                  : SliverFillRemaining(
+                                      hasScrollBody: false,
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                          vertical: 12,
+                                        ),
+                                        child: Center(
+                                          child: Text(
+                                            '写下这一刻想告诉对方的话吧',
+                                            style: AppTheme.secondaryMetaStyle
+                                                .copyWith(
+                                                  fontStyle: FontStyle.italic,
+                                                  color: theme.textSecondary,
+                                                ),
+                                          ),
+                                        ),
+                                      ),
+                                    )
                             else
                               SliverPadding(
                                 padding: const EdgeInsets.symmetric(
@@ -369,6 +401,28 @@ class FloatingCrystalPostcard extends StatelessWidget {
                                       ),
                                     );
                                   },
+                                ),
+                              ),
+                            if (showVoiceSection)
+                              SliverToBoxAdapter(
+                                child: Padding(
+                                  padding: EdgeInsets.only(
+                                    top: compactViewport ? 12 : 16,
+                                    bottom: 6,
+                                  ),
+                                  child: VoiceNoteRecorderPlayerBar(
+                                    key: const Key('viewer_postcard_voice_bar'),
+                                    theme: theme,
+                                    targetKey:
+                                        voiceTargetKey ?? 'photo_${photo.id}',
+                                    note: voiceNote,
+                                    readOnly: onVoiceNoteSaved == null,
+                                    compact: compactViewport,
+                                    authorLabel: activeAuthor,
+                                    service: voiceNoteService,
+                                    onSaved: onVoiceNoteSaved,
+                                    onDeleted: onVoiceNoteDeleted,
+                                  ),
                                 ),
                               ),
                           ],

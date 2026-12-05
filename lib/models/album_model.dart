@@ -597,7 +597,7 @@ class PhotoItem {
   }
 }
 
-/// 相册模型（支持多相册、自定义分类与封面配置）。
+/// 相册模型（支持多相册、自定义分类、按天分章与封面非破坏性构图配置）。
 class AlbumModel {
   const AlbumModel({
     required this.albumId,
@@ -613,7 +613,16 @@ class AlbumModel {
     this.isPinned = false,
     this.bgmPath,
     this.bgmTitle,
+    this.chapterByDayEnabled = false,
+    this.dayChapterTitles = const <String, String>{},
+    this.coverAlignmentX = 0.0,
+    this.coverAlignmentY = 0.0,
+    this.coverScale = 1.0,
   });
+
+  static const int maxDayChapterTitleLength = 24;
+  static const double minCoverScale = 1.0;
+  static const double maxCoverScale = 2.5;
 
   final String albumId;
   final String title;
@@ -628,8 +637,70 @@ class AlbumModel {
   final bool isPinned;
   final String? bgmPath;
   final String? bgmTitle;
+  final bool chapterByDayEnabled;
+  final Map<String, String> dayChapterTitles;
+  final double coverAlignmentX;
+  final double coverAlignmentY;
+  final double coverScale;
 
   bool get hasCustomBgm => bgmPath != null && bgmPath!.trim().isNotEmpty;
+
+  Alignment get coverAlignment => Alignment(
+    clampCoverAlignment(coverAlignmentX),
+    clampCoverAlignment(coverAlignmentY),
+  );
+
+  bool get hasCustomCoverCrop =>
+      (coverAlignmentX.isFinite && coverAlignmentX.abs() > 0.001) ||
+      (coverAlignmentY.isFinite && coverAlignmentY.abs() > 0.001) ||
+      (coverScale.isFinite && (coverScale - 1.0).abs() > 0.001);
+
+  static double clampCoverAlignment(double value) {
+    if (!value.isFinite) return 0.0;
+    return value.clamp(-1.0, 1.0).toDouble();
+  }
+
+  static double clampCoverScale(double value) {
+    if (!value.isFinite) return 1.0;
+    return value.clamp(minCoverScale, maxCoverScale).toDouble();
+  }
+
+  static String sanitizeDayChapterTitle(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return '';
+    final runes = trimmed.runes;
+    if (runes.length <= maxDayChapterTitleLength) return trimmed;
+    return String.fromCharCodes(runes.take(maxDayChapterTitleLength));
+  }
+
+  static Map<String, String> sanitizeDayChapterTitles(
+    Map<Object?, Object?>? raw,
+  ) {
+    if (raw == null || raw.isEmpty) return const <String, String>{};
+    final result = <String, String>{};
+    for (final entry in raw.entries) {
+      final key = entry.key?.toString().trim() ?? '';
+      if (key.isEmpty) continue;
+      final value = entry.value?.toString() ?? '';
+      final cleaned = sanitizeDayChapterTitle(value);
+      if (cleaned.isNotEmpty) {
+        result[key] = cleaned;
+      }
+    }
+    return result.isEmpty
+        ? const <String, String>{}
+        : Map<String, String>.unmodifiable(result);
+  }
+
+  static double _parseClampedDouble(
+    Object? raw, {
+    required double min,
+    required double max,
+    required double fallback,
+  }) {
+    if (raw is! num || !raw.isFinite) return fallback;
+    return raw.toDouble().clamp(min, max).toDouble();
+  }
 
   AuraPalette auraAtProgress(double progress) => auraAtPage(
     (progress.isNaN ? 0.0 : progress.clamp(0.0, 1.0)) *
@@ -689,6 +760,11 @@ class AlbumModel {
     String? bgmPath,
     String? bgmTitle,
     bool clearBgm = false,
+    bool? chapterByDayEnabled,
+    Map<String, String>? dayChapterTitles,
+    double? coverAlignmentX,
+    double? coverAlignmentY,
+    double? coverScale,
   }) {
     return AlbumModel(
       albumId: albumId ?? this.albumId,
@@ -704,24 +780,49 @@ class AlbumModel {
       isPinned: isPinned ?? this.isPinned,
       bgmPath: clearBgm ? null : (bgmPath ?? this.bgmPath),
       bgmTitle: clearBgm ? null : (bgmTitle ?? this.bgmTitle),
+      chapterByDayEnabled: chapterByDayEnabled ?? this.chapterByDayEnabled,
+      dayChapterTitles: dayChapterTitles == null
+          ? this.dayChapterTitles
+          : sanitizeDayChapterTitles(dayChapterTitles),
+      coverAlignmentX: coverAlignmentX == null
+          ? this.coverAlignmentX
+          : clampCoverAlignment(coverAlignmentX),
+      coverAlignmentY: coverAlignmentY == null
+          ? this.coverAlignmentY
+          : clampCoverAlignment(coverAlignmentY),
+      coverScale: coverScale == null
+          ? this.coverScale
+          : clampCoverScale(coverScale),
     );
   }
 
-  Map<String, dynamic> toJson() => <String, dynamic>{
-    'albumId': albumId,
-    'title': title,
-    'date': date,
-    'subtitle': subtitle,
-    'coupleLabel': coupleLabel,
-    'coverPhotoId': coverPhotoId,
-    'closingLine': closingLine,
-    'category': category,
-    'createdAtMs': createdAtMs,
-    'isPinned': isPinned,
-    if (bgmPath != null && bgmPath!.trim().isNotEmpty) 'bgmPath': bgmPath,
-    if (bgmTitle != null && bgmTitle!.trim().isNotEmpty) 'bgmTitle': bgmTitle,
-    'photos': photos.map((p) => p.toJson()).toList(),
-  };
+  Map<String, dynamic> toJson() {
+    final sanitizedTitles = sanitizeDayChapterTitles(dayChapterTitles);
+    final clampedX = clampCoverAlignment(coverAlignmentX);
+    final clampedY = clampCoverAlignment(coverAlignmentY);
+    final clampedScale = clampCoverScale(coverScale);
+    return <String, dynamic>{
+      'albumId': albumId,
+      'title': title,
+      'date': date,
+      'subtitle': subtitle,
+      'coupleLabel': coupleLabel,
+      'coverPhotoId': coverPhotoId,
+      'closingLine': closingLine,
+      'category': category,
+      'createdAtMs': createdAtMs,
+      'isPinned': isPinned,
+      if (bgmPath != null && bgmPath!.trim().isNotEmpty) 'bgmPath': bgmPath,
+      if (bgmTitle != null && bgmTitle!.trim().isNotEmpty) 'bgmTitle': bgmTitle,
+      if (chapterByDayEnabled) 'chapterByDayEnabled': true,
+      if (sanitizedTitles.isNotEmpty)
+        'dayChapterTitles': Map<String, String>.from(sanitizedTitles),
+      if (clampedX.abs() > 0.0001) 'coverAlignmentX': clampedX,
+      if (clampedY.abs() > 0.0001) 'coverAlignmentY': clampedY,
+      if ((clampedScale - 1.0).abs() > 0.0001) 'coverScale': clampedScale,
+      'photos': photos.map((p) => p.toJson()).toList(),
+    };
+  }
 
   factory AlbumModel.fromJson(Map<String, dynamic> json) {
     final rawPhotos = (json['photos'] as List<dynamic>?) ?? const <dynamic>[];
@@ -729,6 +830,7 @@ class AlbumModel {
     final rawBgmPath = json['bgmPath'];
     final rawBgmTitle = json['bgmTitle'];
     final rawCategory = json['category'];
+    final rawDayTitles = json['dayChapterTitles'];
     final String parsedCategory;
     if (rawCategory is String) {
       final trimmed = rawCategory.trim();
@@ -753,6 +855,28 @@ class AlbumModel {
       bgmTitle: rawBgmTitle is String && rawBgmTitle.trim().isNotEmpty
           ? rawBgmTitle.trim()
           : null,
+      chapterByDayEnabled: json['chapterByDayEnabled'] == true,
+      dayChapterTitles: sanitizeDayChapterTitles(
+        rawDayTitles is Map ? rawDayTitles : null,
+      ),
+      coverAlignmentX: _parseClampedDouble(
+        json['coverAlignmentX'],
+        min: -1.0,
+        max: 1.0,
+        fallback: 0.0,
+      ),
+      coverAlignmentY: _parseClampedDouble(
+        json['coverAlignmentY'],
+        min: -1.0,
+        max: 1.0,
+        fallback: 0.0,
+      ),
+      coverScale: _parseClampedDouble(
+        json['coverScale'],
+        min: minCoverScale,
+        max: maxCoverScale,
+        fallback: 1.0,
+      ),
       photos: rawPhotos
           .map(
             (item) => PhotoItem.fromJson(item as Map<String, dynamic>),

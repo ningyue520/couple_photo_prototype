@@ -1,7 +1,10 @@
+import 'dart:math' as math;
+
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../models/album_model.dart';
+import '../../theme/app_motion.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/theme_typography.dart';
 import '../../widgets/liquid_glass.dart';
@@ -31,6 +34,7 @@ class ViewerTopOverlayBar extends StatelessWidget {
     return IgnorePointer(
       ignoring: !visible,
       child: AnimatedOpacity(
+        key: const Key('viewer_top_overlay_bar'),
         opacity: visible ? 1.0 : 0.0,
         duration: const Duration(milliseconds: 180),
         child: SafeArea(
@@ -151,6 +155,9 @@ class ViewerBottomOverlayBar extends StatelessWidget {
     required this.onHeartTap,
     required this.onFlipToBackTap,
     this.flipHintAnimation,
+    this.hasVoiceNote = false,
+    this.isVoicePlaying = false,
+    this.onVoiceTap,
   });
 
   final bool visible;
@@ -162,12 +169,16 @@ class ViewerBottomOverlayBar extends StatelessWidget {
   final VoidCallback onHeartTap;
   final VoidCallback onFlipToBackTap;
   final ValueListenable<double>? flipHintAnimation;
+  final bool hasVoiceNote;
+  final bool isVoicePlaying;
+  final VoidCallback? onVoiceTap;
 
   @override
   Widget build(BuildContext context) {
     return IgnorePointer(
       ignoring: !visible,
       child: AnimatedOpacity(
+        key: const Key('viewer_bottom_overlay_bar'),
         opacity: visible ? 1.0 : 0.0,
         duration: const Duration(milliseconds: 180),
         child: SafeArea(
@@ -215,7 +226,42 @@ class ViewerBottomOverlayBar extends StatelessWidget {
                           ],
                         ),
                       ),
-                      const SizedBox(width: 12),
+                      const SizedBox(width: 10),
+                      if (hasVoiceNote && onVoiceTap != null) ...<Widget>[
+                        Semantics(
+                          button: true,
+                          excludeSemantics: true,
+                          label: isVoicePlaying ? '暂停照片留声' : '播放照片留声',
+                          child: SpringPressable(
+                            key: const Key('viewer_overlay_voice_btn'),
+                            onTap: onVoiceTap,
+                            borderRadius: 999,
+                            rippleColor: theme.accent,
+                            hapticCue: 'light_tap',
+                            child: LiquidGlassContainer(
+                              borderRadius: 999,
+                              blurSigma: 0,
+                              enableBlur: false,
+                              fillColor: isVoicePlaying
+                                  ? theme.accent
+                                  : theme.glassFillElevated,
+                              theme: theme,
+                              padding: const EdgeInsets.all(7.5),
+                              child: isVoicePlaying
+                                  ? MiniVoiceBarsIndicator(
+                                      color: theme.onAccent,
+                                      size: const Size(14, 12),
+                                    )
+                                  : Icon(
+                                      Icons.graphic_eq_rounded,
+                                      size: 15,
+                                      color: theme.accent,
+                                    ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                      ],
                       ValueListenableBuilder<int>(
                         valueListenable: extraHeartListenable,
                         builder: (context, extra, _) {
@@ -454,6 +500,237 @@ class ViewerSheetActionTile extends StatelessWidget {
               ),
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 极细迷你 3 柱声波律动指示器（用于纯净模式角落留声播放态与正面声波微钮）。
+class MiniVoiceBarsIndicator extends StatefulWidget {
+  const MiniVoiceBarsIndicator({
+    super.key,
+    required this.color,
+    this.size = const Size(13, 11),
+  });
+
+  final Color color;
+  final Size size;
+
+  @override
+  State<MiniVoiceBarsIndicator> createState() => _MiniVoiceBarsIndicatorState();
+}
+
+class _MiniVoiceBarsIndicatorState extends State<MiniVoiceBarsIndicator>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 900),
+    );
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final reduceMotion = AppMotion.reduceMotionOf(context);
+    if (reduceMotion) {
+      if (_ctrl.isAnimating) _ctrl.stop();
+      _ctrl.value = 0.25;
+    } else if (!_ctrl.isAnimating) {
+      _ctrl.repeat();
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _ctrl,
+      builder: (context, _) {
+        return CustomPaint(
+          size: widget.size,
+          painter: _MiniThreeBarsPainter(
+            color: widget.color,
+            phase: _ctrl.value * math.pi * 2,
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _MiniThreeBarsPainter extends CustomPainter {
+  const _MiniThreeBarsPainter({
+    required this.color,
+    required this.phase,
+  });
+
+  final Color color;
+  final double phase;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.fill
+      ..isAntiAlias = true;
+    const barCount = 3;
+    final double barW = (size.width / 5.4).clamp(1.8, 2.6);
+    final double gap = (size.width - barW * barCount) / (barCount - 1);
+    final double centerY = size.height * 0.5;
+    const offsets = <double>[0.0, 2.1, 4.2];
+    for (var i = 0; i < barCount; i++) {
+      final double wave = 0.5 + 0.5 * math.sin(phase + offsets[i]);
+      final double h = size.height * (0.32 + 0.66 * wave);
+      final double x = i * (barW + gap);
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromLTWH(x, centerY - h * 0.5, barW, h),
+          Radius.circular(barW * 0.5),
+        ),
+        paint,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _MiniThreeBarsPainter oldDelegate) {
+    return oldDelegate.color != color || oldDelegate.phase != phase;
+  }
+}
+
+/// 纯净模式角落极克制 7dp 呼吸微点（左下实况、右下留声），无大字块与重遮罩：
+/// - 仅在纯净模式下且当前照片为实况或带有留声时挂载；
+/// - 留声播放时右下圆点平滑柔化为极细迷你 3 柱声波律动。
+class ViewerPureCornerBeacon extends StatefulWidget {
+  const ViewerPureCornerBeacon({
+    super.key,
+    required this.semanticLabel,
+    required this.dotColor,
+    required this.isActive,
+    required this.showMiniBarsWhenActive,
+    required this.onTap,
+  });
+
+  final String semanticLabel;
+  final Color dotColor;
+  final bool isActive;
+  final bool showMiniBarsWhenActive;
+  final VoidCallback onTap;
+
+  @override
+  State<ViewerPureCornerBeacon> createState() => _ViewerPureCornerBeaconState();
+}
+
+class _ViewerPureCornerBeaconState extends State<ViewerPureCornerBeacon>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _breathCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _breathCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1800),
+    );
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncBreath();
+  }
+
+  @override
+  void didUpdateWidget(covariant ViewerPureCornerBeacon oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _syncBreath();
+  }
+
+  void _syncBreath() {
+    final reduceMotion = AppMotion.reduceMotionOf(context);
+    final bool shouldBreath =
+        !reduceMotion && !(widget.isActive && widget.showMiniBarsWhenActive);
+    if (shouldBreath) {
+      if (!_breathCtrl.isAnimating) {
+        _breathCtrl.repeat(reverse: true);
+      }
+    } else if (_breathCtrl.isAnimating) {
+      _breathCtrl.stop();
+      _breathCtrl.value = 0.5;
+    }
+  }
+
+  @override
+  void dispose() {
+    _breathCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bool showBars = widget.isActive && widget.showMiniBarsWhenActive;
+    return Semantics(
+      button: true,
+      excludeSemantics: true,
+      label: widget.semanticLabel,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: widget.onTap,
+        child: SizedBox(
+          width: 40,
+          height: 40,
+          child: Center(
+            child: AnimatedSwitcher(
+              duration: AppMotion.reduceMotionOf(context)
+                  ? Duration.zero
+                  : const Duration(milliseconds: 180),
+              child: showBars
+                  ? MiniVoiceBarsIndicator(
+                      key: const ValueKey<String>('pure_mini_bars'),
+                      color: widget.dotColor,
+                      size: const Size(13, 11),
+                    )
+                  : AnimatedBuilder(
+                      key: const ValueKey<String>('pure_breath_dot'),
+                      animation: _breathCtrl,
+                      builder: (context, _) {
+                        final double pulse = _breathCtrl.value;
+                        final double alpha = widget.isActive
+                            ? 0.96
+                            : (0.56 + 0.36 * pulse);
+                        return Container(
+                          width: 7,
+                          height: 7,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: widget.dotColor.withValues(alpha: alpha),
+                            boxShadow: <BoxShadow>[
+                              BoxShadow(
+                                color: widget.dotColor.withValues(
+                                  alpha: widget.isActive ? 0.38 : 0.20 * pulse,
+                                ),
+                                blurRadius: widget.isActive ? 6 : 4,
+                                spreadRadius: widget.isActive ? 1.0 : 0.4,
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+            ),
+          ),
         ),
       ),
     );

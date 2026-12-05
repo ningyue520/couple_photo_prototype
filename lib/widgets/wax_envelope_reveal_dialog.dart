@@ -13,12 +13,14 @@ import '../services/album_library_store.dart';
 import '../services/haptics_service.dart';
 import '../services/media_import_service.dart';
 import '../services/sound_service.dart';
+import '../services/voice_note_service.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
 import 'glass_toast.dart';
 import 'spring_pressable.dart';
+import 'voice_note_bar.dart';
 
 /// 展示「火漆时光胶囊信 · 奢侈品实体开箱级 2150ms 五拍 120Hz 动效与阅读画布」：
 /// - 待拆态：信封 ±3px 呼吸微悬浮 + 45° 纸面丝绸斜光 + 有机融蜡火漆 45° 镜面高光扫光；
@@ -449,6 +451,7 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
 
   @override
   void dispose() {
+    unawaited(VoiceNoteService.instance.stopPlayback());
     _crackHapticTimer?.cancel();
     _flapHapticTimer?.cancel();
     _revealCtrl.removeStatusListener(_onRevealStatus);
@@ -505,6 +508,7 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
   }
 
   void _replayAnimation() {
+    unawaited(VoiceNoteService.instance.stopPlayback());
     final reduceMotion = AppMotion.reduceMotionOf(context);
     setState(() {
       _interactiveReadingReady = false;
@@ -1591,14 +1595,16 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
                           // 右下角永久淡雅「有机融蜡已破蜡火漆残印」
                           Positioned(
                             right: 0,
-                            bottom: 0,
-                            child: Opacity(
-                              opacity: 0.26,
-                              child: WaxSealMedallionWidget(
-                                key: const Key('capsule_broken_wax_remnant'),
-                                style: style,
-                                size: 58,
-                                brokenRemnant: true,
+                            bottom: capsule.hasVoiceNote ? 74 : 0,
+                            child: IgnorePointer(
+                              child: Opacity(
+                                opacity: 0.26,
+                                child: WaxSealMedallionWidget(
+                                  key: const Key('capsule_broken_wax_remnant'),
+                                  style: style,
+                                  size: 58,
+                                  brokenRemnant: true,
+                                ),
                               ),
                             ),
                           ),
@@ -1774,6 +1780,19 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
                                   const SizedBox(width: 58),
                                 ],
                               ),
+                              if (capsule.hasVoiceNote) ...<Widget>[
+                                const SizedBox(height: 16),
+                                Divider(height: 1, color: theme.dividerColor),
+                                const SizedBox(height: 14),
+                                VoiceNoteRecorderPlayerBar(
+                                  key: const Key('capsule_reveal_voice_bar'),
+                                  theme: theme,
+                                  targetKey: 'capsule_${capsule.id}',
+                                  note: capsule.voiceNote,
+                                  readOnly: true,
+                                  compact: compact,
+                                ),
+                              ],
                             ],
                           ),
                         ],

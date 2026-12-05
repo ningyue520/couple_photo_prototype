@@ -1,0 +1,1842 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:math' as math;
+import 'dart:ui' as ui;
+
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../models/milestone_model.dart';
+import '../models/time_capsule_model.dart';
+import '../services/album_library_store.dart';
+import '../services/haptics_service.dart';
+import '../services/media_import_service.dart';
+import '../services/memory_interaction_store.dart';
+import '../services/milestone_timeline_service.dart';
+import '../services/rituals_store.dart';
+import '../theme/app_theme.dart';
+import '../theme/gallery_theme_pack.dart';
+import '../theme/theme_typography.dart';
+import '../utils/image_providers.dart';
+import '../widgets/gallery_page_route.dart';
+import '../widgets/glass_toast.dart';
+import '../widgets/optical_surface_card.dart';
+import '../widgets/spring_pressable.dart';
+import '../widgets/wax_envelope_reveal_dialog.dart';
+import 'photo_viewer_page.dart';
+
+/// 以柔光景深转场打开「我们的里程碑」时光纵轴页。
+Future<void> openLoveMilestonesPage(
+  BuildContext context, {
+  required AlbumLibraryStore libraryStore,
+  required MemoryInteractionStore interactionStore,
+  RitualsStore? ritualsStore,
+  MediaImportService? mediaService,
+}) {
+  return Navigator.of(context).push<void>(
+    GalleryPageRoute<void>(
+      builder: (_) => LoveMilestonesPage(
+        libraryStore: libraryStore,
+        interactionStore: interactionStore,
+        ritualsStore: ritualsStore,
+        mediaService: mediaService,
+      ),
+    ),
+  );
+}
+
+/// V9.0-M4「我们的里程碑」极简时光纵轴与一键离屏高清纪念长卡页：
+/// - 极净 60-30-10 纯色画布 + `Q1` 等宽大年份标尺 + `Q2` 光学细边双层柔影浮卡；
+/// - 主体采用单一 `CustomScrollView` + `SliverList.builder`（零 `shrinkWrap`）；
+/// - 严格隔离回收站、暗室与未启封时光胶囊，点击照片/已启封胶囊可一键重温；
+/// - 一键离屏 `ui.PictureRecorder` + `Canvas` 绘制 `1080px` 宽、`<= 3200px` 高纯色长卡，
+///   落盘 `cacheDir/shared_postcards/` 经文件路径通道保存或分享，彻底规避 OOM。
+class LoveMilestonesPage extends StatefulWidget {
+  const LoveMilestonesPage({
+    super.key,
+    required this.libraryStore,
+    required this.interactionStore,
+    this.ritualsStore,
+    this.mediaService,
+  });
+
+  final AlbumLibraryStore libraryStore;
+  final MemoryInteractionStore interactionStore;
+  final RitualsStore? ritualsStore;
+  final MediaImportService? mediaService;
+
+  @override
+  State<LoveMilestonesPage> createState() => _LoveMilestonesPageState();
+}
+
+class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
+  bool _descending = true;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.libraryStore.addListener(_onStoreChanged);
+    widget.interactionStore.addListener(_onStoreChanged);
+    widget.ritualsStore?.addListener(_onStoreChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant LoveMilestonesPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.libraryStore != widget.libraryStore) {
+      oldWidget.libraryStore.removeListener(_onStoreChanged);
+      widget.libraryStore.addListener(_onStoreChanged);
+    }
+    if (oldWidget.interactionStore != widget.interactionStore) {
+      oldWidget.interactionStore.removeListener(_onStoreChanged);
+      widget.interactionStore.addListener(_onStoreChanged);
+    }
+    if (oldWidget.ritualsStore != widget.ritualsStore) {
+      oldWidget.ritualsStore?.removeListener(_onStoreChanged);
+      widget.ritualsStore?.addListener(_onStoreChanged);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.libraryStore.removeListener(_onStoreChanged);
+    widget.interactionStore.removeListener(_onStoreChanged);
+    widget.ritualsStore?.removeListener(_onStoreChanged);
+    super.dispose();
+  }
+
+  void _onStoreChanged() {
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  AdaptivePhotoTheme _resolveTheme() {
+    final themeId = widget.libraryStore.effectiveGalleryTheme();
+    return AdaptivePhotoTheme.fromGalleryTheme(
+      themeId: themeId,
+      ambientTintEnabled: false,
+    );
+  }
+
+  void _toggleSortOrder() {
+    unawaited(HapticsService.instance.trigger(HapticCue.glassSwitch));
+    setState(() {
+      _descending = !_descending;
+    });
+  }
+
+  Future<void> _handleNodeTap(
+    LoveMilestoneNode node,
+    AdaptivePhotoTheme theme,
+  ) async {
+    final capsule = node.capsule;
+    if (capsule != null && capsule.isOpened) {
+      unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
+      await showTimeCapsuleRevealExperience(
+        context,
+        theme: theme,
+        capsule: capsule,
+        libraryStore: widget.libraryStore,
+        isReplay: true,
+        mediaService: widget.mediaService,
+      );
+      return;
+    }
+
+    final entry = node.photoEntry;
+    if (entry != null) {
+      unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
+      _openPhotoEntry(entry);
+    }
+  }
+
+  void _openPhotoEntry(LibraryPhotoEntry entry) {
+    final latestAlbum = widget.libraryStore.albumById(entry.album.albumId);
+    final publicPhotos = latestAlbum == null
+        ? <LibraryPhotoEntry>[entry]
+        : latestAlbum.photos
+              .where(
+                (p) =>
+                    !MilestoneTimelineService.isForbiddenPrivatePath(
+                      p.assetPath,
+                    ) &&
+                    !MilestoneTimelineService.isForbiddenPrivatePath(
+                      p.motionVideoPath,
+                    ),
+              )
+              .map((p) => LibraryPhotoEntry(album: latestAlbum, photo: p))
+              .toList(growable: false);
+
+    final viewerEntries = publicPhotos.isNotEmpty
+        ? publicPhotos
+        : <LibraryPhotoEntry>[entry];
+    final targetIdx = viewerEntries.indexWhere(
+      (item) => item.photo.id == entry.photo.id,
+    );
+    final initialIndex = targetIdx >= 0 ? targetIdx : 0;
+
+    final screenWidth = MediaQuery.sizeOf(context).width;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final thumbProviders = <String, ImageProvider>{
+      for (final item in viewerEntries)
+        item.photo.id: PhotoImageProviders.stillForTier(
+          item.photo.assetPath,
+          tier: PhotoDecodeTier.microGrid,
+          logicalScreenWidth: screenWidth,
+          devicePixelRatio: dpr,
+          isAnimated: item.photo.isAnimatedImage,
+          sha256: item.photo.sha256,
+        ),
+    };
+
+    Navigator.of(context).push<void>(
+      GalleryPageRoute<void>(
+        builder: (_) => PhotoViewerPage(
+          entries: viewerEntries,
+          initialIndex: initialIndex,
+          libraryStore: widget.libraryStore,
+          interactionStore: widget.interactionStore,
+          thumbnailProviders: thumbProviders,
+          ritualsStore: widget.ritualsStore,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openExportPosterSheet(
+    List<LoveMilestoneNode> nodes,
+    AdaptivePhotoTheme theme,
+  ) async {
+    unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
+    if (nodes.isEmpty) {
+      GlassToast.show(
+        context,
+        '尚无里程碑节点，先收录第一帧回忆吧',
+        theme: theme,
+        icon: Icons.timeline_rounded,
+      );
+      return;
+    }
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      barrierColor: const Color(0x661C1917),
+      builder: (_) => _MilestonePosterExportSheet(
+        initialThemeId: widget.libraryStore.effectiveGalleryTheme(),
+        coupleLabel: widget.libraryStore.coupleLabel,
+        togetherDays: widget.libraryStore.togetherDays,
+        nodes: nodes,
+        mediaService: widget.mediaService ?? MediaImportService.instance,
+      ),
+    );
+  }
+
+  List<_TimelineSliverRow> _buildFlattenedRows(List<LoveMilestoneNode> nodes) {
+    if (nodes.isEmpty) return const <_TimelineSliverRow>[];
+    final rows = <_TimelineSliverRow>[];
+    final yearCounts = <int, int>{};
+    for (final node in nodes) {
+      yearCounts[node.year] = (yearCounts[node.year] ?? 0) + 1;
+    }
+
+    int? activeYear;
+    for (var i = 0; i < nodes.length; i++) {
+      final node = nodes[i];
+      final bool isYearStart = activeYear != node.year;
+      if (isYearStart) {
+        activeYear = node.year;
+        rows.add(
+          _YearHeaderSliverRow(
+            year: node.year,
+            nodeCount: yearCounts[node.year] ?? 1,
+            isFirstSection: rows.isEmpty,
+          ),
+        );
+      }
+      final bool isLastInYear =
+          i + 1 >= nodes.length || nodes[i + 1].year != node.year;
+      rows.add(
+        _MilestoneNodeSliverRow(
+          node: node,
+          isFirstInYear: isYearStart,
+          isLastInYear: isLastInYear,
+        ),
+      );
+    }
+    return rows;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = _resolveTheme();
+    final media = MediaQuery.of(context);
+    final screenWidth = media.size.width;
+    final dpr = media.devicePixelRatio;
+    final bool isWide = screenWidth >= 560;
+    final bool isCompact = screenWidth <= 350;
+    final double hPad = isWide ? 28.0 : (isCompact ? 14.0 : 20.0);
+    final double maxStageWidth = isWide ? 560.0 : double.infinity;
+
+    final nodes = MilestoneTimelineService.build(
+      libraryStore: widget.libraryStore,
+      interactionStore: widget.interactionStore,
+      ritualsStore: widget.ritualsStore,
+      descending: _descending,
+    );
+    final rows = _buildFlattenedRows(nodes);
+
+    Widget constrainStage(Widget child) {
+      if (!isWide) return child;
+      return Center(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxWidth: maxStageWidth),
+          child: child,
+        ),
+      );
+    }
+
+    final int? earliestYear = nodes.isEmpty
+        ? null
+        : nodes.map((e) => e.year).reduce(math.min);
+    final int? latestYear = nodes.isEmpty
+        ? null
+        : nodes.map((e) => e.year).reduce(math.max);
+    final String spanText = earliestYear == null
+        ? '时光纵轴 · 自动收录重要时刻'
+        : (earliestYear == latestYear
+              ? '$earliestYear · 共 ${nodes.length.toString().padLeft(2, '0')} 个重要节点'
+              : '$earliestYear–$latestYear · 共 ${nodes.length.toString().padLeft(2, '0')} 个重要节点');
+
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: SystemUiOverlayStyle(
+        statusBarColor: Colors.transparent,
+        statusBarIconBrightness: theme.statusBarIconBrightness,
+        statusBarBrightness: theme.isLight ? Brightness.light : Brightness.dark,
+      ),
+      child: Scaffold(
+        key: const Key('love_milestones_page'),
+        backgroundColor: theme.canvasBase,
+        body: SafeArea(
+          bottom: false,
+          child: CustomScrollView(
+            physics: const BouncingScrollPhysics(
+              parent: AlwaysScrollableScrollPhysics(),
+            ),
+            slivers: <Widget>[
+              // 顶部极净刊头：工具栏 + 出版物大标题 + 等宽节点计数
+              SliverToBoxAdapter(
+                child: constrainStage(
+                  Padding(
+                    padding: EdgeInsets.fromLTRB(hPad, 10, hPad, 14),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        Row(
+                          children: <Widget>[
+                            Semantics(
+                              button: true,
+                              label: '返回',
+                              child: SpringPressable(
+                                key: const Key('milestones_back_btn'),
+                                onTap: () => Navigator.of(context).maybePop(),
+                                borderRadius: 999,
+                                rippleColor: theme.accent,
+                                child: Container(
+                                  width: 36,
+                                  height: 36,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    color: theme.cardSurfaceBg,
+                                    border: Border.all(
+                                      color: theme.cardBorderColor,
+                                      width: theme.cardBorderWidth,
+                                    ),
+                                  ),
+                                  child: Icon(
+                                    Icons.arrow_back_ios_new_rounded,
+                                    size: 16,
+                                    color: theme.textPrimary,
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const Spacer(),
+                            Semantics(
+                              button: true,
+                              label: _descending ? '当前最新在上，点击切换正序' : '当前正序，点击切换最新在上',
+                              child: SpringPressable(
+                                key: const Key('milestones_sort_toggle_btn'),
+                                onTap: _toggleSortOrder,
+                                borderRadius: 999,
+                                rippleColor: theme.accent,
+                                child: Container(
+                                  width: 36,
+                                  height: 36,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    color: theme.cardSurfaceBg,
+                                    border: Border.all(
+                                      color: theme.cardBorderColor,
+                                      width: theme.cardBorderWidth,
+                                    ),
+                                  ),
+                                  child: Icon(
+                                    _descending
+                                        ? Icons.south_rounded
+                                        : Icons.north_rounded,
+                                    size: 16,
+                                    color: theme.textSecondary,
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Flexible(
+                              child: Semantics(
+                                button: true,
+                                label: '导出长卡',
+                                child: SpringPressable(
+                                  key: const Key('milestones_export_poster_btn'),
+                                  onTap: () =>
+                                      _openExportPosterSheet(nodes, theme),
+                                  borderRadius: 999,
+                                  rippleColor: theme.accent,
+                                  child: Container(
+                                    padding: EdgeInsets.symmetric(
+                                      horizontal: isCompact ? 11 : 13,
+                                      vertical: 8,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      borderRadius: BorderRadius.circular(999),
+                                      color: nodes.isEmpty
+                                          ? theme.cardSurfaceBg
+                                          : theme.controlActiveBg,
+                                      border: Border.all(
+                                        color: theme.cardBorderColor,
+                                        width: theme.cardBorderWidth,
+                                      ),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: <Widget>[
+                                        Icon(
+                                          Icons.ios_share_rounded,
+                                          size: 14,
+                                          color: nodes.isEmpty
+                                              ? theme.textSecondary
+                                              : theme.controlActiveFg,
+                                        ),
+                                        const SizedBox(width: 5),
+                                        Flexible(
+                                          child: Text(
+                                            '导出长卡',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: ThemeTypography.metaStyle(
+                                              color: nodes.isEmpty
+                                                  ? theme.textSecondary
+                                                  : theme.controlActiveFg,
+                                              fontSize: isCompact ? 11.4 : 12.2,
+                                              fontWeight: FontWeight.w500,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 16),
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          children: <Widget>[
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  Text(
+                                    '我们的里程碑',
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: ThemeTypography.titleStyle(
+                                      color: theme.textPrimary,
+                                      fontSize: isCompact ? 22 : 26,
+                                      letterSpacing:
+                                          theme.pack.titleLetterSpacing * 0.8,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    spanText,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: ThemeTypography.monoMetaStyle(
+                                      color: theme.textSecondary,
+                                      fontSize: isCompact ? 11.0 : 11.6,
+                                      letterSpacing: 0.25,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            if (nodes.isNotEmpty) ...<Widget>[
+                              const SizedBox(width: 10),
+                              Column(
+                                crossAxisAlignment: CrossAxisAlignment.end,
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  Text(
+                                    nodes.length.toString().padLeft(2, '0'),
+                                    style: ThemeTypography.displayNumeralStyle(
+                                      color: theme.accent,
+                                      fontSize: isCompact ? 26 : 30,
+                                    ),
+                                  ),
+                                  Text(
+                                    'NODES',
+                                    style: ThemeTypography.monoMetaStyle(
+                                      color: theme.textSecondary,
+                                      fontSize: 9.5,
+                                      letterSpacing: 1.0,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ],
+                        ),
+                        const SizedBox(height: 12),
+                        Container(
+                          height: 0.6,
+                          color: theme.dividerColor,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+
+              if (nodes.isEmpty)
+                SliverToBoxAdapter(
+                  child: constrainStage(
+                    Padding(
+                      padding: EdgeInsets.fromLTRB(hPad, 24, hPad, 32),
+                      child: _buildEmptyState(theme: theme, compact: isCompact),
+                    ),
+                  ),
+                )
+              else
+                SliverPadding(
+                  padding: EdgeInsets.symmetric(horizontal: hPad),
+                  sliver: SliverList.builder(
+                    itemCount: rows.length,
+                    itemBuilder: (context, index) {
+                      final row = rows[index];
+                      return constrainStage(
+                        switch (row) {
+                          _YearHeaderSliverRow() => _buildYearHeaderRow(
+                            row: row,
+                            theme: theme,
+                            compact: isCompact,
+                          ),
+                          _MilestoneNodeSliverRow() => _buildMilestoneNodeRow(
+                            row: row,
+                            theme: theme,
+                            compact: isCompact,
+                            screenWidth: screenWidth,
+                            dpr: dpr,
+                          ),
+                        },
+                      );
+                    },
+                  ),
+                ),
+
+              SliverToBoxAdapter(
+                child: SizedBox(height: media.padding.bottom + 36),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildEmptyState({
+    required AdaptivePhotoTheme theme,
+    required bool compact,
+  }) {
+    return OpticalSurfaceCard(
+      key: const Key('milestones_empty_state'),
+      theme: theme,
+      compact: true,
+      padding: EdgeInsets.symmetric(
+        horizontal: compact ? 18 : 24,
+        vertical: compact ? 28 : 36,
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Container(
+            width: 48,
+            height: 48,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: theme.accentSoft,
+            ),
+            child: Icon(
+              Icons.timeline_rounded,
+              size: 22,
+              color: theme.accent,
+            ),
+          ),
+          const SizedBox(height: 14),
+          Text(
+            '时光纵轴静候第一帧',
+            textAlign: TextAlign.center,
+            style: ThemeTypography.sectionHeadingStyle(
+              color: theme.textPrimary,
+              fontSize: 16,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            '导入第一张合照、设下纪念日或启封时光信后，这里会安静为你串联每一个值得铭记的节点。',
+            textAlign: TextAlign.center,
+            style: ThemeTypography.editorialCaptionStyle(
+              color: theme.textSecondary,
+              fontSize: 12.6,
+              height: 1.55,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildYearHeaderRow({
+    required _YearHeaderSliverRow row,
+    required AdaptivePhotoTheme theme,
+    required bool compact,
+  }) {
+    return Padding(
+      padding: EdgeInsets.only(
+        top: row.isFirstSection ? 4 : 18,
+        bottom: 10,
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: <Widget>[
+          Text(
+            row.year.toString(),
+            style: ThemeTypography.displayNumeralStyle(
+              color: theme.textPrimary,
+              fontSize: compact ? 24 : 28,
+              letterSpacing: -0.4,
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Container(
+              height: 0.6,
+              color: theme.dividerColor,
+            ),
+          ),
+          const SizedBox(width: 10),
+          Text(
+            '${row.nodeCount.toString().padLeft(2, '0')} 节点',
+            style: ThemeTypography.monoMetaStyle(
+              color: theme.textSecondary,
+              fontSize: 11,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMilestoneNodeRow({
+    required _MilestoneNodeSliverRow row,
+    required AdaptivePhotoTheme theme,
+    required bool compact,
+    required double screenWidth,
+    required double dpr,
+  }) {
+    final node = row.node;
+    final bool canOpen = node.hasCapsule || node.hasPhoto;
+    final double cardRadius = (theme.cardRadius - 4).clamp(12.0, 20.0);
+    final double railWidth = compact ? 20.0 : 24.0;
+    final double lineCenterX = railWidth * 0.5;
+    final double thumbSize = compact ? 52.0 : 62.0;
+
+    return Padding(
+      padding: EdgeInsets.only(bottom: row.isLastInYear ? 6 : 12),
+      child: Stack(
+        children: <Widget>[
+          // 纵轴细线（利用 Stack + Positioned 避免 IntrinsicHeight 二次测量）
+          Positioned(
+            left: lineCenterX - 0.3,
+            top: row.isFirstInYear ? 22 : 0,
+            bottom: row.isLastInYear ? 18 : 0,
+            width: 0.6,
+            child: DecoratedBox(
+              decoration: BoxDecoration(color: theme.dividerColor),
+            ),
+          ),
+          // 纵轴节点圆点
+          Positioned(
+            left: lineCenterX - 4.5,
+            top: 18,
+            child: Container(
+              width: 9,
+              height: 9,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: theme.accent,
+                border: Border.all(
+                  color: theme.canvasBase,
+                  width: 1.8,
+                ),
+              ),
+            ),
+          ),
+          // 右侧极净纯色卡片
+          Padding(
+            padding: EdgeInsets.only(left: railWidth + (compact ? 6 : 8)),
+            child: SpringPressable(
+              key: Key('milestone_node_${node.id}'),
+              onTap: canOpen ? () => _handleNodeTap(node, theme) : null,
+              borderRadius: cardRadius,
+              pressedScale: 0.985,
+              rippleColor: theme.accent,
+              child: OpticalRimOverlay(
+                theme: theme,
+                borderRadius: cardRadius,
+                child: Container(
+                  padding: EdgeInsets.fromLTRB(
+                    compact ? 12 : 14,
+                    12,
+                    compact ? 12 : 14,
+                    12,
+                  ),
+                  decoration: BoxDecoration(
+                    color: theme.cardSurfaceBg,
+                    borderRadius: BorderRadius.circular(cardRadius),
+                    border: Border.all(
+                      color: theme.cardBorderColor,
+                      width: theme.cardBorderWidth,
+                    ),
+                    boxShadow: theme.opticalCardShadows(compact: true),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: <Widget>[
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 7,
+                              vertical: 2.5,
+                            ),
+                            decoration: BoxDecoration(
+                              color: theme.accentSoft,
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: Text(
+                              node.badgeLabel,
+                              style: ThemeTypography.monoMetaStyle(
+                                color: theme.accent,
+                                fontSize: 10.4,
+                                fontWeight: FontWeight.w600,
+                                letterSpacing: 0.4,
+                              ),
+                            ),
+                          ),
+                          Text(
+                            node.dateLabel,
+                            style: ThemeTypography.monoMetaStyle(
+                              color: theme.textSecondary,
+                              fontSize: 11.2,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                Text(
+                                  node.title,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.sectionHeadingStyle(
+                                    color: theme.textPrimary,
+                                    fontSize: compact ? 14.2 : 15.0,
+                                  ),
+                                ),
+                                const SizedBox(height: 3),
+                                Text(
+                                  node.subtitle,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.editorialCaptionStyle(
+                                    color: theme.textSecondary,
+                                    fontSize: compact ? 11.6 : 12.2,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          if (node.photoEntry != null) ...<Widget>[
+                            const SizedBox(width: 10),
+                            _buildNodeThumbnail(
+                              entry: node.photoEntry!,
+                              size: thumbSize,
+                              theme: theme,
+                              screenWidth: screenWidth,
+                              dpr: dpr,
+                            ),
+                          ] else if (node.capsule != null) ...<Widget>[
+                            const SizedBox(width: 10),
+                            _buildCapsuleBadgeThumb(
+                              capsule: node.capsule!,
+                              size: thumbSize,
+                              theme: theme,
+                            ),
+                          ],
+                        ],
+                      ),
+                      if (canOpen) ...<Widget>[
+                        const SizedBox(height: 8),
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            Flexible(
+                              child: Text(
+                                node.hasCapsule ? '重读这封时光信' : '重温这一帧',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ThemeTypography.metaStyle(
+                                  color: theme.textSecondary,
+                                  fontSize: 11.0,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 2),
+                            Icon(
+                              Icons.chevron_right_rounded,
+                              size: 14,
+                              color: theme.textSecondary,
+                            ),
+                          ],
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildNodeThumbnail({
+    required LibraryPhotoEntry entry,
+    required double size,
+    required AdaptivePhotoTheme theme,
+    required double screenWidth,
+    required double dpr,
+  }) {
+    final provider = PhotoImageProviders.stillForTier(
+      entry.photo.assetPath,
+      tier: PhotoDecodeTier.microGrid,
+      logicalScreenWidth: screenWidth,
+      devicePixelRatio: dpr,
+      isAnimated: entry.photo.isAnimatedImage,
+      sha256: entry.photo.sha256,
+    );
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(10),
+      child: Container(
+        width: size,
+        height: size,
+        color: theme.surfaceSecondary,
+        child: Image(
+          image: provider,
+          width: size,
+          height: size,
+          fit: BoxFit.cover,
+          gaplessPlayback: true,
+          filterQuality: FilterQuality.low,
+          errorBuilder: (_, _, _) => Icon(
+            Icons.photo_outlined,
+            size: 20,
+            color: theme.textSecondary,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCapsuleBadgeThumb({
+    required TimeCapsuleEntry capsule,
+    required double size,
+    required AdaptivePhotoTheme theme,
+  }) {
+    return Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(10),
+        color: theme.surfaceSecondary,
+        border: Border.all(
+          color: theme.cardBorderColor,
+          width: theme.cardBorderWidth,
+        ),
+      ),
+      child: Icon(
+        Icons.mark_email_read_outlined,
+        size: 22,
+        color: capsule.sealStyle.waxColor,
+      ),
+    );
+  }
+}
+
+sealed class _TimelineSliverRow {
+  const _TimelineSliverRow();
+}
+
+class _YearHeaderSliverRow extends _TimelineSliverRow {
+  const _YearHeaderSliverRow({
+    required this.year,
+    required this.nodeCount,
+    required this.isFirstSection,
+  });
+
+  final int year;
+  final int nodeCount;
+  final bool isFirstSection;
+}
+
+class _MilestoneNodeSliverRow extends _TimelineSliverRow {
+  const _MilestoneNodeSliverRow({
+    required this.node,
+    required this.isFirstInYear,
+    required this.isLastInYear,
+  });
+
+  final LoveMilestoneNode node;
+  final bool isFirstInYear;
+  final bool isLastInYear;
+}
+
+/// 底部纯色纪念长卡导出确认面板（6 套纯色皮肤一键切换 + 离屏 Canvas 写盘保存/分享）。
+class _MilestonePosterExportSheet extends StatefulWidget {
+  const _MilestonePosterExportSheet({
+    required this.initialThemeId,
+    required this.coupleLabel,
+    required this.togetherDays,
+    required this.nodes,
+    required this.mediaService,
+  });
+
+  final GalleryThemeId initialThemeId;
+  final String coupleLabel;
+  final int? togetherDays;
+  final List<LoveMilestoneNode> nodes;
+  final MediaImportService mediaService;
+
+  @override
+  State<_MilestonePosterExportSheet> createState() =>
+      _MilestonePosterExportSheetState();
+}
+
+class _MilestonePosterExportSheetState
+    extends State<_MilestonePosterExportSheet> {
+  late GalleryThemeId _selectedThemeId;
+  bool _exporting = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _selectedThemeId = widget.initialThemeId;
+  }
+
+  AdaptivePhotoTheme get _sheetTheme => AdaptivePhotoTheme.fromGalleryTheme(
+    themeId: _selectedThemeId,
+    ambientTintEnabled: false,
+  );
+
+  Future<void> _runExport({required bool share}) async {
+    if (_exporting) return;
+    setState(() => _exporting = true);
+    String? tempPath;
+    try {
+      unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
+      final rendered = await MilestonePosterRenderer.renderToTempPng(
+        nodes: widget.nodes,
+        coupleLabel: widget.coupleLabel,
+        togetherDays: widget.togetherDays,
+        themePack: GalleryThemePack.of(_selectedThemeId),
+      );
+      if (!mounted) return;
+      tempPath = rendered?.filePath;
+      if (tempPath == null || tempPath.isEmpty) {
+        GlassToast.show(
+          context,
+          '生成里程碑长卡失败，请稍后重试',
+          theme: _sheetTheme,
+          icon: Icons.error_outline_rounded,
+        );
+        return;
+      }
+
+      final fileName =
+          'withyou_milestones_${DateTime.now().millisecondsSinceEpoch}.png';
+      final result = share
+          ? await widget.mediaService.shareFile(
+              tempPath,
+              mimeType: 'image/png',
+              fileName: fileName,
+              text: '${widget.coupleLabel} · 我们的里程碑',
+            )
+          : await widget.mediaService.saveFileToGallery(
+              tempPath,
+              displayName: fileName,
+              mimeType: 'image/png',
+            );
+      if (!mounted) return;
+
+      if (result.ok) {
+        unawaited(HapticsService.instance.trigger(HapticCue.polaroidDrop));
+        GlassToast.show(
+          context,
+          share
+              ? '已调起系统分享里程碑长卡'
+              : '里程碑长卡已保存至 ${result.label ?? '系统相册'}',
+          theme: _sheetTheme,
+          icon: Icons.check_circle_outline_rounded,
+        );
+        Navigator.of(context).maybePop();
+      } else {
+        GlassToast.show(
+          context,
+          share ? '打开分享面板失败，请稍后重试' : '保存长卡失败，请检查相册权限',
+          theme: _sheetTheme,
+          icon: Icons.error_outline_rounded,
+        );
+      }
+    } catch (_) {
+      if (mounted) {
+        GlassToast.show(
+          context,
+          '导出纪念长卡异常，请稍后重试',
+          theme: _sheetTheme,
+          icon: Icons.error_outline_rounded,
+        );
+      }
+    } finally {
+      if (!share && tempPath != null) {
+        try {
+          final file = File(tempPath);
+          if (await file.exists()) {
+            await file.delete();
+          }
+        } catch (_) {}
+      }
+      if (mounted) {
+        setState(() => _exporting = false);
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = _sheetTheme;
+    final media = MediaQuery.of(context);
+    final bool compact = media.size.width <= 350;
+    final featured = MilestonePosterRenderer.selectFeaturedNodes(widget.nodes);
+
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+        10,
+        0,
+        10,
+        media.padding.bottom > 0 ? media.padding.bottom + 6 : 12,
+      ),
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxHeight: (media.size.height * 0.80).clamp(280.0, 560.0),
+        ),
+        child: Container(
+          key: const Key('milestones_export_sheet'),
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+          decoration: BoxDecoration(
+            color: theme.canvasBase,
+            borderRadius: BorderRadius.circular(24),
+            border: Border.all(
+              color: theme.cardBorderColor,
+              width: theme.cardBorderWidth,
+            ),
+          ),
+          child: Material(
+            type: MaterialType.transparency,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                Center(
+                  child: Container(
+                    width: 34,
+                    height: 3.5,
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(99),
+                      color: theme.textSecondary.withValues(alpha: 0.28),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: Text(
+                        '导出纯色纪念长卡',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: ThemeTypography.sectionHeadingStyle(
+                          color: theme.textPrimary,
+                          fontSize: 15.5,
+                        ),
+                      ),
+                    ),
+                    SpringPressable(
+                      onTap: _exporting
+                          ? null
+                          : () => Navigator.of(context).maybePop(),
+                      borderRadius: 999,
+                      rippleColor: theme.accent,
+                      child: Container(
+                        width: 28,
+                        height: 28,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: theme.surfaceSecondary,
+                        ),
+                        child: Icon(
+                          Icons.close_rounded,
+                          size: 16,
+                          color: theme.textSecondary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Flexible(
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        // 精简长卡概览预览卡
+                        OpticalSurfaceCard(
+                          theme: theme,
+                          compact: true,
+                          padding: const EdgeInsets.all(14),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              Text(
+                                'MILESTONES · 1080PX POSTER',
+                                style: ThemeTypography.monoMetaStyle(
+                                  color: theme.accent,
+                                  fontSize: 10.2,
+                                  letterSpacing: 0.8,
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                '${widget.coupleLabel} · 我们的里程碑',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ThemeTypography.sectionHeadingStyle(
+                                  color: theme.textPrimary,
+                                  fontSize: 14.5,
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                '精选 ${featured.length} / ${widget.nodes.length} 个重要节点 · 离线 Canvas 高清直出，不含回收站与暗室照片',
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: ThemeTypography.editorialCaptionStyle(
+                                  color: theme.textSecondary,
+                                  fontSize: 11.6,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 14),
+                        Text(
+                          '选择长卡底纸色',
+                          style: ThemeTypography.metaStyle(
+                            color: theme.textSecondary,
+                            fontSize: 11.6,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: GalleryThemePack.all
+                              .map((pack) {
+                                final selected = pack.id == _selectedThemeId;
+                                return SpringPressable(
+                                  onTap: _exporting
+                                      ? null
+                                      : () => setState(
+                                          () => _selectedThemeId = pack.id,
+                                        ),
+                                  borderRadius: 999,
+                                  rippleColor: theme.accent,
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 6,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      borderRadius: BorderRadius.circular(999),
+                                      color: selected
+                                          ? theme.controlActiveBg
+                                          : theme.cardSurfaceBg,
+                                      border: Border.all(
+                                        color: selected
+                                            ? theme.controlActiveBg
+                                            : theme.cardBorderColor,
+                                        width: theme.cardBorderWidth,
+                                      ),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: <Widget>[
+                                        Container(
+                                          width: 11,
+                                          height: 11,
+                                          decoration: BoxDecoration(
+                                            shape: BoxShape.circle,
+                                            color: pack.canvasBase,
+                                            border: Border.all(
+                                              color: pack.accent,
+                                              width: 1.2,
+                                            ),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 6),
+                                        Text(
+                                          pack.id.label,
+                                          style: ThemeTypography.metaStyle(
+                                            color: selected
+                                                ? theme.controlActiveFg
+                                                : theme.textPrimary,
+                                            fontSize: 11.4,
+                                            fontWeight: selected
+                                                ? FontWeight.w600
+                                                : FontWeight.w400,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                );
+                              })
+                              .toList(growable: false),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: SpringPressable(
+                        key: const Key('milestones_poster_save_btn'),
+                        onTap: _exporting
+                            ? null
+                            : () => _runExport(share: false),
+                        borderRadius: 14,
+                        rippleColor: theme.accent,
+                        child: Container(
+                          height: 44,
+                          alignment: Alignment.center,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(14),
+                            color: theme.controlActiveBg,
+                          ),
+                          child: Text(
+                            _exporting ? '生成中…' : '保存到相册',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.bodyStyle(
+                              color: theme.controlActiveFg,
+                              fontSize: compact ? 13.0 : 13.8,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: SpringPressable(
+                        key: const Key('milestones_poster_share_btn'),
+                        onTap: _exporting
+                            ? null
+                            : () => _runExport(share: true),
+                        borderRadius: 14,
+                        rippleColor: theme.accent,
+                        child: Container(
+                          height: 44,
+                          alignment: Alignment.center,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(14),
+                            color: theme.cardSurfaceBg,
+                            border: Border.all(
+                              color: theme.cardBorderColor,
+                              width: theme.cardBorderWidth,
+                            ),
+                          ),
+                          child: Text(
+                            _exporting ? '准备中…' : '分享长卡',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.bodyStyle(
+                              color: theme.textPrimary,
+                              fontSize: compact ? 13.0 : 13.8,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 离屏 `ui.PictureRecorder` + `Canvas` 纪念长卡渲染器（固定安全宽 `1080px`，控高 `<= 3200px`，零 OOM）。
+class MilestonePosterRenderer {
+  const MilestonePosterRenderer._();
+
+  static const int posterWidth = 1080;
+  static const int maxPosterHeight = 3200;
+  static const int maxExportNodes = 12;
+
+  /// 若节点超过 12 个，保首保尾均匀精选最多 12 个代表性节点，严控成图高度 <= 3200px。
+  static List<LoveMilestoneNode> selectFeaturedNodes(
+    List<LoveMilestoneNode> nodes, {
+    int limit = maxExportNodes,
+  }) {
+    if (nodes.length <= limit) {
+      return List<LoveMilestoneNode>.unmodifiable(nodes);
+    }
+    if (limit <= 1) {
+      return <LoveMilestoneNode>[nodes.first];
+    }
+    final picked = <LoveMilestoneNode>[];
+    final usedIndices = <int>{};
+    for (var i = 0; i < limit; i++) {
+      final rawIdx = (i * (nodes.length - 1) / (limit - 1)).round().clamp(
+        0,
+        nodes.length - 1,
+      );
+      if (usedIndices.add(rawIdx)) {
+        picked.add(nodes[rawIdx]);
+      }
+    }
+    return List<LoveMilestoneNode>.unmodifiable(picked);
+  }
+
+  /// 离屏绘制阳光桌面纯色纪念长卡并写盘至 `shared_postcards/` 临时 PNG 文件。
+  static Future<({String filePath, int width, int height})?> renderToTempPng({
+    required List<LoveMilestoneNode> nodes,
+    required String coupleLabel,
+    required GalleryThemePack themePack,
+    int? togetherDays,
+  }) async {
+    final featured = selectFeaturedNodes(nodes);
+    if (featured.isEmpty) return null;
+
+    const double width = 1080.0;
+    const double padX = 68.0;
+    const double headerHeight = 290.0;
+    const double footerHeight = 148.0;
+    const double itemGap = 22.0;
+
+    final int count = featured.length;
+    final double availableForCards =
+        maxPosterHeight - headerHeight - footerHeight - itemGap * (count - 1);
+    final double cardHeight = (availableForCards / count)
+        .floorToDouble()
+        .clamp(156.0, 206.0);
+    final int totalHeight = math.min(
+      maxPosterHeight,
+      (headerHeight + count * cardHeight + (count - 1) * itemGap + footerHeight)
+          .ceil(),
+    );
+
+    // 预解码少量低分辨率公开缩略图（严格拦截暗室路径并在 finally 全部 dispose）
+    final decodedThumbs = <String, ui.Image>{};
+    try {
+      for (final node in featured) {
+        final photo = node.photoEntry?.photo;
+        if (photo == null) continue;
+        if (MilestoneTimelineService.isForbiddenPrivatePath(photo.assetPath)) {
+          continue;
+        }
+        if (decodedThumbs.containsKey(photo.id)) continue;
+        final img = await _decodeSafeThumb(photo.assetPath, maxEdge: 220);
+        if (img != null) {
+          decodedThumbs[photo.id] = img;
+        }
+      }
+
+      final recorder = ui.PictureRecorder();
+      final canvas = Canvas(
+        recorder,
+        Rect.fromLTWH(0, 0, width, totalHeight.toDouble()),
+      );
+
+      // 1. 纯色画布底面
+      canvas.drawRect(
+        Rect.fromLTWH(0, 0, width, totalHeight.toDouble()),
+        Paint()..color = themePack.canvasBase,
+      );
+
+      // 2. 顶部极净刊头
+      _paintText(
+        canvas,
+        text: 'MILESTONES · OUR TIMELINE',
+        style: ThemeTypography.monoMetaStyle(
+          color: themePack.accent,
+          fontSize: 20,
+          letterSpacing: 2.2,
+          fontWeight: FontWeight.w600,
+        ),
+        offset: const Offset(padX, 68),
+        maxWidth: width - padX * 2 - 140,
+      );
+
+      _paintText(
+        canvas,
+        text: '我们的里程碑',
+        style: ThemeTypography.titleStyle(
+          color: themePack.textPrimary,
+          fontSize: 54,
+          letterSpacing: 1.0,
+        ),
+        offset: const Offset(padX, 108),
+        maxWidth: width - padX * 2 - 140,
+      );
+
+      final subLine = togetherDays != null
+          ? '$coupleLabel · 相伴第 $togetherDays 天'
+          : '$coupleLabel · 珍藏时光纵轴';
+      _paintText(
+        canvas,
+        text: subLine,
+        style: ThemeTypography.metaStyle(
+          color: themePack.textSecondary,
+          fontSize: 24,
+        ),
+        offset: const Offset(padX, 184),
+        maxWidth: width - padX * 2 - 150,
+      );
+
+      // 右上角等宽节点数徽记
+      final countPainter = TextPainter(
+        text: TextSpan(
+          text: nodes.length.toString().padLeft(2, '0'),
+          style: ThemeTypography.displayNumeralStyle(
+            color: themePack.accent,
+            fontSize: 64,
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+        maxLines: 1,
+      )..layout();
+      countPainter.paint(
+        canvas,
+        Offset(width - padX - countPainter.width, 96),
+      );
+      final countCapPainter = TextPainter(
+        text: TextSpan(
+          text: 'NODES',
+          style: ThemeTypography.monoMetaStyle(
+            color: themePack.textSecondary,
+            fontSize: 16,
+            letterSpacing: 2.0,
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+        maxLines: 1,
+      )..layout();
+      countCapPainter.paint(
+        canvas,
+        Offset(width - padX - countCapPainter.width, 168),
+      );
+
+      // 刊头下 1.2px 细线
+      final rulePaint = Paint()
+        ..color = themePack.cardBorder
+        ..strokeWidth = 1.4;
+      canvas.drawLine(
+        const Offset(padX, 244),
+        const Offset(width - padX, 244),
+        rulePaint,
+      );
+
+      // 3. 纵轴连线与节点纯色卡片
+      const double railX = padX + 18.0;
+      const double cardLeft = padX + 54.0;
+      final double cardWidth = width - cardLeft - padX;
+      final double firstDotY = headerHeight + 48.0;
+      final double lastDotY =
+          headerHeight + (count - 1) * (cardHeight + itemGap) + 48.0;
+
+      if (count > 1) {
+        canvas.drawLine(
+          Offset(railX, firstDotY),
+          Offset(railX, lastDotY),
+          Paint()
+            ..color = themePack.cardBorder
+            ..strokeWidth = 2.0,
+        );
+      }
+
+      for (var i = 0; i < count; i++) {
+        final node = featured[i];
+        final double cardTop = headerHeight + i * (cardHeight + itemGap);
+        final double dotY = cardTop + 48.0;
+
+        // 轴点（外环留白 + 内心主色）
+        canvas.drawCircle(
+          Offset(railX, dotY),
+          11.0,
+          Paint()..color = themePack.canvasBase,
+        );
+        canvas.drawCircle(
+          Offset(railX, dotY),
+          7.0,
+          Paint()..color = themePack.accent,
+        );
+
+        final cardRect = Rect.fromLTWH(cardLeft, cardTop, cardWidth, cardHeight);
+        final cardRRect = RRect.fromRectAndRadius(
+          cardRect,
+          const Radius.circular(26),
+        );
+
+        // 轻柔偏移影
+        if (themePack.shadowStrength > 0.01) {
+          canvas.drawRRect(
+            cardRRect.shift(const Offset(0, 6)),
+            Paint()
+              ..color = themePack.opticalShadowInk.withValues(
+                alpha: themePack.isDark ? 0.24 : 0.06,
+              )
+              ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 12),
+          );
+        }
+
+        // 纯色卡片填充 + 光学细描边
+        canvas.drawRRect(cardRRect, Paint()..color = themePack.cardSurface);
+        canvas.drawRRect(
+          cardRRect,
+          Paint()
+            ..color = themePack.cardBorder
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.4,
+        );
+
+        final ui.Image? thumb = node.photoEntry != null
+            ? decodedThumbs[node.photoEntry!.photo.id]
+            : null;
+        final double thumbSide = (cardHeight - 44.0).clamp(108.0, 146.0);
+        final double textMaxWidth = thumb != null
+            ? cardWidth - 56 - thumbSide - 24
+            : cardWidth - 56;
+
+        // 微标胶囊 + 日期
+        final badgeStyle = ThemeTypography.monoMetaStyle(
+          color: themePack.accent,
+          fontSize: 18,
+          fontWeight: FontWeight.w600,
+          letterSpacing: 0.8,
+        );
+        final badgePainter = TextPainter(
+          text: TextSpan(text: node.badgeLabel, style: badgeStyle),
+          textDirection: TextDirection.ltr,
+          maxLines: 1,
+        )..layout();
+        final badgeRect = RRect.fromRectAndRadius(
+          Rect.fromLTWH(
+            cardLeft + 28,
+            cardTop + 22,
+            badgePainter.width + 20,
+            32,
+          ),
+          const Radius.circular(8),
+        );
+        canvas.drawRRect(
+          badgeRect,
+          Paint()
+            ..color = themePack.accent.withValues(
+              alpha: themePack.isDark ? 0.22 : 0.12,
+            ),
+        );
+        badgePainter.paint(canvas, Offset(cardLeft + 38, cardTop + 27));
+
+        _paintText(
+          canvas,
+          text: node.dateLabel,
+          style: ThemeTypography.monoMetaStyle(
+            color: themePack.textSecondary,
+            fontSize: 20,
+          ),
+          offset: Offset(badgeRect.right + 16, cardTop + 26),
+          maxWidth: math.max(80, textMaxWidth - badgeRect.width - 16),
+        );
+
+        // 标题与副标
+        _paintText(
+          canvas,
+          text: node.title,
+          style: ThemeTypography.sectionHeadingStyle(
+            color: themePack.textPrimary,
+            fontSize: 30,
+          ),
+          offset: Offset(cardLeft + 28, cardTop + 66),
+          maxWidth: textMaxWidth,
+          maxLines: 1,
+        );
+
+        _paintText(
+          canvas,
+          text: node.subtitle,
+          style: ThemeTypography.editorialCaptionStyle(
+            color: themePack.textSecondary,
+            fontSize: 21,
+            height: 1.35,
+          ),
+          offset: Offset(cardLeft + 28, cardTop + 112),
+          maxWidth: textMaxWidth,
+          maxLines: 2,
+        );
+
+        // 右侧圆角裁切实景缩略照
+        if (thumb != null) {
+          final dstRect = Rect.fromLTWH(
+            cardRect.right - 24 - thumbSide,
+            cardTop + (cardHeight - thumbSide) * 0.5,
+            thumbSide,
+            thumbSide,
+          );
+          _paintCoverRoundedImage(canvas, thumb, dstRect, radius: 18);
+        }
+      }
+
+      // 4. 底部极净落款
+      final footerY = totalHeight - 86.0;
+      canvas.drawLine(
+        Offset(padX, footerY - 24),
+        Offset(width - padX, footerY - 24),
+        rulePaint,
+      );
+      _paintText(
+        canvas,
+        text: '与你同框 · 离线珍藏',
+        style: ThemeTypography.metaStyle(
+          color: themePack.textSecondary,
+          fontSize: 20,
+        ),
+        offset: Offset(padX, footerY),
+        maxWidth: 460,
+      );
+
+      final todayLabel = LoveMilestoneNode.formatDateLabel(DateTime.now());
+      final datePainter = TextPainter(
+        text: TextSpan(
+          text: todayLabel,
+          style: ThemeTypography.monoMetaStyle(
+            color: themePack.textSecondary,
+            fontSize: 20,
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+        maxLines: 1,
+      )..layout();
+      datePainter.paint(
+        canvas,
+        Offset(width - padX - datePainter.width, footerY),
+      );
+
+      final picture = recorder.endRecording();
+      final ui.Image image = await picture.toImage(posterWidth, totalHeight);
+      Uint8List? bytes;
+      try {
+        final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
+        bytes = byteData?.buffer.asUint8List();
+      } finally {
+        image.dispose();
+        picture.dispose();
+      }
+      if (bytes == null || bytes.isEmpty) return null;
+
+      final dir = Directory(
+        '${Directory.systemTemp.path}${Platform.pathSeparator}shared_postcards',
+      );
+      if (!await dir.exists()) {
+        await dir.create(recursive: true);
+      }
+      final ts = DateTime.now().millisecondsSinceEpoch;
+      final outFile = File(
+        '${dir.path}${Platform.pathSeparator}withyou_milestones_$ts.png',
+      );
+      await outFile.writeAsBytes(bytes, flush: true);
+      return (filePath: outFile.path, width: posterWidth, height: totalHeight);
+    } finally {
+      for (final img in decodedThumbs.values) {
+        img.dispose();
+      }
+    }
+  }
+
+  static void _paintText(
+    Canvas canvas, {
+    required String text,
+    required TextStyle style,
+    required Offset offset,
+    required double maxWidth,
+    int maxLines = 1,
+  }) {
+    final painter = TextPainter(
+      text: TextSpan(text: text, style: style),
+      textDirection: TextDirection.ltr,
+      maxLines: maxLines,
+      ellipsis: '…',
+    )..layout(maxWidth: maxWidth.clamp(1.0, double.infinity));
+    painter.paint(canvas, offset);
+  }
+
+  static void _paintCoverRoundedImage(
+    Canvas canvas,
+    ui.Image image,
+    Rect dst, {
+    required double radius,
+  }) {
+    final double srcW = image.width.toDouble();
+    final double srcH = image.height.toDouble();
+    if (srcW <= 0 || srcH <= 0) return;
+
+    final double srcRatio = srcW / srcH;
+    final double dstRatio = dst.width / dst.height;
+    Rect src;
+    if (srcRatio > dstRatio) {
+      final double cropW = srcH * dstRatio;
+      src = Rect.fromLTWH((srcW - cropW) * 0.5, 0, cropW, srcH);
+    } else {
+      final double cropH = srcW / dstRatio;
+      src = Rect.fromLTWH(0, (srcH - cropH) * 0.5, srcW, cropH);
+    }
+
+    canvas.save();
+    canvas.clipRRect(RRect.fromRectAndRadius(dst, Radius.circular(radius)));
+    canvas.drawImageRect(
+      image,
+      src,
+      dst,
+      Paint()..filterQuality = FilterQuality.medium,
+    );
+    canvas.restore();
+  }
+
+  static Future<ui.Image?> _decodeSafeThumb(
+    String path, {
+    required int maxEdge,
+  }) async {
+    ui.ImmutableBuffer? buffer;
+    ui.ImageDescriptor? descriptor;
+    ui.Codec? codec;
+    try {
+      if (path.startsWith('assets/')) {
+        try {
+          buffer = await ui.ImmutableBuffer.fromAsset(path);
+        } catch (_) {
+          final data = await rootBundle.load(path);
+          buffer = await ui.ImmutableBuffer.fromUint8List(
+            data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
+          );
+        }
+      } else {
+        final file = File(path);
+        if (!await file.exists()) return null;
+        if (await file.length() <= 0) return null;
+        buffer = await ui.ImmutableBuffer.fromFilePath(path);
+      }
+
+      descriptor = await ui.ImageDescriptor.encoded(buffer);
+      final srcW = descriptor.width;
+      final srcH = descriptor.height;
+      int? targetW;
+      int? targetH;
+      if (srcW > 0 && srcH > 0) {
+        final scale = math.min(1.0, maxEdge / math.max(srcW, srcH));
+        if (scale < 1.0) {
+          targetW = math.max(1, (srcW * scale).round());
+          targetH = math.max(1, (srcH * scale).round());
+        }
+      }
+      codec = await descriptor.instantiateCodec(
+        targetWidth: targetW,
+        targetHeight: targetH,
+      );
+      final frame = await codec.getNextFrame();
+      return frame.image;
+    } catch (_) {
+      return null;
+    } finally {
+      codec?.dispose();
+      descriptor?.dispose();
+      buffer?.dispose();
+    }
+  }
+}

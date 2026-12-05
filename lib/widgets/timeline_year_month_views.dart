@@ -1,0 +1,695 @@
+import 'package:material_ui/material_ui.dart';
+
+import '../data/offline_geo_catalog.dart';
+import '../models/album_model.dart';
+import '../services/album_library_store.dart';
+import '../services/haptics_service.dart';
+import '../theme/app_theme.dart';
+import '../theme/theme_typography.dart';
+import '../utils/image_providers.dart';
+import 'optical_surface_card.dart';
+import 'spring_pressable.dart';
+
+/// 照片墙按月聚合组（V9.0-M3 `S1`）。
+@immutable
+class TimelineMonthGroup {
+  const TimelineMonthGroup({
+    required this.year,
+    required this.month,
+    required this.monthKey,
+    required this.displayMonth,
+    required this.entries,
+    required this.topLocations,
+  });
+
+  final int year;
+  final int month;
+
+  /// `'YYYY.MM'`
+  final String monthKey;
+
+  /// `'YYYY · MM'`
+  final String displayMonth;
+
+  final List<LibraryPhotoEntry> entries;
+  final List<String> topLocations;
+
+  String get locationSummary => topLocations.join(' · ');
+}
+
+/// 照片墙按年聚合组（V9.0-M3 `S1`）。
+@immutable
+class TimelineYearGroup {
+  const TimelineYearGroup({
+    required this.year,
+    required this.entries,
+    required this.months,
+    required this.cityNames,
+    required this.coverEntry,
+  });
+
+  final int year;
+  final List<LibraryPhotoEntry> entries;
+  final List<TimelineMonthGroup> months;
+  final List<String> cityNames;
+  final LibraryPhotoEntry coverEntry;
+
+  String get yearLabel => year.toString().padLeft(4, '0');
+  int get cityCount => cityNames.length;
+}
+
+/// 离线纯函数年月分组器：解析照片拍摄日期、聚合月度/年度组并提炼当月/当年足迹地名。
+class TimelinePeriodAggregator {
+  TimelinePeriodAggregator._();
+
+  static final RegExp _ymdPattern = RegExp(
+    r'(\d{4})[./-](\d{1,2})(?:[./-](\d{1,2}))?',
+  );
+
+  static const Set<String> _genericLocations = <String>{
+    '',
+    '此刻',
+    '当下',
+    '本地',
+    '相册',
+    '未知',
+    '未知地点',
+    '日常',
+    '随拍',
+    '回忆',
+  };
+
+  /// 解析照片的 `(year, month)`；优先 `dateLabel`，次选时间戳，兜底相册日期。
+  static ({int year, int month}) resolveYearMonth(LibraryPhotoEntry entry) {
+    final fromLabel = _parseYearMonthString(entry.photo.dateLabel);
+    if (fromLabel != null) return fromLabel;
+
+    final ts = entry.photo.effectiveTakenAtMs;
+    if (ts > 0) {
+      final dt = DateTime.fromMillisecondsSinceEpoch(ts);
+      if (dt.year >= 1970 && dt.year <= 2100) {
+        return (year: dt.year, month: dt.month);
+      }
+    }
+
+    final fromAlbum = _parseYearMonthString(entry.album.date);
+    if (fromAlbum != null) return fromAlbum;
+
+    return (year: 2025, month: 1);
+  }
+
+  static ({int year, int month})? _parseYearMonthString(String raw) {
+    final cleaned = raw.trim();
+    if (cleaned.isEmpty) return null;
+    final match = _ymdPattern.firstMatch(cleaned);
+    if (match == null) return null;
+    final y = int.tryParse(match.group(1)!);
+    final m = int.tryParse(match.group(2)!);
+    if (y == null || m == null || y < 1970 || y > 2100 || m < 1 || m > 12) {
+      return null;
+    }
+    return (year: y, month: m);
+  }
+
+  static String monthKeyOf(int year, int month) =>
+      '${year.toString().padLeft(4, '0')}.${month.toString().padLeft(2, '0')}';
+
+  static String displayMonthOf(int year, int month) =>
+      '${year.toString().padLeft(4, '0')} · ${month.toString().padLeft(2, '0')}';
+
+  static String? resolveLocationLabel(PhotoItem photo) {
+    final manualCity = photo.resolvedCity?.trim();
+    if (manualCity != null &&
+        manualCity.isNotEmpty &&
+        !_genericLocations.contains(manualCity)) {
+      return manualCity;
+    }
+    final resolved = OfflineGeoCatalog.resolvePhoto(photo);
+    if (resolved != null && resolved.city.trim().isNotEmpty) {
+      return resolved.city.trim();
+    }
+    final loc = photo.location.trim();
+    if (loc.isNotEmpty && !_genericLocations.contains(loc)) {
+      return loc;
+    }
+    return null;
+  }
+
+  static List<TimelineMonthGroup> groupByMonth(
+    List<LibraryPhotoEntry> entries,
+  ) {
+    if (entries.isEmpty) return const <TimelineMonthGroup>[];
+    final grouped = <String, List<LibraryPhotoEntry>>{};
+    final meta = <String, ({int year, int month})>{};
+
+    for (final entry in entries) {
+      final ym = resolveYearMonth(entry);
+      final key = monthKeyOf(ym.year, ym.month);
+      meta.putIfAbsent(key, () => ym);
+      grouped.putIfAbsent(key, () => <LibraryPhotoEntry>[]).add(entry);
+    }
+
+    final keys = grouped.keys.toList(growable: false)
+      ..sort((a, b) => b.compareTo(a));
+
+    return keys
+        .map((key) {
+          final ym = meta[key]!;
+          final list = grouped[key]!;
+          final freq = <String, int>{};
+          for (final item in list) {
+            final loc = resolveLocationLabel(item.photo);
+            if (loc != null) {
+              freq[loc] = (freq[loc] ?? 0) + 1;
+            }
+          }
+          final topLocs = freq.entries.toList(growable: false)
+            ..sort((a, b) => b.value.compareTo(a.value));
+          return TimelineMonthGroup(
+            year: ym.year,
+            month: ym.month,
+            monthKey: key,
+            displayMonth: displayMonthOf(ym.year, ym.month),
+            entries: List<LibraryPhotoEntry>.unmodifiable(list),
+            topLocations: topLocs
+                .take(2)
+                .map((e) => e.key)
+                .toList(growable: false),
+          );
+        })
+        .toList(growable: false);
+  }
+
+  static List<TimelineYearGroup> groupByYear(List<LibraryPhotoEntry> entries) {
+    if (entries.isEmpty) return const <TimelineYearGroup>[];
+    final months = groupByMonth(entries);
+    final byYear = <int, List<TimelineMonthGroup>>{};
+    for (final m in months) {
+      byYear.putIfAbsent(m.year, () => <TimelineMonthGroup>[]).add(m);
+    }
+    final years = byYear.keys.toList(growable: false)
+      ..sort((a, b) => b.compareTo(a));
+
+    return years
+        .map((year) {
+          final yearMonths = byYear[year]!;
+          final yearEntries = <LibraryPhotoEntry>[];
+          final cityFreq = <String, int>{};
+          LibraryPhotoEntry? bestCover;
+          int bestScore = -1;
+
+          for (final m in yearMonths) {
+            for (final entry in m.entries) {
+              yearEntries.add(entry);
+              final loc = resolveLocationLabel(entry.photo);
+              if (loc != null) {
+                cityFreq[loc] = (cityFreq[loc] ?? 0) + 1;
+              }
+              final score =
+                  entry.photo.initialHearts * 10 +
+                  (entry.photo.isCouplePhoto ? 8 : 0) +
+                  (entry.photo.isLandscape ? 3 : 0);
+              if (score > bestScore) {
+                bestScore = score;
+                bestCover = entry;
+              }
+            }
+          }
+
+          final sortedCities = cityFreq.entries.toList(growable: false)
+            ..sort((a, b) => b.value.compareTo(a.value));
+
+          return TimelineYearGroup(
+            year: year,
+            entries: List<LibraryPhotoEntry>.unmodifiable(yearEntries),
+            months: List<TimelineMonthGroup>.unmodifiable(yearMonths),
+            cityNames: sortedCities.map((e) => e.key).toList(growable: false),
+            coverEntry: bestCover ?? yearEntries.first,
+          );
+        })
+        .toList(growable: false);
+  }
+}
+
+/// 照片墙「按月」高定月度画册组视图（零 `shrinkWrap`，纯 `CustomScrollView` + `Sliver*`）。
+class TimelineMonthGalleryView extends StatelessWidget {
+  const TimelineMonthGalleryView({
+    super.key,
+    required this.theme,
+    required this.months,
+    required this.safeBottom,
+    required this.onSelectMonth,
+    required this.emptyStateSliver,
+    this.scrollController,
+    this.onScrollMetricsChanged,
+  });
+
+  final AdaptivePhotoTheme theme;
+  final List<TimelineMonthGroup> months;
+  final double safeBottom;
+  final ValueChanged<TimelineMonthGroup> onSelectMonth;
+  final Widget emptyStateSliver;
+  final ScrollController? scrollController;
+  final void Function(double delta, double pixels)? onScrollMetricsChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final screenWidth = MediaQuery.sizeOf(context).width;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final bool narrow = screenWidth <= 345;
+
+    return NotificationListener<ScrollUpdateNotification>(
+      onNotification: (n) {
+        if (n.metrics.axis == Axis.vertical && onScrollMetricsChanged != null) {
+          onScrollMetricsChanged!(n.scrollDelta ?? 0.0, n.metrics.pixels);
+        }
+        return false;
+      },
+      child: CustomScrollView(
+        key: const Key('timeline_month_scroll_view'),
+        controller: scrollController,
+        scrollCacheExtent: const ScrollCacheExtent.viewport(1.0),
+        physics: const BouncingScrollPhysics(
+          parent: AlwaysScrollableScrollPhysics(),
+        ),
+        slivers: <Widget>[
+          if (months.isEmpty)
+            emptyStateSliver
+          else ...<Widget>[
+            for (final group in months) ...<Widget>[
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    narrow ? 16 : 20,
+                    16,
+                    narrow ? 16 : 20,
+                    9,
+                  ),
+                  child: _MonthGroupHeader(
+                    group: group,
+                    theme: theme,
+                    narrow: narrow,
+                    onTap: () {
+                      HapticsService.instance.trigger(HapticCue.lightTap);
+                      onSelectMonth(group);
+                    },
+                  ),
+                ),
+              ),
+              SliverPadding(
+                padding: EdgeInsets.symmetric(horizontal: narrow ? 14 : 16),
+                sliver: SliverGrid(
+                  delegate: SliverChildBuilderDelegate(
+                    (context, idx) {
+                      final entry = group.entries[idx];
+                      final provider = PhotoImageProviders.stillForTier(
+                        entry.photo.assetPath,
+                        tier: PhotoDecodeTier.microGrid,
+                        logicalScreenWidth: screenWidth / 4,
+                        devicePixelRatio: dpr,
+                        isAnimated: entry.photo.isAnimatedImage,
+                      );
+                      return GestureDetector(
+                        key: idx == 0
+                            ? Key('timeline_month_card_${group.monthKey}')
+                            : null,
+                        onTap: () {
+                          HapticsService.instance.trigger(HapticCue.lightTap);
+                          onSelectMonth(group);
+                        },
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(7),
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              color: theme.surfaceSecondary,
+                            ),
+                            child: Image(
+                              image: provider,
+                              fit: BoxFit.cover,
+                              gaplessPlayback: true,
+                              errorBuilder: (_, _, _) => ColoredBox(
+                                color: theme.surfaceSecondary,
+                              ),
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                    childCount: group.entries.length,
+                  ),
+                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: 4,
+                    crossAxisSpacing: 4,
+                    mainAxisSpacing: 4,
+                    childAspectRatio: 1.0,
+                  ),
+                ),
+              ),
+            ],
+            SliverToBoxAdapter(child: SizedBox(height: safeBottom + 108)),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _MonthGroupHeader extends StatelessWidget {
+  const _MonthGroupHeader({
+    required this.group,
+    required this.theme,
+    required this.narrow,
+    required this.onTap,
+  });
+
+  final TimelineMonthGroup group;
+  final AdaptivePhotoTheme theme;
+  final bool narrow;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final locSummary = group.locationSummary;
+    final metaText = locSummary.isNotEmpty
+        ? '${group.entries.length} 帧 · $locSummary'
+        : '${group.entries.length} 帧';
+
+    return Semantics(
+      button: true,
+      label: '${group.monthKey}，$metaText，轻触展开按日视图',
+      child: GestureDetector(
+        key: Key('timeline_month_header_${group.monthKey}'),
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Row(
+              children: <Widget>[
+                Container(
+                  width: 6,
+                  height: 6,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: theme.accent,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  group.monthKey,
+                  maxLines: 1,
+                  softWrap: false,
+                  style: ThemeTypography.numeralStyle(
+                    color: theme.textPrimary,
+                    fontSize: narrow ? 16.5 : 18.0,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    metaText,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.monoMetaStyle(
+                      color: theme.textSecondary,
+                      fontSize: narrow ? 11.0 : 11.5,
+                      letterSpacing: 0.2,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Text(
+                      '按日',
+                      style: ThemeTypography.metaStyle(
+                        color: theme.textSecondary,
+                        fontSize: 11.2,
+                      ),
+                    ),
+                    Icon(
+                      Icons.chevron_right_rounded,
+                      size: 15,
+                      color: theme.textSecondary,
+                    ),
+                  ],
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Container(
+              height: 0.6,
+              color: theme.dividerColor.withValues(alpha: 0.72),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 照片墙「按年」极净年度封面卡视图（零 `shrinkWrap`，纯 `CustomScrollView` + `SliverList.builder`）。
+class TimelineYearGalleryView extends StatelessWidget {
+  const TimelineYearGalleryView({
+    super.key,
+    required this.theme,
+    required this.years,
+    required this.safeBottom,
+    required this.onSelectYear,
+    required this.emptyStateSliver,
+    this.onScrollMetricsChanged,
+  });
+
+  final AdaptivePhotoTheme theme;
+  final List<TimelineYearGroup> years;
+  final double safeBottom;
+  final ValueChanged<TimelineYearGroup> onSelectYear;
+  final Widget emptyStateSliver;
+  final void Function(double delta, double pixels)? onScrollMetricsChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final screenWidth = MediaQuery.sizeOf(context).width;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final bool narrow = screenWidth <= 345;
+    final double hPad = narrow ? 16.0 : 20.0;
+
+    return NotificationListener<ScrollUpdateNotification>(
+      onNotification: (n) {
+        if (n.metrics.axis == Axis.vertical && onScrollMetricsChanged != null) {
+          onScrollMetricsChanged!(n.scrollDelta ?? 0.0, n.metrics.pixels);
+        }
+        return false;
+      },
+      child: CustomScrollView(
+        key: const Key('timeline_year_scroll_view'),
+        scrollCacheExtent: const ScrollCacheExtent.viewport(1.0),
+        physics: const BouncingScrollPhysics(
+          parent: AlwaysScrollableScrollPhysics(),
+        ),
+        slivers: <Widget>[
+          if (years.isEmpty)
+            emptyStateSliver
+          else ...<Widget>[
+            SliverPadding(
+              padding: EdgeInsets.fromLTRB(hPad, 12, hPad, 0),
+              sliver: SliverList.builder(
+                itemCount: years.length,
+                itemBuilder: (context, index) {
+                  final group = years[index];
+                  return Padding(
+                    padding: const EdgeInsets.only(bottom: 18),
+                    child: _YearCoverCard(
+                      group: group,
+                      theme: theme,
+                      screenWidth: screenWidth,
+                      dpr: dpr,
+                      narrow: narrow,
+                      onTap: () {
+                        HapticsService.instance.trigger(HapticCue.glassSwitch);
+                        onSelectYear(group);
+                      },
+                    ),
+                  );
+                },
+              ),
+            ),
+            SliverToBoxAdapter(child: SizedBox(height: safeBottom + 108)),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _YearCoverCard extends StatelessWidget {
+  const _YearCoverCard({
+    required this.group,
+    required this.theme,
+    required this.screenWidth,
+    required this.dpr,
+    required this.narrow,
+    required this.onTap,
+  });
+
+  final TimelineYearGroup group;
+  final AdaptivePhotoTheme theme;
+  final double screenWidth;
+  final double dpr;
+  final bool narrow;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final cardRadius = theme.cardRadius.clamp(18.0, 24.0);
+    final photoRadius = theme.pack.photoRadius.clamp(12.0, 16.0);
+    final cover = group.coverEntry.photo;
+    final provider = PhotoImageProviders.stillForTier(
+      cover.assetPath,
+      tier: PhotoDecodeTier.editorialCard,
+      logicalScreenWidth: screenWidth,
+      devicePixelRatio: dpr,
+      isAnimated: cover.isAnimatedImage,
+    );
+
+    final statsText = group.cityCount > 0
+        ? '${group.entries.length} 帧 · ${group.cityCount} 城'
+        : '${group.entries.length} 帧 · ${group.months.length} 月';
+
+    final int earliestMonth = group.months.last.month;
+    final int latestMonth = group.months.first.month;
+    final String monthSpan = earliestMonth == latestMonth
+        ? '${latestMonth.toString().padLeft(2, '0')}月'
+        : '${earliestMonth.toString().padLeft(2, '0')}月 – ${latestMonth.toString().padLeft(2, '0')}月';
+    final String cityLine = group.cityNames.isEmpty
+        ? monthSpan
+        : '$monthSpan · ${group.cityNames.take(3).join(' · ')}';
+
+    return Semantics(
+      button: true,
+      label: '${group.yearLabel}年，$statsText，轻触查看按月画册',
+      child: SpringPressable(
+        key: Key('timeline_year_card_${group.year}'),
+        onTap: onTap,
+        borderRadius: cardRadius,
+        pressedScale: 0.982,
+        rippleColor: theme.accent,
+        child: OpticalRimOverlay(
+          theme: theme,
+          borderRadius: cardRadius,
+          child: Container(
+            padding: EdgeInsets.fromLTRB(
+              narrow ? 14 : 18,
+              narrow ? 14 : 18,
+              narrow ? 14 : 18,
+              narrow ? 14 : 16,
+            ),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(cardRadius),
+              color: theme.paperFrameBg,
+              border: Border.all(
+                color: theme.cardBorderColor,
+                width: 0.6,
+              ),
+              boxShadow: theme.opticalCardShadows(),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.baseline,
+                  textBaseline: TextBaseline.alphabetic,
+                  children: <Widget>[
+                    Text(
+                      group.yearLabel,
+                      maxLines: 1,
+                      softWrap: false,
+                      style: ThemeTypography.displayNumeralStyle(
+                        color: theme.textPrimary,
+                        fontSize: narrow ? 32.0 : 38.0,
+                        letterSpacing: -0.8,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Align(
+                        alignment: Alignment.centerRight,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
+                            color: theme.surfaceSecondary.withValues(
+                              alpha: theme.isLight ? 0.78 : 0.64,
+                            ),
+                          ),
+                          child: Text(
+                            statsText,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.monoMetaStyle(
+                              color: theme.textSecondary,
+                              fontSize: narrow ? 10.8 : 11.5,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                SizedBox(height: narrow ? 12 : 14),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(photoRadius),
+                  child: AspectRatio(
+                    aspectRatio: 1.56,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(color: theme.surfaceSecondary),
+                      child: Image(
+                        image: provider,
+                        fit: BoxFit.cover,
+                        alignment: const Alignment(0, -0.18),
+                        gaplessPlayback: true,
+                        errorBuilder: (_, _, _) => ColoredBox(
+                          color: theme.surfaceSecondary,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: Text(
+                        cityLine,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: ThemeTypography.editorialCaptionStyle(
+                          color: theme.textSecondary,
+                          fontSize: narrow ? 11.5 : 12.2,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Icon(
+                      Icons.chevron_right_rounded,
+                      size: 17,
+                      color: theme.textSecondary.withValues(alpha: 0.72),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

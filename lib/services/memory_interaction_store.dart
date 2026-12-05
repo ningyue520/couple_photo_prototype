@@ -5,8 +5,10 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../models/album_model.dart';
+import '../models/voice_note_model.dart';
 import '../utils/background_json_codec.dart';
 import 'diagnostic_log_service.dart';
+import 'voice_note_service.dart';
 
 /// Stores per-photo interactions and persists them through the native channel.
 class MemoryInteractionStore extends ChangeNotifier {
@@ -36,6 +38,8 @@ class MemoryInteractionStore extends ChangeNotifier {
   final Map<String, int> _hearts = <String, int>{};
   final Map<String, List<WhisperNote>> _userWhispers =
       <String, List<WhisperNote>>{};
+  final Map<String, VoiceNoteAttachment> _voiceNotes =
+      <String, VoiceNoteAttachment>{};
   final List<String> _appliedVaultTransferOpIds = <String>[];
   final Map<String, ValueNotifier<int>> _heartNotifiers =
       <String, ValueNotifier<int>>{};
@@ -201,6 +205,7 @@ class MemoryInteractionStore extends ChangeNotifier {
     _pendingWriteWhileFrozen = false;
     _hearts.clear();
     _userWhispers.clear();
+    _voiceNotes.clear();
     _appliedVaultTransferOpIds.clear();
     _hasDiscoveredFlip = false;
     _version = 0;
@@ -279,6 +284,7 @@ class MemoryInteractionStore extends ChangeNotifier {
       if (decoded is Map<String, dynamic> &&
           !decoded.containsKey('hearts') &&
           !decoded.containsKey('whispers') &&
+          !decoded.containsKey('voiceNotes') &&
           !decoded.containsKey('hasDiscoveredFlip') &&
           decoded.containsKey('albums')) {
         final fallbackRaw = await _channel.invokeMethod<String>('read');
@@ -336,6 +342,21 @@ class MemoryInteractionStore extends ChangeNotifier {
               rawAppliedOps.any((item) => item is! String))) {
         throw const FormatException('Invalid appliedVaultTransferOpIds');
       }
+      final parsedVoiceNotes = <String, VoiceNoteAttachment>{};
+      final rawVoiceNotes = decoded['voiceNotes'];
+      if (rawVoiceNotes != null && rawVoiceNotes is! Map) {
+        throw const FormatException('Invalid voiceNotes');
+      }
+      if (rawVoiceNotes is Map) {
+        for (final entry in rawVoiceNotes.entries) {
+          final photoId = entry.key?.toString().trim() ?? '';
+          if (photoId.isEmpty) continue;
+          final parsed = VoiceNoteAttachment.fromJson(entry.value);
+          if (parsed != null) {
+            parsedVoiceNotes[photoId] = parsed;
+          }
+        }
+      }
       for (final entry in hearts.entries) {
         _hearts[entry.key] = entry.value + extraHeartsFor(entry.key);
       }
@@ -344,6 +365,9 @@ class MemoryInteractionStore extends ChangeNotifier {
           ...entry.value,
           ...?_userWhispers[entry.key],
         ];
+      }
+      for (final entry in parsedVoiceNotes.entries) {
+        _voiceNotes.putIfAbsent(entry.key, () => entry.value);
       }
       if (rawAppliedOps is List) {
         final mergedOps = <String>[];
@@ -404,6 +428,71 @@ class MemoryInteractionStore extends ChangeNotifier {
     yield* _userWhispers[photoId] ?? const <WhisperNote>[];
   }
 
+  VoiceNoteAttachment? voiceNoteFor(String photoId) => _voiceNotes[photoId];
+
+  bool hasVoiceNote(String photoId) => _voiceNotes.containsKey(photoId);
+
+  Map<String, VoiceNoteAttachment> get voiceNotesSnapshot =>
+      Map<String, VoiceNoteAttachment>.unmodifiable(_voiceNotes);
+
+  Set<String> get allVoiceFileNames => Set<String>.unmodifiable(
+    _voiceNotes.values.map((note) => note.voiceFileName),
+  );
+
+  /// 精选判定：有额外心动、用户悄悄话或离线留声的照片均为「精选」。
+  bool isFeaturedPhoto(String photoId) =>
+      extraHeartsFor(photoId) > 0 ||
+      userWhispersFor(photoId).isNotEmpty ||
+      hasVoiceNote(photoId);
+
+  /// 为指定照片挂载或替换离线留声附件，并在旧语音文件无其他引用时异步安全清理。
+  void setVoiceNote(String photoId, VoiceNoteAttachment note) {
+    final cleanId = photoId.trim();
+    if (cleanId.isEmpty ||
+        !VoiceNoteAttachment.isValidFileName(note.voiceFileName)) {
+      return;
+    }
+    final previous = _voiceNotes[cleanId];
+    if (previous == note) return;
+    _voiceNotes[cleanId] = note;
+    if (!_disposed) {
+      notifyListeners();
+    }
+    _scheduleWrite();
+    if (previous != null && previous.voiceFileName != note.voiceFileName) {
+      final referenced = allVoiceFileNames;
+      unawaited(
+        VoiceNoteService.instance.deleteVoiceFileIfUnreferenced(
+          previous.voiceFileName,
+          referencedFileNames: referenced,
+        ),
+      );
+    }
+  }
+
+  /// 移除指定照片的留声附件，返回被移除的附件对象并在无引用时异步清理本地文件。
+  VoiceNoteAttachment? removeVoiceNote(
+    String photoId, {
+    bool deleteFileIfUnreferenced = true,
+  }) {
+    final removed = _voiceNotes.remove(photoId);
+    if (removed == null) return null;
+    if (!_disposed) {
+      notifyListeners();
+    }
+    _scheduleWrite();
+    if (deleteFileIfUnreferenced) {
+      final referenced = allVoiceFileNames;
+      unawaited(
+        VoiceNoteService.instance.deleteVoiceFileIfUnreferenced(
+          removed.voiceFileName,
+          referencedFileNames: referenced,
+        ),
+      );
+    }
+    return removed;
+  }
+
   void addHeart(String photoId) {
     addHearts(photoId);
     notifyListeners();
@@ -452,15 +541,24 @@ class MemoryInteractionStore extends ChangeNotifier {
     );
   }
 
-  /// 清理已确认删除照片的孤儿心动、悄悄话与局部计数监听。
-  bool removePhotoInteractions(Iterable<String> photoIds) {
+  /// 清理已确认删除照片的孤儿心动、悄悄话、留声与局部计数监听。
+  bool removePhotoInteractions(
+    Iterable<String> photoIds, {
+    bool deleteUnreferencedVoiceFiles = true,
+  }) {
     var changed = false;
+    final removedVoiceFileNames = <String>{};
     for (final photoId in photoIds) {
       if (_hearts.remove(photoId) != null) {
         changed = true;
       }
       if (_userWhispers.remove(photoId) != null) {
         changed = true;
+      }
+      final removedVoice = _voiceNotes.remove(photoId);
+      if (removedVoice != null) {
+        changed = true;
+        removedVoiceFileNames.add(removedVoice.voiceFileName);
       }
       final notifier = _heartNotifiers.remove(photoId);
       if (notifier != null) {
@@ -477,7 +575,39 @@ class MemoryInteractionStore extends ChangeNotifier {
       notifyListeners();
     }
     _scheduleWrite();
+    if (deleteUnreferencedVoiceFiles && removedVoiceFileNames.isNotEmpty) {
+      final referenced = allVoiceFileNames;
+      for (final fileName in removedVoiceFileNames) {
+        unawaited(
+          VoiceNoteService.instance.deleteVoiceFileIfUnreferenced(
+            fileName,
+            referencedFileNames: referenced,
+          ),
+        );
+      }
+    }
     return true;
+  }
+
+  /// 清理已删除照片的互动与留声记录，并返回被移除的语音文件名集合供调用方对账。
+  Set<String> pruneForRemovedPhotos(
+    Iterable<String> photoIds, {
+    bool deleteUnreferencedVoiceFiles = true,
+  }) {
+    final idList = photoIds.toList(growable: false);
+    if (idList.isEmpty) return const <String>{};
+    final removedVoiceNames = <String>{};
+    for (final id in idList) {
+      final voice = _voiceNotes[id];
+      if (voice != null) {
+        removedVoiceNames.add(voice.voiceFileName);
+      }
+    }
+    removePhotoInteractions(
+      idList,
+      deleteUnreferencedVoiceFiles: deleteUnreferencedVoiceFiles,
+    );
+    return Set<String>.unmodifiable(removedVoiceNames);
   }
 
   /// 依据当前全库有效照片 ID 对账清理历史遗留孤儿互动数据。
@@ -492,6 +622,8 @@ class MemoryInteractionStore extends ChangeNotifier {
       if (!validPhotoIds.contains(id)) id,
     for (final id in _userWhispers.keys)
       if (!validPhotoIds.contains(id)) id,
+    for (final id in _voiceNotes.keys)
+      if (!validPhotoIds.contains(id)) id,
   };
 
   /// 冷启动对账：依据包含公开图库与 30 天回收站的 [validPhotoIds] 清理孤儿互动并落盘。
@@ -505,7 +637,7 @@ class MemoryInteractionStore extends ChangeNotifier {
     return orphanIds.length;
   }
 
-  /// 只读采集指定照片的心动与悄悄话快照（不修改公开互动库），供暗室移入第 1 步先写入暗室加密态。
+  /// 只读采集指定照片的心动、悄悄话与留声快照（不修改公开互动库），供暗室移入第 1 步先写入暗室加密态。
   Map<String, dynamic> snapshotInteractions(List<String> photoIds) {
     if (photoIds.isEmpty) {
       return const <String, dynamic>{
@@ -516,6 +648,7 @@ class MemoryInteractionStore extends ChangeNotifier {
     final uniqueIds = photoIds.toSet();
     final exportedHearts = <String, int>{};
     final exportedWhispers = <String, List<Map<String, dynamic>>>{};
+    final exportedVoiceNotes = <String, Map<String, dynamic>>{};
     for (final id in uniqueIds) {
       final count = _hearts[id];
       if (count != null && count > 0) {
@@ -527,20 +660,29 @@ class MemoryInteractionStore extends ChangeNotifier {
             .map((note) => note.toJson())
             .toList(growable: false);
       }
+      final voice = _voiceNotes[id];
+      if (voice != null) {
+        exportedVoiceNotes[id] = voice.toJson();
+      }
     }
     return <String, dynamic>{
       'hearts': exportedHearts,
       'whispers': exportedWhispers,
+      if (exportedVoiceNotes.isNotEmpty) 'voiceNotes': exportedVoiceNotes,
     };
   }
 
   /// 按 photoId 幂等持久化移除公开互动记录：
   /// 若目标照片已无公开互动则直接成功返回；若有删除则必须确认落盘，失败回滚内存并抛错。
-  Future<void> removeInteractionsForPhotoIds(List<String> photoIds) async {
+  Future<void> removeInteractionsForPhotoIds(
+    List<String> photoIds, {
+    bool deleteUnreferencedVoiceFiles = false,
+  }) async {
     if (photoIds.isEmpty) return;
     final uniqueIds = photoIds.toSet();
     final backupHearts = <String, int>{};
     final backupWhispers = <String, List<WhisperNote>>{};
+    final backupVoiceNotes = <String, VoiceNoteAttachment>{};
     for (final id in uniqueIds) {
       final count = _hearts[id];
       if (count != null) {
@@ -550,14 +692,23 @@ class MemoryInteractionStore extends ChangeNotifier {
       if (notes != null) {
         backupWhispers[id] = List<WhisperNote>.of(notes);
       }
+      final voice = _voiceNotes[id];
+      if (voice != null) {
+        backupVoiceNotes[id] = voice;
+      }
     }
-    if (backupHearts.isEmpty && backupWhispers.isEmpty) {
+    if (backupHearts.isEmpty &&
+        backupWhispers.isEmpty &&
+        backupVoiceNotes.isEmpty) {
       return;
     }
     if (_storageFrozen) {
       throw StateError('Storage is frozen during interaction removal');
     }
-    final changed = removePhotoInteractions(uniqueIds);
+    final changed = removePhotoInteractions(
+      uniqueIds,
+      deleteUnreferencedVoiceFiles: deleteUnreferencedVoiceFiles,
+    );
     if (!changed) return;
     final targetVersion = _version;
     await flush();
@@ -568,6 +719,9 @@ class MemoryInteractionStore extends ChangeNotifier {
       }
       for (final entry in backupWhispers.entries) {
         _userWhispers[entry.key] = entry.value;
+      }
+      for (final entry in backupVoiceNotes.entries) {
+        _voiceNotes[entry.key] = entry.value;
       }
       _revision++;
       _updateTotal();
@@ -611,6 +765,7 @@ class MemoryInteractionStore extends ChangeNotifier {
       for (final entry in _userWhispers.entries)
         entry.key: List<WhisperNote>.of(entry.value),
     };
+    final backupVoiceNotes = Map<String, VoiceNoteAttachment>.of(_voiceNotes);
     final backupAppliedOps = List<String>.of(_appliedVaultTransferOpIds);
     var changed = false;
 
@@ -673,6 +828,22 @@ class MemoryInteractionStore extends ChangeNotifier {
       }
     }
 
+    final rawVoiceNotes = snapshot['voiceNotes'];
+    if (rawVoiceNotes is Map) {
+      for (final entry in rawVoiceNotes.entries) {
+        final photoId = entry.key.toString().trim();
+        if (photoId.isEmpty) continue;
+        final VoiceNoteAttachment? parsed = entry.value is VoiceNoteAttachment
+            ? entry.value as VoiceNoteAttachment
+            : VoiceNoteAttachment.fromJson(entry.value);
+        if (parsed == null) continue;
+        if (_voiceNotes[photoId] != parsed) {
+          _voiceNotes[photoId] = parsed;
+          changed = true;
+        }
+      }
+    }
+
     if (hasOpId) {
       _recordAppliedVaultTransferOpId(cleanOpId);
       changed = true;
@@ -694,6 +865,9 @@ class MemoryInteractionStore extends ChangeNotifier {
         _userWhispers
           ..clear()
           ..addAll(backupWhispers);
+        _voiceNotes
+          ..clear()
+          ..addAll(backupVoiceNotes);
         _appliedVaultTransferOpIds
           ..clear()
           ..addAll(backupAppliedOps);
@@ -804,13 +978,18 @@ class MemoryInteractionStore extends ChangeNotifier {
       'whispers': _userWhispers.map(
         (key, value) => MapEntry(key, value.map((w) => w.toJson()).toList()),
       ),
+      if (_voiceNotes.isNotEmpty)
+        'voiceNotes': _voiceNotes.map(
+          (key, value) => MapEntry(key, value.toJson()),
+        ),
       'hasDiscoveredFlip': _hasDiscoveredFlip,
       if (_appliedVaultTransferOpIds.isNotEmpty)
         'appliedVaultTransferOpIds': List<String>.of(
           _appliedVaultTransferOpIds,
         ),
     };
-    final complexity = _hearts.length + _userWhispers.length * 2;
+    final complexity =
+        _hearts.length + _userWhispers.length * 2 + _voiceNotes.length * 2;
     final encoded = await BackgroundJsonCodec.encode(
       payload,
       complexityHint: complexity,

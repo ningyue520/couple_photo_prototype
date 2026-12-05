@@ -38,6 +38,210 @@ import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 
 /**
+ * 火漆信封 `voice/` 条目白名单校验、体积/魔数防伪与原子解包辅助器（纯 JVM 可测，零 Android UI 依赖）。
+ */
+internal object WaxEnvelopeVoiceCodec {
+    const val VOICE_ENTRY_PREFIX = "voice/"
+    private const val COPY_BUF_SIZE = 16 * 1024
+
+    /**
+     * 扩展 `WaxEnvelopeCrypto.isSafeZipEntryName`：
+     * 除既有根 JSON / `media/` / `motions/` / `audio/` 外，严格放行单层 `voice/<validVoiceFileName>`，
+     * 彻底阻断 Zip Slip（`..`）、反斜杠、空字符、多级子目录与非法扩展名。
+     */
+    fun isSafeEnvelopeZipEntryName(rawName: String?): Boolean {
+        if (WaxEnvelopeCrypto.isSafeZipEntryName(rawName)) return true
+        if (rawName.isNullOrBlank()) return false
+        if (rawName.contains('\u0000') || rawName.contains('\\') || rawName.contains("..")) return false
+        if (!rawName.startsWith(VOICE_ENTRY_PREFIX)) return false
+        val leaf = rawName.removePrefix(VOICE_ENTRY_PREFIX)
+        if (leaf.contains('/')) return false
+        return VoiceNoteSupport.isValidVoiceFileName(leaf)
+    }
+
+    /** 校验公开语音目录中的单个文件是否满足白名单、非符号逃逸、2MB 体积上限与 M4A `ftyp` 魔数。 */
+    fun resolvePackablePublicVoiceFile(voiceDir: File, rawNameOrPath: String?): Pair<String, File>? {
+        val safeName = VoiceNoteSupport.extractValidVoiceFileName(rawNameOrPath) ?: return null
+        return try {
+            val dirCanon = voiceDir.canonicalFile
+            val candidate = File(dirCanon, safeName).canonicalFile
+            if (candidate.parentFile != dirCanon) return null
+            if (!VoiceNoteSupport.isValidM4aFile(candidate)) return null
+            safeName to candidate
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * 从火漆信封 ZIP 中安全提取单个 `voice/` 条目至临时文件：
+     * 1. Zip Slip + 单层 `voice/` + 白名单 `^vn_[a-zA-Z0-9_-]{8,64}\.m4a$` 校验；
+     * 2. 流式字节上限严格卡死 `MAX_VOICE_FILE_BYTES` (2MB)，防 Zip Bomb；
+     * 3. 落盘后强检 ISO-BMFF `ftyp` 魔数（`VoiceNoteSupport.isValidM4aFile`）；
+     * 4. 若声明了期望 `expectedSha256` 则校验摘要一致。
+     */
+    fun extractAndValidateVoiceEntry(
+        zf: ZipFile,
+        entryName: String,
+        tempDest: File,
+        expectedSha256: String? = null,
+    ): Pair<String, String> {
+        if (!isSafeEnvelopeZipEntryName(entryName) || !entryName.startsWith(VOICE_ENTRY_PREFIX)) {
+            throw WaxEnvelopeCrypto.EnvelopeException(
+                WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE,
+                "Unsafe voice entry name: $entryName",
+            )
+        }
+        val leafName = entryName.removePrefix(VOICE_ENTRY_PREFIX)
+        if (!VoiceNoteSupport.isValidVoiceFileName(leafName)) {
+            throw WaxEnvelopeCrypto.EnvelopeException(
+                WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE,
+                "Invalid voice file name in envelope: $leafName",
+            )
+        }
+        val entry = zf.getEntry(entryName)
+            ?: throw WaxEnvelopeCrypto.EnvelopeException(
+                WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE,
+                "Missing declared voice entry: $entryName",
+            )
+        if (entry.size > VoiceNoteSupport.MAX_VOICE_FILE_BYTES.toLong()) {
+            throw WaxEnvelopeCrypto.EnvelopeException(
+                WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE,
+                "Voice entry exceeds 2MB size limit",
+            )
+        }
+        tempDest.parentFile?.mkdirs()
+        var succeeded = false
+        try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            var total = 0L
+            zf.getInputStream(entry).use { input ->
+                FileOutputStream(tempDest).use { fos ->
+                    BufferedOutputStream(fos, COPY_BUF_SIZE).use { out ->
+                        val buf = ByteArray(COPY_BUF_SIZE)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            total += n.toLong()
+                            if (total > VoiceNoteSupport.MAX_VOICE_FILE_BYTES.toLong()) {
+                                throw WaxEnvelopeCrypto.EnvelopeException(
+                                    WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE,
+                                    "Voice entry stream exceeds 2MB size limit",
+                                )
+                            }
+                            out.write(buf, 0, n)
+                            digest.update(buf, 0, n)
+                        }
+                        out.flush()
+                    }
+                    try { fos.fd.sync() } catch (_: Exception) {}
+                }
+            }
+            if (!VoiceNoteSupport.isValidM4aFile(tempDest)) {
+                throw WaxEnvelopeCrypto.EnvelopeException(
+                    WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE,
+                    "Voice entry failed M4A ftyp header validation",
+                )
+            }
+            val actualSha = bytesToHex(digest.digest())
+            val normExpected = WaxEnvelopeCrypto.normalizeSha256(expectedSha256)
+            if (normExpected.isNotEmpty() && !actualSha.equals(normExpected, ignoreCase = true)) {
+                throw WaxEnvelopeCrypto.EnvelopeException(
+                    WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE,
+                    "Voice entry SHA-256 checksum mismatch",
+                )
+            }
+            succeeded = true
+            return leafName to actualSha
+        } finally {
+            if (!succeeded) {
+                try { tempDest.delete() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    /**
+     * 将已通过校验的语音临时文件原子落盘至 `targetVoiceDir`：
+     * - 同名文件不存在：直接同目录 `.part` + `fsync` + 原子重命名；
+     * - 同名文件已存在且 SHA-256 一致：幂等复用不重复写入；
+     * - 同名文件已存在但内容不同：分配新合法 `vn_<uuid>.m4a` 防覆盖本机已有留声。
+     * 返回 `(finalFileName, newlyCreatedFileOrNull)`。
+     */
+    fun commitValidatedVoiceToPublicDir(
+        validatedTempFile: File,
+        originalFileName: String,
+        actualSha256: String,
+        targetVoiceDir: File,
+        atomicRename: (File, File) -> Unit = ::defaultRename,
+    ): Pair<String, File?> {
+        if (!VoiceNoteSupport.isValidVoiceFileName(originalFileName)) {
+            throw WaxEnvelopeCrypto.EnvelopeException(
+                WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE,
+                "Invalid target voice file name",
+            )
+        }
+        val dirCanon = targetVoiceDir.apply { mkdirs() }.canonicalFile
+        var targetName = originalFileName
+        var targetFile = File(dirCanon, targetName).canonicalFile
+        if (targetFile.parentFile != dirCanon) {
+            throw WaxEnvelopeCrypto.EnvelopeException(
+                WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE,
+                "Voice target escapes user_voice directory",
+            )
+        }
+        if (targetFile.isFile) {
+            val existingSha = try { VoiceNoteSupport.sha256Hex(targetFile) } catch (_: Exception) { "" }
+            if (existingSha.equals(actualSha256, ignoreCase = true)) {
+                return targetName to null
+            }
+            targetName = VoiceNoteSupport.generateVoiceFileName()
+            targetFile = File(dirCanon, targetName).canonicalFile
+        }
+        val partFile = File(dirCanon, ".$targetName.${UUID.randomUUID().toString().take(8)}.part")
+        var committed = false
+        try {
+            BufferedInputStream(FileInputStream(validatedTempFile), COPY_BUF_SIZE).use { input ->
+                FileOutputStream(partFile).use { fos ->
+                    val buf = ByteArray(COPY_BUF_SIZE)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        fos.write(buf, 0, n)
+                    }
+                    fos.flush()
+                    try { fos.fd.sync() } catch (_: Exception) {}
+                }
+            }
+            atomicRename(partFile, targetFile)
+            committed = true
+            return targetName to targetFile
+        } finally {
+            if (!committed) {
+                try { partFile.delete() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun defaultRename(src: File, dst: File) {
+        if (dst.exists()) dst.delete()
+        if (!src.renameTo(dst)) {
+            throw IOException("Failed to rename ${src.name} to ${dst.name}")
+        }
+    }
+
+    private fun bytesToHex(bytes: ByteArray): String {
+        val digits = "0123456789abcdef"
+        val out = CharArray(bytes.size * 2)
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xFF
+            out[i * 2] = digits[v ushr 4]
+            out[i * 2 + 1] = digits[v and 0x0F]
+        }
+        return String(out)
+    }
+}
+
+/**
  * 「火漆信封」单册协作包（`.withyou-album`）与离线时光胶囊信（`.withyou-capsule`）原生通道控制器。
  *
  * 通道：`couple_photo_prototype/envelope`
@@ -264,6 +468,7 @@ class WaxEnvelopeController(
     private fun sessionsCacheDir(): File = File(appContext.cacheDir, SESSIONS_CACHE_DIR).apply { mkdirs() }
     private fun userPhotosDir(): File = File(appContext.filesDir, "user_photos").apply { mkdirs() }
     private fun userAudioDir(): File = File(appContext.filesDir, "user_audio").apply { mkdirs() }
+    private fun userVoiceDir(): File = File(appContext.filesDir, VoiceNoteSupport.USER_VOICE_DIR_NAME).apply { mkdirs() }
 
     private fun handleExportSingleAlbum(call: MethodCall, result: MethodChannel.Result) {
         if (storageGate.isExclusiveActive) {
@@ -279,6 +484,14 @@ class WaxEnvelopeController(
             ?.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
             ?: emptyList()
         val audioPath = call.argument<String>("audioPath")?.trim()?.takeIf { it.isNotEmpty() }
+        val explicitVoiceNames = LinkedHashSet<String>().apply {
+            call.argument<List<*>>("voiceFileNames")
+                ?.mapNotNull { VoiceNoteSupport.extractValidVoiceFileName(it?.toString()) }
+                ?.forEach(::add)
+            call.argument<List<*>>("voicePaths")
+                ?.mapNotNull { VoiceNoteSupport.extractValidVoiceFileName(it?.toString()) }
+                ?.forEach(::add)
+        }
         val greeting = call.argument<String>("greeting")?.trim().orEmpty()
         val senderLabel = call.argument<String>("senderLabel")?.trim().orEmpty()
         val themeId = call.argument<String>("themeId")?.trim().orEmpty().ifEmpty { "warm_paper" }
@@ -299,6 +512,7 @@ class WaxEnvelopeController(
                     photoPaths = photoPaths,
                     motionPaths = motionPaths,
                     audioPath = audioPath,
+                    voiceFileNames = explicitVoiceNames.toList(),
                     greeting = greeting,
                     senderLabel = senderLabel,
                     themeId = themeId,
@@ -328,6 +542,15 @@ class WaxEnvelopeController(
         val photoPaths = call.argument<List<*>>("photoPaths")
             ?.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
             ?: emptyList()
+        val explicitVoiceNames = LinkedHashSet<String>().apply {
+            VoiceNoteSupport.extractValidVoiceFileName(call.argument<String>("voiceFileName"))?.let(::add)
+            call.argument<List<*>>("voiceFileNames")
+                ?.mapNotNull { VoiceNoteSupport.extractValidVoiceFileName(it?.toString()) }
+                ?.forEach(::add)
+            call.argument<List<*>>("voicePaths")
+                ?.mapNotNull { VoiceNoteSupport.extractValidVoiceFileName(it?.toString()) }
+                ?.forEach(::add)
+        }
         val greeting = call.argument<String>("greeting")?.trim().orEmpty()
         val senderLabel = call.argument<String>("senderLabel")?.trim().orEmpty()
         val themeId = call.argument<String>("themeId")?.trim().orEmpty().ifEmpty { "warm_paper" }
@@ -346,6 +569,7 @@ class WaxEnvelopeController(
                 exportCapsuleOnWorker(
                     capsulePayloadJson = capsulePayloadJson,
                     photoPaths = photoPaths,
+                    voiceFileNames = explicitVoiceNames.toList(),
                     greeting = greeting,
                     senderLabel = senderLabel,
                     themeId = themeId,
@@ -456,6 +680,7 @@ class WaxEnvelopeController(
         photoPaths: List<String>,
         motionPaths: List<String>,
         audioPath: String?,
+        voiceFileNames: List<String>,
         greeting: String,
         senderLabel: String,
         themeId: String,
@@ -469,6 +694,16 @@ class WaxEnvelopeController(
         }
 
         val albumJsonObj = try { JSONObject(albumPayloadJson) } catch (_: Exception) { JSONObject() }
+        val whispersJsonObj = if (whispersJson.isNotEmpty()) {
+            try { JSONObject(whispersJson) } catch (_: Exception) { null }
+        } else {
+            null
+        }
+        val declaredVoiceNames = LinkedHashSet<String>().apply {
+            voiceFileNames.mapNotNull(VoiceNoteSupport::extractValidVoiceFileName).forEach(::add)
+            addAll(VoiceNoteSupport.collectVoiceFileNamesFromJson(albumJsonObj))
+            addAll(VoiceNoteSupport.collectVoiceFileNamesFromJson(whispersJsonObj))
+        }
         val albumTitle = albumJsonObj.optString("title", "").trim().ifEmpty { "与你同框相册" }
         val whisperCount = WaxEnvelopeCrypto.countWhispersInSnapshotJson(whispersJson)
 
@@ -484,9 +719,11 @@ class WaxEnvelopeController(
 
             val manifestPhotos = JSONArray()
             val manifestMotions = JSONArray()
+            val manifestVoices = JSONArray()
             var manifestAudio: JSONObject? = null
             var exportedPhotoCount = 0
             var exportedMotionCount = 0
+            var exportedVoiceCount = 0
 
             storageGate.withSharedAccess {
                 FileOutputStream(stagingZip).use { fos ->
@@ -585,6 +822,25 @@ class WaxEnvelopeController(
                             }
                         }
 
+                        // 3.5 写入声明且存在合法白名单的公开留声语音（filesDir/user_voice/ -> voice/）
+                        val publicVoiceDir = userVoiceDir()
+                        for (voiceName in declaredVoiceNames) {
+                            val resolvedVoice = WaxEnvelopeVoiceCodec.resolvePackablePublicVoiceFile(publicVoiceDir, voiceName)
+                                ?: continue
+                            val (safeVoiceName, voiceFile) = resolvedVoice
+                            val entryName = "${WaxEnvelopeVoiceCodec.VOICE_ENTRY_PREFIX}$safeVoiceName"
+                            val sha256 = writeFileToZipAndHash(zos, entryName, voiceFile)
+                            manifestVoices.put(
+                                JSONObject().apply {
+                                    put("entryName", entryName)
+                                    put("fileName", safeVoiceName)
+                                    put("sha256", sha256)
+                                    put("sizeBytes", voiceFile.length())
+                                },
+                            )
+                            exportedVoiceCount++
+                        }
+
                         // 4. 写入业务 JSON 与 manifest.json
                         writeBytesToZip(zos, "album_payload.json", albumPayloadJson.toByteArray(StandardCharsets.UTF_8))
                         if (whispersJson.isNotEmpty()) {
@@ -613,10 +869,12 @@ class WaxEnvelopeController(
                             put("photoCount", exportedPhotoCount)
                             put("motionCount", exportedMotionCount)
                             put("whisperCount", whisperCount)
+                            put("voiceCount", exportedVoiceCount)
                             put("hasBgm", manifestAudio != null)
                             put("coverMeta", coverMeta)
                             put("photos", manifestPhotos)
                             put("motions", manifestMotions)
+                            if (manifestVoices.length() > 0) put("voices", manifestVoices)
                             if (manifestAudio != null) put("audio", manifestAudio)
                         }
                         writeBytesToZip(zos, "manifest.json", manifest.toString().toByteArray(StandardCharsets.UTF_8))
@@ -657,6 +915,7 @@ class WaxEnvelopeController(
                 "status" to "ok",
                 "photoCount" to exportedPhotoCount,
                 "motionCount" to exportedMotionCount,
+                "voiceCount" to exportedVoiceCount,
                 "estimatedBytes" to finalFile.length(),
                 "encrypted" to encrypted,
                 "filePath" to finalFile.absolutePath,
@@ -672,6 +931,7 @@ class WaxEnvelopeController(
     private fun exportCapsuleOnWorker(
         capsulePayloadJson: String,
         photoPaths: List<String>,
+        voiceFileNames: List<String>,
         greeting: String,
         senderLabel: String,
         themeId: String,
@@ -685,6 +945,10 @@ class WaxEnvelopeController(
         }
 
         val capsuleObj = try { JSONObject(capsulePayloadJson) } catch (_: Exception) { JSONObject() }
+        val declaredVoiceNames = LinkedHashSet<String>().apply {
+            voiceFileNames.mapNotNull(VoiceNoteSupport::extractValidVoiceFileName).forEach(::add)
+            addAll(VoiceNoteSupport.collectVoiceFileNamesFromJson(capsuleObj))
+        }
         val capsuleTitle = capsuleObj.optString("title", "").trim().ifEmpty { "时光胶囊信" }
 
         val workTempDir = File(envDir, "build_cap_${UUID.randomUUID()}").apply { mkdirs() }
@@ -696,7 +960,9 @@ class WaxEnvelopeController(
             val encrypted = passphrase.isNotEmpty()
             val stagingZip = if (encrypted) File(workTempDir, "plain_capsule.zip") else finalFile
             val manifestPhotos = JSONArray()
+            val manifestVoices = JSONArray()
             var exportedPhotoCount = 0
+            var exportedVoiceCount = 0
 
             storageGate.withSharedAccess {
                 FileOutputStream(stagingZip).use { fos ->
@@ -728,6 +994,25 @@ class WaxEnvelopeController(
                             exportedPhotoCount++
                         }
 
+                        // 写入声明且合法的公开时光胶囊伴信语音（严禁打包暗室密文）
+                        val publicVoiceDir = userVoiceDir()
+                        for (voiceName in declaredVoiceNames) {
+                            val resolvedVoice = WaxEnvelopeVoiceCodec.resolvePackablePublicVoiceFile(publicVoiceDir, voiceName)
+                                ?: continue
+                            val (safeVoiceName, voiceFile) = resolvedVoice
+                            val entryName = "${WaxEnvelopeVoiceCodec.VOICE_ENTRY_PREFIX}$safeVoiceName"
+                            val sha256 = writeFileToZipAndHash(zos, entryName, voiceFile)
+                            manifestVoices.put(
+                                JSONObject().apply {
+                                    put("entryName", entryName)
+                                    put("fileName", safeVoiceName)
+                                    put("sha256", sha256)
+                                    put("sizeBytes", voiceFile.length())
+                                },
+                            )
+                            exportedVoiceCount++
+                        }
+
                         writeBytesToZip(zos, "capsule_payload.json", capsulePayloadJson.toByteArray(StandardCharsets.UTF_8))
 
                         val coverMeta = WaxEnvelopeCrypto.sanitizeCoverMeta(
@@ -751,12 +1036,14 @@ class WaxEnvelopeController(
                             put("photoCount", exportedPhotoCount)
                             put("motionCount", 0)
                             put("whisperCount", 0)
+                            put("voiceCount", exportedVoiceCount)
                             put("hasBgm", false)
                             put("unlockAtMs", unlockAtMs)
                             put("sealStyle", sealStyle)
                             put("coverMeta", coverMeta)
                             put("photos", manifestPhotos)
                             put("motions", JSONArray())
+                            if (manifestVoices.length() > 0) put("voices", manifestVoices)
                         }
                         writeBytesToZip(zos, "manifest.json", manifest.toString().toByteArray(StandardCharsets.UTF_8))
                     }
@@ -794,6 +1081,7 @@ class WaxEnvelopeController(
             val summary = mapOf<String, Any?>(
                 "status" to "ok",
                 "photoCount" to exportedPhotoCount,
+                "voiceCount" to exportedVoiceCount,
                 "estimatedBytes" to finalFile.length(),
                 "encrypted" to encrypted,
                 "filePath" to finalFile.absolutePath,
@@ -1038,6 +1326,7 @@ class WaxEnvelopeController(
 
             val importedPhotoFiles = LinkedHashMap<String, String>()
             val importedMotionFiles = LinkedHashMap<String, String>()
+            val importedVoiceFiles = LinkedHashMap<String, String>()
             var importedAudioPath: String? = null
             var albumPayloadJson: String? = null
             var whispersJson: String? = null
@@ -1173,6 +1462,73 @@ class WaxEnvelopeController(
                             }
                         }
                     }
+
+                    // 4. 提取可选留声语音（严格 Zip Slip + 白名单 + 2MB 上限 + M4A ftyp 魔数校验，100% 兼容 V8 旧信封）
+                    val voiceRefs = LinkedHashMap<String, String?>() // entryName -> expectedSha256
+                    val voicesArr = manifest.optJSONArray("voices")
+                    if (voicesArr != null) {
+                        for (i in 0 until voicesArr.length()) {
+                            val obj = voicesArr.optJSONObject(i) ?: continue
+                            val entryName = obj.optString("entryName", "").trim()
+                            if (entryName.isNotEmpty()) {
+                                val sha = obj.optString("sha256", "").trim().takeIf { it.isNotEmpty() }
+                                voiceRefs[entryName] = sha
+                            }
+                        }
+                    }
+                    // 同时兜底扫描归档中所有 voice/ 条目，防止未在 manifest 声明的恶意 voice/ 绕过校验
+                    val allEntries = zf.entries()
+                    while (allEntries.hasMoreElements()) {
+                        val e = allEntries.nextElement()
+                        if (!e.isDirectory && e.name.startsWith(WaxEnvelopeVoiceCodec.VOICE_ENTRY_PREFIX)) {
+                            voiceRefs.putIfAbsent(e.name, null)
+                        }
+                    }
+
+                    if (voiceRefs.isNotEmpty()) {
+                        val publicVoiceDir = userVoiceDir()
+                        var voiceIdx = 0
+                        for ((entryName, expectedSha) in voiceRefs) {
+                            val plainTmp = File(extractTmpDir, "voice_${voiceIdx++}.tmp")
+                            try {
+                                val (leafName, actualSha) = WaxEnvelopeVoiceCodec.extractAndValidateVoiceEntry(
+                                    zf = zf,
+                                    entryName = entryName,
+                                    tempDest = plainTmp,
+                                    expectedSha256 = expectedSha,
+                                )
+                                val targetMapped: String = if (importToVault && vaultSession != null && targetVaultDir != null) {
+                                    // 零明文直入暗室：以原合法文件名对应的规范暗室密文名预加密落盘，由 VaultStore.encryptVoiceToVault 原子绑定至条目 vaultId
+                                    val wyvmName = VaultCryptoEngine.resolveVaultVoiceFileName(leafName)
+                                    val wyvmFile = File(targetVaultDir, wyvmName)
+                                    VaultCryptoEngine.encryptFileToWyvm(
+                                        sourceFile = plainTmp,
+                                        destFile = wyvmFile,
+                                        dek = vaultSession.first,
+                                        atomicRename = { src, dst -> Os.rename(src.absolutePath, dst.absolutePath) },
+                                    )
+                                    createdFiles.add(wyvmFile)
+                                    wyvmName
+                                } else {
+                                    val (finalName, createdVoiceFile) = WaxEnvelopeVoiceCodec.commitValidatedVoiceToPublicDir(
+                                        validatedTempFile = plainTmp,
+                                        originalFileName = leafName,
+                                        actualSha256 = actualSha,
+                                        targetVoiceDir = publicVoiceDir,
+                                        atomicRename = { src, dst -> Os.rename(src.absolutePath, dst.absolutePath) },
+                                    )
+                                    if (createdVoiceFile != null) {
+                                        createdFiles.add(createdVoiceFile)
+                                    }
+                                    finalName
+                                }
+                                importedVoiceFiles[leafName] = targetMapped
+                                importedVoiceFiles[entryName] = targetMapped
+                            } finally {
+                                plainTmp.delete()
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1181,6 +1537,7 @@ class WaxEnvelopeController(
                 "packageType" to packageType,
                 "importedPhotoFiles" to importedPhotoFiles,
                 "importedMotionFiles" to importedMotionFiles,
+                "importedVoiceFiles" to importedVoiceFiles,
                 "importedAudioPath" to importedAudioPath,
                 "albumPayloadJson" to albumPayloadJson,
                 "whispersJson" to whispersJson,
@@ -1217,6 +1574,9 @@ class WaxEnvelopeController(
             ?: coverMeta.optInt("motionCount", 0)
         val whisperCount = manifest?.optInt("whisperCount", -1)?.takeIf { it >= 0 }
             ?: coverMeta.optInt("whisperCount", 0)
+        val voiceCount = manifest?.optInt("voiceCount", -1)?.takeIf { it >= 0 }
+            ?: manifest?.optJSONArray("voices")?.length()
+            ?: coverMeta.optInt("voiceCount", 0)
         val hasBgm = if (manifest != null && manifest.has("hasBgm")) {
             manifest.optBoolean("hasBgm", false)
         } else {
@@ -1237,6 +1597,7 @@ class WaxEnvelopeController(
             "photoCount" to photoCount,
             "motionCount" to motionCount,
             "whisperCount" to whisperCount,
+            "voiceCount" to voiceCount,
             "hasBgm" to hasBgm,
             "estimatedBytes" to fileBytes,
             "unlockAtMs" to unlockAtMs,
@@ -1260,7 +1621,7 @@ class WaxEnvelopeController(
                 if (count > WaxEnvelopeCrypto.MAX_ZIP_ENTRIES) {
                     throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE, "Too many entries")
                 }
-                if (!WaxEnvelopeCrypto.isSafeZipEntryName(e.name)) {
+                if (!WaxEnvelopeVoiceCodec.isSafeEnvelopeZipEntryName(e.name)) {
                     throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE, "Unsafe entry: ${e.name}")
                 }
                 val entrySize = e.size

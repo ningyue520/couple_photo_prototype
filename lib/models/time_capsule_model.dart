@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'bucket_list_model.dart';
+import 'voice_note_model.dart';
 
 /// 火漆蜡色与印章纹样（4 套高定实体材质风格）。
 enum WaxSealStyle {
@@ -119,6 +120,7 @@ class TimeCapsuleEntry {
     this.openedAtMs,
     this.isFromPartner = false,
     this.linkedAnniversaryTitle,
+    this.voiceNote,
   });
 
   final String id;
@@ -133,10 +135,12 @@ class TimeCapsuleEntry {
   final int? openedAtMs;
   final bool isFromPartner;
   final String? linkedAnniversaryTitle;
+  final VoiceNoteAttachment? voiceNote;
 
   bool get isSealed => status == TimeCapsuleStatus.sealed;
   bool get isOpened => status != TimeCapsuleStatus.sealed;
   bool get isOpenedEarly => status == TimeCapsuleStatus.openedEarly;
+  bool get hasVoiceNote => voiceNote != null;
 
   DateTime get createdAt => DateTime.fromMillisecondsSinceEpoch(createdAtMs);
   DateTime get unlockAt => DateTime.fromMillisecondsSinceEpoch(unlockAtMs);
@@ -252,6 +256,8 @@ class TimeCapsuleEntry {
     bool? isFromPartner,
     String? linkedAnniversaryTitle,
     bool clearLinkedAnniversary = false,
+    VoiceNoteAttachment? voiceNote,
+    bool clearVoiceNote = false,
   }) {
     final nextLinked = clearLinkedAnniversary
         ? null
@@ -273,6 +279,7 @@ class TimeCapsuleEntry {
       linkedAnniversaryTitle: nextLinked?.trim().isEmpty == true
           ? null
           : nextLinked?.trim(),
+      voiceNote: clearVoiceNote ? null : (voiceNote ?? this.voiceNote),
     );
   }
 
@@ -291,6 +298,7 @@ class TimeCapsuleEntry {
     if (linkedAnniversaryTitle != null &&
         linkedAnniversaryTitle!.trim().isNotEmpty)
       'linkedAnniversaryTitle': linkedAnniversaryTitle!.trim(),
+    if (voiceNote != null) 'voiceNote': voiceNote!.toJson(),
   };
 
   static TimeCapsuleEntry? fromJson(Object? raw) {
@@ -344,6 +352,7 @@ class TimeCapsuleEntry {
       linkedAnniversaryTitle: linked != null && linked.isNotEmpty
           ? linked
           : null,
+      voiceNote: VoiceNoteAttachment.fromJson(raw['voiceNote']),
     );
   }
 
@@ -370,7 +379,8 @@ class TimeCapsuleEntry {
             other.status == status &&
             other.openedAtMs == openedAtMs &&
             other.isFromPartner == isFromPartner &&
-            other.linkedAnniversaryTitle == linkedAnniversaryTitle;
+            other.linkedAnniversaryTitle == linkedAnniversaryTitle &&
+            other.voiceNote == voiceNote;
   }
 
   @override
@@ -387,5 +397,6 @@ class TimeCapsuleEntry {
     openedAtMs,
     isFromPartner,
     linkedAnniversaryTitle,
+    voiceNote,
   );
 }

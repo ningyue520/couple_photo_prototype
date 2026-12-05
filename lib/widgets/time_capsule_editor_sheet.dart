@@ -8,11 +8,13 @@ import 'package:material_ui/material_ui.dart';
 
 import '../config/test_lab_flags.dart';
 import '../models/time_capsule_model.dart';
+import '../models/voice_note_model.dart';
 import '../models/wax_envelope_model.dart';
 import '../services/album_library_store.dart';
 import '../services/haptics_service.dart';
 import '../services/rituals_store.dart';
 import '../services/sound_service.dart';
+import '../services/voice_note_service.dart';
 import '../services/wax_envelope_service.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
@@ -23,6 +25,7 @@ import 'glass_toast.dart';
 import 'lazy_layout_helpers.dart';
 import 'pure_switch.dart';
 import 'spring_pressable.dart';
+import 'voice_note_bar.dart';
 import 'wax_envelope_reveal_dialog.dart';
 
 /// 弹出「写一封火漆时光胶囊信」阳光桌面纯色面板：
@@ -203,13 +206,16 @@ class _TimeCapsuleEditorSheetBodyState
   late final List<_PressDustParticle> _pressDust;
 
   late DateTime _unlockDateTime;
+  late final String _voiceTargetKey;
   String? _selectedPresetId = '1y';
   String? _linkedAnniversaryTitle;
   WaxSealStyle _sealStyle = WaxSealStyle.amberHearts;
   final List<String> _selectedPhotoPaths = <String>[];
+  VoiceNoteAttachment? _voiceNote;
   bool _exportForPartner = false;
   bool _submitting = false;
   bool _sealedDone = false;
+  bool _committed = false;
   Timer? _chargeHapticTimer;
   Timer? _commitDelayTimer;
 
@@ -217,6 +223,7 @@ class _TimeCapsuleEditorSheetBodyState
   void initState() {
     super.initState();
     final now = DateTime.now();
+    _voiceTargetKey = 'capsule_draft_${now.microsecondsSinceEpoch}';
     _unlockDateTime = DateTime(
       now.year + 1,
       now.month,
@@ -250,6 +257,19 @@ class _TimeCapsuleEditorSheetBodyState
 
   @override
   void dispose() {
+    final voiceService = VoiceNoteService.instance;
+    if (voiceService.recordStateNotifier.value.isRecording &&
+        voiceService.recordStateNotifier.value.activeTargetKey ==
+            _voiceTargetKey) {
+      unawaited(voiceService.cancelRecording());
+    }
+    if (voiceService.playbackStateNotifier.value.activeTargetKey ==
+        _voiceTargetKey) {
+      unawaited(voiceService.stopPlayback());
+    }
+    if (!_committed && _voiceNote != null) {
+      unawaited(voiceService.deleteVoiceFile(_voiceNote!.voiceFileName));
+    }
     _chargeHapticTimer?.cancel();
     _commitDelayTimer?.cancel();
     _sealCtrl.removeStatusListener(_onSealStatus);
@@ -349,12 +369,19 @@ class _TimeCapsuleEditorSheetBodyState
 
     setState(() => _submitting = true);
     try {
+      unawaited(VoiceNoteService.instance.stopPlayback());
       final title = _titleCtrl.text.trim();
       final body = _bodyCtrl.text.trim();
       final rawSender = _senderCtrl.text.trim();
       final sender = rawSender.isEmpty
           ? CoupleLabelParser.primarySender(widget.libraryStore.coupleLabel)
           : rawSender;
+      final VoiceNoteAttachment? resolvedVoiceNote =
+          _voiceNote == null
+          ? null
+          : (_voiceNote!.authorLabel.trim().isEmpty
+                ? _voiceNote!.copyWith(authorLabel: sender)
+                : _voiceNote);
       final entry = await widget.ritualsStore.addTimeCapsule(
         title: title,
         body: body,
@@ -363,15 +390,18 @@ class _TimeCapsuleEditorSheetBodyState
         senderLabel: sender,
         attachedPhotoPaths: _selectedPhotoPaths,
         linkedAnniversaryTitle: _linkedAnniversaryTitle,
+        voiceNote: resolvedVoiceNote,
         createdAt: now,
         libraryStore: widget.libraryStore,
       );
+      _committed = true;
 
       if (_exportForPartner) {
         final pass = _passphraseCtrl.text.trim();
         await widget.envelopeService.exportTimeCapsule(
           capsulePayloadJson: jsonEncode(entry.toJson()),
           photoPaths: entry.attachedPhotoPaths,
+          voiceNote: entry.voiceNote,
           greeting:
               '一封封存至 ${TimeCapsuleEntry.formatDotDateTime(entry.unlockAtMs)} 的时光胶囊信',
           senderLabel: sender,
@@ -404,6 +434,17 @@ class _TimeCapsuleEditorSheetBodyState
 
   void _onHoldDown() {
     if (_submitting || _sealedDone) return;
+    final recState = VoiceNoteService.instance.recordStateNotifier.value;
+    if (recState.isRecording && recState.activeTargetKey == _voiceTargetKey) {
+      V3HapticsBridge.trigger('light_tap');
+      GlassToast.show(
+        context,
+        '请先完成或取消伴信留声录制',
+        theme: widget.theme,
+        icon: Icons.mic_none_rounded,
+      );
+      return;
+    }
     if (_titleCtrl.text.trim().isEmpty) {
       V3HapticsBridge.trigger('light_tap');
       GlassToast.show(
@@ -662,6 +703,52 @@ class _TimeCapsuleEditorSheetBodyState
                                   ),
                                 ),
                               ),
+                            ),
+                            const SizedBox(height: 12),
+
+                            // 可选伴信留声（1–60s，封存态严格保密，启封展信后可听）
+                            Text(
+                              '伴信留声（可选 · 启封展信后可听）',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: ThemeTypography.metaStyle(
+                                color: theme.textSecondary,
+                                fontSize: 11.4,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            const SizedBox(height: 7),
+                            VoiceNoteRecorderPlayerBar(
+                              key: const Key('capsule_editor_voice_bar'),
+                              theme: theme,
+                              targetKey: _voiceTargetKey,
+                              note: _voiceNote,
+                              compact: compact,
+                              authorLabel: _senderCtrl.text.trim(),
+                              emptyHint: '录一段留声（最长 60 秒）',
+                              onSaved: (saved) {
+                                final prev = _voiceNote;
+                                setState(() => _voiceNote = saved);
+                                if (prev != null &&
+                                    prev.voiceFileName != saved.voiceFileName) {
+                                  unawaited(
+                                    VoiceNoteService.instance.deleteVoiceFile(
+                                      prev.voiceFileName,
+                                    ),
+                                  );
+                                }
+                              },
+                              onDeleted: () {
+                                final prev = _voiceNote;
+                                setState(() => _voiceNote = null);
+                                if (prev != null) {
+                                  unawaited(
+                                    VoiceNoteService.instance.deleteVoiceFile(
+                                      prev.voiceFileName,
+                                    ),
+                                  );
+                                }
+                              },
                             ),
                             const SizedBox(height: 12),
 
