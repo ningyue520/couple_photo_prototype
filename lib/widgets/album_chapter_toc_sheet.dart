@@ -66,10 +66,16 @@ class AlbumChapterTocSheet extends StatelessWidget {
     final double maxSheetHeight = (screenSize.height * 0.72).clamp(240.0, 520.0);
     final double headerReserve = 82.0;
     final double maxListHeight = math.max(120.0, maxSheetHeight - headerReserve);
-    final double rowExtent = narrow ? 66.0 : 72.0;
+    final double textScale = MediaQuery.textScalerOf(
+      context,
+    ).scale(1.0).clamp(1.0, 1.2);
+    final double minRowHeight = narrow ? 66.0 : 72.0;
+    final double estimatedRowExtent = (minRowHeight * textScale).ceilToDouble();
     final double listHeight = math.min(
       maxListHeight,
-      chapters.length * rowExtent + math.max(0, chapters.length - 1) * 1.0,
+      chapters.length * estimatedRowExtent +
+          math.max(0, chapters.length - 1) * 1.0 +
+          8.0,
     );
 
     int totalPhotos = 0;
@@ -85,12 +91,16 @@ class AlbumChapterTocSheet extends StatelessWidget {
           child: OpticalRimOverlay(
             theme: theme,
             borderRadius: 24,
+            inset: theme.cardBorderWidth,
             child: Container(
               key: const Key('album_chapter_toc_sheet'),
               decoration: BoxDecoration(
                 color: theme.paperFrameBg,
                 borderRadius: BorderRadius.circular(24),
-                border: Border.all(color: theme.cardBorderColor, width: 0.6),
+                border: Border.all(
+                  color: theme.cardBorderColor,
+                  width: theme.cardBorderWidth,
+                ),
                 boxShadow: theme.opticalCardShadows(),
               ),
               child: Material(
@@ -208,7 +218,9 @@ class AlbumChapterTocSheet extends StatelessWidget {
                             pressedScale: 0.988,
                             rippleColor: theme.accent,
                             child: Container(
-                              height: rowExtent,
+                              constraints: BoxConstraints(
+                                minHeight: minRowHeight,
+                              ),
                               padding: EdgeInsets.symmetric(
                                 horizontal: narrow ? 16 : 20,
                                 vertical: 8,
@@ -236,6 +248,7 @@ class AlbumChapterTocSheet extends StatelessWidget {
                                                     devicePixelRatio: dpr,
                                                     isAnimated:
                                                         thumb.isAnimatedImage,
+                                                    sha256: thumb.sha256,
                                                   ),
                                               fit: BoxFit.cover,
                                               gaplessPlayback: true,

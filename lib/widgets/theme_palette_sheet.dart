@@ -81,6 +81,7 @@ class _ThemePaletteSheetBody extends StatelessWidget {
               child: OpticalRimOverlay(
                 theme: currentTheme,
                 borderRadius: sheetRadius,
+                inset: currentTheme.cardBorderWidth,
                 child: AnimatedContainer(
                   key: const Key('theme_palette_sheet'),
                   duration: pack.effectiveSwitchDuration(context),
@@ -610,7 +611,7 @@ class _ScheduleTimeStepRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final pack = theme.pack;
     return Container(
-      padding: const EdgeInsets.fromLTRB(9, 5, 6, 5),
+      padding: const EdgeInsets.fromLTRB(9, 1, 2, 1),
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(11),
         color: theme.surfaceSecondary.withValues(
@@ -645,7 +646,7 @@ class _ScheduleTimeStepRow extends StatelessWidget {
               ),
             ),
           ),
-          const SizedBox(width: 6),
+          const SizedBox(width: 4),
           _ScheduleStepIconButton(
             buttonKey: minusKey,
             icon: Icons.remove_rounded,
@@ -687,25 +688,28 @@ class _ScheduleStepIconButton extends StatelessWidget {
     return Semantics(
       button: true,
       label: semanticLabel,
-      child: SpringPressable(
+      child: GestureDetector(
         key: buttonKey,
+        behavior: HitTestBehavior.opaque,
         onTap: onTap,
-        borderRadius: 8,
-        pressedScale: 0.92,
-        rippleColor: theme.accent,
-        child: Container(
-          width: 26,
-          height: 24,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(8),
-            color: theme.paperFrameBg,
-            border: Border.all(
-              color: theme.cardBorderColor,
-              width: theme.cardBorderWidth,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minWidth: 40, minHeight: 40),
+          child: Center(
+            child: Container(
+              width: 28,
+              height: 26,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(8),
+                color: theme.paperFrameBg,
+                border: Border.all(
+                  color: theme.cardBorderColor,
+                  width: theme.cardBorderWidth,
+                ),
+              ),
+              child: Icon(icon, size: 14, color: theme.textPrimary),
             ),
           ),
-          child: Icon(icon, size: 14, color: theme.textPrimary),
         ),
       ),
     );
@@ -921,8 +925,7 @@ class _MiniScenePreviewPainter extends CustomPainter {
       frameRect,
       Radius.circular(cardR),
     );
-    final Color shadowInk =
-        pack.isDark ? const Color(0xFF0E0D0C) : const Color(0xFF2F2A26);
+    final Color shadowInk = pack.opticalShadowInk;
 
     canvas.drawRRect(
       frameRRect.shift(const Offset(0, 3.2)),

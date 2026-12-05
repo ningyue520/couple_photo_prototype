@@ -92,11 +92,10 @@ class ViewerTopOverlayBar extends StatelessWidget {
                               ),
                               child: Text(
                                 indexText,
-                                style: AppTheme.eyebrowStyle.copyWith(
-                                  fontSize: 11.5,
-                                  letterSpacing: 1.4,
+                                style: ThemeTypography.monoMetaStyle(
                                   color: theme.textPrimary,
-                                  fontFeatures: ThemeTypography.tabularFigures,
+                                  fontSize: 11.5,
+                                  letterSpacing: 1.2,
                                 ),
                               ),
                             ),
@@ -175,6 +174,15 @@ class ViewerBottomOverlayBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final String primaryLine = <String>[
+      if (photo.timeLabel.trim().isNotEmpty) photo.timeLabel.trim(),
+      if (photo.caption.trim().isNotEmpty) photo.caption.trim(),
+    ].join(' · ');
+    final String secondaryLine = <String>[
+      if (photo.location.trim().isNotEmpty) photo.location.trim(),
+      if (photo.weatherTag.trim().isNotEmpty) photo.weatherTag.trim(),
+    ].join(' · ');
+
     return IgnorePointer(
       ignoring: !visible,
       child: AnimatedOpacity(
@@ -191,7 +199,8 @@ class ViewerBottomOverlayBar extends StatelessWidget {
                 LiquidGlassContainer(
                   theme: theme,
                   borderRadius: 20,
-                  blurSigma: 10,
+                  blurSigma: 0,
+                  enableBlur: false,
                   fillColor: theme.glassFillElevated,
                   padding: const EdgeInsets.fromLTRB(15, 11, 12, 11),
                   child: Row(
@@ -201,66 +210,81 @@ class ViewerBottomOverlayBar extends StatelessWidget {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: <Widget>[
-                            Text(
-                              '${photo.timeLabel} · ${photo.caption}',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: AppTheme.captionLightStyle.copyWith(
-                                fontSize: 14,
-                                height: 1.25,
-                                color: theme.textPrimary,
-                                fontFeatures: ThemeTypography.tabularFigures,
+                            if (primaryLine.isNotEmpty)
+                              Text(
+                                primaryLine,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: AppTheme.captionLightStyle.copyWith(
+                                  fontSize: 14,
+                                  height: 1.25,
+                                  color: theme.textPrimary,
+                                  fontFeatures: ThemeTypography.tabularFigures,
+                                ),
                               ),
-                            ),
-                            const SizedBox(height: 2.5),
-                            Text(
-                              '${photo.location} · ${photo.weatherTag}',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: AppTheme.secondaryMetaStyle.copyWith(
-                                fontSize: 11.5,
-                                height: 1.25,
-                                color: theme.textSecondary,
+                            if (primaryLine.isNotEmpty &&
+                                secondaryLine.isNotEmpty)
+                              const SizedBox(height: 2.5),
+                            if (secondaryLine.isNotEmpty)
+                              Text(
+                                secondaryLine,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: AppTheme.secondaryMetaStyle.copyWith(
+                                  fontSize: 11.5,
+                                  height: 1.25,
+                                  color: theme.textSecondary,
+                                ),
                               ),
-                            ),
                           ],
                         ),
                       ),
-                      const SizedBox(width: 10),
+                      const SizedBox(width: 6),
                       if (hasVoiceNote && onVoiceTap != null) ...<Widget>[
                         Semantics(
                           button: true,
                           excludeSemantics: true,
                           label: isVoicePlaying ? '暂停照片留声' : '播放照片留声',
-                          child: SpringPressable(
+                          child: GestureDetector(
                             key: const Key('viewer_overlay_voice_btn'),
-                            onTap: onVoiceTap,
-                            borderRadius: 999,
-                            rippleColor: theme.accent,
-                            hapticCue: 'light_tap',
-                            child: LiquidGlassContainer(
-                              borderRadius: 999,
-                              blurSigma: 0,
-                              enableBlur: false,
-                              fillColor: isVoicePlaying
-                                  ? theme.accent
-                                  : theme.glassFillElevated,
-                              theme: theme,
-                              padding: const EdgeInsets.all(7.5),
-                              child: isVoicePlaying
-                                  ? MiniVoiceBarsIndicator(
-                                      color: theme.onAccent,
-                                      size: const Size(14, 12),
-                                    )
-                                  : Icon(
-                                      Icons.graphic_eq_rounded,
-                                      size: 15,
-                                      color: theme.accent,
-                                    ),
+                            behavior: HitTestBehavior.opaque,
+                            onTap: () {
+                              V3HapticsBridge.trigger('light_tap');
+                              onVoiceTap?.call();
+                            },
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(
+                                minWidth: 40,
+                                minHeight: 40,
+                              ),
+                              child: Center(
+                                child: LiquidGlassContainer(
+                                  borderRadius: 999,
+                                  blurSigma: 0,
+                                  enableBlur: false,
+                                  fillColor: isVoicePlaying
+                                      ? theme.accent
+                                      : theme.glassFillElevated,
+                                  theme: theme,
+                                  padding: const EdgeInsets.all(7.5),
+                                  child: isVoicePlaying
+                                      ? RepaintBoundary(
+                                          child: MiniVoiceBarsIndicator(
+                                            color: theme.onAccent,
+                                            size: const Size(14, 12),
+                                          ),
+                                        )
+                                      : Icon(
+                                          Icons.graphic_eq_rounded,
+                                          size: 15,
+                                          color: theme.accent,
+                                        ),
+                                ),
+                              ),
                             ),
                           ),
                         ),
-                        const SizedBox(width: 6),
+                        const SizedBox(width: 4),
                       ],
                       ValueListenableBuilder<int>(
                         valueListenable: extraHeartListenable,
@@ -330,13 +354,12 @@ class ViewerBottomOverlayBar extends StatelessWidget {
                                 const SizedBox(width: 8),
                                 Text(
                                   '上滑翻面 ($whisperCount)',
-                                  style: AppTheme.secondaryMetaStyle.copyWith(
-                                    fontSize: 11,
-                                    letterSpacing: 0.9,
+                                  style: ThemeTypography.monoMetaStyle(
                                     color: theme.textPrimary.withValues(
                                       alpha: (0.85 + 0.15 * hint).clamp(0.0, 1.0),
                                     ),
-                                    fontFeatures: ThemeTypography.tabularFigures,
+                                    fontSize: 11,
+                                    letterSpacing: 0.7,
                                   ),
                                 ),
                               ],
@@ -446,10 +469,11 @@ class _BreathingSparkleBadgeState extends State<BreathingSparkleBadge>
                 const SizedBox(width: 5),
                 Text(
                   '${widget.hearts}',
-                  style: AppTheme.eyebrowStyle.copyWith(
-                    fontSize: 12,
-                    letterSpacing: 0.6,
+                  style: ThemeTypography.monoMetaStyle(
                     color: widget.theme.textPrimary,
+                    fontSize: 12,
+                    letterSpacing: 0.4,
+                    fontWeight: FontWeight.w600,
                   ),
                 ),
               ],
@@ -480,9 +504,7 @@ class ViewerSheetActionTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final Color fg = isDestructive
-        ? (theme.isLight ? const Color(0xFFB3394A) : const Color(0xFFFF8F9B))
-        : theme.textPrimary;
+    final Color fg = isDestructive ? theme.dangerColor : theme.textPrimary;
     return InkWell(
       onTap: onTap,
       child: Padding(
@@ -554,17 +576,19 @@ class _MiniVoiceBarsIndicatorState extends State<MiniVoiceBarsIndicator>
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: _ctrl,
-      builder: (context, _) {
-        return CustomPaint(
-          size: widget.size,
-          painter: _MiniThreeBarsPainter(
-            color: widget.color,
-            phase: _ctrl.value * math.pi * 2,
-          ),
-        );
-      },
+    return RepaintBoundary(
+      child: AnimatedBuilder(
+        animation: _ctrl,
+        builder: (context, _) {
+          return CustomPaint(
+            size: widget.size,
+            painter: _MiniThreeBarsPainter(
+              color: widget.color,
+              phase: _ctrl.value * math.pi * 2,
+            ),
+          );
+        },
+      ),
     );
   }
 }
@@ -681,54 +705,63 @@ class _ViewerPureCornerBeaconState extends State<ViewerPureCornerBeacon>
   @override
   Widget build(BuildContext context) {
     final bool showBars = widget.isActive && widget.showMiniBarsWhenActive;
-    return Semantics(
-      button: true,
-      excludeSemantics: true,
-      label: widget.semanticLabel,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: widget.onTap,
-        child: SizedBox(
-          width: 40,
-          height: 40,
-          child: Center(
-            child: AnimatedSwitcher(
-              duration: AppMotion.reduceMotionOf(context)
-                  ? Duration.zero
-                  : const Duration(milliseconds: 180),
-              child: showBars
-                  ? MiniVoiceBarsIndicator(
-                      key: const ValueKey<String>('pure_mini_bars'),
-                      color: widget.dotColor,
-                      size: const Size(13, 11),
-                    )
-                  : AnimatedBuilder(
-                      key: const ValueKey<String>('pure_breath_dot'),
-                      animation: _breathCtrl,
-                      builder: (context, _) {
-                        final double pulse = _breathCtrl.value;
-                        final double alpha = widget.isActive
-                            ? 0.96
-                            : (0.56 + 0.36 * pulse);
-                        return Container(
-                          width: 7,
-                          height: 7,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: widget.dotColor.withValues(alpha: alpha),
-                            boxShadow: <BoxShadow>[
-                              BoxShadow(
-                                color: widget.dotColor.withValues(
-                                  alpha: widget.isActive ? 0.38 : 0.20 * pulse,
-                                ),
-                                blurRadius: widget.isActive ? 6 : 4,
-                                spreadRadius: widget.isActive ? 1.0 : 0.4,
+    final Color contrastRingColor = widget.dotColor.computeLuminance() > 0.45
+        ? Colors.black.withValues(alpha: 0.36)
+        : Colors.white.withValues(alpha: 0.56);
+    return RepaintBoundary(
+      child: Semantics(
+        button: true,
+        excludeSemantics: true,
+        label: widget.semanticLabel,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: widget.onTap,
+          child: SizedBox(
+            width: 40,
+            height: 40,
+            child: Center(
+              child: AnimatedSwitcher(
+                duration: AppMotion.reduceMotionOf(context)
+                    ? Duration.zero
+                    : const Duration(milliseconds: 180),
+                child: showBars
+                    ? MiniVoiceBarsIndicator(
+                        key: const ValueKey<String>('pure_mini_bars'),
+                        color: widget.dotColor,
+                        size: const Size(13, 11),
+                      )
+                    : AnimatedBuilder(
+                        key: const ValueKey<String>('pure_breath_dot'),
+                        animation: _breathCtrl,
+                        builder: (context, _) {
+                          final double pulse = _breathCtrl.value;
+                          final double alpha = widget.isActive
+                              ? 0.96
+                              : (0.56 + 0.36 * pulse);
+                          return Container(
+                            width: 8.6,
+                            height: 8.6,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: widget.dotColor.withValues(alpha: alpha),
+                              border: Border.all(
+                                color: contrastRingColor,
+                                width: 0.8,
                               ),
-                            ],
-                          ),
-                        );
-                      },
-                    ),
+                              boxShadow: <BoxShadow>[
+                                BoxShadow(
+                                  color: widget.dotColor.withValues(
+                                    alpha: widget.isActive ? 0.38 : 0.20 * pulse,
+                                  ),
+                                  blurRadius: widget.isActive ? 6 : 4,
+                                  spreadRadius: widget.isActive ? 1.0 : 0.4,
+                                ),
+                              ],
+                            ),
+                          );
+                        },
+                      ),
+              ),
             ),
           ),
         ),

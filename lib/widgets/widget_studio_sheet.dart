@@ -67,6 +67,11 @@ class _WidgetStudioSheetState extends State<_WidgetStudioSheet> {
   bool _pinning = false;
   bool _showManualGuide = false;
 
+  AdaptivePhotoTheme get _liveTheme => AdaptivePhotoTheme.fromGalleryTheme(
+    themeId: widget.libraryStore.effectiveGalleryTheme(),
+    ambientTintEnabled: widget.libraryStore.ambientTintEnabled,
+  );
+
   Future<void> _updatePref(WidgetPreference next) async {
     await widget.ritualsStore.updateWidgetPreference(
       next,
@@ -86,7 +91,7 @@ class _WidgetStudioSheetState extends State<_WidgetStudioSheet> {
         GlassToast.show(
           context,
           '已发送 $_selectedSize 小组件添桌请求，请在系统弹窗确认',
-          theme: widget.theme,
+          theme: _liveTheme,
           icon: Icons.widgets_outlined,
         );
       } else {
@@ -94,7 +99,7 @@ class _WidgetStudioSheetState extends State<_WidgetStudioSheet> {
         GlassToast.show(
           context,
           '当前桌面不支持自动添桌，请按下方图文步骤手动添加',
-          theme: widget.theme,
+          theme: _liveTheme,
           icon: Icons.info_outline_rounded,
         );
       }
@@ -110,7 +115,7 @@ class _WidgetStudioSheetState extends State<_WidgetStudioSheet> {
     if (override != null && override.isNotEmpty) {
       return GalleryThemePack.of(GalleryThemeId.fromStorage(override));
     }
-    return widget.libraryStore.activeThemePack;
+    return GalleryThemePack.of(widget.libraryStore.effectiveGalleryTheme());
   }
 
   PhotoItem? _resolvePreviewPhoto(WidgetPreference pref) {
@@ -128,7 +133,6 @@ class _WidgetStudioSheetState extends State<_WidgetStudioSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = widget.theme;
     final screenSize = MediaQuery.sizeOf(context);
     final padding = MediaQuery.paddingOf(context);
     final hPad = screenSize.width <= 340 ? 16.0 : 20.0;
@@ -137,32 +141,37 @@ class _WidgetStudioSheetState extends State<_WidgetStudioSheet> {
       740.0,
     );
 
-    return ConstrainedBox(
-      constraints: BoxConstraints(maxHeight: maxHeight),
-      child: Container(
-        key: const Key('widget_studio_sheet'),
-        decoration: BoxDecoration(
-          color: theme.paperFrameBg,
-          borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
-          border: Border(
-            top: BorderSide(color: theme.cardBorderColor, width: 0.6),
-          ),
-        ),
-        child: AnimatedBuilder(
-          animation: Listenable.merge(<Listenable>[
-            widget.ritualsStore,
-            widget.libraryStore,
-          ]),
-          builder: (context, _) {
-            final pref = widget.ritualsStore.widgetPreference;
-            final previewPack = _resolvePreviewPack(pref);
-            final previewPhoto = _resolvePreviewPhoto(pref);
-            final albums = widget.libraryStore.albums;
+    return MediaQuery.withClampedTextScaling(
+      maxScaleFactor: 1.2,
+      child: AnimatedBuilder(
+        animation: Listenable.merge(<Listenable>[
+          widget.ritualsStore,
+          widget.libraryStore,
+        ]),
+        builder: (context, _) {
+          final theme = _liveTheme;
+          final pref = widget.ritualsStore.widgetPreference;
+          final previewPack = _resolvePreviewPack(pref);
+          final previewPhoto = _resolvePreviewPhoto(pref);
+          final albums = widget.libraryStore.albums;
 
-            return Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
+          return ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: maxHeight),
+            child: Container(
+              key: const Key('widget_studio_sheet'),
+              decoration: BoxDecoration(
+                color: theme.paperFrameBg,
+                borderRadius: const BorderRadius.vertical(
+                  top: Radius.circular(28),
+                ),
+                border: Border(
+                  top: BorderSide(color: theme.cardBorderColor, width: 0.6),
+                ),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
                 Padding(
                   padding: const EdgeInsets.only(top: 10, bottom: 10),
                   child: Center(
@@ -254,6 +263,7 @@ class _WidgetStudioSheetState extends State<_WidgetStudioSheet> {
                                       duration: theme.pack
                                           .effectiveSwitchDuration(context),
                                       padding: const EdgeInsets.symmetric(
+                                        horizontal: 4,
                                         vertical: 7.5,
                                       ),
                                       alignment: Alignment.center,
@@ -265,18 +275,21 @@ class _WidgetStudioSheetState extends State<_WidgetStudioSheet> {
                                           999,
                                         ),
                                       ),
-                                      child: Text(
-                                        size.label,
-                                        maxLines: 1,
-                                        softWrap: false,
-                                        style: ThemeTypography.metaStyle(
-                                          color: _selectedSize == size.id
-                                              ? theme.textPrimary
-                                              : theme.textSecondary,
-                                          fontSize: 12.5,
-                                          fontWeight: _selectedSize == size.id
-                                              ? FontWeight.w600
-                                              : FontWeight.w400,
+                                      child: FittedBox(
+                                        fit: BoxFit.scaleDown,
+                                        child: Text(
+                                          size.label,
+                                          maxLines: 1,
+                                          softWrap: false,
+                                          style: ThemeTypography.metaStyle(
+                                            color: _selectedSize == size.id
+                                                ? theme.textPrimary
+                                                : theme.textSecondary,
+                                            fontSize: 12.5,
+                                            fontWeight: _selectedSize == size.id
+                                                ? FontWeight.w600
+                                                : FontWeight.w400,
+                                          ),
                                         ),
                                       ),
                                     ),
@@ -320,8 +333,9 @@ class _WidgetStudioSheetState extends State<_WidgetStudioSheet> {
                             _skinChip(
                               chipKey: const Key('widget_skin_follow'),
                               label: '跟随主题',
-                              swatchColor: widget.libraryStore.activeThemePack
-                                  .canvasBase,
+                              swatchColor: GalleryThemePack.of(
+                                widget.libraryStore.effectiveGalleryTheme(),
+                              ).canvasBase,
                               selected: pref.themeOverride == null,
                               theme: theme,
                               onTap: () => unawaited(
@@ -592,9 +606,10 @@ class _WidgetStudioSheetState extends State<_WidgetStudioSheet> {
                   ),
                 ),
               ],
-            );
-          },
-        ),
+            ),
+            ),
+          );
+        },
       ),
     );
   }
@@ -818,25 +833,50 @@ class _WidgetLivePreviewCard extends StatelessWidget {
     final double cardWidth = is2x2 ? 156 : 264;
     final double cardHeight = is2x2 ? 156 : (is4x4 ? 236 : 126);
 
-    return ConstrainedBox(
-      constraints: BoxConstraints(maxWidth: cardWidth),
-      child: AnimatedContainer(
-        key: ValueKey<String>('widget_preview_$size'),
-        duration: pack.effectiveSwitchDuration(context),
-        width: double.infinity,
-        height: cardHeight,
-        padding: const EdgeInsets.all(12),
-        decoration: BoxDecoration(
-          color: pack.cardSurface,
-          borderRadius: BorderRadius.circular(20),
-          border: Border.all(color: pack.cardBorder, width: 0.6),
-          boxShadow: pack.opticalCardShadows(compact: true),
+    final double innerHeight = cardHeight - 24;
+    final Duration switchDuration = pack.effectiveSwitchDuration(context);
+
+    return MediaQuery.withClampedTextScaling(
+      maxScaleFactor: 1.15,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: cardWidth),
+        child: AnimatedContainer(
+          key: ValueKey<String>('widget_preview_$size'),
+          duration: switchDuration,
+          width: double.infinity,
+          constraints: BoxConstraints(minHeight: cardHeight),
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: pack.cardSurface,
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(color: pack.cardBorder, width: 0.6),
+            boxShadow: pack.opticalCardShadows(compact: true),
+          ),
+          child: AnimatedSize(
+            duration: switchDuration,
+            curve: Curves.easeOutCubic,
+            alignment: Alignment.topCenter,
+            child: pref.privacyTextOnly
+                ? _buildTextOnlyLayout(
+                    couple,
+                    days,
+                    nearest,
+                    is2x2: is2x2,
+                    minInnerHeight: innerHeight,
+                  )
+                : SizedBox(
+                    height: innerHeight,
+                    child: size == '4x2'
+                        ? _buildHorizontalLayout(couple, days, nearest)
+                        : _buildVerticalLayout(
+                            couple,
+                            days,
+                            nearest,
+                            is2x2: is2x2,
+                          ),
+                  ),
+          ),
         ),
-        child: pref.privacyTextOnly
-            ? _buildTextOnlyLayout(couple, days, nearest, is2x2: is2x2)
-            : (size == '4x2'
-                  ? _buildHorizontalLayout(couple, days, nearest)
-                  : _buildVerticalLayout(couple, days, nearest, is2x2: is2x2)),
       ),
     );
   }
@@ -846,65 +886,79 @@ class _WidgetLivePreviewCard extends StatelessWidget {
     int? days,
     ResolvedAnniversary? nearest, {
     required bool is2x2,
+    required double minInnerHeight,
   }) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-      children: <Widget>[
-        Row(
-          children: <Widget>[
-            Icon(Icons.lock_outline_rounded, size: 12, color: pack.accent),
-            const SizedBox(width: 4),
-            Expanded(
-              child: Text(
-                couple,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: ThemeTypography.metaStyle(
-                  color: pack.textSecondary,
-                  fontSize: 11,
-                ),
-              ),
-            ),
-          ],
-        ),
-        if (pref.showTogetherDays)
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
+    return ConstrainedBox(
+      constraints: BoxConstraints(minHeight: minInnerHeight),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Row(
             children: <Widget>[
-              Text(
-                days != null ? '$days 天' : '与你同框',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: ThemeTypography.numeralStyle(
-                  color: pack.textPrimary,
-                  fontSize: is2x2 ? 22 : 26,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              Text(
-                '并肩相伴的时光',
-                style: ThemeTypography.metaStyle(
-                  color: pack.textSecondary,
-                  fontSize: 10.5,
+              Icon(Icons.lock_outline_rounded, size: 12, color: pack.accent),
+              const SizedBox(width: 4),
+              Expanded(
+                child: Text(
+                  couple,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.metaStyle(
+                    color: pack.textSecondary,
+                    fontSize: 11,
+                  ),
                 ),
               ),
             ],
           ),
-        Text(
-          nearest != null
-              ? '${nearest.cardTitle} · ${nearest.cardCountdownLabel}'
-              : '纯文字防偷窥模式已开启',
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: ThemeTypography.metaStyle(
-            color: pack.accent,
-            fontSize: 11,
-            fontWeight: FontWeight.w600,
+          if (pref.showTogetherDays) ...<Widget>[
+            const SizedBox(height: 6),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    days != null ? '$days 天' : '与你同框',
+                    maxLines: 1,
+                    softWrap: false,
+                    style: ThemeTypography.numeralStyle(
+                      color: pack.textPrimary,
+                      fontSize: is2x2 ? 22 : 26,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+                Text(
+                  '并肩相伴的时光',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.metaStyle(
+                    color: pack.textSecondary,
+                    fontSize: 10.5,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+          ],
+          Text(
+            nearest != null
+                ? '${nearest.cardTitle} · ${nearest.cardCountdownLabel}'
+                : '纯文字防偷窥模式已开启',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: ThemeTypography.metaStyle(
+              color: pack.accent,
+              fontSize: 11,
+              fontWeight: FontWeight.w600,
+            ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 
@@ -993,15 +1047,26 @@ class _WidgetLivePreviewCard extends StatelessWidget {
                 ),
               ),
             ),
-            if (!is2x2 && nearest != null)
-              Text(
-                nearest.cardCountdownLabel,
-                style: ThemeTypography.metaStyle(
-                  color: pack.accent,
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w600,
+            if (!is2x2 && nearest != null) ...<Widget>[
+              const SizedBox(width: 8),
+              Flexible(
+                flex: 0,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 110),
+                  child: Text(
+                    nearest.cardCountdownLabel,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    textAlign: TextAlign.end,
+                    style: ThemeTypography.metaStyle(
+                      color: pack.accent,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
                 ),
               ),
+            ],
           ],
         ),
       ],

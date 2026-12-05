@@ -77,8 +77,7 @@ class HomeEmptyGalleryCard extends StatelessWidget {
     final pack = theme.pack;
     final double ctaRadius = pack.controlPillRadius;
     final Duration switchDuration = pack.effectiveSwitchDuration(context);
-    final Color shadowInk =
-        theme.isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
+    final Color shadowInk = pack.opticalShadowInk;
 
     final List<BoxShadow> shadows = pack.shadowStrength <= 0.01
         ? const <BoxShadow>[]
@@ -213,6 +212,7 @@ class SilkyPhotoGlint extends StatefulWidget {
     required this.isLight,
     required this.highlightNew,
     required this.child,
+    this.darkGlintColor,
     this.onHighlightNewConsumed,
     this.deckChangeEpoch = 0,
     this.enableTiltGlint = false,
@@ -220,6 +220,7 @@ class SilkyPhotoGlint extends StatefulWidget {
 
   final bool isLight;
   final bool highlightNew;
+  final Color? darkGlintColor;
   final VoidCallback? onHighlightNewConsumed;
   final int deckChangeEpoch;
   final bool enableTiltGlint;
@@ -425,7 +426,7 @@ class _SilkyPhotoGlintState extends State<SilkyPhotoGlint>
     }
     final Color glintColor = widget.isLight
         ? Colors.white
-        : const Color(0xFFF6DFB8);
+        : (widget.darkGlintColor ?? const Color(0xFFE6E6EC));
     final double peak = _peakAlpha;
 
     return Stack(
@@ -552,10 +553,9 @@ class HomeFeaturedAlbumCard extends StatelessWidget {
                         '${album.date} · ${album.photos.length} 帧记忆',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: AppTheme.secondaryMetaStyle.copyWith(
+                        style: ThemeTypography.monoMetaStyle(
                           fontSize: 11.5,
                           color: albumTheme.textSecondary,
-                          fontFeatures: ThemeTypography.tabularFigures,
                         ),
                       ),
                     ],
@@ -579,6 +579,11 @@ class HomeFeaturedAlbumCard extends StatelessWidget {
             aspectRatio: coverAspectRatio ?? 1.62,
             child: SilkyPhotoGlint(
               isLight: albumTheme.isLight,
+              darkGlintColor: Color.lerp(
+                albumTheme.textPrimary,
+                albumTheme.accent,
+                0.35,
+              ),
               highlightNew: highlightNew,
               onHighlightNewConsumed: onHighlightNewConsumed,
               deckChangeEpoch: deckChangeEpoch,
@@ -595,6 +600,7 @@ class HomeFeaturedAlbumCard extends StatelessWidget {
                         logicalScreenWidth: screenWidth,
                         devicePixelRatio: dpr,
                         isAnimated: cover.isAnimatedImage,
+                        sha256: cover.sha256,
                       ),
                     )
                   else
@@ -636,14 +642,12 @@ class HomeFeaturedAlbumCard extends StatelessWidget {
                             borderRadius: BorderRadius.circular(
                               albumTheme.controlPillRadius,
                             ),
-                            color: albumTheme.isLight
-                                ? const Color(0xDCFAF8F5)
-                                : const Color(0xCC282420),
+                            color: albumTheme.glassFillElevated.withValues(
+                              alpha: albumTheme.isLight ? 0.90 : 0.86,
+                            ),
                             border: Border.all(
-                              color: albumTheme.isLight
-                                  ? const Color(0x1F2F2A26)
-                                  : const Color(0x28F2EEE8),
-                              width: 0.6,
+                              color: albumTheme.cardBorderColor,
+                              width: albumTheme.cardBorderWidth,
                             ),
                           ),
                           child: Row(
@@ -826,8 +830,7 @@ class _HomeHorizontalAlbumCardState extends State<HomeHorizontalAlbumCard> {
     final double cardRadius = pageTheme.cardRadius;
     final double badgeRadius = pageTheme.controlPillRadius;
     final double playRadius = (pageTheme.dockRadius - 12.0).clamp(10.0, 16.0);
-    final Color shadowInk =
-        pageTheme.isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
+    final Color shadowInk = pageTheme.pack.opticalShadowInk;
     final bool hasCategory = album.category.trim().isNotEmpty;
 
     Widget card = GestureDetector(
@@ -932,7 +935,7 @@ class _HomeHorizontalAlbumCardState extends State<HomeHorizontalAlbumCard> {
                                   album.date,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
-                                  style: AppTheme.secondaryMetaStyle.copyWith(
+                                  style: ThemeTypography.monoMetaStyle(
                                     fontSize: 11.5,
                                     color: pageTheme.textSecondary,
                                   ),
@@ -993,7 +996,7 @@ class _HomeHorizontalAlbumCardState extends State<HomeHorizontalAlbumCard> {
                                     countText,
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
-                                    style: AppTheme.secondaryMetaStyle.copyWith(
+                                    style: ThemeTypography.monoMetaStyle(
                                       fontSize: 11.5,
                                       color: pageTheme.textSecondary,
                                     ),

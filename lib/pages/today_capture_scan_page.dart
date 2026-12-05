@@ -757,30 +757,40 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
     final canRead = _permissionStatus?.canReadMedia == true;
     final isLimited = _permissionStatus == LocalGalleryPermissionStatus.limited;
 
-    return Scaffold(
-      key: const Key('today_capture_scan_page'),
-      backgroundColor: pack.canvasBase,
-      body: SafeArea(
-        child: Stack(
-          children: <Widget>[
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                _buildHeader(),
-                if (isLimited) _buildLimitedBanner(),
-                if (canRead) _buildRangeControls(),
-                if (canRead && _scanningVision) _buildVisionProgressBar(),
-                if (canRead && _assets.isNotEmpty) _buildCategoryBar(),
-                if (canRead && _visibleAssets.isNotEmpty)
-                  _buildBatchSelectRow(),
-                Expanded(
-                  child: _buildBody(canRead: canRead),
-                ),
-                if (canRead) _buildBottomBar(),
-              ],
-            ),
-            if (_importing) _buildImportingOverlay(),
-          ],
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: SystemUiOverlayStyle(
+        statusBarColor: Colors.transparent,
+        statusBarIconBrightness: widget.theme.statusBarIconBrightness,
+        statusBarBrightness:
+            widget.theme.isLight ? Brightness.light : Brightness.dark,
+        systemNavigationBarColor: pack.canvasBase,
+        systemNavigationBarIconBrightness: widget.theme.statusBarIconBrightness,
+      ),
+      child: Scaffold(
+        key: const Key('today_capture_scan_page'),
+        backgroundColor: pack.canvasBase,
+        body: SafeArea(
+          child: Stack(
+            children: <Widget>[
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  _buildHeader(),
+                  if (isLimited) _buildLimitedBanner(),
+                  if (canRead) _buildRangeControls(),
+                  if (canRead && _scanningVision) _buildVisionProgressBar(),
+                  if (canRead && _assets.isNotEmpty) _buildCategoryBar(),
+                  if (canRead && _visibleAssets.isNotEmpty)
+                    _buildBatchSelectRow(),
+                  Expanded(
+                    child: _buildBody(canRead: canRead),
+                  ),
+                  if (canRead) _buildBottomBar(),
+                ],
+              ),
+              if (_importing) _buildImportingOverlay(),
+            ],
+          ),
         ),
       ),
     );

@@ -924,25 +924,28 @@ internal object BackupArchiveEngine {
     }
 
     /**
-     * 从 `library_state.json` 提取 `albums` 与 `trashItems` 的全部媒体及音频引用文件名（防导出孤儿且不丢回收站）。
+     * 从 `library_state.json`（含 `albums` 与 `trashItems`）与可选 `rituals_state.json`（含时光胶囊 `attachedPhotoPaths`）
+     * 提取全部媒体及音频引用文件名（防导出孤儿且不丢回收站与伴侣寄来的时光胶囊附图）。
      */
-    fun collectReferencedMediaAndAudioNames(libraryBytes: ByteArray?): Pair<Set<String>, Set<String>>? {
-        if (libraryBytes == null) return null
+    fun collectReferencedMediaAndAudioNames(
+        libraryBytes: ByteArray?,
+        ritualsBytes: ByteArray? = null,
+    ): Pair<Set<String>, Set<String>>? {
+        if (libraryBytes == null && ritualsBytes == null) return null
         val photoNames = mutableSetOf<String>()
         val audioNames = mutableSetOf<String>()
 
+        fun collectMediaPath(raw: String?) {
+            val trimmed = raw?.trim() ?: return
+            if (trimmed.isEmpty() || trimmed.startsWith("assets/")) return
+            val name = trimmed.replace('\\', '/').substringAfterLast('/')
+            if (isAllowedMediaFileName(name)) photoNames.add(name)
+        }
+
         fun collectPhotoObject(photo: JSONObject?) {
             if (photo == null) return
-            val asset = photo.optString("assetPath", "").trim()
-            if (asset.isNotEmpty() && !asset.startsWith("assets/")) {
-                val name = asset.replace('\\', '/').substringAfterLast('/')
-                if (isAllowedMediaFileName(name)) photoNames.add(name)
-            }
-            val motion = photo.optString("motionVideoPath", "").trim()
-            if (motion.isNotEmpty() && !motion.startsWith("assets/")) {
-                val name = motion.replace('\\', '/').substringAfterLast('/')
-                if (isAllowedMediaFileName(name)) photoNames.add(name)
-            }
+            collectMediaPath(photo.optString("assetPath", ""))
+            collectMediaPath(photo.optString("motionVideoPath", ""))
         }
 
         fun collectAudioPath(raw: String?) {
@@ -963,24 +966,47 @@ internal object BackupArchiveEngine {
             }
         }
 
-        return try {
-            val root = JSONObject(String(libraryBytes, StandardCharsets.UTF_8))
-            val albums = root.optJSONArray("albums")
-            if (albums != null) {
-                for (i in 0 until albums.length()) {
-                    collectAlbumObject(albums.optJSONObject(i))
+        fun collectRitualsCapsules(ritualsRoot: JSONObject) {
+            for (key in listOf("timeCapsules", "capsules")) {
+                val capsules = ritualsRoot.optJSONArray(key) ?: continue
+                for (i in 0 until capsules.length()) {
+                    val cap = capsules.optJSONObject(i) ?: continue
+                    val attached = cap.optJSONArray("attachedPhotoPaths") ?: continue
+                    for (j in 0 until attached.length()) {
+                        collectMediaPath(attached.optString(j, ""))
+                    }
                 }
             }
-            val trashItems = root.optJSONArray("trashItems")
-            if (trashItems != null) {
-                for (i in 0 until trashItems.length()) {
-                    val entry = trashItems.optJSONObject(i) ?: continue
-                    collectPhotoObject(entry.optJSONObject("photo"))
-                    collectAlbumObject(entry.optJSONObject("album"))
-                    if (entry.has("originalBgmPath") && !entry.isNull("originalBgmPath")) {
-                        collectAudioPath(entry.optString("originalBgmPath", ""))
+        }
+
+        return try {
+            if (libraryBytes != null) {
+                val root = JSONObject(String(libraryBytes, StandardCharsets.UTF_8))
+                val albums = root.optJSONArray("albums")
+                if (albums != null) {
+                    for (i in 0 until albums.length()) {
+                        collectAlbumObject(albums.optJSONObject(i))
                     }
-                    collectPhotoObject(entry)
+                }
+                val trashItems = root.optJSONArray("trashItems")
+                if (trashItems != null) {
+                    for (i in 0 until trashItems.length()) {
+                        val entry = trashItems.optJSONObject(i) ?: continue
+                        collectPhotoObject(entry.optJSONObject("photo"))
+                        collectAlbumObject(entry.optJSONObject("album"))
+                        if (entry.has("originalBgmPath") && !entry.isNull("originalBgmPath")) {
+                            collectAudioPath(entry.optString("originalBgmPath", ""))
+                        }
+                        collectPhotoObject(entry)
+                    }
+                }
+            }
+            if (ritualsBytes != null) {
+                try {
+                    val ritualsRoot = JSONObject(String(ritualsBytes, StandardCharsets.UTF_8))
+                    collectRitualsCapsules(ritualsRoot)
+                } catch (_: Exception) {
+                    if (libraryBytes == null) return null
                 }
             }
             photoNames to audioNames
@@ -1169,9 +1195,11 @@ internal object BackupArchiveEngine {
             ?.sortedBy { it.name }
             ?: emptyList()
 
-        // 核对必需文件集合（覆盖主图、实况视频、自定义 BGM、留声语音与回收站引用），缺失任一文件立即失败绝不静默略过。
-        val inferredRefs = if (requiredPhotoNames == null && requiredAudioNames == null && libraryBytes != null) {
-            collectReferencedMediaAndAudioNames(libraryBytes)
+        // 核对必需文件集合（覆盖主图、实况视频、时光胶囊附图、自定义 BGM、留声语音与回收站引用），缺失任一文件立即失败绝不静默略过。
+        val inferredRefs = if (requiredPhotoNames == null && requiredAudioNames == null &&
+            (libraryBytes != null || ritualsBytes != null)
+        ) {
+            collectReferencedMediaAndAudioNames(libraryBytes, ritualsBytes)
         } else {
             null
         }
@@ -1394,7 +1422,7 @@ internal object BackupArchiveEngine {
                 val memoriesBytes = readHealthyStateBytesStrict(filesDir, ENTRY_MEMORIES)
                 val ritualsBytes = readHealthyStateBytesStrict(filesDir, ENTRY_RITUALS)
 
-                val refPair = collectReferencedMediaAndAudioNames(libraryBytes)
+                val refPair = collectReferencedMediaAndAudioNames(libraryBytes, ritualsBytes)
                 val mediaFiles: List<File>
                 val audioFiles: List<File>
                 val requiredPhotos: Set<String>?
@@ -1951,10 +1979,21 @@ internal object BackupArchiveEngine {
                     }
                 }
                 if (sandboxRituals.isFile) {
+                    val rawRituals = sandboxRituals.readText(StandardCharsets.UTF_8)
+                    val remappedRituals = try {
+                        remapRitualsStateJson(
+                            rawJson = rawRituals,
+                            targetPhotosDir = File(filesDir, "user_photos"),
+                            sandboxPhotosDir = sandboxPhotosDir,
+                        )
+                    } catch (_: Exception) {
+                        throw BackupException("corrupt_archive", "Invalid rituals_state.json")
+                    }
+                    writeTextSynced(sandboxRituals, remappedRituals)
                     try {
                         JSONObject(sandboxRituals.readText(StandardCharsets.UTF_8))
                     } catch (_: Exception) {
-                        throw BackupException("corrupt_archive", "Invalid rituals_state.json")
+                        throw BackupException("corrupt_archive", "Remapped rituals_state.json failed validation")
                     }
                 }
                 if (sandboxVaultHeader.isFile) {
@@ -2361,6 +2400,65 @@ internal object BackupArchiveEngine {
         } catch (_: Exception) {
             null
         }
+    }
+
+    /**
+     * 将 `rituals_state.json` 中时光胶囊的 `attachedPhotoPaths` 与 `photoPathSnapshot`（含恋爱百事志打卡照片快照）
+     * 内指向私有 `user_photos/` 的路径前缀重映射为当前设备的 `targetPhotosDir`，确保换机/重装后胶囊附图不失效。
+     */
+    fun remapRitualsStateJson(
+        rawJson: String,
+        targetPhotosDir: File,
+        sandboxPhotosDir: File? = null,
+    ): String {
+        val root = JSONObject(rawJson)
+
+        fun remapSnapshotField(obj: JSONObject?, key: String) {
+            if (obj == null || !obj.has(key) || obj.isNull(key)) return
+            val rawPath = obj.optString(key, "")
+            if (rawPath.isEmpty()) return
+            val remapped = remapPrivateMediaPath(rawPath, targetPhotosDir, sandboxPhotosDir)
+            if (remapped != rawPath) {
+                obj.put(key, remapped)
+            }
+        }
+
+        for (capsuleKey in listOf("timeCapsules", "capsules")) {
+            val capsules = root.optJSONArray(capsuleKey) ?: continue
+            for (i in 0 until capsules.length()) {
+                val cap = capsules.optJSONObject(i) ?: continue
+                val attached = cap.optJSONArray("attachedPhotoPaths")
+                if (attached != null) {
+                    val remappedArr = JSONArray()
+                    for (j in 0 until attached.length()) {
+                        val rawPath = attached.optString(j, "")
+                        if (rawPath.isEmpty()) continue
+                        remappedArr.put(remapPrivateMediaPath(rawPath, targetPhotosDir, sandboxPhotosDir))
+                    }
+                    cap.put("attachedPhotoPaths", remappedArr)
+                }
+                remapSnapshotField(cap, "photoPathSnapshot")
+            }
+        }
+
+        val bucketList = root.optJSONObject("bucketList")
+        val completions = bucketList?.optJSONObject("completions")
+        if (completions != null) {
+            val keys = completions.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                remapSnapshotField(completions.optJSONObject(key), "photoPathSnapshot")
+            }
+        }
+
+        val anniversaries = root.optJSONArray("anniversaries")
+        if (anniversaries != null) {
+            for (i in 0 until anniversaries.length()) {
+                remapSnapshotField(anniversaries.optJSONObject(i), "photoPathSnapshot")
+            }
+        }
+
+        return root.toString()
     }
 
     /**

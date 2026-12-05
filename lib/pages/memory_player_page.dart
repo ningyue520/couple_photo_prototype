@@ -193,6 +193,14 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
   late final int _wakelockToken;
   late final int _motionOwnerToken;
   late final bool _wasMutedBeforeTheater;
+  late final Animation<double> _fadeOutOpacity = _ListenableOpacityAnimation(
+    _fadeElapsedMs,
+    (fadeMs) => 1.0 - Curves.easeInOut.transform((fadeMs / _crossFadeMs).clamp(0.0, 1.0)),
+  );
+  late final Animation<double> _fadeInOpacity = _ListenableOpacityAnimation(
+    _fadeElapsedMs,
+    (fadeMs) => Curves.easeInOut.transform((fadeMs / _crossFadeMs).clamp(0.0, 1.0)),
+  );
 
   @override
   void initState() {
@@ -1206,25 +1214,36 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
     final media = MediaQuery.of(context);
     final reduceMotion = AppMotion.reduceMotionOf(context);
     final photos = widget.album.photos;
+    const theaterOverlayStyle = SystemUiOverlayStyle(
+      statusBarColor: Colors.transparent,
+      statusBarIconBrightness: Brightness.light,
+      statusBarBrightness: Brightness.dark,
+      systemNavigationBarColor: AppTheme.obsidianDeep,
+      systemNavigationBarIconBrightness: Brightness.light,
+    );
+
     if (photos.isEmpty) {
-      return Scaffold(
-        backgroundColor: AppTheme.obsidianDeep,
-        body: Center(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              Text(
-                '这本相册里还没有照片可以放映',
-                style: AppTheme.chapterQuoteStyle.copyWith(
-                  color: AppTheme.textPrimary,
+      return AnnotatedRegion<SystemUiOverlayStyle>(
+        value: theaterOverlayStyle,
+        child: Scaffold(
+          backgroundColor: AppTheme.obsidianDeep,
+          body: Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Text(
+                  '这本相册里还没有照片可以放映',
+                  style: AppTheme.chapterQuoteStyle.copyWith(
+                    color: AppTheme.textPrimary,
+                  ),
                 ),
-              ),
-              const SizedBox(height: 16),
-              TextButton(
-                onPressed: _closePlayer,
-                child: const Text('返回相册'),
-              ),
-            ],
+                const SizedBox(height: 16),
+                TextButton(
+                  onPressed: _closePlayer,
+                  child: const Text('返回相册'),
+                ),
+              ],
+            ),
           ),
         ),
       );
@@ -1247,8 +1266,10 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
     final bool showResumePrompt =
         _backgroundPaused && _isPaused && _stage != _PlaybackStage.ending;
 
-    return PopScope(
-      canPop: true,
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: theaterOverlayStyle,
+      child: PopScope(
+        canPop: true,
       child: AnimatedBuilder(
         animation: _revealController,
         builder: (context, child) {
@@ -1760,6 +1781,7 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
           ),
         ),
       ),
+      ),
     );
   }
 
@@ -1787,20 +1809,9 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
       layers.add(
         Positioned.fill(
           key: ValueKey<String>('out_${outgoingPhoto.id}_$_replayEpoch'),
-          child: ValueListenableBuilder<int>(
-            valueListenable: _fadeElapsedMs,
+          child: FadeTransition(
+            opacity: _fadeOutOpacity,
             child: outgoingLayer,
-            builder: (context, fadeMs, child) {
-              final double fadeProgress = (fadeMs / _crossFadeMs).clamp(
-                0.0,
-                1.0,
-              );
-              final double fadeCurve = Curves.easeInOut.transform(fadeProgress);
-              return Opacity(
-                opacity: (1.0 - fadeCurve).clamp(0.0, 1.0),
-                child: child,
-              );
-            },
           ),
         ),
       );
@@ -1823,22 +1834,9 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
       Positioned.fill(
         key: ValueKey<String>('in_${currentPhoto.id}_$_replayEpoch'),
         child: outgoingPhoto != null
-            ? ValueListenableBuilder<int>(
-                valueListenable: _fadeElapsedMs,
+            ? FadeTransition(
+                opacity: _fadeInOpacity,
                 child: currentLayer,
-                builder: (context, fadeMs, child) {
-                  final double fadeProgress = (fadeMs / _crossFadeMs).clamp(
-                    0.0,
-                    1.0,
-                  );
-                  final double fadeCurve = Curves.easeInOut.transform(
-                    fadeProgress,
-                  );
-                  return Opacity(
-                    opacity: fadeCurve.clamp(0.0, 1.0),
-                    child: child,
-                  );
-                },
               )
             : currentLayer,
       ),
@@ -2770,19 +2768,17 @@ class _IntroOverlay extends StatelessWidget {
       return content;
     }
 
-    return ValueListenableBuilder<int>(
-      valueListenable: elapsedMsListenable,
-      child: content,
-      builder: (context, elapsedMs, child) {
+    return FadeTransition(
+      opacity: _ListenableOpacityAnimation(elapsedMsListenable, (elapsedMs) {
         final t = (elapsedMs / totalMs).clamp(0.0, 1.0);
-        final fadeIn = Curves.easeOut.transform((t / 0.45).clamp(0.0, 1.0));
-        return Opacity(opacity: fadeIn, child: child);
-      },
+        return Curves.easeOut.transform((t / 0.45).clamp(0.0, 1.0));
+      }),
+      child: content,
     );
   }
 }
 
-class _EndingOverlay extends StatelessWidget {
+class _EndingOverlay extends StatefulWidget {
   const _EndingOverlay({
     required this.album,
     required this.totalHearts,
@@ -2798,22 +2794,46 @@ class _EndingOverlay extends StatelessWidget {
   final bool reduceMotion;
 
   @override
+  State<_EndingOverlay> createState() => _EndingOverlayState();
+}
+
+class _EndingOverlayState extends State<_EndingOverlay>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _fadeCtrl;
+  late final Animation<double> _opacity;
+
+  @override
+  void initState() {
+    super.initState();
+    _fadeCtrl = AnimationController(
+      vsync: this,
+      duration: Duration(milliseconds: widget.reduceMotion ? 60 : 620),
+      value: widget.reduceMotion ? 1.0 : 0.0,
+    );
+    _opacity = _fadeCtrl.drive(CurveTween(curve: Curves.easeOutCubic));
+    if (!widget.reduceMotion) {
+      unawaited(_fadeCtrl.forward());
+    }
+  }
+
+  @override
+  void dispose() {
+    _fadeCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final album = widget.album;
+    final totalHearts = widget.totalHearts;
+    final onReplay = widget.onReplay;
+    final onClose = widget.onClose;
     return Positioned.fill(
-      child: TweenAnimationBuilder<double>(
-        tween: Tween<double>(begin: reduceMotion ? 1.0 : 0.0, end: 1.0),
-        duration: Duration(milliseconds: reduceMotion ? 60 : 620),
-        curve: Curves.easeOutCubic,
-        builder: (context, t, child) {
-          return Opacity(
-            opacity: t,
-            child: ColoredBox(
-              color: AppTheme.obsidianDeep.withValues(alpha: 0.56 * t),
-              child: child,
-            ),
-          );
-        },
-        child: SafeArea(
+      child: FadeTransition(
+        opacity: _opacity,
+        child: ColoredBox(
+          color: AppTheme.obsidianDeep.withValues(alpha: 0.56),
+          child: SafeArea(
           child: Center(
             child: SingleChildScrollView(
               padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
@@ -2923,6 +2943,7 @@ class _EndingOverlay extends StatelessWidget {
             ),
           ),
         ),
+        ),
       ),
     );
   }
@@ -3016,18 +3037,47 @@ class _BokehParticlesLayerState extends State<_BokehParticlesLayer>
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: _controller,
-      builder: (context, _) {
-        return CustomPaint(
-          painter: _BokehPainter(
-            progress: _controller.value,
-            tint: widget.tintColor,
-          ),
-        );
-      },
+    return RepaintBoundary(
+      child: AnimatedBuilder(
+        animation: _controller,
+        builder: (context, _) {
+          return CustomPaint(
+            painter: _BokehPainter(
+              progress: _controller.value,
+              tint: widget.tintColor,
+            ),
+          );
+        },
+      ),
     );
   }
+}
+
+/// 将高频毫秒 `ValueListenable<int>` 零开销适配为 `Animation<double>`，
+/// 供 `FadeTransition` 直接走 GPU 合成层透明度，避免逐帧 `Opacity` 触发离屏 `saveLayer`。
+class _ListenableOpacityAnimation extends Animation<double> {
+  _ListenableOpacityAnimation(this._source, this._mapper);
+
+  final ValueListenable<int> _source;
+  final double Function(int value) _mapper;
+
+  @override
+  void addListener(VoidCallback listener) => _source.addListener(listener);
+
+  @override
+  void removeListener(VoidCallback listener) => _source.removeListener(listener);
+
+  @override
+  void addStatusListener(AnimationStatusListener listener) {}
+
+  @override
+  void removeStatusListener(AnimationStatusListener listener) {}
+
+  @override
+  AnimationStatus get status => AnimationStatus.forward;
+
+  @override
+  double get value => _mapper(_source.value).clamp(0.0, 1.0);
 }
 
 class _BokehPainter extends CustomPainter {

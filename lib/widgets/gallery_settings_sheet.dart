@@ -14,6 +14,7 @@ import '../services/memory_interaction_store.dart';
 import '../services/offline_vision_service.dart';
 import '../services/rituals_store.dart';
 import '../services/vault_store.dart';
+import '../services/voice_note_service.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
@@ -156,6 +157,11 @@ class _GallerySettingsSheetContentState
     }
   }
 
+  AdaptivePhotoTheme get _liveTheme => AdaptivePhotoTheme.fromGalleryTheme(
+    themeId: widget.libraryStore.effectiveGalleryTheme(),
+    ambientTintEnabled: widget.libraryStore.ambientTintEnabled,
+  );
+
   void _showToast(String message, {IconData? icon}) {
     final targetContext = widget.hostContext.mounted
         ? widget.hostContext
@@ -164,7 +170,7 @@ class _GallerySettingsSheetContentState
     GlassToast.show(
       targetContext,
       message,
-      theme: widget.theme,
+      theme: _liveTheme,
       icon: icon,
     );
   }
@@ -212,7 +218,7 @@ class _GallerySettingsSheetContentState
     return showDialog<({bool confirmed, String? passphrase, bool includeVault})>(
       context: context,
       builder: (dCtx) => _BackupExportDialog(
-        theme: widget.theme,
+        theme: _liveTheme,
         vaultInitialized: vaultInitialized,
         initialEncrypt: _encryptExport,
         initialIncludeVault: _includeVaultInExport && vaultInitialized,
@@ -295,7 +301,7 @@ class _GallerySettingsSheetContentState
       context: context,
       barrierDismissible: false,
       builder: (dCtx) => _UnlockBackupPassphraseDialog(
-        theme: widget.theme,
+        theme: _liveTheme,
         backupService: widget.backupService,
         targetId: targetId,
       ),
@@ -355,18 +361,49 @@ class _GallerySettingsSheetContentState
       return;
     }
 
-    // 项 2（排他冻结强校验）：仅当两套 Store 均成功获得冻结后才调用 commitRestore()；
-    // 任一冻结失败即刻中止恢复，finally 严格仅释放本次已成功获得的冻结，且待原生冻结完全释放后再并发热重载双库。
+    // 项 2（排他冻结强校验）：先中止在途留声录音/播放，再依次冻结三套 Store（含 RitualsStore）；
+    // 任一冻结失败即刻中止恢复，finally 严格逆序释放本次已成功获得的冻结，待原生冻结完全释放后再并发热重载。
+    final voiceService = VoiceNoteService.instance;
+    final hasActiveRecording =
+        voiceService.recordStateNotifier.value.isRecording ||
+        voiceService.recordStateNotifier.value.activeTargetKey != null;
+    final hasActivePlayback =
+        voiceService.playbackStateNotifier.value.isPlaying ||
+        voiceService.playbackStateNotifier.value.playingFileName != null;
+    if (hasActiveRecording) {
+      try {
+        await voiceService.cancelRecording().timeout(
+          const Duration(milliseconds: 250),
+        );
+      } catch (_) {}
+    } else {
+      unawaited(voiceService.cancelRecording().catchError((Object _) {}));
+    }
+    if (hasActivePlayback) {
+      try {
+        await voiceService.stopPlayback().timeout(
+          const Duration(milliseconds: 250),
+        );
+      } catch (_) {}
+    } else {
+      unawaited(voiceService.stopPlayback().catchError((Object _) {}));
+    }
+
     BackupRestoreResult? restoreRes;
     String? freezeFailureMessage;
     var libraryFrozen = false;
     var interactionFrozen = false;
+    var ritualsFrozen = false;
     try {
       try {
         await widget.libraryStore.beginExclusiveStorageFreeze();
         libraryFrozen = true;
         await widget.interactionStore.beginExclusiveStorageFreeze();
         interactionFrozen = true;
+        if (widget.ritualsStore != null) {
+          await widget.ritualsStore!.enterStorageFreeze();
+          ritualsFrozen = true;
+        }
       } on StorageFreezeException catch (error) {
         final msg = error.message.trim();
         freezeFailureMessage = msg.isNotEmpty ? msg : '存储正忙，稍后重试';
@@ -391,12 +428,18 @@ class _GallerySettingsSheetContentState
       }
     } finally {
       try {
-        if (interactionFrozen) {
-          await widget.interactionStore.endExclusiveStorageFreeze();
+        if (ritualsFrozen) {
+          widget.ritualsStore?.exitStorageFreeze();
         }
       } finally {
-        if (libraryFrozen) {
-          await widget.libraryStore.endExclusiveStorageFreeze();
+        try {
+          if (interactionFrozen) {
+            await widget.interactionStore.endExclusiveStorageFreeze();
+          }
+        } finally {
+          if (libraryFrozen) {
+            await widget.libraryStore.endExclusiveStorageFreeze();
+          }
         }
       }
     }
@@ -517,7 +560,7 @@ class _GallerySettingsSheetContentState
     if (provided != null) {
       await openWaxEnvelopeUnsealPage(
         hostCtx,
-        theme: widget.theme,
+        theme: _liveTheme,
         libraryStore: widget.libraryStore,
         interactionStore: widget.interactionStore,
         ritualsStore: provided,
@@ -531,7 +574,7 @@ class _GallerySettingsSheetContentState
       if (!hostCtx.mounted) return;
       await openWaxEnvelopeUnsealPage(
         hostCtx,
-        theme: widget.theme,
+        theme: _liveTheme,
         libraryStore: widget.libraryStore,
         interactionStore: widget.interactionStore,
         ritualsStore: fallbackStore,
@@ -563,7 +606,7 @@ class _GallerySettingsSheetContentState
     if (provided != null) {
       await showWidgetStudioSheet(
         hostCtx,
-        theme: widget.theme,
+        theme: _liveTheme,
         libraryStore: widget.libraryStore,
         ritualsStore: provided,
       );
@@ -575,7 +618,7 @@ class _GallerySettingsSheetContentState
       if (!hostCtx.mounted) return;
       await showWidgetStudioSheet(
         hostCtx,
-        theme: widget.theme,
+        theme: _liveTheme,
         libraryStore: widget.libraryStore,
         ritualsStore: fallbackStore,
       );
@@ -635,7 +678,7 @@ class _GallerySettingsSheetContentState
     if (!mounted) return;
     setState(() => _auditingStorage = false);
 
-    final theme = widget.theme;
+    final theme = _liveTheme;
     final vaultStore = _resolveVaultStore(listen: false);
     final showVaultSize =
         vaultStore?.isUnlocked == true && !vaultStore!.isDecoyMode;
@@ -891,7 +934,7 @@ class _GallerySettingsSheetContentState
     BackupInspectResult info, {
     required bool localHasVault,
   }) {
-    final theme = widget.theme;
+    final theme = _liveTheme;
     final metaParts = <String>[];
     if (info.isEncrypted) {
       metaParts.add('WYE1 加密备份');
@@ -1082,7 +1125,6 @@ class _GallerySettingsSheetContentState
 
   @override
   Widget build(BuildContext context) {
-    final theme = widget.theme;
     final screenHeight = MediaQuery.sizeOf(context).height;
     final safeBottom = MediaQuery.paddingOf(context).bottom;
     final maxSheetHeight = (screenHeight * 0.85).clamp(260.0, 680.0);
@@ -1102,6 +1144,7 @@ class _GallerySettingsSheetContentState
       child: AnimatedBuilder(
         animation: Listenable.merge(listenables),
         builder: (context, _) {
+          final theme = _liveTheme;
           final spaceSaver = widget.libraryStore.spaceSaverEnabled;
           final trashCount = widget.libraryStore.trashCount;
           final vaultInitialized = vaultStore?.isInitialized == true;
@@ -1111,9 +1154,7 @@ class _GallerySettingsSheetContentState
               ? (vaultUnlocked ? '已开启 · 当前已解锁' : '已开启 · 已锁定保护')
               : '未开启 · 本地加密私密相册分舱';
 
-          final Color shadowInk = theme.isLight
-              ? const Color(0xFF2F2A26)
-              : const Color(0xFF0E0D0C);
+          final Color shadowInk = theme.pack.opticalShadowInk;
           return SafeArea(
             top: false,
             child: Padding(
@@ -1174,28 +1215,35 @@ class _GallerySettingsSheetContentState
                           Semantics(
                             button: true,
                             label: '关闭设置',
-                            child: SpringPressable(
+                            child: GestureDetector(
+                              behavior: HitTestBehavior.opaque,
                               onTap: _popSafely,
-                              borderRadius: 999,
-                              rippleColor: theme.accent,
-                              child: Container(
-                                width: 30,
-                                height: 30,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  color: theme.surfaceSecondary,
-                                  border: Border.all(
-                                    color: theme.cardBorderColor,
-                                    width: theme.cardBorderWidth,
-                                  ),
+                              child: ConstrainedBox(
+                                constraints: const BoxConstraints(
+                                  minWidth: 44,
+                                  minHeight: 44,
                                 ),
-                                child: Icon(
-                                  Icons.close_rounded,
-                                  size: 16,
-                                  color: _busy
-                                      ? theme.textSecondary
-                                          .withValues(alpha: 0.4)
-                                      : theme.textSecondary,
+                                child: Center(
+                                  child: Container(
+                                    width: 30,
+                                    height: 30,
+                                    decoration: BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      color: theme.surfaceSecondary,
+                                      border: Border.all(
+                                        color: theme.cardBorderColor,
+                                        width: theme.cardBorderWidth,
+                                      ),
+                                    ),
+                                    child: Icon(
+                                      Icons.close_rounded,
+                                      size: 16,
+                                      color: _busy
+                                          ? theme.textSecondary
+                                              .withValues(alpha: 0.4)
+                                          : theme.textSecondary,
+                                    ),
+                                  ),
                                 ),
                               ),
                             ),
@@ -1230,6 +1278,7 @@ class _GallerySettingsSheetContentState
                                   color: theme.cardSurfaceBg,
                                   border: Border.all(
                                     color: theme.cardBorderColor,
+                                    width: theme.cardBorderWidth,
                                   ),
                                 ),
                                 child: Row(
@@ -1409,7 +1458,7 @@ class _GallerySettingsSheetContentState
                               vertical: 6,
                             ),
                             child: Text(
-                              '与你同框 · V8.0',
+                              '与你同框 · V9.0',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: AppTheme.secondaryMetaStyle.copyWith(
@@ -1546,50 +1595,59 @@ class _GallerySettingsSheetContentState
               ),
             ),
           ],
-          const SizedBox(height: 9),
+          const SizedBox(height: 4),
           Align(
             alignment: Alignment.centerLeft,
-            child: SpringPressable(
-              key: const Key('settings_rebuild_vision_index_btn'),
-              onTap: _busy || !enabled
-                  ? null
-                  : () {
-                      V3HapticsBridge.trigger('light_tap');
-                      _showToast(
-                        '已启动本机离线重建智能与搜索索引',
-                        icon: Icons.auto_awesome_outlined,
-                      );
-                      unawaited(
-                        visionService.scheduleIdleIndexing(
-                          widget.libraryStore,
-                          widget.interactionStore,
-                          forceReindex: true,
+            child: Semantics(
+              button: true,
+              label: '一键重建索引',
+              child: GestureDetector(
+                key: const Key('settings_rebuild_vision_index_btn'),
+                behavior: HitTestBehavior.opaque,
+                onTap: _busy || !enabled
+                    ? null
+                    : () {
+                        V3HapticsBridge.trigger('light_tap');
+                        _showToast(
+                          '已启动本机离线重建智能与搜索索引',
+                          icon: Icons.auto_awesome_outlined,
+                        );
+                        unawaited(
+                          visionService.scheduleIdleIndexing(
+                            widget.libraryStore,
+                            widget.interactionStore,
+                            forceReindex: true,
+                          ),
+                        );
+                      },
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 40),
+                  child: Center(
+                    widthFactor: 1.0,
+                    child: Opacity(
+                      opacity: (_busy || !enabled) ? 0.45 : 1.0,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 11,
+                          vertical: 5.5,
                         ),
-                      );
-                    },
-              borderRadius: 999,
-              rippleColor: theme.accent,
-              child: Opacity(
-                opacity: (_busy || !enabled) ? 0.45 : 1.0,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 11,
-                    vertical: 5.5,
-                  ),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(999),
-                    color: theme.surfaceSecondary,
-                    border: Border.all(
-                      color: theme.cardBorderColor,
-                      width: theme.cardBorderWidth,
-                    ),
-                  ),
-                  child: Text(
-                    '一键重建索引',
-                    style: ThemeTypography.metaStyle(
-                      color: theme.textPrimary,
-                      fontSize: 11.4,
-                      fontWeight: FontWeight.w500,
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(999),
+                          color: theme.surfaceSecondary,
+                          border: Border.all(
+                            color: theme.cardBorderColor,
+                            width: theme.cardBorderWidth,
+                          ),
+                        ),
+                        child: Text(
+                          '一键重建索引',
+                          style: ThemeTypography.metaStyle(
+                            color: theme.textPrimary,
+                            fontSize: 11.4,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
                     ),
                   ),
                 ),
@@ -2101,6 +2159,7 @@ class _BackupExportDialogState extends State<_BackupExportDialog> {
                 key: const Key('backup_export_passphrase_field'),
                 controller: _passCtrl,
                 obscureText: _obscure,
+                cursorColor: theme.accent,
                 style: TextStyle(color: theme.textPrimary),
                 decoration: InputDecoration(
                   labelText: '备份密码（至少 4 位）',
@@ -2130,6 +2189,7 @@ class _BackupExportDialogState extends State<_BackupExportDialog> {
                 key: const Key('backup_export_passphrase_confirm_field'),
                 controller: _confirmCtrl,
                 obscureText: _obscure,
+                cursorColor: theme.accent,
                 onSubmitted: (_) => _handleConfirm(),
                 style: TextStyle(color: theme.textPrimary),
                 decoration: InputDecoration(
@@ -2298,6 +2358,7 @@ class _UnlockBackupPassphraseDialogState
               controller: _passCtrl,
               obscureText: _obscure,
               enabled: !_verifying,
+              cursorColor: theme.accent,
               onSubmitted: (_) => unawaited(_submit()),
               style: TextStyle(color: theme.textPrimary),
               decoration: InputDecoration(

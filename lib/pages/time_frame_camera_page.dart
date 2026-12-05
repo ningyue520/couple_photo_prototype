@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../data/couple_pose_guides.dart';
@@ -482,26 +483,46 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
     final hasCamera = _session != null;
     final permissionDenied = _permission != null && !_permission!.granted;
 
-    return PopScope(
-      canPop: false,
-      onPopInvokedWithResult: (didPop, _) {
-        if (didPop) return;
-        Navigator.of(context).pop(_savedAny);
-      },
-      child: Scaffold(
-        key: const Key('time_frame_camera_page'),
-        backgroundColor: hasCamera ? const Color(0xFF0E0D0C) : theme.canvasBase,
-        body: SafeArea(
-          child: _initializing
-              ? Center(
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    color: theme.accent,
-                  ),
-                )
-              : (permissionDenied || !hasCamera)
-              ? _buildUnavailableState(theme, permissionDenied: permissionDenied)
-              : _buildLiveCameraStage(theme),
+    final Color bgColor = hasCamera ? const Color(0xFF0E0D0C) : theme.canvasBase;
+    final Brightness iconBrightness = hasCamera
+        ? Brightness.light
+        : theme.statusBarIconBrightness;
+    final Brightness iosStatusBarBrightness = hasCamera
+        ? Brightness.dark
+        : (theme.isLight ? Brightness.light : Brightness.dark);
+
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: SystemUiOverlayStyle(
+        statusBarColor: Colors.transparent,
+        statusBarIconBrightness: iconBrightness,
+        statusBarBrightness: iosStatusBarBrightness,
+        systemNavigationBarColor: bgColor,
+        systemNavigationBarIconBrightness: iconBrightness,
+      ),
+      child: PopScope(
+        canPop: false,
+        onPopInvokedWithResult: (didPop, _) {
+          if (didPop) return;
+          Navigator.of(context).pop(_savedAny);
+        },
+        child: Scaffold(
+          key: const Key('time_frame_camera_page'),
+          backgroundColor: bgColor,
+          body: SafeArea(
+            child: _initializing
+                ? Center(
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: theme.accent,
+                    ),
+                  )
+                : (permissionDenied || !hasCamera)
+                ? _buildUnavailableState(
+                    theme,
+                    permissionDenied: permissionDenied,
+                  )
+                : _buildLiveCameraStage(theme),
+          ),
         ),
       ),
     );

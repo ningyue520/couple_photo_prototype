@@ -136,20 +136,23 @@ class _HomeFloatingDockState extends State<HomeFloatingDock>
     final double tabGap = isNarrow ? 2.0 : 3.0;
     final double plusSize = isNarrow ? 36.0 : 38.0;
 
-    return Center(
-      child: AnimatedOpacity(
-        duration: scrollFadeDuration,
-        opacity: widget.dimmed ? 0.34 : 1.0,
-        child: AnimatedScale(
-          duration: scrollScaleDuration,
-          curve: Curves.easeOutCubic,
-          scale: widget.dimmed ? 0.93 : 1.0,
-          child: FittedBox(
-            fit: BoxFit.scaleDown,
-            child: OpticalRimOverlay(
-              theme: theme,
-              borderRadius: outerRadius,
-              child: DecoratedBox(
+    return MediaQuery.withClampedTextScaling(
+      maxScaleFactor: 1.15,
+      child: Center(
+        child: AnimatedOpacity(
+          duration: scrollFadeDuration,
+          opacity: widget.dimmed ? 0.34 : 1.0,
+          child: AnimatedScale(
+            duration: scrollScaleDuration,
+            curve: Curves.easeOutCubic,
+            scale: widget.dimmed ? 0.93 : 1.0,
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: OpticalRimOverlay(
+                theme: theme,
+                borderRadius: outerRadius,
+                inset: pack.cardBorderWidth,
+                child: DecoratedBox(
                 decoration: BoxDecoration(
                   borderRadius: BorderRadius.circular(outerRadius),
                   color: theme.glassFillElevated,
@@ -218,6 +221,7 @@ class _HomeFloatingDockState extends State<HomeFloatingDock>
             ),
           ),
         ),
+      ),
       ),
     );
   }
@@ -391,27 +395,35 @@ class _SlidingDockTabSlot extends StatelessWidget {
         child: SizedBox(
           width: width,
           height: height,
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: <Widget>[
-              Icon(
-                highlightProgress >= 0.5 ? spec.activeIcon : spec.icon,
-                size: 17,
-                color: iconColor,
-              ),
-              const SizedBox(width: 5),
-              Text(
-                spec.label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: ThemeTypography.metaStyle(
-                  fontSize: 13.0,
-                  // 固定稳定字重彻底消除切换时的 1~2px 字符宽跳动
-                  fontWeight: FontWeight.w500,
-                  color: textColor,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 5),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: <Widget>[
+                Icon(
+                  highlightProgress >= 0.5 ? spec.activeIcon : spec.icon,
+                  size: 17,
+                  color: iconColor,
                 ),
-              ),
-            ],
+                const SizedBox(width: 5),
+                Flexible(
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      spec.label,
+                      maxLines: 1,
+                      softWrap: false,
+                      style: ThemeTypography.metaStyle(
+                        fontSize: 13.0,
+                        // 固定稳定字重彻底消除切换时的 1~2px 字符宽跳动
+                        fontWeight: FontWeight.w500,
+                        color: textColor,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -493,14 +505,19 @@ class _NarrowDockTabButton extends StatelessWidget {
                     ),
                     if (active) ...<Widget>[
                       const SizedBox(width: 4),
-                      Text(
-                        spec.label,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: ThemeTypography.metaStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w500,
-                          color: textColor,
+                      Flexible(
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Text(
+                            spec.label,
+                            maxLines: 1,
+                            softWrap: false,
+                            style: ThemeTypography.metaStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w500,
+                              color: textColor,
+                            ),
+                          ),
                         ),
                       ),
                     ],

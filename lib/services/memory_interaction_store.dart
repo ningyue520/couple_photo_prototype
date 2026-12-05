@@ -43,6 +43,8 @@ class MemoryInteractionStore extends ChangeNotifier {
   final List<String> _appliedVaultTransferOpIds = <String>[];
   final Map<String, ValueNotifier<int>> _heartNotifiers =
       <String, ValueNotifier<int>>{};
+  final Map<String, ValueNotifier<int>> _photoInteractionNotifiers =
+      <String, ValueNotifier<int>>{};
   final ValueNotifier<int> totalExtraHeartsNotifier = ValueNotifier<int>(0);
   final ValueNotifier<String?> lastPersistenceErrorNotifier =
       ValueNotifier<String?>(null);
@@ -126,6 +128,50 @@ class MemoryInteractionStore extends ChangeNotifier {
     for (final key in staleKeys) {
       final removed = _heartNotifiers.remove(key);
       removed?.dispose();
+    }
+  }
+
+  /// 单图轻量交互版本监听（心动 / 悄悄话 / 留声任一变动即递增通知，LRU 上限 256）。
+  ValueListenable<int> photoInteractionListenableFor(String photoId) {
+    final existing = _photoInteractionNotifiers.remove(photoId);
+    if (existing != null) {
+      _photoInteractionNotifiers[photoId] = existing;
+      return existing;
+    }
+    if (_photoInteractionNotifiers.length >= _maxHeartNotifierEntries) {
+      _evictUnusedPhotoInteractionNotifiers();
+    }
+    final created = ValueNotifier<int>(0);
+    _photoInteractionNotifiers[photoId] = created;
+    return created;
+  }
+
+  void _evictUnusedPhotoInteractionNotifiers() {
+    final staleKeys = <String>[];
+    for (final entry in _photoInteractionNotifiers.entries) {
+      // ignore: invalid_use_of_protected_member
+      if (!entry.value.hasListeners) {
+        staleKeys.add(entry.key);
+      }
+    }
+    for (final key in staleKeys) {
+      final removed = _photoInteractionNotifiers.remove(key);
+      removed?.dispose();
+    }
+  }
+
+  void _bumpPhotoInteractionNotifier(String photoId) {
+    if (_disposed) return;
+    final notifier = _photoInteractionNotifiers[photoId];
+    if (notifier != null) {
+      notifier.value = notifier.value + 1;
+    }
+  }
+
+  void _bumpAllPhotoInteractionNotifiers() {
+    if (_disposed) return;
+    for (final notifier in _photoInteractionNotifiers.values) {
+      notifier.value = notifier.value + 1;
     }
   }
 
@@ -219,6 +265,7 @@ class MemoryInteractionStore extends ChangeNotifier {
     for (final notifier in _heartNotifiers.values) {
       notifier.value = 0;
     }
+    _bumpAllPhotoInteractionNotifiers();
     _updateTotal();
     await load();
     if (reloadEpoch == _reloadEpoch && !_disposed) {
@@ -400,6 +447,7 @@ class MemoryInteractionStore extends ChangeNotifier {
         for (final entry in _heartNotifiers.entries) {
           entry.value.value = extraHeartsFor(entry.key);
         }
+        _bumpAllPhotoInteractionNotifiers();
         _updateTotal();
         notifyListeners();
       }
@@ -455,6 +503,7 @@ class MemoryInteractionStore extends ChangeNotifier {
     final previous = _voiceNotes[cleanId];
     if (previous == note) return;
     _voiceNotes[cleanId] = note;
+    _bumpPhotoInteractionNotifier(cleanId);
     if (!_disposed) {
       notifyListeners();
     }
@@ -474,15 +523,20 @@ class MemoryInteractionStore extends ChangeNotifier {
   VoiceNoteAttachment? removeVoiceNote(
     String photoId, {
     bool deleteFileIfUnreferenced = true,
+    Set<String>? externalReferencedVoiceFileNames,
   }) {
     final removed = _voiceNotes.remove(photoId);
     if (removed == null) return null;
+    _bumpPhotoInteractionNotifier(photoId);
     if (!_disposed) {
       notifyListeners();
     }
     _scheduleWrite();
     if (deleteFileIfUnreferenced) {
-      final referenced = allVoiceFileNames;
+      final referenced = externalReferencedVoiceFileNames == null ||
+              externalReferencedVoiceFileNames.isEmpty
+          ? allVoiceFileNames
+          : <String>{...allVoiceFileNames, ...externalReferencedVoiceFileNames};
       unawaited(
         VoiceNoteService.instance.deleteVoiceFileIfUnreferenced(
           removed.voiceFileName,
@@ -502,6 +556,7 @@ class MemoryInteractionStore extends ChangeNotifier {
     if (count <= 0) return;
     _hearts[photoId] = extraHeartsFor(photoId) + count;
     _heartNotifiers[photoId]?.value = extraHeartsFor(photoId);
+    _bumpPhotoInteractionNotifier(photoId);
     _updateTotal();
     _scheduleWrite();
   }
@@ -530,6 +585,7 @@ class MemoryInteractionStore extends ChangeNotifier {
       isUserCreated: true,
     );
     _userWhispers.putIfAbsent(photoId, () => <WhisperNote>[]).add(note);
+    _bumpPhotoInteractionNotifier(photoId);
     notifyListeners();
     _scheduleWrite();
   }
@@ -566,6 +622,14 @@ class MemoryInteractionStore extends ChangeNotifier {
         // ignore: invalid_use_of_protected_member
         if (!notifier.hasListeners) {
           notifier.dispose();
+        }
+      }
+      final interactionNotifier = _photoInteractionNotifiers[photoId];
+      if (interactionNotifier != null) {
+        interactionNotifier.value = interactionNotifier.value + 1;
+        // ignore: invalid_use_of_protected_member
+        if (!interactionNotifier.hasListeners) {
+          _photoInteractionNotifiers.remove(photoId)?.dispose();
         }
       }
     }
@@ -723,6 +787,7 @@ class MemoryInteractionStore extends ChangeNotifier {
       for (final entry in backupVoiceNotes.entries) {
         _voiceNotes[entry.key] = entry.value;
       }
+      _bumpAllPhotoInteractionNotifiers();
       _revision++;
       _updateTotal();
       if (!_disposed) {
@@ -767,6 +832,7 @@ class MemoryInteractionStore extends ChangeNotifier {
     };
     final backupVoiceNotes = Map<String, VoiceNoteAttachment>.of(_voiceNotes);
     final backupAppliedOps = List<String>.of(_appliedVaultTransferOpIds);
+    final touchedPhotoIds = <String>{};
     var changed = false;
 
     final rawHearts = snapshot['hearts'];
@@ -780,6 +846,7 @@ class MemoryInteractionStore extends ChangeNotifier {
         final next = extraHeartsFor(photoId) + delta;
         _hearts[photoId] = next;
         _heartNotifiers[photoId]?.value = next;
+        touchedPhotoIds.add(photoId);
         changed = true;
       }
     } else if (rawHearts is List) {
@@ -788,6 +855,7 @@ class MemoryInteractionStore extends ChangeNotifier {
         final next = extraHeartsFor(item) + 1;
         _hearts[item] = next;
         _heartNotifiers[item]?.value = next;
+        touchedPhotoIds.add(item);
         changed = true;
       }
     }
@@ -822,6 +890,7 @@ class MemoryInteractionStore extends ChangeNotifier {
           );
           if (!duplicate) {
             list.add(note);
+            touchedPhotoIds.add(photoId);
             changed = true;
           }
         }
@@ -839,6 +908,7 @@ class MemoryInteractionStore extends ChangeNotifier {
         if (parsed == null) continue;
         if (_voiceNotes[photoId] != parsed) {
           _voiceNotes[photoId] = parsed;
+          touchedPhotoIds.add(photoId);
           changed = true;
         }
       }
@@ -850,6 +920,9 @@ class MemoryInteractionStore extends ChangeNotifier {
     }
 
     if (!changed) return;
+    for (final id in touchedPhotoIds) {
+      _bumpPhotoInteractionNotifier(id);
+    }
     _updateTotal();
     if (!_disposed) {
       notifyListeners();
@@ -874,6 +947,7 @@ class MemoryInteractionStore extends ChangeNotifier {
         for (final entry in _heartNotifiers.entries) {
           entry.value.value = extraHeartsFor(entry.key);
         }
+        _bumpAllPhotoInteractionNotifiers();
         _revision++;
         _updateTotal();
         if (!_disposed) {
@@ -1055,6 +1129,9 @@ class MemoryInteractionStore extends ChangeNotifier {
     _disposed = true;
     unawaited(flush());
     for (final notifier in _heartNotifiers.values) {
+      notifier.dispose();
+    }
+    for (final notifier in _photoInteractionNotifiers.values) {
       notifier.dispose();
     }
     totalExtraHeartsNotifier.dispose();

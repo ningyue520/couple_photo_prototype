@@ -858,6 +858,10 @@ class _QuickTriagePageState extends State<QuickTriagePage>
               statusBarBrightness: theme.isLight
                   ? Brightness.light
                   : Brightness.dark,
+              systemNavigationBarColor: theme.pack.canvasBase,
+              systemNavigationBarIconBrightness: theme.isLight
+                  ? Brightness.dark
+                  : Brightness.light,
             ),
             child: Scaffold(
               backgroundColor: theme.pack.canvasBase,

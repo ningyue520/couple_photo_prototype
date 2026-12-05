@@ -6,11 +6,13 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
 import '../models/vault_model.dart';
+import '../models/voice_note_model.dart';
 import '../services/album_library_store.dart';
 import '../services/diagnostic_log_service.dart';
 import '../services/memory_interaction_store.dart';
 import '../services/vault_service.dart';
 import '../services/vault_store.dart';
+import '../services/voice_note_service.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
@@ -21,7 +23,9 @@ import '../widgets/glass_toast.dart';
 import '../widgets/spring_pressable.dart';
 import '../widgets/surface_texture_layer.dart';
 import '../widgets/vault_setup_sheet.dart';
+import '../widgets/voice_note_bar.dart';
 import 'vault_gate_page.dart';
+import 'viewer/viewer_overlay_chrome.dart';
 
 /// 隐私暗室主空间页面：
 /// - 主模式与伪装模式视觉、标题、空态文案与交互 100% 一致，严禁暴露身份差异；
@@ -332,6 +336,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
               color: theme.accentSoft,
               border: Border.all(
                 color: theme.accent.withValues(alpha: 0.34),
+                width: theme.cardBorderWidth,
               ),
             ),
             child: Row(
@@ -463,7 +468,10 @@ class _VaultHomePageState extends State<VaultHomePage> {
         backgroundColor: theme.surfaceSecondary,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(theme.cardRadius),
-          side: BorderSide(color: theme.cardBorderColor),
+          side: BorderSide(
+            color: theme.cardBorderColor,
+            width: theme.cardBorderWidth,
+          ),
         ),
         title: Text(
           '永久销毁所选照片？',
@@ -576,10 +584,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
           initialIndex: initialIndex,
         ),
         transitionsBuilder: (_, animation, _, child) => FadeTransition(
-          opacity: CurvedAnimation(
-            parent: animation,
-            curve: Curves.easeOutCubic,
-          ),
+          opacity: CurveTween(curve: Curves.easeOutCubic).animate(animation),
           child: child,
         ),
       ),
@@ -614,6 +619,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
                 color: highlight
                     ? theme.accent.withValues(alpha: 0.4)
                     : theme.cardBorderColor,
+                width: theme.cardBorderWidth,
               ),
             ),
             child: Icon(
@@ -746,7 +752,10 @@ class _VaultHomePageState extends State<VaultHomePage> {
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(999),
                 color: theme.accentSoft,
-                border: Border.all(color: theme.accent.withValues(alpha: 0.28)),
+                border: Border.all(
+                  color: theme.accent.withValues(alpha: 0.28),
+                  width: theme.cardBorderWidth,
+                ),
               ),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
@@ -799,7 +808,10 @@ class _VaultHomePageState extends State<VaultHomePage> {
                   decoration: BoxDecoration(
                     borderRadius: BorderRadius.circular(pack.cardRadius),
                     color: theme.cardSurfaceBg,
-                    border: Border.all(color: theme.cardBorderColor),
+                    border: Border.all(
+                      color: theme.cardBorderColor,
+                      width: theme.cardBorderWidth,
+                    ),
                     boxShadow: <BoxShadow>[
                       BoxShadow(
                         color: theme.subtleShadowColor,
@@ -821,6 +833,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
                             color: theme.accentSoft,
                             border: Border.all(
                               color: theme.accent.withValues(alpha: 0.3),
+                              width: theme.cardBorderWidth,
                             ),
                           ),
                           child: Icon(
@@ -869,7 +882,10 @@ class _VaultHomePageState extends State<VaultHomePage> {
                                 pack.photoRadius.clamp(10.0, 18.0),
                               ),
                               color: theme.surfaceSecondary,
-                              border: Border.all(color: theme.cardBorderColor),
+                              border: Border.all(
+                                color: theme.cardBorderColor,
+                                width: theme.cardBorderWidth,
+                              ),
                             ),
                             child: Center(
                               child: Text(
@@ -906,6 +922,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
   ) {
     final isSelected = _selectedIds.contains(item.id);
     final isHearted = item.isHearted || item.extraHearts > 0;
+    final hasVoice = store.hasVoiceNote(item.id);
     final isLive = item.isLivePhoto || item.hasMotionVideo;
     final isAnimated = !isLive && item.isAnimatedImage;
 
@@ -1024,10 +1041,35 @@ class _VaultHomePageState extends State<VaultHomePage> {
                           color: theme.glassFillElevated.withValues(alpha: 0.92),
                           border: Border.all(
                             color: theme.accent.withValues(alpha: 0.35),
+                            width: theme.cardBorderWidth,
                           ),
                         ),
                         child: Icon(
                           Icons.favorite_rounded,
+                          size: 12,
+                          color: theme.accent,
+                        ),
+                      ),
+                    ),
+                  ),
+                if (hasVoice)
+                  Positioned(
+                    bottom: 6,
+                    right: 6,
+                    child: IgnorePointer(
+                      child: Container(
+                        key: Key('vault_grid_voice_badge_${item.id}'),
+                        padding: const EdgeInsets.all(4.5),
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: theme.glassFillElevated.withValues(alpha: 0.92),
+                          border: Border.all(
+                            color: theme.accent.withValues(alpha: 0.35),
+                            width: theme.cardBorderWidth,
+                          ),
+                        ),
+                        child: Icon(
+                          Icons.graphic_eq_rounded,
                           size: 12,
                           color: theme.accent,
                         ),
@@ -1106,7 +1148,10 @@ class _VaultHomePageState extends State<VaultHomePage> {
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(pack.cardRadius),
             color: theme.glassFillElevated,
-            border: Border.all(color: theme.cardBorderColor),
+            border: Border.all(
+              color: theme.cardBorderColor,
+              width: theme.cardBorderWidth,
+            ),
             boxShadow: <BoxShadow>[
               BoxShadow(
                 color: theme.subtleShadowColor,
@@ -1203,6 +1248,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
                           color: hasSelection
                               ? theme.dangerColor.withValues(alpha: 0.4)
                               : theme.cardBorderColor,
+                          width: theme.cardBorderWidth,
                         ),
                       ),
                       child: Row(
@@ -1369,17 +1415,23 @@ class _VaultPhotoViewerPage extends StatefulWidget {
   State<_VaultPhotoViewerPage> createState() => _VaultPhotoViewerPageState();
 }
 
-class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage> {
+class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage>
+    with WidgetsBindingObserver {
   late final PageController _pageController;
   final Map<String, TransformationController> _zoomControllers =
       <String, TransformationController>{};
+  final ValueNotifier<bool> _isCurrentVoicePlayingNotifier =
+      ValueNotifier<bool>(false);
 
   late int _currentIndex;
   bool _isZoomed = false;
   bool _showChrome = true;
+  bool _isPureModeImmersive = false;
   bool _busy = false;
   bool _didPop = false;
   bool _scheduledAutoPop = false;
+  bool _vaultVoiceRequested = false;
+  bool _isLongPressPlayingVoice = false;
 
   // 实况零明文流式播放会话状态
   VaultVideoSession? _videoSession;
@@ -1389,10 +1441,24 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage> {
   bool _videoMuted = true;
   int _videoGeneration = 0;
 
-  AdaptivePhotoTheme get _darkroomTheme => AdaptivePhotoTheme.fromGalleryTheme(
-    themeId: GalleryThemeId.eveningCinema,
-    ambientTintEnabled: false,
-  );
+  AdaptivePhotoTheme get _darkroomTheme {
+    final effective = widget.libraryStore.effectiveGalleryTheme();
+    final darkroomId = effective == GalleryThemeId.graphiteSlate
+        ? GalleryThemeId.graphiteSlate
+        : GalleryThemeId.eveningCinema;
+    return AdaptivePhotoTheme.fromGalleryTheme(
+      themeId: darkroomId,
+      ambientTintEnabled: false,
+    );
+  }
+
+  String _voiceTargetKeyFor(String vaultItemId) => 'vault_$vaultItemId';
+
+  VaultPhotoItem? _currentItemOrNull() {
+    final items = widget.vaultStore.items;
+    if (items.isEmpty) return null;
+    return items[_currentIndex.clamp(0, items.length - 1)];
+  }
 
   @override
   void initState() {
@@ -1400,13 +1466,35 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage> {
     final total = widget.vaultStore.items.length;
     _currentIndex = total > 0 ? widget.initialIndex.clamp(0, total - 1) : 0;
     _pageController = PageController(initialPage: _currentIndex);
+    WidgetsBinding.instance.addObserver(this);
     widget.vaultStore.addListener(_onVaultChanged);
+    widget.libraryStore.addListener(_onLibraryThemeChanged);
+    VoiceNoteService.instance.playbackStateNotifier.addListener(
+      _syncCurrentVoicePlaying,
+    );
+    _restoreSystemUi();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) {
+      _stopVaultVoicePlayback();
+      _disposeActiveVideo(syncOnly: true);
+    }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     widget.vaultStore.removeListener(_onVaultChanged);
+    widget.libraryStore.removeListener(_onLibraryThemeChanged);
+    VoiceNoteService.instance.playbackStateNotifier.removeListener(
+      _syncCurrentVoicePlaying,
+    );
+    _stopVaultVoicePlayback();
     _disposeActiveVideo(syncOnly: true);
+    _restoreSystemUi();
+    _isCurrentVoicePlayingNotifier.dispose();
     _pageController.dispose();
     for (final ctrl in _zoomControllers.values) {
       ctrl.dispose();
@@ -1415,12 +1503,114 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage> {
     super.dispose();
   }
 
+  void _onLibraryThemeChanged() {
+    if (mounted) setState(() {});
+  }
+
+  void _setPureMode(bool pure) {
+    final nextShowChrome = !pure;
+    if (_showChrome != nextShowChrome) {
+      setState(() => _showChrome = nextShowChrome);
+    }
+    _setSystemImmersive(pure);
+  }
+
+  void _setSystemImmersive(bool immersive) {
+    if (_isPureModeImmersive == immersive) return;
+    _isPureModeImmersive = immersive;
+    try {
+      SystemChrome.setEnabledSystemUIMode(
+        immersive ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge,
+      );
+    } catch (_) {
+      // 测试环境忽略
+    }
+  }
+
+  void _restoreSystemUi() {
+    _isPureModeImmersive = false;
+    try {
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    } catch (_) {
+      // 测试环境忽略
+    }
+  }
+
+  void _syncCurrentVoicePlaying() {
+    if (!mounted) return;
+    final current = _currentItemOrNull();
+    bool playing = false;
+    if (current != null && widget.vaultStore.isUnlocked) {
+      final note = widget.vaultStore.voiceNoteFor(current.id);
+      if (note != null) {
+        final pb = VoiceNoteService.instance.playbackStateNotifier.value;
+        playing =
+            pb.isPlaying &&
+            pb.activeTargetKey == _voiceTargetKeyFor(current.id) &&
+            pb.playingFileName == note.voiceFileName;
+      }
+    }
+    if (_isCurrentVoicePlayingNotifier.value != playing) {
+      _isCurrentVoicePlayingNotifier.value = playing;
+    }
+  }
+
+  void _stopVaultVoicePlayback() {
+    final service = VoiceNoteService.instance;
+    final pbTarget = service.playbackStateNotifier.value.activeTargetKey;
+    if (_vaultVoiceRequested ||
+        pbTarget == null ||
+        pbTarget.startsWith('vault_')) {
+      unawaited(service.stopPlayback());
+    }
+    _vaultVoiceRequested = false;
+    _isLongPressPlayingVoice = false;
+    if (_isCurrentVoicePlayingNotifier.value) {
+      _isCurrentVoicePlayingNotifier.value = false;
+    }
+  }
+
+  Future<void> _toggleVaultVoice(
+    VaultPhotoItem item, {
+    bool forceStart = false,
+  }) async {
+    if (!widget.vaultStore.isUnlocked) return;
+    final note = widget.vaultStore.voiceNoteFor(item.id);
+    if (note == null) return;
+    final service = VoiceNoteService.instance;
+    final targetKey = _voiceTargetKeyFor(item.id);
+    final pb = service.playbackStateNotifier.value;
+    final bool isPlayingSelf =
+        pb.isPlaying &&
+        pb.activeTargetKey == targetKey &&
+        pb.playingFileName == note.voiceFileName;
+    if (isPlayingSelf && !forceStart) {
+      _vaultVoiceRequested = false;
+      await service.stopPlayback();
+      _syncCurrentVoicePlaying();
+      return;
+    }
+    if (_videoPlaying || _videoLoading) {
+      _disposeActiveVideo();
+    }
+    _vaultVoiceRequested = true;
+    await service.play(
+      note,
+      targetKey: targetKey,
+      isVault: true,
+      vaultId: item.id,
+    );
+    _syncCurrentVoicePlaying();
+  }
+
   void _popViewerOnce() {
     if (_didPop || !mounted) return;
     final myRoute = ModalRoute.of(context);
     if (myRoute != null && !myRoute.isCurrent) return;
     final nav = Navigator.of(context);
     if (!nav.canPop()) return;
+    _stopVaultVoicePlayback();
+    _restoreSystemUi();
     _didPop = true;
     nav.pop();
   }
@@ -1437,6 +1627,8 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage> {
   void _onVaultChanged() {
     if (!mounted) return;
     if (!widget.vaultStore.isUnlocked) {
+      _stopVaultVoicePlayback();
+      _restoreSystemUi();
       _disposeActiveVideo(syncOnly: true);
       setState(() {});
       // 外层 VaultHomePage 会通过 popUntil 统一收口退出；此处仅在独立栈顶时做单次兜底。
@@ -1445,6 +1637,8 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage> {
     }
     final items = widget.vaultStore.items;
     if (items.isEmpty) {
+      _stopVaultVoicePlayback();
+      _restoreSystemUi();
       _disposeActiveVideo(syncOnly: true);
       // 若本页正在执行单张移出/销毁，由操作结束统一调用 _popViewerOnce()，杜绝双重 pop 踢出底层 VaultHomePage。
       if (!_busy) {
@@ -1455,6 +1649,7 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage> {
     if (_currentIndex >= items.length) {
       _currentIndex = items.length - 1;
     }
+    _syncCurrentVoicePlaying();
     setState(() {});
   }
 
@@ -1506,6 +1701,7 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage> {
   Future<void> _toggleLiveVideo(VaultPhotoItem item) async {
     if (!item.hasMotionVideo || _videoLoading) return;
     V3HapticsBridge.trigger('light_tap');
+    _stopVaultVoicePlayback();
 
     // 若当前已在播放此照片，切换暂停/继续
     if (_videoSession != null && _videoItemId == item.id) {
@@ -1610,6 +1806,7 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage> {
 
   Future<void> _restoreSingleItem(VaultPhotoItem item) async {
     if (_busy) return;
+    _stopVaultVoicePlayback();
     _disposeActiveVideo();
     setState(() => _busy = true);
     try {
@@ -1689,7 +1886,10 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage> {
         backgroundColor: theme.surfaceSecondary,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(theme.cardRadius),
-          side: BorderSide(color: theme.cardBorderColor),
+          side: BorderSide(
+            color: theme.cardBorderColor,
+            width: theme.cardBorderWidth,
+          ),
         ),
         title: Text(
           '永久销毁这张照片？',
@@ -1736,6 +1936,7 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage> {
     );
     if (confirmed != true || !mounted) return;
 
+    _stopVaultVoicePlayback();
     _disposeActiveVideo();
     setState(() => _busy = true);
     try {
@@ -1787,12 +1988,19 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage> {
     AdaptivePhotoTheme theme,
   ) async {
     final allWhispers = <WhisperNote>[...item.presetWhispers, ...item.whispers];
+    final VoiceNoteAttachment? voiceNote = widget.vaultStore.voiceNoteFor(
+      item.id,
+    );
+    final String sheetTitle = allWhispers.isNotEmpty
+        ? '私密悄悄话（${allWhispers.length}）'
+        : '私密留声';
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (sheetCtx) {
         final media = MediaQuery.of(sheetCtx);
+        final compact = media.size.width <= 345;
         final maxHeight = (media.size.height * 0.65).clamp(220.0, 520.0);
         return SafeArea(
           top: false,
@@ -1804,7 +2012,10 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage> {
                 decoration: BoxDecoration(
                   borderRadius: BorderRadius.circular(theme.cardRadius + 4),
                   color: theme.glassFillElevated,
-                  border: Border.all(color: theme.cardBorderColor),
+                  border: Border.all(
+                    color: theme.cardBorderColor,
+                    width: theme.cardBorderWidth,
+                  ),
                 ),
                 child: Material(
                   type: MaterialType.transparency,
@@ -1829,7 +2040,7 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage> {
                           children: <Widget>[
                             Expanded(
                               child: Text(
-                                '私密悄悄话（${allWhispers.length}）',
+                                sheetTitle,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: ThemeTypography.sectionHeadingStyle(
@@ -1857,6 +2068,20 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage> {
                               mainAxisSize: MainAxisSize.min,
                               crossAxisAlignment: CrossAxisAlignment.stretch,
                               children: <Widget>[
+                                if (voiceNote != null) ...<Widget>[
+                                  VoiceNoteRecorderPlayerBar(
+                                    key: const Key('vault_whispers_voice_bar'),
+                                    theme: theme,
+                                    targetKey: _voiceTargetKeyFor(item.id),
+                                    note: voiceNote,
+                                    readOnly: true,
+                                    compact: compact,
+                                    isVault: true,
+                                    vaultId: item.id,
+                                  ),
+                                  if (allWhispers.isNotEmpty)
+                                    const SizedBox(height: 10),
+                                ],
                                 for (final note in allWhispers)
                                   Container(
                                     margin: const EdgeInsets.only(bottom: 8),
@@ -1866,6 +2091,7 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage> {
                                       color: theme.cardSurfaceBg,
                                       border: Border.all(
                                         color: theme.cardBorderColor,
+                                        width: theme.cardBorderWidth,
                                       ),
                                     ),
                                     child: Column(
@@ -1947,8 +2173,34 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage> {
 
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
-      onTap: () => setState(() => _showChrome = !_showChrome),
+      onTap: () => _setPureMode(_showChrome),
       onDoubleTap: () => _toggleDoubleTapZoom(item.id),
+      onLongPressStart: (_) {
+        final note = widget.vaultStore.voiceNoteFor(item.id);
+        if (note == null) return;
+        final pb = VoiceNoteService.instance.playbackStateNotifier.value;
+        final bool alreadyPlaying =
+            pb.isPlaying &&
+            pb.activeTargetKey == _voiceTargetKeyFor(item.id) &&
+            pb.playingFileName == note.voiceFileName;
+        if (alreadyPlaying) {
+          _isLongPressPlayingVoice = false;
+          return;
+        }
+        _isLongPressPlayingVoice = true;
+        V3HapticsBridge.trigger('light_tap');
+        unawaited(_toggleVaultVoice(item, forceStart: true));
+      },
+      onLongPressEnd: (_) {
+        if (!_isLongPressPlayingVoice) return;
+        _isLongPressPlayingVoice = false;
+        _stopVaultVoicePlayback();
+      },
+      onLongPressCancel: () {
+        if (!_isLongPressPlayingVoice) return;
+        _isLongPressPlayingVoice = false;
+        _stopVaultVoicePlayback();
+      },
       child: InteractiveViewer(
         transformationController: zoomCtrl,
         minScale: 1.0,
@@ -2040,6 +2292,8 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage> {
         : (current.isHearted ? 1 : 0);
     final whisperCount =
         current.whispers.length + current.presetWhispers.length;
+    final VoiceNoteAttachment? voiceNote = store.voiceNoteFor(current.id);
+    final bool hasWhispersOrVoice = whisperCount > 0 || voiceNote != null;
     final metaParts = <String>[
       if (current.takenDate.trim().isNotEmpty) current.takenDate.trim(),
       if (current.location.trim().isNotEmpty) current.location.trim(),
@@ -2072,8 +2326,10 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage> {
               onPageChanged: (nextIndex) {
                 final prevId = items[safeIndex].id;
                 _resetZoomFor(prevId);
+                _stopVaultVoicePlayback();
                 _disposeActiveVideo();
                 setState(() => _currentIndex = nextIndex);
+                _syncCurrentVoicePlaying();
               },
               itemBuilder: (context, index) =>
                   _buildPhotoSlide(items[index], theme),
@@ -2105,6 +2361,7 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage> {
                                 color: theme.glassFillElevated,
                                 border: Border.all(
                                   color: theme.cardBorderColor,
+                                  width: theme.cardBorderWidth,
                                 ),
                               ),
                               child: Icon(
@@ -2128,6 +2385,7 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage> {
                                 color: theme.glassFillElevated,
                                 border: Border.all(
                                   color: theme.cardBorderColor,
+                                  width: theme.cardBorderWidth,
                                 ),
                               ),
                               child: Text(
@@ -2169,6 +2427,7 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage> {
                                     color: isPlayingCurrent
                                         ? theme.accent
                                         : theme.cardBorderColor,
+                                    width: theme.cardBorderWidth,
                                   ),
                                 ),
                                 child: Row(
@@ -2226,6 +2485,7 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage> {
                                   color: theme.glassFillElevated,
                                   border: Border.all(
                                     color: theme.cardBorderColor,
+                                    width: theme.cardBorderWidth,
                                   ),
                                 ),
                                 child: Icon(
@@ -2259,7 +2519,10 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage> {
                       decoration: BoxDecoration(
                         borderRadius: BorderRadius.circular(theme.cardRadius),
                         color: theme.glassFillElevated,
-                        border: Border.all(color: theme.cardBorderColor),
+                        border: Border.all(
+                          color: theme.cardBorderColor,
+                          width: theme.cardBorderWidth,
+                        ),
                       ),
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
@@ -2323,7 +2586,7 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage> {
                                     ],
                                   ),
                                 ),
-                              if (whisperCount > 0)
+                              if (hasWhispersOrVoice)
                                 SpringPressable(
                                   key: const Key('vault_viewer_whispers_btn'),
                                   onTap: () =>
@@ -2340,10 +2603,15 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage> {
                                       color: theme.cardSurfaceBg,
                                       border: Border.all(
                                         color: theme.cardBorderColor,
+                                        width: theme.cardBorderWidth,
                                       ),
                                     ),
                                     child: Text(
-                                      '悄悄话 $whisperCount',
+                                      whisperCount > 0 && voiceNote != null
+                                          ? '悄悄话 $whisperCount · 留声'
+                                          : (whisperCount > 0
+                                                ? '悄悄话 $whisperCount'
+                                                : '私密留声'),
                                       style: ThemeTypography.metaStyle(
                                         color: theme.textPrimary,
                                         fontSize: 11,
@@ -2353,6 +2621,19 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage> {
                                 ),
                             ],
                           ),
+                          if (voiceNote != null) ...<Widget>[
+                            const SizedBox(height: 8),
+                            VoiceNoteRecorderPlayerBar(
+                              key: const Key('vault_viewer_voice_bar'),
+                              theme: theme,
+                              targetKey: _voiceTargetKeyFor(current.id),
+                              note: voiceNote,
+                              readOnly: true,
+                              compact: true,
+                              isVault: true,
+                              vaultId: current.id,
+                            ),
+                          ],
                           const SizedBox(height: 10),
                           Row(
                             children: <Widget>[
@@ -2441,6 +2722,7 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage> {
                                           color: theme.dangerColor.withValues(
                                             alpha: 0.45,
                                           ),
+                                          width: theme.cardBorderWidth,
                                         ),
                                       ),
                                       child: Row(
@@ -2480,6 +2762,54 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage> {
                   ),
                 ),
               ),
+            if (!_showChrome) ...<Widget>[
+              if (current.hasMotionVideo)
+                Positioned(
+                  left: 14,
+                  bottom:
+                      math.max(MediaQuery.paddingOf(context).bottom, 20.0) +
+                      10.0,
+                  child: RepaintBoundary(
+                    child: ViewerPureCornerBeacon(
+                      key: const Key('vault_pure_motion_dot'),
+                      semanticLabel: isPlayingCurrent ? '暂停实况画面' : '播放实况画面',
+                      dotColor: Colors.white,
+                      isActive: isPlayingCurrent,
+                      showMiniBarsWhenActive: false,
+                      onTap: () {
+                        if (!_videoLoading) {
+                          unawaited(_toggleLiveVideo(current));
+                        }
+                      },
+                    ),
+                  ),
+                ),
+              if (voiceNote != null)
+                Positioned(
+                  right: 14,
+                  bottom:
+                      math.max(MediaQuery.paddingOf(context).bottom, 20.0) +
+                      10.0,
+                  child: RepaintBoundary(
+                    child: ValueListenableBuilder<bool>(
+                      valueListenable: _isCurrentVoicePlayingNotifier,
+                      builder: (context, isVoicePlaying, _) {
+                        return ViewerPureCornerBeacon(
+                          key: const Key('vault_pure_voice_dot'),
+                          semanticLabel: isVoicePlaying ? '暂停私密留声' : '播放私密留声',
+                          dotColor: theme.accent,
+                          isActive: isVoicePlaying,
+                          showMiniBarsWhenActive: true,
+                          onTap: () {
+                            V3HapticsBridge.trigger('light_tap');
+                            unawaited(_toggleVaultVoice(current));
+                          },
+                        );
+                      },
+                    ),
+                  ),
+                ),
+            ],
           ],
         ),
       ),

@@ -35,6 +35,10 @@ class FloatingCrystalPostcard extends StatelessWidget {
     this.voiceNoteService,
     this.onVoiceNoteSaved,
     this.onVoiceNoteDeleted,
+    this.cardContainerKey,
+    this.topHandleZoneKey,
+    this.voiceBarZoneKey,
+    this.inputBarZoneKey,
   });
 
   final PhotoItem photo;
@@ -56,6 +60,10 @@ class FloatingCrystalPostcard extends StatelessWidget {
   final VoiceNoteService? voiceNoteService;
   final ValueChanged<VoiceNoteAttachment>? onVoiceNoteSaved;
   final VoidCallback? onVoiceNoteDeleted;
+  final GlobalKey? cardContainerKey;
+  final GlobalKey? topHandleZoneKey;
+  final GlobalKey? voiceBarZoneKey;
+  final GlobalKey? inputBarZoneKey;
 
   @override
   Widget build(BuildContext context) {
@@ -69,6 +77,12 @@ class FloatingCrystalPostcard extends StatelessWidget {
               : authorOptions[0])
         : (activeAuthor == '我' ? '你' : '我');
 
+    final String dateMetaLine = <String>[
+      if (photo.dateLabel.trim().isNotEmpty) photo.dateLabel.trim(),
+      if (photo.timeLabel.trim().isNotEmpty) photo.timeLabel.trim(),
+      if (photo.weatherTag.trim().isNotEmpty) photo.weatherTag.trim(),
+    ].join(' · ');
+
     return MediaQuery.withClampedTextScaling(
       maxScaleFactor: compactViewport ? 1.15 : 1.25,
       child: SafeArea(
@@ -76,7 +90,7 @@ class FloatingCrystalPostcard extends StatelessWidget {
           child: Padding(
             padding: EdgeInsets.fromLTRB(
               compactViewport ? 14 : 20,
-              compactViewport ? 36 : 48,
+              compactViewport ? 54 : 58,
               compactViewport ? 14 : 20,
               math.max(
                 compactViewport ? 10 : 14,
@@ -86,10 +100,14 @@ class FloatingCrystalPostcard extends StatelessWidget {
               ),
             ),
             child: Container(
+              key: cardContainerKey,
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(24),
                 color: theme.paperFrameBg,
-                border: Border.all(color: theme.cardBorderColor, width: 0.8),
+                border: Border.all(
+                  color: theme.cardBorderColor,
+                  width: theme.cardBorderWidth,
+                ),
                 boxShadow: <BoxShadow>[
                   BoxShadow(
                     color: theme.subtleShadowColor,
@@ -104,36 +122,21 @@ class FloatingCrystalPostcard extends StatelessWidget {
                 compactViewport ? 16 : 22,
                 compactViewport ? 12 : 16,
               ),
-              child: Stack(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: <Widget>[
-                  if (!compactViewport)
-                    Positioned(
-                      right: 4,
-                      top: 18,
-                      child: IgnorePointer(
-                        child: CustomPaint(
-                          size: const Size(52, 52),
-                          painter: _PostmarkStampPainter(
-                            color: theme.accent.withValues(alpha: 0.22),
-                            dateText: _shortMonthDay(photo.dateLabel),
-                          ),
-                        ),
-                      ),
-                    ),
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: <Widget>[
-                      Expanded(
-                        child: CustomScrollView(
-                          controller: scrollController,
-                          physics: disableListScroll
-                              ? const NeverScrollableScrollPhysics()
-                              : const BouncingScrollPhysics(),
-                          slivers: <Widget>[
-                            SliverToBoxAdapter(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: <Widget>[
+                  Expanded(
+                    child: CustomScrollView(
+                      controller: scrollController,
+                      physics: disableListScroll
+                          ? const NeverScrollableScrollPhysics()
+                          : const BouncingScrollPhysics(),
+                      slivers: <Widget>[
+                        SliverToBoxAdapter(
+                          child: Column(
+                            key: topHandleZoneKey,
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: <Widget>[
                                   Center(
                                     child: Semantics(
                                       button: true,
@@ -190,20 +193,22 @@ class FloatingCrystalPostcard extends StatelessWidget {
                                           crossAxisAlignment:
                                               CrossAxisAlignment.start,
                                           children: <Widget>[
-                                            Text(
-                                              '${photo.dateLabel} · ${photo.timeLabel} · ${photo.weatherTag}',
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: AppTheme.eyebrowStyle
-                                                  .copyWith(
-                                                    fontSize: 11,
-                                                    letterSpacing: 1.5,
-                                                    color: theme.accent,
-                                                  ),
-                                            ),
-                                            SizedBox(
-                                              height: compactViewport ? 4 : 6,
-                                            ),
+                                            if (dateMetaLine.isNotEmpty) ...<Widget>[
+                                              Text(
+                                                dateMetaLine,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: ThemeTypography
+                                                    .monoMetaStyle(
+                                                      color: theme.accent,
+                                                      fontSize: 11,
+                                                      letterSpacing: 1.0,
+                                                    ),
+                                              ),
+                                              SizedBox(
+                                                height: compactViewport ? 4 : 6,
+                                              ),
+                                            ],
                                             Text(
                                               photo.location,
                                               maxLines: 2,
@@ -224,14 +229,14 @@ class FloatingCrystalPostcard extends StatelessWidget {
                                               FilmExifHelper.tagFor(photo),
                                               maxLines: 1,
                                               overflow: TextOverflow.ellipsis,
-                                              style: AppTheme.secondaryMetaStyle
-                                                  .copyWith(
-                                                    fontSize: 11,
-                                                    letterSpacing: 0.8,
+                                              style: ThemeTypography
+                                                  .monoMetaStyle(
                                                     color: theme.accent
                                                         .withValues(
                                                           alpha: 0.80,
                                                         ),
+                                                    fontSize: 11,
+                                                    letterSpacing: 0.55,
                                                   ),
                                             ),
                                           ],
@@ -387,13 +392,14 @@ class FloatingCrystalPostcard extends StatelessWidget {
                                             alignment: Alignment.centerRight,
                                             child: Text(
                                               '— ${note.author} · ${note.timeLabel}',
-                                              style: AppTheme.secondaryMetaStyle
-                                                  .copyWith(
-                                                    fontSize: 11.5,
+                                              style: ThemeTypography
+                                                  .monoMetaStyle(
                                                     color: theme.accent
                                                         .withValues(
                                                           alpha: 0.88,
                                                         ),
+                                                    fontSize: 11.5,
+                                                    letterSpacing: 0.3,
                                                   ),
                                             ),
                                           ),
@@ -406,6 +412,7 @@ class FloatingCrystalPostcard extends StatelessWidget {
                             if (showVoiceSection)
                               SliverToBoxAdapter(
                                 child: Padding(
+                                  key: voiceBarZoneKey,
                                   padding: EdgeInsets.only(
                                     top: compactViewport ? 12 : 16,
                                     bottom: 6,
@@ -430,6 +437,7 @@ class FloatingCrystalPostcard extends StatelessWidget {
                       ),
                       SizedBox(height: compactViewport ? 8 : 12),
                       Container(
+                        key: inputBarZoneKey,
                         padding: const EdgeInsets.only(bottom: 4),
                         decoration: BoxDecoration(
                           border: Border(
@@ -529,70 +537,10 @@ class FloatingCrystalPostcard extends StatelessWidget {
                       ),
                     ],
                   ),
-                ],
-              ),
             ),
           ),
         ),
       ),
     );
   }
-
-  static String _shortMonthDay(String dateLabel) {
-    final parts = dateLabel.split('.');
-    if (parts.length == 3) {
-      return '${parts[1]}.${parts[2]}';
-    }
-    return dateLabel.length >= 5
-        ? dateLabel.substring(dateLabel.length - 5)
-        : dateLabel;
-  }
-}
-
-class _PostmarkStampPainter extends CustomPainter {
-  const _PostmarkStampPainter({
-    required this.color,
-    required this.dateText,
-  });
-
-  final Color color;
-  final String dateText;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final center = Offset(size.width / 2, size.height / 2);
-    final ringPaint = Paint()
-      ..color = color
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.0;
-
-    canvas.drawCircle(center, size.width * 0.46, ringPaint);
-    canvas.drawCircle(center, size.width * 0.34, ringPaint..strokeWidth = 0.65);
-
-    final textPainter = TextPainter(
-      text: TextSpan(
-        text: dateText,
-        style: TextStyle(
-          color: color,
-          fontSize: 8.5,
-          fontWeight: FontWeight.w600,
-          letterSpacing: 0.6,
-          fontFeatures: ThemeTypography.tabularFigures,
-        ),
-      ),
-      textDirection: TextDirection.ltr,
-    )..layout(maxWidth: size.width * 0.72);
-
-    textPainter.paint(
-      canvas,
-      Offset(
-        center.dx - textPainter.width / 2,
-        center.dy - textPainter.height / 2,
-      ),
-    );
-  }
-
-  @override
-  bool shouldRepaint(covariant _PostmarkStampPainter oldDelegate) =>
-      oldDelegate.color != color || oldDelegate.dateText != dateText;
 }

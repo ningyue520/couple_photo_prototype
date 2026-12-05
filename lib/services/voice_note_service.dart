@@ -216,6 +216,7 @@ class VoiceNoteService {
 
   StreamSubscription<Object?>? _eventSubscription;
   String _pendingAuthorLabel = '';
+  int _playGeneration = 0;
 
   @visibleForTesting
   VoiceNoteServiceDelegate? testDelegate;
@@ -307,6 +308,7 @@ class VoiceNoteService {
     );
     _pendingAuthorLabel = authorLabel.trim();
 
+    _playGeneration++;
     if (_playbackStateNotifier.value.playingFileName != null ||
         _playbackStateNotifier.value.isPlaying) {
       await stopPlayback();
@@ -534,6 +536,7 @@ class VoiceNoteService {
         ? VoiceNoteAttachment.minDurationMs
         : note.durationMs;
     final positionMs = (startPositionMs ?? 0).clamp(0, durationMs);
+    final playGen = ++_playGeneration;
 
     final delegate = testDelegate;
     if (delegate != null) {
@@ -544,6 +547,12 @@ class VoiceNoteService {
         isVault: isVault,
         vaultId: cleanVaultId,
       );
+      if (playGen != _playGeneration || _recordStateNotifier.value.isRecording) {
+        if (started) {
+          unawaited(delegate.stopPlayback().catchError((Object _) {}));
+        }
+        return false;
+      }
       if (started) {
         _playbackStateNotifier.value = VoicePlaybackState(
           playingFileName: note.voiceFileName,
@@ -569,6 +578,16 @@ class VoiceNoteService {
         },
       );
       final ok = _parseBoolResult(raw, mapKey: 'ok');
+      if (playGen != _playGeneration || _recordStateNotifier.value.isRecording) {
+        if (ok) {
+          unawaited(
+            _methodChannel
+                .invokeMethod<Object?>('stop')
+                .catchError((Object _) => null),
+          );
+        }
+        return false;
+      }
       if (ok) {
         _playbackStateNotifier.value = VoicePlaybackState(
           playingFileName: note.voiceFileName,
@@ -589,6 +608,7 @@ class VoiceNoteService {
 
   /// 暂停当前留声播放。
   Future<void> pause() async {
+    _playGeneration++;
     final current = _playbackStateNotifier.value;
     if (current.playingFileName != null && current.isPlaying) {
       _playbackStateNotifier.value = current.copyWith(isPlaying: false);
@@ -639,6 +659,7 @@ class VoiceNoteService {
 
   /// 停止留声播放并释放音频焦点与暗室临时解密缓存。
   Future<void> stopPlayback() async {
+    _playGeneration++;
     _playbackStateNotifier.value = VoicePlaybackState.idle;
     final delegate = testDelegate;
     if (delegate != null) {
@@ -803,6 +824,23 @@ class VoiceNoteService {
           );
         }
         break;
+      case 'record_cancelled':
+        final rawReason = rawEvent['reason']?.toString().trim();
+        final String? safeErrorCode =
+            (rawReason != null &&
+                rawReason.isNotEmpty &&
+                rawReason != 'cancelled' &&
+                rawReason != 'disposed' &&
+                rawReason != 'host_paused')
+            ? _sanitizeErrorCode(rawReason, fallback: 'record_cancelled')
+            : null;
+        _recordStateNotifier.value = safeErrorCode == null
+            ? VoiceRecordState.idle
+            : VoiceRecordState(
+                isRecording: false,
+                errorCode: safeErrorCode,
+              );
+        break;
       case 'playback_progress':
         final current = _playbackStateNotifier.value;
         if (current.playingFileName == null) return;
@@ -852,6 +890,7 @@ class VoiceNoteService {
     _eventSubscription = null;
     testDelegate = null;
     _pendingAuthorLabel = '';
+    _playGeneration++;
     _recordStateNotifier.value = VoiceRecordState.idle;
     _playbackStateNotifier.value = VoicePlaybackState.idle;
   }

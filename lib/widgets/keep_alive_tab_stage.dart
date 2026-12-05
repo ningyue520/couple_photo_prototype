@@ -40,9 +40,8 @@ class _KeepAliveTabStageState<T extends Enum>
     with TickerProviderStateMixin {
   final Set<T> _mountedTabs = <T>{};
   final Map<T, AnimationController> _controllers = <T, AnimationController>{};
-  final Map<T, Animation<double>> _opacityAnimations =
-      <T, Animation<double>>{};
-  final Map<T, Animation<double>> _slideAnimations = <T, Animation<double>>{};
+  final Map<T, CurvedAnimation> _opacityAnimations = <T, CurvedAnimation>{};
+  final Map<T, CurvedAnimation> _slideAnimations = <T, CurvedAnimation>{};
   final Map<T, Widget> _cachedChildren = <T, Widget>{};
 
   /// 每个 Tab 的切入/切出方向符号：`+1.0` 表示从右侧进入/向右侧退出，`-1.0` 表示左侧。
@@ -77,18 +76,18 @@ class _KeepAliveTabStageState<T extends Enum>
     });
     _controllers[tab] = ctrl;
     // 严格零交集错峰时序（Fade-Through）：
-    // - 退场页在 reverseDuration(85ms) 内直接干脆淡出归零；
-    // - 进场页在前 35%(~91ms > 85ms) 严格保持 opacity == 0.0，待旧页标题文字彻底退净后再柔和滑入显影，
-    //   数学上保证任意 1 帧均绝无两页字体重合！
+    // - 进场与退场均在 [0.35, 1.0] 区间内平滑显隐，[0.0, 0.35] 恒为 opacity == 0.0；
+    // - 即使 90ms 内快速连切 A→B→C，尚在不可见期（value <= 0.35）的 B 直接归零不反向弹出，
+    //   数学上保证任意 1 帧均绝无旧页闪影或两页字体重合！
     _opacityAnimations[tab] = CurvedAnimation(
       parent: ctrl,
       curve: const Interval(0.35, 1.0, curve: Curves.easeOutCubic),
-      reverseCurve: widget.switchOutCurve,
+      reverseCurve: Interval(0.35, 1.0, curve: widget.switchOutCurve),
     );
     _slideAnimations[tab] = CurvedAnimation(
       parent: ctrl,
       curve: Interval(0.35, 1.0, curve: widget.switchInCurve),
-      reverseCurve: Curves.easeInCubic,
+      reverseCurve: const Interval(0.35, 1.0, curve: Curves.easeInCubic),
     );
     return ctrl;
   }
@@ -106,6 +105,25 @@ class _KeepAliveTabStageState<T extends Enum>
       ctrl.duration = forwardDur;
       ctrl.reverseDuration = reverseDur;
     }
+    if (oldWidget.switchInCurve != widget.switchInCurve ||
+        oldWidget.switchOutCurve != widget.switchOutCurve) {
+      for (final entry in _controllers.entries) {
+        final tab = entry.key;
+        final ctrl = entry.value;
+        _opacityAnimations[tab]?.dispose();
+        _slideAnimations[tab]?.dispose();
+        _opacityAnimations[tab] = CurvedAnimation(
+          parent: ctrl,
+          curve: const Interval(0.35, 1.0, curve: Curves.easeOutCubic),
+          reverseCurve: Interval(0.35, 1.0, curve: widget.switchOutCurve),
+        );
+        _slideAnimations[tab] = CurvedAnimation(
+          parent: ctrl,
+          curve: Interval(0.35, 1.0, curve: widget.switchInCurve),
+          reverseCurve: const Interval(0.35, 1.0, curve: Curves.easeInCubic),
+        );
+      }
+    }
 
     if (oldWidget.activeTab != widget.activeTab) {
       final int oldIdx = widget.values.indexOf(oldWidget.activeTab);
@@ -122,8 +140,15 @@ class _KeepAliveTabStageState<T extends Enum>
       incoming.forward();
 
       for (final entry in _controllers.entries) {
-        if (entry.key != widget.activeTab && entry.value.value > 0.0) {
-          entry.value.reverse();
+        if (entry.key == widget.activeTab) continue;
+        final ctrl = entry.value;
+        if (ctrl.value <= 0.35) {
+          // 仍在 0 透明度预热段：瞬间重置并释放缓存快照，彻底杜绝快切 A→B→C 时 B 闪影。
+          ctrl.stop();
+          ctrl.value = 0.0;
+          _cachedChildren.remove(entry.key);
+        } else if (ctrl.value > 0.0) {
+          ctrl.reverse();
         }
       }
     }
@@ -131,6 +156,12 @@ class _KeepAliveTabStageState<T extends Enum>
 
   @override
   void dispose() {
+    for (final anim in _opacityAnimations.values) {
+      anim.dispose();
+    }
+    for (final anim in _slideAnimations.values) {
+      anim.dispose();
+    }
     for (final ctrl in _controllers.values) {
       ctrl.dispose();
     }

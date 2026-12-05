@@ -306,7 +306,7 @@ class PhotoImageProviders {
   PhotoImageProviders._();
 
   static const int _maximumProviders = 256;
-  static const int _maximumThumbEntries = 512;
+  static const int _maximumThumbEntries = 4096;
   static final _cache = <(String, int, bool), ImageProvider>{};
   static final _diskThumbProviderCache = <(String, String, int), ImageProvider>{};
   static final Map<String, String> _diskThumbPathBySha256 = <String, String>{};

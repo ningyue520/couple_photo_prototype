@@ -111,6 +111,7 @@ class RitualsWidgetController(
                 File(appContext.filesDir, WidgetSnapshotSupport.REMINDERS_FILE_NAME).delete()
                 BaseWithYouAppWidgetProvider.refreshAllWidgets(appContext)
                 RitualReminderWorker.schedulePeriodic(appContext, 6)
+                RitualReminderWorker.cancelThemeBoundary(appContext)
             } catch (_: Exception) {
             }
         }
@@ -141,6 +142,7 @@ class RitualsWidgetController(
                 WithYouWidgetRenderer.syncThumbCacheForSnapshot(appContext, parsed)
                 BaseWithYouAppWidgetProvider.refreshAllWidgets(appContext)
                 RitualReminderWorker.schedulePeriodic(appContext, parsed.refreshHours)
+                RitualReminderWorker.scheduleThemeBoundaryIfNeeded(appContext, parsed)
                 true
             } catch (error: Exception) {
                 ErrorClassifier.DiagnosticRing.record(
@@ -165,6 +167,7 @@ class RitualsWidgetController(
                 }
                 val snapshot = WithYouWidgetRenderer.readSnapshotFromDisk(appContext)
                 RitualReminderWorker.schedulePeriodic(appContext, snapshot.refreshHours)
+                RitualReminderWorker.scheduleThemeBoundaryIfNeeded(appContext, snapshot)
                 RitualReminderWorker.enqueueImmediate(appContext)
                 true
             } catch (error: Exception) {

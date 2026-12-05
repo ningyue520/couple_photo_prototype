@@ -43,8 +43,7 @@ class HomeMagazineHeader extends StatelessWidget {
     final Duration switchDuration = pack.effectiveSwitchDuration(context);
     final double toolRadius = pack.dockRadius;
     final double actionRadius = pack.controlPillRadius;
-    final Color shadowInk =
-        theme.isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
+    final Color shadowInk = pack.opticalShadowInk;
 
     final List<BoxShadow> toolShadows = pack.shadowStrength <= 0.01
         ? const <BoxShadow>[]
@@ -108,8 +107,8 @@ class HomeMagazineHeader extends StatelessWidget {
                       duration: switchDuration,
                       curve: pack.switchCurve,
                       padding: const EdgeInsets.symmetric(
-                        horizontal: 4,
-                        vertical: 3,
+                        horizontal: 2,
+                        vertical: 1,
                       ),
                       decoration: BoxDecoration(
                         borderRadius: BorderRadius.circular(toolRadius),
@@ -163,7 +162,7 @@ class HomeMagazineHeader extends StatelessWidget {
                     ),
                   ],
                 ),
-                const SizedBox(height: 6),
+                const SizedBox(height: 1),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: <Widget>[
@@ -172,52 +171,59 @@ class HomeMagazineHeader extends StatelessWidget {
                         onTap: onCoupleProfileTap,
                         borderRadius: actionRadius,
                         rippleColor: theme.accent,
-                        child: AnimatedContainer(
-                          duration: switchDuration,
-                          curve: pack.switchCurve,
-                          padding: const EdgeInsets.symmetric(
-                            vertical: 3,
-                            horizontal: 9,
-                          ),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(actionRadius),
-                            color: theme.surfaceSecondary.withValues(
-                              alpha: theme.isLight ? 0.72 : 0.85,
-                            ),
-                            border: Border.all(
-                              color: theme.cardBorderColor,
-                              width: pack.cardBorderWidth,
-                            ),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: <Widget>[
-                              Icon(
-                                Icons.favorite_rounded,
-                                size: 11.5,
-                                color: theme.accent,
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(minHeight: 40),
+                          child: Align(
+                            alignment: Alignment.centerLeft,
+                            widthFactor: 1.0,
+                            child: AnimatedContainer(
+                              duration: switchDuration,
+                              curve: pack.switchCurve,
+                              padding: const EdgeInsets.symmetric(
+                                vertical: 3.5,
+                                horizontal: 9,
                               ),
-                              const SizedBox(width: 5),
-                              Flexible(
-                                child: Text(
-                                  togetherDays != null
-                                      ? '$coupleLabel · 相伴 $togetherDays 天'
-                                      : coupleLabel,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: ThemeTypography.metaStyle(
-                                    fontSize: 12.0,
-                                    color: theme.textPrimary,
-                                  ),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(actionRadius),
+                                color: theme.surfaceSecondary.withValues(
+                                  alpha: theme.isLight ? 0.72 : 0.85,
+                                ),
+                                border: Border.all(
+                                  color: theme.cardBorderColor,
+                                  width: pack.cardBorderWidth,
                                 ),
                               ),
-                              const SizedBox(width: 4),
-                              Icon(
-                                Icons.edit_outlined,
-                                size: 11,
-                                color: theme.textSecondary,
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  Icon(
+                                    Icons.favorite_rounded,
+                                    size: 11.5,
+                                    color: theme.accent,
+                                  ),
+                                  const SizedBox(width: 5),
+                                  Flexible(
+                                    child: Text(
+                                      togetherDays != null
+                                          ? '$coupleLabel · 相伴 $togetherDays 天'
+                                          : coupleLabel,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: ThemeTypography.metaStyle(
+                                        fontSize: 12.0,
+                                        color: theme.textPrimary,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 4),
+                                  Icon(
+                                    Icons.edit_outlined,
+                                    size: 11,
+                                    color: theme.textSecondary,
+                                  ),
+                                ],
                               ),
-                            ],
+                            ),
                           ),
                         ),
                       ),
@@ -274,12 +280,16 @@ class _HeaderCapsuleAction extends StatelessWidget {
         onTap: onTap,
         borderRadius: actionRadius,
         rippleColor: theme.accent,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 7.5, vertical: 5.5),
-          child: Icon(
-            icon,
-            size: 17.5,
-            color: accentTint ? theme.accent : theme.textPrimary,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minWidth: 40, minHeight: 40),
+          child: Center(
+            widthFactor: 1.0,
+            heightFactor: 1.0,
+            child: Icon(
+              icon,
+              size: 17.5,
+              color: accentTint ? theme.accent : theme.textPrimary,
+            ),
           ),
         ),
       ),
@@ -382,54 +392,51 @@ class _HomeCategoryTabBarState extends State<HomeCategoryTabBar> {
                   ? () => widget.onLongPressCategory(widget.tabs[i])
                   : null,
             ),
-          SizedBox(
-            height: barHeight,
-            child: Center(
-              child: Padding(
+          Semantics(
+            button: true,
+            label: '管理分类',
+            child: SpringPressable(
+              key: const Key('category_manage_btn'),
+              onTap: widget.onAddCategoryTap,
+              borderRadius: manageRadius,
+              rippleColor: widget.theme.accent,
+              child: Container(
+                height: barHeight,
+                alignment: Alignment.center,
                 padding: const EdgeInsets.only(left: 2),
-                child: Semantics(
-                  button: true,
-                  label: '管理分类',
-                  child: SpringPressable(
-                    key: const Key('category_manage_btn'),
-                    onTap: widget.onAddCategoryTap,
-                    borderRadius: manageRadius,
-                    rippleColor: widget.theme.accent,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 4.5,
-                      ),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(manageRadius),
-                        color: widget.theme.surfaceSecondary.withValues(
-                          alpha: widget.theme.isLight ? 0.72 : 0.85,
-                        ),
-                        border: Border.all(
-                          color: widget.theme.cardBorderColor,
-                          width: widget.theme.cardBorderWidth,
-                        ),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          Icon(
-                            Icons.tune_rounded,
-                            size: 12.5,
-                            color: widget.theme.textSecondary,
-                          ),
-                          const SizedBox(width: 4),
-                          Text(
-                            '管理',
-                            style: ThemeTypography.metaStyle(
-                              fontSize: 12.0,
-                              fontWeight: FontWeight.w500,
-                              color: widget.theme.textSecondary,
-                            ),
-                          ),
-                        ],
-                      ),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4.5,
+                  ),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(manageRadius),
+                    color: widget.theme.surfaceSecondary.withValues(
+                      alpha: widget.theme.isLight ? 0.72 : 0.85,
                     ),
+                    border: Border.all(
+                      color: widget.theme.cardBorderColor,
+                      width: widget.theme.cardBorderWidth,
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Icon(
+                        Icons.tune_rounded,
+                        size: 12.5,
+                        color: widget.theme.textSecondary,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        '管理',
+                        style: ThemeTypography.metaStyle(
+                          fontSize: 12.0,
+                          fontWeight: FontWeight.w500,
+                          color: widget.theme.textSecondary,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ),

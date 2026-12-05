@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../data/offline_geo_catalog.dart';
@@ -95,6 +96,8 @@ class FootprintAndAnnualPage extends StatefulWidget {
 }
 
 class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
+  static final RegExp _monthRegExp = RegExp(r'^\d{4}[.\-/](\d{1,2})');
+
   final GlobalKey _posterBoundaryKey = GlobalKey();
   final ScrollController _scrollController = ScrollController();
 
@@ -104,11 +107,50 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
   bool _backfillingGps = false;
   bool _exportingPoster = false;
 
+  // 按 libraryRevision / interactionRevision 记忆化足迹索引与年度汇总，避免点选交互全库重扫。
+  int _cachedLibRev = -1;
+  List<_PublicPhotoFootprint> _cachedAllEntries =
+      const <_PublicPhotoFootprint>[];
+  Map<String, int> _cachedProvinceCounts = const <String, int>{};
+  Map<String, int> _cachedCityCounts = const <String, int>{};
+  Map<String, int> _cachedOverseasCityCounts = const <String, int>{};
+  List<_PublicPhotoFootprint> _cachedSecretEntries =
+      const <_PublicPhotoFootprint>[];
+  List<MapEntry<String, int>> _cachedSortedCities =
+      const <MapEntry<String, int>>[];
+  List<int> _cachedYears = const <int>[];
+
+  int _cachedAnnualYear = -1;
+  int _cachedAnnualLibRev = -1;
+  int _cachedAnnualInterRev = -1;
+  _AnnualSummaryData? _cachedAnnualData;
+
+  AdaptivePhotoTheme get _liveTheme => AdaptivePhotoTheme.fromGalleryTheme(
+    themeId: widget.libraryStore.effectiveGalleryTheme(),
+    ambientTintEnabled: widget.libraryStore.ambientTintEnabled,
+  );
+
   @override
   void initState() {
     super.initState();
     widget.libraryStore.addListener(_onStoreChanged);
     widget.interactionStore.addListener(_onStoreChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant FootprintAndAnnualPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.libraryStore != widget.libraryStore) {
+      oldWidget.libraryStore.removeListener(_onStoreChanged);
+      widget.libraryStore.addListener(_onStoreChanged);
+      _cachedLibRev = -1;
+      _cachedAnnualLibRev = -1;
+    }
+    if (oldWidget.interactionStore != widget.interactionStore) {
+      oldWidget.interactionStore.removeListener(_onStoreChanged);
+      widget.interactionStore.addListener(_onStoreChanged);
+      _cachedAnnualInterRev = -1;
+    }
   }
 
   @override
@@ -121,6 +163,75 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
 
   void _onStoreChanged() {
     if (mounted) setState(() {});
+  }
+
+  void _ensureFootprintsMemoized() {
+    final int libRev = widget.libraryStore.libraryRevision;
+    if (libRev == _cachedLibRev) return;
+
+    final allEntries = List<_PublicPhotoFootprint>.unmodifiable(
+      _collectPublicFootprints(),
+    );
+    final provinceCounts = <String, int>{};
+    final cityCounts = <String, int>{};
+    final overseasCityCounts = <String, int>{};
+    final secretEntries = <_PublicPhotoFootprint>[];
+    final availableYearsSet = <int>{};
+
+    for (final entry in allEntries) {
+      availableYearsSet.add(_photoYear(entry.photo));
+      final geo = entry.geo;
+      if (geo == null) {
+        secretEntries.add(entry);
+      } else {
+        cityCounts[geo.city] = (cityCounts[geo.city] ?? 0) + 1;
+        if (geo.isChina) {
+          provinceCounts[geo.province] =
+              (provinceCounts[geo.province] ?? 0) + 1;
+        } else {
+          overseasCityCounts[geo.city] =
+              (overseasCityCounts[geo.city] ?? 0) + 1;
+        }
+      }
+    }
+
+    final sortedCities = cityCounts.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    final years = availableYearsSet.toList()..sort((a, b) => b.compareTo(a));
+    if (years.isEmpty) years.add(DateTime.now().year);
+
+    _cachedLibRev = libRev;
+    _cachedAllEntries = allEntries;
+    _cachedProvinceCounts = Map<String, int>.unmodifiable(provinceCounts);
+    _cachedCityCounts = Map<String, int>.unmodifiable(cityCounts);
+    _cachedOverseasCityCounts = Map<String, int>.unmodifiable(
+      overseasCityCounts,
+    );
+    _cachedSecretEntries = List<_PublicPhotoFootprint>.unmodifiable(
+      secretEntries,
+    );
+    _cachedSortedCities = List<MapEntry<String, int>>.unmodifiable(
+      sortedCities,
+    );
+    _cachedYears = List<int>.unmodifiable(years);
+    _cachedAnnualData = null;
+  }
+
+  _AnnualSummaryData _resolveAnnualSummary(int year) {
+    final int libRev = widget.libraryStore.libraryRevision;
+    final int interRev = widget.interactionStore.interactionRevision;
+    if (_cachedAnnualData != null &&
+        _cachedAnnualYear == year &&
+        _cachedAnnualLibRev == libRev &&
+        _cachedAnnualInterRev == interRev) {
+      return _cachedAnnualData!;
+    }
+    final data = _buildAnnualSummary(year, _cachedAllEntries);
+    _cachedAnnualYear = year;
+    _cachedAnnualLibRev = libRev;
+    _cachedAnnualInterRev = interRev;
+    _cachedAnnualData = data;
+    return data;
   }
 
   static bool _isPublicSafePath(String path) {
@@ -174,9 +285,7 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
   }
 
   int _photoMonth(PhotoItem photo) {
-    final match = RegExp(r'^\d{4}[.\-/](\d{1,2})').firstMatch(
-      photo.dateLabel.trim(),
-    );
+    final match = _monthRegExp.firstMatch(photo.dateLabel.trim());
     if (match != null) {
       final parsed = int.tryParse(match.group(1)!);
       if (parsed != null && parsed >= 1 && parsed <= 12) return parsed;
@@ -257,7 +366,7 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
       GlassToast.show(
         context,
         '全部公开照片均已检查完毕',
-        theme: widget.theme,
+        theme: _liveTheme,
         icon: Icons.check_circle_outline_rounded,
       );
       return;
@@ -274,7 +383,7 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
         updated > 0
             ? '已从旧照 EXIF 补全 $updated 张照片足迹'
             : '旧照未包含新 GPS 信息，可在「秘密角落」手动补选城市',
-        theme: widget.theme,
+        theme: _liveTheme,
         icon: updated > 0
             ? Icons.travel_explore_rounded
             : Icons.info_outline_rounded,
@@ -290,7 +399,7 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (sheetCtx) => _CityPickerBottomSheet(theme: widget.theme),
+      builder: (sheetCtx) => _CityPickerBottomSheet(theme: _liveTheme),
     );
     if (picked == null || !mounted) return;
     final ok = widget.libraryStore.updatePhotoResolvedCity(
@@ -306,7 +415,7 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
       GlassToast.show(
         context,
         '已点亮「${picked.displayLabel}」',
-        theme: widget.theme,
+        theme: _liveTheme,
         icon: Icons.location_on_rounded,
       );
     }
@@ -319,6 +428,8 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
     if (_exportingPoster) return;
     V3HapticsBridge.trigger('light_tap');
     setState(() => _exportingPoster = true);
+    String? tempPath;
+    var handedToShare = false;
     try {
       final boundary =
           _posterBoundaryKey.currentContext?.findRenderObject()
@@ -328,29 +439,47 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
           GlassToast.show(
             context,
             '画报渲染中，请稍候重试',
-            theme: widget.theme,
+            theme: _liveTheme,
             icon: Icons.info_outline_rounded,
           );
         }
         return;
       }
-      final image = await boundary.toImage(pixelRatio: 2.5);
-      final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
-      image.dispose();
-      if (byteData == null) return;
+      final Size logicalSize = boundary.size;
+      final double longestEdge = math.max(
+        logicalSize.width,
+        logicalSize.height,
+      );
+      final double pixelRatio = longestEdge > 0
+          ? (2400.0 / longestEdge).clamp(1.25, 2.5)
+          : 2.0;
+      final ui.Image image = await boundary.toImage(pixelRatio: pixelRatio);
+      Uint8List? pngBytes;
+      try {
+        final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
+        pngBytes = byteData?.buffer.asUint8List();
+      } finally {
+        image.dispose();
+      }
+      if (pngBytes == null || pngBytes.isEmpty) return;
 
-      final pngBytes = byteData.buffer.asUint8List();
       final outDir = Directory(
-        '${Directory.systemTemp.path}/shared_postcards',
+        '${Directory.systemTemp.path}${Platform.pathSeparator}shared_postcards',
       );
       if (!await outDir.exists()) {
         await outDir.create(recursive: true);
       }
+      unawaited(_pruneStaleSharedExports(outDir));
       final fileName =
           'withyou_annual_${year}_${DateTime.now().millisecondsSinceEpoch}.png';
-      final tempFile = File('${outDir.path}/$fileName');
+      final tempFile = File('${outDir.path}${Platform.pathSeparator}$fileName');
       await tempFile.writeAsBytes(pngBytes, flush: true);
+      tempPath = tempFile.path;
+      if (!mounted) return;
 
+      if (share) {
+        handedToShare = true;
+      }
       final result = share
           ? await MediaImportService.instance.shareFile(
               tempFile.path,
@@ -363,20 +492,44 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
               displayName: fileName,
               mimeType: 'image/png',
             );
+      if (share && !result.ok) {
+        handedToShare = false;
+      }
       if (!mounted) return;
       GlassToast.show(
         context,
         result.ok
             ? (share ? '已调起系统分享年度画报' : '年度画报已保存至系统相册')
             : '导出未完成（${result.errorCode ?? '请重试'}）',
-        theme: widget.theme,
+        theme: _liveTheme,
         icon: result.ok
             ? Icons.check_circle_outline_rounded
             : Icons.error_outline_rounded,
       );
     } finally {
+      if (!handedToShare && tempPath != null) {
+        try {
+          final file = File(tempPath);
+          if (await file.exists()) {
+            await file.delete();
+          }
+        } catch (_) {}
+      }
       if (mounted) setState(() => _exportingPoster = false);
     }
+  }
+
+  Future<void> _pruneStaleSharedExports(Directory dir) async {
+    try {
+      final cutoff = DateTime.now().subtract(const Duration(minutes: 10));
+      await for (final entity in dir.list()) {
+        if (entity is! File) continue;
+        final stat = await entity.stat();
+        if (stat.modified.isBefore(cutoff)) {
+          await entity.delete().catchError((Object _) => entity);
+        }
+      }
+    } catch (_) {}
   }
 
   void _openPhotoDetail(_PublicPhotoFootprint entry) {
@@ -414,43 +567,23 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
 
   @override
   Widget build(BuildContext context) {
-    final pack = widget.libraryStore.activeThemePack;
-    final theme = widget.theme;
-    final allEntries = _collectPublicFootprints();
+    final theme = _liveTheme;
+    final pack = theme.pack;
+    _ensureFootprintsMemoized();
+    final allEntries = _cachedAllEntries;
+    final provinceCounts = _cachedProvinceCounts;
+    final cityCounts = _cachedCityCounts;
+    final overseasCityCounts = _cachedOverseasCityCounts;
+    final secretEntries = _cachedSecretEntries;
+    final sortedCities = _cachedSortedCities;
+    final years = _cachedYears;
 
-    final provinceCounts = <String, int>{};
-    final cityCounts = <String, int>{};
-    final overseasCityCounts = <String, int>{};
-    final secretEntries = <_PublicPhotoFootprint>[];
-    final availableYearsSet = <int>{};
-
-    for (final entry in allEntries) {
-      availableYearsSet.add(_photoYear(entry.photo));
-      final geo = entry.geo;
-      if (geo == null) {
-        secretEntries.add(entry);
-      } else {
-        cityCounts[geo.city] = (cityCounts[geo.city] ?? 0) + 1;
-        if (geo.isChina) {
-          provinceCounts[geo.province] =
-              (provinceCounts[geo.province] ?? 0) + 1;
-        } else {
-          overseasCityCounts[geo.city] =
-              (overseasCityCounts[geo.city] ?? 0) + 1;
-        }
-      }
-    }
-
-    final sortedCities = cityCounts.entries.toList()
-      ..sort((a, b) => b.value.compareTo(a.value));
-    final years = availableYearsSet.toList()..sort((a, b) => b.compareTo(a));
-    if (years.isEmpty) years.add(DateTime.now().year);
     final activeYear =
         (_selectedYear != null && years.contains(_selectedYear))
             ? _selectedYear!
             : years.first;
 
-    final annualData = _buildAnnualSummary(activeYear, allEntries);
+    final annualData = _resolveAnnualSummary(activeYear);
 
     final filteredEntries = _filterEntries(allEntries, secretEntries);
     final String? selectedProvince =
@@ -458,10 +591,18 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
             ? _activeFilterKey!.substring('province:'.length)
             : null;
 
-    return Scaffold(
-      key: const Key('footprint_and_annual_page'),
-      backgroundColor: pack.canvasBase,
-      body: SafeArea(
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: SystemUiOverlayStyle(
+        statusBarColor: Colors.transparent,
+        statusBarIconBrightness: theme.statusBarIconBrightness,
+        statusBarBrightness: theme.isLight ? Brightness.light : Brightness.dark,
+        systemNavigationBarColor: pack.canvasBase,
+        systemNavigationBarIconBrightness: theme.statusBarIconBrightness,
+      ),
+      child: Scaffold(
+        key: const Key('footprint_and_annual_page'),
+        backgroundColor: pack.canvasBase,
+        body: SafeArea(
         child: Column(
           children: <Widget>[
             _buildTopBar(context, pack, theme),
@@ -520,6 +661,7 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
             ),
           ],
         ),
+      ),
       ),
     );
   }
@@ -758,12 +900,14 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
                     mapSize,
                     provinceCounts,
                   ),
-                  child: CustomPaint(
-                    size: mapSize,
-                    painter: _ChinaFootprintMapPainter(
-                      pack: pack,
-                      provinceCounts: provinceCounts,
-                      selectedProvince: selectedProvince,
+                  child: RepaintBoundary(
+                    child: CustomPaint(
+                      size: mapSize,
+                      painter: _ChinaFootprintMapPainter(
+                        pack: pack,
+                        provinceCounts: provinceCounts,
+                        selectedProvince: selectedProvince,
+                      ),
                     ),
                   ),
                 );
@@ -803,7 +947,7 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
                     child: Text(
                       '海外 · ${entry.key} ${entry.value}',
                       style: ThemeTypography.metaStyle(
-                        color: active ? pack.cardSurface : pack.textPrimary,
+                        color: active ? pack.onAccent : pack.textPrimary,
                         fontSize: 11,
                       ),
                     ),
@@ -1030,35 +1174,33 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
     List<int> years,
     int activeYear,
   ) {
-    return Row(
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              Text(
-                '年度回忆画报',
-                style: ThemeTypography.sectionHeadingStyle(
-                  color: pack.textPrimary,
-                  fontSize: 16,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              Text(
-                '把一整年的光影与城池印成可收藏的长卡片',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: ThemeTypography.metaStyle(
-                  color: pack.textSecondary,
-                  fontSize: 11,
-                ),
-              ),
-            ],
+        Text(
+          '年度回忆画报',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: ThemeTypography.sectionHeadingStyle(
+            color: pack.textPrimary,
+            fontSize: 16,
+            fontWeight: FontWeight.w600,
           ),
         ),
-        const SizedBox(width: 8),
+        const SizedBox(height: 2),
+        Text(
+          '把一整年的光影与城池印成可收藏的长卡片',
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          style: ThemeTypography.metaStyle(
+            color: pack.textSecondary,
+            fontSize: 11,
+          ),
+        ),
+        const SizedBox(height: 10),
         Wrap(
           spacing: 6,
+          runSpacing: 6,
           children: years.take(4).map((y) {
             final selected = y == activeYear;
             return SpringPressable(
@@ -1071,8 +1213,8 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
               rippleColor: pack.accent,
               child: Container(
                 padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 5,
+                  horizontal: 11,
+                  vertical: 5.5,
                 ),
                 decoration: BoxDecoration(
                   color: selected ? pack.accent : pack.cardSurface,
@@ -1084,9 +1226,9 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
                 ),
                 child: Text(
                   '$y',
-                  style: ThemeTypography.metaStyle(
-                    color: selected ? pack.cardSurface : pack.textPrimary,
-                    fontSize: 11,
+                  style: ThemeTypography.monoMetaStyle(
+                    color: selected ? pack.onAccent : pack.textPrimary,
+                    fontSize: 11.2,
                     fontWeight: FontWeight.w600,
                   ),
                 ),
@@ -1180,40 +1322,64 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
               ),
             ),
             const SizedBox(height: 14),
-            Row(
-              children: <Widget>[
-                Expanded(
-                  child: _PosterMetricBox(
-                    value: '${data.photoCount}',
-                    label: '年度定格',
-                    pack: pack,
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: _PosterMetricBox(
-                    value: '${data.cityNames.length}',
-                    label: '点亮城市',
-                    pack: pack,
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: _PosterMetricBox(
-                    value: '${data.coupleCount}',
-                    label: '双人同框',
-                    pack: pack,
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: _PosterMetricBox(
-                    value: '${data.heartsTotal + data.whispersTotal}',
-                    label: '心动与悄悄话',
-                    pack: pack,
-                  ),
-                ),
-              ],
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final bool useTwoByTwo =
+                    constraints.maxWidth < 340.0 ||
+                    MediaQuery.textScalerOf(context).scale(1.0) > 1.15;
+                final Widget box1 = _PosterMetricBox(
+                  value: '${data.photoCount}',
+                  label: '年度定格',
+                  pack: pack,
+                );
+                final Widget box2 = _PosterMetricBox(
+                  value: '${data.cityNames.length}',
+                  label: '点亮城市',
+                  pack: pack,
+                );
+                final Widget box3 = _PosterMetricBox(
+                  value: '${data.coupleCount}',
+                  label: '双人同框',
+                  pack: pack,
+                );
+                final Widget box4 = _PosterMetricBox(
+                  value: '${data.heartsTotal + data.whispersTotal}',
+                  label: '心动与悄悄话',
+                  pack: pack,
+                );
+                if (useTwoByTwo) {
+                  return Column(
+                    children: <Widget>[
+                      Row(
+                        children: <Widget>[
+                          Expanded(child: box1),
+                          const SizedBox(width: 8),
+                          Expanded(child: box2),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: <Widget>[
+                          Expanded(child: box3),
+                          const SizedBox(width: 8),
+                          Expanded(child: box4),
+                        ],
+                      ),
+                    ],
+                  );
+                }
+                return Row(
+                  children: <Widget>[
+                    Expanded(child: box1),
+                    const SizedBox(width: 8),
+                    Expanded(child: box2),
+                    const SizedBox(width: 8),
+                    Expanded(child: box3),
+                    const SizedBox(width: 8),
+                    Expanded(child: box4),
+                  ],
+                );
+              },
             ),
             if (data.highlights.isNotEmpty) ...<Widget>[
               const SizedBox(height: 14),
@@ -1376,7 +1542,7 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: ThemeTypography.bodyStyle(
-                  color: pack.cardSurface,
+                  color: pack.onAccent,
                   fontSize: 13,
                   fontWeight: FontWeight.w600,
                 ),
@@ -1405,42 +1571,52 @@ class _StatTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Expanded(
-      child: Column(
-        children: <Widget>[
-          Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            crossAxisAlignment: CrossAxisAlignment.baseline,
-            textBaseline: TextBaseline.alphabetic,
-            children: <Widget>[
-              Text(
-                value,
-                style: ThemeTypography.sectionHeadingStyle(
-                  color: pack.textPrimary,
-                  fontSize: 17,
-                  fontWeight: FontWeight.w700,
-                ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 2),
+        child: Column(
+          children: <Widget>[
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.baseline,
+                textBaseline: TextBaseline.alphabetic,
+                children: <Widget>[
+                  Text(
+                    value,
+                    maxLines: 1,
+                    softWrap: false,
+                    style: ThemeTypography.numeralStyle(
+                      color: pack.textPrimary,
+                      fontSize: 17,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(width: 2),
+                  Text(
+                    unit,
+                    maxLines: 1,
+                    softWrap: false,
+                    style: ThemeTypography.metaStyle(
+                      color: pack.textSecondary,
+                      fontSize: 10,
+                    ),
+                  ),
+                ],
               ),
-              const SizedBox(width: 2),
-              Text(
-                unit,
-                style: ThemeTypography.metaStyle(
-                  color: pack.textSecondary,
-                  fontSize: 10,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 2),
-          Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: ThemeTypography.metaStyle(
-              color: pack.textSecondary,
-              fontSize: 10.5,
             ),
-          ),
-        ],
+            const SizedBox(height: 2),
+            Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: ThemeTypography.metaStyle(
+                color: pack.textSecondary,
+                fontSize: 10.5,
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -1493,7 +1669,7 @@ class _FilterPill extends StatelessWidget {
         child: Text(
           label,
           style: ThemeTypography.metaStyle(
-            color: active ? pack.cardSurface : pack.textPrimary,
+            color: active ? pack.onAccent : pack.textPrimary,
             fontSize: 12,
             fontWeight: active ? FontWeight.w600 : FontWeight.w500,
           ),
@@ -1516,36 +1692,45 @@ class _PosterMetricBox extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 9),
-      decoration: BoxDecoration(
-        color: pack.canvasBase,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: pack.cardBorder, width: 0.6),
-      ),
-      child: Column(
-        children: <Widget>[
-          Text(
-            value,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: ThemeTypography.sectionHeadingStyle(
-              color: pack.textPrimary,
-              fontSize: 16,
-              fontWeight: FontWeight.w700,
+    return MediaQuery.withClampedTextScaling(
+      maxScaleFactor: 1.15,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 9),
+        decoration: BoxDecoration(
+          color: pack.canvasBase,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: pack.cardBorder, width: 0.6),
+        ),
+        child: Column(
+          children: <Widget>[
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                value,
+                maxLines: 1,
+                softWrap: false,
+                style: ThemeTypography.numeralStyle(
+                  color: pack.textPrimary,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
             ),
-          ),
-          const SizedBox(height: 2),
-          Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: ThemeTypography.metaStyle(
-              color: pack.textSecondary,
-              fontSize: 10,
+            const SizedBox(height: 2),
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                label,
+                maxLines: 1,
+                softWrap: false,
+                style: ThemeTypography.metaStyle(
+                  color: pack.textSecondary,
+                  fontSize: 10.2,
+                ),
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -1645,9 +1830,22 @@ class _ChinaFootprintMapPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _ChinaFootprintMapPainter oldDelegate) {
-    return oldDelegate.pack.id != pack.id ||
-        oldDelegate.selectedProvince != selectedProvince ||
-        oldDelegate.provinceCounts != provinceCounts;
+    if (oldDelegate.pack.id != pack.id ||
+        oldDelegate.selectedProvince != selectedProvince) {
+      return true;
+    }
+    if (identical(oldDelegate.provinceCounts, provinceCounts)) {
+      return false;
+    }
+    if (oldDelegate.provinceCounts.length != provinceCounts.length) {
+      return true;
+    }
+    for (final entry in provinceCounts.entries) {
+      if (oldDelegate.provinceCounts[entry.key] != entry.value) {
+        return true;
+      }
+    }
+    return false;
   }
 }
 

@@ -42,13 +42,17 @@ class RitualsStore extends ChangeNotifier {
   RitualsState _state = const RitualsState();
   bool _loaded = false;
   bool _disposed = false;
+  bool _storageFrozen = false;
+  bool _pendingWriteWhileFrozen = false;
   int _version = 0;
   int _persistedVersion = 0;
   Future<void>? _loadFuture;
   Future<bool>? _writeFuture;
+  Future<void>? _enterFreezeFuture;
   Timer? _debounce;
 
   bool get isLoaded => _loaded;
+  bool get isStorageFrozen => _storageFrozen;
   RitualsState get state => _state;
   WidgetPreference get widgetPreference => _state.widgetPreference;
   BucketListState get bucketList => _state.parsedBucketList;
@@ -517,6 +521,20 @@ class RitualsStore extends ChangeNotifier {
     return Set<String>.unmodifiable(names);
   }
 
+  /// 收集所有时光胶囊引用的公开媒体路径（防止伴侣寄来的胶囊附图被孤儿 GC 误删）。
+  Set<String> collectAllReferencedMediaPaths() {
+    final paths = <String>{};
+    for (final capsule in _state.parsedTimeCapsules) {
+      for (final raw in capsule.attachedPhotoPaths) {
+        final trimmed = raw.trim();
+        if (trimmed.isNotEmpty && _isPublicSafePhotoPath(trimmed)) {
+          paths.add(trimmed);
+        }
+      }
+    }
+    return Set<String>.unmodifiable(paths);
+  }
+
   /// 新建并火漆封存一封时光胶囊信（兼容 `createTimeCapsule` 别名，自动过滤暗室路径）。
   Future<TimeCapsuleEntry> createTimeCapsule({
     required String title,
@@ -823,8 +841,21 @@ class RitualsStore extends ChangeNotifier {
     });
   }
 
-  /// 强制从磁盘重新加载 `rituals_state.json`（用于 `.withyou` 整库备份恢复后同步最新配置）。
-  Future<void> reloadFromDisk() async {
+  /// 整库备份恢复前冻结持久化：取消 220ms 防抖定时器、阻塞新写入并等待在途写盘结束。
+  Future<void> enterStorageFreeze() {
+    final inFlight = _enterFreezeFuture;
+    if (inFlight != null) return inFlight;
+    final future = _enterStorageFreezeImpl();
+    _enterFreezeFuture = future;
+    return future.whenComplete(() {
+      if (identical(_enterFreezeFuture, future)) {
+        _enterFreezeFuture = null;
+      }
+    });
+  }
+
+  Future<void> _enterStorageFreezeImpl() async {
+    _storageFrozen = true;
     _debounce?.cancel();
     _debounce = null;
     final inFlightWrite = _writeFuture;
@@ -833,6 +864,37 @@ class RitualsStore extends ChangeNotifier {
         await inFlightWrite;
       } catch (_) {}
     }
+  }
+
+  /// 解除整库恢复存储冻结；若冻结期间积累了未落盘修改则重新调度写盘。
+  void exitStorageFreeze() {
+    if (!_storageFrozen) return;
+    _storageFrozen = false;
+    if (_disposed) return;
+    if (_pendingWriteWhileFrozen || _persistedVersion < _version) {
+      _pendingWriteWhileFrozen = false;
+      _scheduleWrite();
+    }
+  }
+
+  /// 强制从磁盘重新加载 `rituals_state.json`（用于 `.withyou` 整库备份恢复后同步最新配置）。
+  Future<void> reloadFromDisk() async {
+    _debounce?.cancel();
+    _debounce = null;
+    final inFlightFreeze = _enterFreezeFuture;
+    if (inFlightFreeze != null) {
+      try {
+        await inFlightFreeze;
+      } catch (_) {}
+    }
+    final inFlightWrite = _writeFuture;
+    if (inFlightWrite != null) {
+      try {
+        await inFlightWrite;
+      } catch (_) {}
+    }
+    _storageFrozen = false;
+    _pendingWriteWhileFrozen = false;
     _version = 0;
     _persistedVersion = 0;
     _state = const RitualsState();
@@ -924,7 +986,13 @@ class RitualsStore extends ChangeNotifier {
   void _scheduleWrite() {
     if (_disposed) return;
     _debounce?.cancel();
+    _debounce = null;
+    if (_storageFrozen) {
+      _pendingWriteWhileFrozen = true;
+      return;
+    }
     _debounce = Timer(const Duration(milliseconds: 220), () {
+      _debounce = null;
       unawaited(flushChanges());
     });
   }
@@ -933,7 +1001,17 @@ class RitualsStore extends ChangeNotifier {
   Future<void> flushChanges() async {
     _debounce?.cancel();
     _debounce = null;
+    if (_storageFrozen) {
+      if (_persistedVersion < _version) {
+        _pendingWriteWhileFrozen = true;
+      }
+      return;
+    }
     while (_persistedVersion < _version) {
+      if (_storageFrozen) {
+        _pendingWriteWhileFrozen = true;
+        break;
+      }
       final inFlight = _writeFuture;
       if (inFlight != null) {
         try {
@@ -959,7 +1037,7 @@ class RitualsStore extends ChangeNotifier {
       } catch (_) {
         break;
       }
-      if (_disposed) break;
+      if (_disposed || _storageFrozen) break;
       if (_version != targetVersion) {
         continue;
       }

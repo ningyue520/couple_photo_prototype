@@ -39,122 +39,159 @@ class AlbumDayChapterHeader extends StatelessWidget {
     final String resolvedTitle = chapter.headerTitle.trim();
     final bool hasTitle = resolvedTitle.isNotEmpty;
     final String displayTitle = hasTitle ? resolvedTitle : '轻点添加当日小标题';
+    final double screenWidth = MediaQuery.sizeOf(context).width;
+    final double textScale = MediaQuery.textScalerOf(context).scale(1.0);
+    final bool stackedLayout = screenWidth <= 360.0 || textScale >= 1.25;
 
-    final Widget inner = Padding(
-      padding: EdgeInsets.fromLTRB(
-        horizontalPadding,
-        topPadding,
-        horizontalPadding,
-        bottomPadding,
+    final Widget titleWidget = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        Flexible(
+          child: Text(
+            displayTitle,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: ThemeTypography.sectionHeadingStyle(
+              color: hasTitle
+                  ? theme.textPrimary
+                  : theme.textSecondary.withValues(alpha: 0.65),
+              fontSize: 13.8,
+              fontWeight: hasTitle ? FontWeight.w500 : FontWeight.w400,
+              height: 1.25,
+            ),
+          ),
+        ),
+        if (onEditTitle != null) ...<Widget>[
+          const SizedBox(width: 5),
+          Icon(
+            Icons.edit_outlined,
+            size: 12.5,
+            color: theme.textSecondary.withValues(alpha: 0.65),
+          ),
+        ],
+      ],
+    );
+
+    final Widget metaTagGroup = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        Text(
+          chapter.displayTag,
+          maxLines: 1,
+          softWrap: false,
+          style: ThemeTypography.monoMetaStyle(
+            color: theme.accent,
+            fontSize: 12.0,
+            letterSpacing: 0.6,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        if (chapter.shortDateLabel.isNotEmpty) ...<Widget>[
+          const SizedBox(width: 6),
+          Text(
+            '·',
+            style: ThemeTypography.monoMetaStyle(
+              color: theme.textSecondary,
+              fontSize: 11.5,
+            ),
+          ),
+          const SizedBox(width: 6),
+          Text(
+            chapter.shortDateLabel,
+            maxLines: 1,
+            softWrap: false,
+            style: ThemeTypography.monoMetaStyle(
+              color: theme.textSecondary,
+              fontSize: 11.5,
+              letterSpacing: 0.3,
+            ),
+          ),
+        ],
+      ],
+    );
+
+    final Widget countBadge = Text(
+      '${chapter.photos.length} 帧',
+      maxLines: 1,
+      softWrap: false,
+      style: ThemeTypography.monoMetaStyle(
+        color: theme.textSecondary,
+        fontSize: 10.8,
       ),
-      child: Container(
-        key: Key('album_day_chapter_header_${chapter.dateKey}'),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            GestureDetector(
-              key: Key('album_day_chapter_edit_${chapter.dateKey}'),
-              behavior: HitTestBehavior.opaque,
-              onTap: onEditTitle == null ? null : () => onEditTitle!(chapter),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 3),
-                child: Row(
-                  children: <Widget>[
-                    Text(
-                      chapter.displayTag,
-                      maxLines: 1,
-                      softWrap: false,
-                      style: ThemeTypography.monoMetaStyle(
-                        color: theme.accent,
-                        fontSize: 12.0,
-                        letterSpacing: 0.6,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    if (chapter.shortDateLabel.isNotEmpty) ...<Widget>[
-                      const SizedBox(width: 6),
-                      Text(
-                        '·',
-                        style: ThemeTypography.monoMetaStyle(
-                          color: theme.textSecondary,
-                          fontSize: 11.5,
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                      Text(
-                        chapter.shortDateLabel,
-                        maxLines: 1,
-                        softWrap: false,
-                        style: ThemeTypography.monoMetaStyle(
-                          color: theme.textSecondary,
-                          fontSize: 11.5,
-                          letterSpacing: 0.3,
-                        ),
-                      ),
-                    ],
-                    const SizedBox(width: 6),
-                    Text(
-                      '·',
-                      style: ThemeTypography.monoMetaStyle(
-                        color: theme.textSecondary,
-                        fontSize: 11.5,
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Row(
-                        children: <Widget>[
-                          Flexible(
-                            child: Text(
-                              displayTitle,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: ThemeTypography.sectionHeadingStyle(
-                                color: hasTitle
-                                    ? theme.textPrimary
-                                    : theme.textSecondary.withValues(
-                                        alpha: 0.65,
-                                      ),
-                                fontSize: 13.8,
-                                fontWeight: hasTitle
-                                    ? FontWeight.w500
-                                    : FontWeight.w400,
-                                height: 1.25,
+    );
+
+    final Widget inner = MediaQuery.withClampedTextScaling(
+      maxScaleFactor: 1.35,
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          horizontalPadding,
+          topPadding,
+          horizontalPadding,
+          bottomPadding,
+        ),
+        child: Container(
+          key: Key('album_day_chapter_header_${chapter.dateKey}'),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              GestureDetector(
+                key: Key('album_day_chapter_edit_${chapter.dateKey}'),
+                behavior: HitTestBehavior.opaque,
+                onTap: onEditTitle == null ? null : () => onEditTitle!(chapter),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 3),
+                  child: stackedLayout
+                      ? Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            Row(
+                              children: <Widget>[
+                                Flexible(
+                                  child: FittedBox(
+                                    fit: BoxFit.scaleDown,
+                                    alignment: Alignment.centerLeft,
+                                    child: metaTagGroup,
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                countBadge,
+                              ],
+                            ),
+                            const SizedBox(height: 3),
+                            titleWidget,
+                          ],
+                        )
+                      : Row(
+                          children: <Widget>[
+                            Flexible(
+                              flex: 0,
+                              child: metaTagGroup,
+                            ),
+                            const SizedBox(width: 6),
+                            Text(
+                              '·',
+                              style: ThemeTypography.monoMetaStyle(
+                                color: theme.textSecondary,
+                                fontSize: 11.5,
                               ),
                             ),
-                          ),
-                          if (onEditTitle != null) ...<Widget>[
-                            const SizedBox(width: 5),
-                            Icon(
-                              Icons.edit_outlined,
-                              size: 12.5,
-                              color: theme.textSecondary.withValues(alpha: 0.65),
-                            ),
+                            const SizedBox(width: 6),
+                            Expanded(child: titleWidget),
+                            const SizedBox(width: 8),
+                            countBadge,
                           ],
-                        ],
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Text(
-                      '${chapter.photos.length} 帧',
-                      maxLines: 1,
-                      softWrap: false,
-                      style: ThemeTypography.monoMetaStyle(
-                        color: theme.textSecondary,
-                        fontSize: 10.8,
-                      ),
-                    ),
-                  ],
+                        ),
                 ),
               ),
-            ),
-            const SizedBox(height: 6),
-            Container(
-              height: 0.6,
-              color: theme.dividerColor.withValues(alpha: 0.78),
-            ),
-          ],
+              const SizedBox(height: 6),
+              Container(
+                height: 0.6,
+                color: theme.dividerColor.withValues(alpha: 0.78),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -272,6 +309,7 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
           logicalScreenWidth: screenWidth * 0.92,
           devicePixelRatio: dpr,
           isAnimated: photo.isAnimatedImage,
+          sha256: photo.sha256,
         );
 
         final String metaLine = photo.dateLabel.isNotEmpty
@@ -300,7 +338,7 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
                       metaLine,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: ThemeTypography.metaStyle(
+                      style: ThemeTypography.monoMetaStyle(
                         color: theme.textSecondary,
                         fontSize: 11.5,
                       ),
@@ -323,7 +361,7 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
                           const SizedBox(width: 3),
                           Text(
                             '$total',
-                            style: ThemeTypography.metaStyle(
+                            style: ThemeTypography.monoMetaStyle(
                               color: theme.textSecondary,
                               fontSize: 11.5,
                             ),
@@ -383,15 +421,9 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
         );
 
         if (isRecentlyAdded && !reduceMotion) {
-          itemBlock = TweenAnimationBuilder<double>(
+          itemBlock = _EditorialCardEntrance(
             key: ValueKey<String>('editorial_in_${photo.id}'),
-            tween: Tween<double>(begin: 0.95, end: 1.0),
             duration: Duration(milliseconds: 260 + (i % 4) * 40),
-            curve: Curves.easeOutCubic,
-            builder: (context, val, child) => Opacity(
-              opacity: ((val - 0.95) / 0.05).clamp(0.2, 1.0),
-              child: Transform.scale(scale: val, child: child),
-            ),
             child: itemBlock,
           );
         }
@@ -497,6 +529,57 @@ class _DeskChapterHeading extends StatelessWidget {
           ),
         ],
       ],
+    );
+  }
+}
+
+/// 新入场画册卡纯合成层柔滑显影与微缩入场（零 `Opacity` `saveLayer` 开销）。
+class _EditorialCardEntrance extends StatefulWidget {
+  const _EditorialCardEntrance({
+    super.key,
+    required this.duration,
+    required this.child,
+  });
+
+  final Duration duration;
+  final Widget child;
+
+  @override
+  State<_EditorialCardEntrance> createState() => _EditorialCardEntranceState();
+}
+
+class _EditorialCardEntranceState extends State<_EditorialCardEntrance>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+  late final Animation<double> _opacityAnim;
+  late final Animation<double> _scaleAnim;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(vsync: this, duration: widget.duration)
+      ..forward();
+    final curve = CurveTween(curve: Curves.easeOutCubic);
+    _opacityAnim =
+        Tween<double>(begin: 0.2, end: 1.0).chain(curve).animate(_controller);
+    _scaleAnim =
+        Tween<double>(begin: 0.95, end: 1.0).chain(curve).animate(_controller);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FadeTransition(
+      opacity: _opacityAnim,
+      child: ScaleTransition(
+        scale: _scaleAnim,
+        child: widget.child,
+      ),
     );
   }
 }

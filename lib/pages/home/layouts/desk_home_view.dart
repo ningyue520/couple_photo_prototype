@@ -15,6 +15,7 @@ import '../../../utils/image_providers.dart';
 import '../../../widgets/album_cover_crop_sheet.dart';
 import '../../../widgets/card_swap_stack.dart';
 import '../../../widgets/framed_photo_shell.dart';
+import '../../../widgets/lazy_layout_helpers.dart';
 import '../../../widgets/optical_surface_card.dart';
 import '../../../widgets/spring_pressable.dart';
 import '../home_album_cards.dart';
@@ -335,35 +336,38 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
                       ),
                       Divider(height: 1, color: theme.dividerColor),
                       Flexible(
-                        child: ListView.separated(
-                          shrinkWrap: true,
+                        child: BoundedLazyList(
                           itemCount: uncategorizedAlbums.length,
-                          separatorBuilder: (_, _) =>
-                              Divider(height: 1, color: theme.dividerColor),
-                          itemBuilder: (ctx, idx) {
-                            final album = uncategorizedAlbums[idx];
-                            return ListTile(
-                              title: Text(
-                                album.title,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(color: theme.textPrimary),
-                              ),
-                              subtitle: Text(
-                                '${album.date} · ${album.photos.length} 帧',
-                                style: TextStyle(
-                                  fontSize: 12,
+                          estimatedItemExtent: 73.0,
+                          child: ListView.separated(
+                            itemCount: uncategorizedAlbums.length,
+                            separatorBuilder: (_, _) =>
+                                Divider(height: 1, color: theme.dividerColor),
+                            itemBuilder: (ctx, idx) {
+                              final album = uncategorizedAlbums[idx];
+                              return ListTile(
+                                title: Text(
+                                  album.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(color: theme.textPrimary),
+                                ),
+                                subtitle: Text(
+                                  '${album.date} · ${album.photos.length} 帧',
+                                  style: ThemeTypography.monoMetaStyle(
+                                    fontSize: 12,
+                                    color: theme.textSecondary,
+                                  ),
+                                ),
+                                trailing: Icon(
+                                  Icons.chevron_right_rounded,
+                                  size: 18,
                                   color: theme.textSecondary,
                                 ),
-                              ),
-                              trailing: Icon(
-                                Icons.chevron_right_rounded,
-                                size: 18,
-                                color: theme.textSecondary,
-                              ),
-                              onTap: () => Navigator.of(sheetCtx).pop(album),
-                            );
-                          },
+                                onTap: () => Navigator.of(sheetCtx).pop(album),
+                              );
+                            },
+                          ),
                         ),
                       ),
                     ],
@@ -920,6 +924,7 @@ class _DeskCategoryFolderStackCard extends StatelessWidget {
         child: OpticalRimOverlay(
           theme: theme,
           borderRadius: cardRadius,
+          inset: pack.cardBorderWidth,
           child: Container(
           padding: EdgeInsets.fromLTRB(
             narrow ? 12 : 14,
@@ -992,11 +997,11 @@ class _DeskCategoryFolderStackCard extends StatelessWidget {
                         '${group.albums.length} 册 · ${group.totalPhotos} 帧',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: ThemeTypography.metaStyle(
+                        style: ThemeTypography.monoMetaStyle(
                           color: theme.textSecondary,
                           fontSize: 11.4,
                           fontWeight: FontWeight.w500,
-                        ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+                        ),
                       ),
                     ),
                   ],
@@ -1041,8 +1046,7 @@ class _DeskCategoryCoverFanStack extends StatelessWidget {
     required double tileH,
     bool blankBacking = false,
   }) {
-    final Color shadowInk =
-        theme.isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
+    final Color shadowInk = theme.pack.opticalShadowInk;
     final photo = cover?.photo;
     return Container(
       width: tileW,
@@ -1077,6 +1081,7 @@ class _DeskCategoryCoverFanStack extends StatelessWidget {
                         logicalScreenWidth: screenWidth * 0.3,
                         devicePixelRatio: dpr,
                         isAnimated: photo.isAnimatedImage,
+                        sha256: photo.sha256,
                       ),
                       errorBuilder: (_, _, _) => ColoredBox(
                         color: theme.surfaceSecondary,
@@ -1299,6 +1304,7 @@ class _DeskSubcategoryOverviewCardState
     return OpticalRimOverlay(
       theme: theme,
       borderRadius: pack.cardRadius,
+      inset: pack.cardBorderWidth,
       child: Container(
         key: const Key('desk_subcategory_overview_card'),
       padding: EdgeInsets.fromLTRB(
@@ -1347,11 +1353,11 @@ class _DeskSubcategoryOverviewCardState
               Text(
                 totalFrames > 0 ? '${safeIndex + 1} / $totalFrames 帧' : '0 帧',
                 maxLines: 1,
-                style: ThemeTypography.metaStyle(
+                style: ThemeTypography.monoMetaStyle(
                   color: theme.textSecondary,
                   fontSize: 11.5,
                   fontWeight: FontWeight.w500,
-                ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+                ),
               ),
             ],
           ),
@@ -1401,11 +1407,11 @@ class _DeskSubcategoryOverviewCardState
                   '${widget.albums.length} 本分册 · $totalFrames 帧',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.metaStyle(
+                  style: ThemeTypography.monoMetaStyle(
                     color: theme.textSecondary,
                     fontSize: narrow ? 12.2 : 13.0,
                     fontWeight: FontWeight.w500,
-                  ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+                  ),
                 ),
                 // 唯有「纪念日」分类额外带出一行最近纪念日倒数，其余分类绝不出现纪念日信息
                 if (widget.category == '纪念日' &&
@@ -1583,10 +1589,10 @@ class _DeskSubcategoryAlbumsGridSliver extends StatelessWidget {
                   Text(
                     '共 ${albums.length} 册',
                     maxLines: 1,
-                    style: ThemeTypography.metaStyle(
+                    style: ThemeTypography.monoMetaStyle(
                       color: theme.textSecondary,
                       fontSize: 12.5,
-                    ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+                    ),
                   ),
                 ],
               ),
@@ -1659,8 +1665,7 @@ class _DeskSubcategoryAlbumGridCard extends StatelessWidget {
     final cover = album.coverPhotoOrNull;
     final double cardRadius = (pack.cardRadius * 0.84).clamp(16.0, 20.0);
     final double photoRadius = (pack.photoRadius * 0.84).clamp(11.0, 14.0);
-    final Color shadowInk =
-        pageTheme.isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
+    final Color shadowInk = pack.opticalShadowInk;
     final List<BoxShadow> shadows = pack.shadowStrength <= 0.01
         ? const <BoxShadow>[]
         : <BoxShadow>[
@@ -1717,6 +1722,7 @@ class _DeskSubcategoryAlbumGridCard extends StatelessWidget {
                             logicalScreenWidth: screenWidth * 0.46,
                             devicePixelRatio: dpr,
                             isAnimated: cover.isAnimatedImage,
+                            sha256: cover.sha256,
                           ),
                           errorBuilder: (_, _, _) => ColoredBox(
                             color: pageTheme.surfaceSecondary,
@@ -1758,10 +1764,10 @@ class _DeskSubcategoryAlbumGridCard extends StatelessWidget {
                       '${_compactDate(album.date)} · ${album.photos.length} 帧',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: ThemeTypography.metaStyle(
+                      style: ThemeTypography.monoMetaStyle(
                         color: pageTheme.textSecondary,
                         fontSize: 11.6,
-                      ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+                      ),
                     ),
                   ],
                 ),
@@ -1994,7 +2000,7 @@ class _DeskMainFrameStage extends StatelessWidget {
           const SizedBox(height: 8),
           Text(
             '桌立 ${(deckIndex + 1).toString().padLeft(2, '0')} / ${deckTotal.toString().padLeft(2, '0')}',
-            style: ThemeTypography.metaStyle(
+            style: ThemeTypography.monoMetaStyle(
               color: pageTheme.textSecondary,
               fontSize: 11.0,
               letterSpacing: 0.6,
@@ -2454,6 +2460,7 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
     with TickerProviderStateMixin {
   late final AnimationController _swapCtrl;
   late final CurvedAnimation _swapCurve;
+  late final Animation<double> _outgoingOpacityAnim;
   late final AnimationController _snapCtrl;
   final ValueNotifier<double> _dragDyNotifier = ValueNotifier<double>(0.0);
   late final Listenable _animListenable;
@@ -2485,6 +2492,8 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
       parent: _swapCtrl,
       curve: AppMotion.swapCurve,
     );
+    _outgoingOpacityAnim =
+        Tween<double>(begin: 1.0, end: 0.15).animate(_swapCurve);
     _snapCtrl = AnimationController(
       vsync: this,
       duration: AppMotion.quickSwitch,
@@ -2551,6 +2560,7 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
                 logicalScreenWidth: widget.screenWidth * 0.32,
                 devicePixelRatio: widget.devicePixelRatio,
                 isAnimated: cover.isAnimatedImage,
+                sha256: cover.sha256,
               ),
               errorBuilder: (context, _, _) => ColoredBox(
                 color: theme.surfaceSecondary,
@@ -2584,6 +2594,7 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
         theme: widget.theme,
         badgeText: badge,
         coverPath: cover?.assetPath,
+        coverSha256: cover?.sha256,
         isAnimatedCover: cover?.isAnimatedImage ?? false,
         screenWidth: widget.screenWidth,
         dpr: widget.devicePixelRatio,
@@ -2806,7 +2817,6 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
                     final double slideX = -24.0 * arc + 10.0 * t;
                     final double slideY = -18.0 * arc + 4.0 * t;
                     final double outAngle = -0.14 * arc + 0.06 * t;
-                    final double opacity = (1.0 - t * 0.85).clamp(0.0, 1.0);
 
                     final Widget outLayer = _buildPositionedPrint(
                       key: ValueKey<String>('desk_deck_out_${outAlbum.albumId}'),
@@ -2815,8 +2825,8 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
                       width: cardW,
                       height: cardH,
                       angle: outAngle,
-                      child: Opacity(
-                        opacity: opacity,
+                      child: FadeTransition(
+                        opacity: _outgoingOpacityAnim,
                         child: _buildAlbumSlab(_outgoingIndex),
                       ),
                     );
@@ -2875,8 +2885,7 @@ class _DeskBlankPadSlab extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final pack = theme.pack;
-    final Color shadowInk =
-        theme.isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
+    final Color shadowInk = pack.opticalShadowInk;
     return AnimatedContainer(
       duration: pack.effectiveSwitchDuration(context),
       curve: pack.switchCurve,
@@ -2910,6 +2919,7 @@ class _DeskPrintPaperSlab extends StatelessWidget {
     required this.theme,
     required this.badgeText,
     required this.coverPath,
+    this.coverSha256,
     required this.isAnimatedCover,
     required this.screenWidth,
     required this.dpr,
@@ -2921,6 +2931,7 @@ class _DeskPrintPaperSlab extends StatelessWidget {
   final AdaptivePhotoTheme theme;
   final String badgeText;
   final String? coverPath;
+  final String? coverSha256;
   final bool isAnimatedCover;
   final double screenWidth;
   final double dpr;
@@ -2933,8 +2944,7 @@ class _DeskPrintPaperSlab extends StatelessWidget {
     final pack = theme.pack;
     final double outerRadius = (pack.cardRadius * 0.72).clamp(12.0, 18.0);
     final double innerPhotoRadius = math.min(pack.photoRadius, 11.0);
-    final Color shadowInk =
-        theme.isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
+    final Color shadowInk = pack.opticalShadowInk;
 
     final List<BoxShadow> shadows = pack.shadowStrength <= 0.01
         ? const <BoxShadow>[]
@@ -2966,6 +2976,7 @@ class _DeskPrintPaperSlab extends StatelessWidget {
                     logicalScreenWidth: screenWidth * 0.32,
                     devicePixelRatio: dpr,
                     isAnimated: isAnimatedCover,
+                    sha256: coverSha256,
                   ),
                   fit: BoxFit.cover,
                   alignment: const Alignment(0, -0.22),
@@ -3019,7 +3030,7 @@ class _DeskPrintPaperSlab extends StatelessWidget {
                         child: Text(
                           badgeText,
                           maxLines: 1,
-                          style: ThemeTypography.metaStyle(
+                          style: ThemeTypography.monoMetaStyle(
                             color: theme.accent,
                             fontSize: 9.5,
                             fontWeight: FontWeight.w600,
@@ -3117,13 +3128,13 @@ class DeskCalendarMemoCard extends StatelessWidget {
       child: OpticalRimOverlay(
         theme: theme,
         borderRadius: cardRadius,
+        inset: pack.cardBorderWidth,
         child: AnimatedContainer(
           key: const Key('desk_calendar_memo_card'),
         duration: pack.effectiveSwitchDuration(context),
         curve: pack.switchCurve,
         constraints: BoxConstraints(
           minHeight: targetHeight,
-          maxHeight: compactHeight ? targetHeight : double.infinity,
         ),
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(cardRadius),
@@ -3348,10 +3359,10 @@ class _DeskDrawerSectionHeader extends StatelessWidget {
             countText,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: ThemeTypography.metaStyle(
+            style: ThemeTypography.monoMetaStyle(
               color: theme.textSecondary,
               fontSize: 12.0,
-            ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+            ),
           ),
         ),
       ],

@@ -135,10 +135,11 @@ class TimelinePeriodAggregator {
     return null;
   }
 
-  static List<TimelineMonthGroup> groupByMonth(
-    List<LibraryPhotoEntry> entries,
-  ) {
-    if (entries.isEmpty) return const <TimelineMonthGroup>[];
+  static List<({TimelineMonthGroup group, Map<String, int> locationCounts})>
+      _groupByMonthWithLocationCounts(List<LibraryPhotoEntry> entries) {
+    if (entries.isEmpty) {
+      return const <({TimelineMonthGroup group, Map<String, int> locationCounts})>[];
+    }
     final grouped = <String, List<LibraryPhotoEntry>>{};
     final meta = <String, ({int year, int month})>{};
 
@@ -165,46 +166,93 @@ class TimelinePeriodAggregator {
           }
           final topLocs = freq.entries.toList(growable: false)
             ..sort((a, b) => b.value.compareTo(a.value));
-          return TimelineMonthGroup(
-            year: ym.year,
-            month: ym.month,
-            monthKey: key,
-            displayMonth: displayMonthOf(ym.year, ym.month),
-            entries: List<LibraryPhotoEntry>.unmodifiable(list),
-            topLocations: topLocs
-                .take(2)
-                .map((e) => e.key)
-                .toList(growable: false),
+          return (
+            group: TimelineMonthGroup(
+              year: ym.year,
+              month: ym.month,
+              monthKey: key,
+              displayMonth: displayMonthOf(ym.year, ym.month),
+              entries: List<LibraryPhotoEntry>.unmodifiable(list),
+              topLocations: topLocs
+                  .take(2)
+                  .map((e) => e.key)
+                  .toList(growable: false),
+            ),
+            locationCounts: freq,
           );
         })
         .toList(growable: false);
   }
 
-  static List<TimelineYearGroup> groupByYear(List<LibraryPhotoEntry> entries) {
+  static List<TimelineMonthGroup> groupByMonth(
+    List<LibraryPhotoEntry> entries,
+  ) {
+    if (entries.isEmpty) return const <TimelineMonthGroup>[];
+    return _groupByMonthWithLocationCounts(entries)
+        .map((e) => e.group)
+        .toList(growable: false);
+  }
+
+  static List<TimelineYearGroup> groupByYear(
+    List<LibraryPhotoEntry> entries, {
+    List<TimelineMonthGroup>? precomputedMonths,
+  }) {
     if (entries.isEmpty) return const <TimelineYearGroup>[];
-    final months = groupByMonth(entries);
-    final byYear = <int, List<TimelineMonthGroup>>{};
-    for (final m in months) {
-      byYear.putIfAbsent(m.year, () => <TimelineMonthGroup>[]).add(m);
+    final List<({TimelineMonthGroup group, Map<String, int>? locationCounts})>
+        monthRecords;
+    if (precomputedMonths != null && precomputedMonths.isNotEmpty) {
+      monthRecords = precomputedMonths
+          .map((m) => (group: m, locationCounts: null))
+          .toList(growable: false);
+    } else {
+      monthRecords = _groupByMonthWithLocationCounts(entries)
+          .map(
+            (r) => (
+              group: r.group,
+              locationCounts: r.locationCounts as Map<String, int>?,
+            ),
+          )
+          .toList(growable: false);
+    }
+
+    final byYear =
+        <int, List<({TimelineMonthGroup group, Map<String, int>? locationCounts})>>{};
+    for (final record in monthRecords) {
+      byYear
+          .putIfAbsent(
+            record.group.year,
+            () => <({TimelineMonthGroup group, Map<String, int>? locationCounts})>[],
+          )
+          .add(record);
     }
     final years = byYear.keys.toList(growable: false)
       ..sort((a, b) => b.compareTo(a));
 
     return years
         .map((year) {
-          final yearMonths = byYear[year]!;
+          final yearRecords = byYear[year]!;
+          final yearMonths = <TimelineMonthGroup>[];
           final yearEntries = <LibraryPhotoEntry>[];
           final cityFreq = <String, int>{};
           LibraryPhotoEntry? bestCover;
           int bestScore = -1;
 
-          for (final m in yearMonths) {
-            for (final entry in m.entries) {
-              yearEntries.add(entry);
-              final loc = resolveLocationLabel(entry.photo);
-              if (loc != null) {
+          for (final rec in yearRecords) {
+            final m = rec.group;
+            yearMonths.add(m);
+            final locCounts = rec.locationCounts;
+            if (locCounts != null) {
+              // 直接复用按月已聚合的城市频次，彻底消灭二次地理全库扫描。
+              locCounts.forEach((loc, count) {
+                cityFreq[loc] = (cityFreq[loc] ?? 0) + count;
+              });
+            } else {
+              for (final loc in m.topLocations) {
                 cityFreq[loc] = (cityFreq[loc] ?? 0) + 1;
               }
+            }
+            for (final entry in m.entries) {
+              yearEntries.add(entry);
               final score =
                   entry.photo.initialHearts * 10 +
                   (entry.photo.isCouplePhoto ? 8 : 0) +
@@ -241,6 +289,7 @@ class TimelineMonthGalleryView extends StatelessWidget {
     required this.onSelectMonth,
     required this.emptyStateSliver,
     this.scrollController,
+    this.physics,
     this.onScrollMetricsChanged,
   });
 
@@ -250,6 +299,7 @@ class TimelineMonthGalleryView extends StatelessWidget {
   final ValueChanged<TimelineMonthGroup> onSelectMonth;
   final Widget emptyStateSliver;
   final ScrollController? scrollController;
+  final ScrollPhysics? physics;
   final void Function(double delta, double pixels)? onScrollMetricsChanged;
 
   @override
@@ -269,9 +319,10 @@ class TimelineMonthGalleryView extends StatelessWidget {
         key: const Key('timeline_month_scroll_view'),
         controller: scrollController,
         scrollCacheExtent: const ScrollCacheExtent.viewport(1.0),
-        physics: const BouncingScrollPhysics(
-          parent: AlwaysScrollableScrollPhysics(),
-        ),
+        physics: physics ??
+            const BouncingScrollPhysics(
+              parent: AlwaysScrollableScrollPhysics(),
+            ),
         slivers: <Widget>[
           if (months.isEmpty)
             emptyStateSliver
@@ -308,6 +359,7 @@ class TimelineMonthGalleryView extends StatelessWidget {
                         logicalScreenWidth: screenWidth / 4,
                         devicePixelRatio: dpr,
                         isAnimated: entry.photo.isAnimatedImage,
+                        sha256: entry.photo.sha256,
                       );
                       return GestureDetector(
                         key: idx == 0
@@ -459,6 +511,7 @@ class TimelineYearGalleryView extends StatelessWidget {
     required this.safeBottom,
     required this.onSelectYear,
     required this.emptyStateSliver,
+    this.physics,
     this.onScrollMetricsChanged,
   });
 
@@ -467,6 +520,7 @@ class TimelineYearGalleryView extends StatelessWidget {
   final double safeBottom;
   final ValueChanged<TimelineYearGroup> onSelectYear;
   final Widget emptyStateSliver;
+  final ScrollPhysics? physics;
   final void Function(double delta, double pixels)? onScrollMetricsChanged;
 
   @override
@@ -486,9 +540,10 @@ class TimelineYearGalleryView extends StatelessWidget {
       child: CustomScrollView(
         key: const Key('timeline_year_scroll_view'),
         scrollCacheExtent: const ScrollCacheExtent.viewport(1.0),
-        physics: const BouncingScrollPhysics(
-          parent: AlwaysScrollableScrollPhysics(),
-        ),
+        physics: physics ??
+            const BouncingScrollPhysics(
+              parent: AlwaysScrollableScrollPhysics(),
+            ),
         slivers: <Widget>[
           if (years.isEmpty)
             emptyStateSliver
@@ -501,16 +556,18 @@ class TimelineYearGalleryView extends StatelessWidget {
                   final group = years[index];
                   return Padding(
                     padding: const EdgeInsets.only(bottom: 18),
-                    child: _YearCoverCard(
-                      group: group,
-                      theme: theme,
-                      screenWidth: screenWidth,
-                      dpr: dpr,
-                      narrow: narrow,
-                      onTap: () {
-                        HapticsService.instance.trigger(HapticCue.glassSwitch);
-                        onSelectYear(group);
-                      },
+                    child: RepaintBoundary(
+                      child: _YearCoverCard(
+                        group: group,
+                        theme: theme,
+                        screenWidth: screenWidth,
+                        dpr: dpr,
+                        narrow: narrow,
+                        onTap: () {
+                          HapticsService.instance.trigger(HapticCue.glassSwitch);
+                          onSelectYear(group);
+                        },
+                      ),
                     ),
                   );
                 },
@@ -552,6 +609,7 @@ class _YearCoverCard extends StatelessWidget {
       logicalScreenWidth: screenWidth,
       devicePixelRatio: dpr,
       isAnimated: cover.isAnimatedImage,
+      sha256: cover.sha256,
     );
 
     final statsText = group.cityCount > 0
@@ -579,6 +637,7 @@ class _YearCoverCard extends StatelessWidget {
         child: OpticalRimOverlay(
           theme: theme,
           borderRadius: cardRadius,
+          inset: theme.cardBorderWidth,
           child: Container(
             padding: EdgeInsets.fromLTRB(
               narrow ? 14 : 18,
@@ -591,7 +650,7 @@ class _YearCoverCard extends StatelessWidget {
               color: theme.paperFrameBg,
               border: Border.all(
                 color: theme.cardBorderColor,
-                width: 0.6,
+                width: theme.cardBorderWidth,
               ),
               boxShadow: theme.opticalCardShadows(),
             ),
@@ -603,15 +662,21 @@ class _YearCoverCard extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.baseline,
                   textBaseline: TextBaseline.alphabetic,
                   children: <Widget>[
-                    Text(
-                      group.yearLabel,
-                      maxLines: 1,
-                      softWrap: false,
-                      style: ThemeTypography.displayNumeralStyle(
-                        color: theme.textPrimary,
-                        fontSize: narrow ? 32.0 : 38.0,
-                        letterSpacing: -0.8,
-                        fontWeight: FontWeight.w600,
+                    Flexible(
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          group.yearLabel,
+                          maxLines: 1,
+                          softWrap: false,
+                          style: ThemeTypography.displayNumeralStyle(
+                            color: theme.textPrimary,
+                            fontSize: narrow ? 32.0 : 38.0,
+                            letterSpacing: -0.8,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
                       ),
                     ),
                     const SizedBox(width: 10),

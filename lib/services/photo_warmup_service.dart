@@ -42,6 +42,7 @@ class PhotoWarmupService {
     0,
     maxCount.clamp(0, album.photos.length),
     stillForAnimated: true,
+    logicalWidthScale: 0.92,
   );
 
   /// 针对任意照片切片在帧空闲期低优预热（用于时间线、看图邻近窗口，消除快速猛滑闪烁）。
@@ -120,10 +121,11 @@ class PhotoWarmupService {
     int count, {
     bool Function()? isCurrent,
     bool stillForAnimated = false,
+    double logicalWidthScale = 1.0,
   }) async {
     if (!context.mounted || count == 0) return;
     final media = MediaQuery.maybeOf(context);
-    final width = media?.size.width ?? 0;
+    final width = (media?.size.width ?? 0) * logicalWidthScale;
     final ratio = media?.devicePixelRatio ?? 1;
     final scheduler = SchedulerBinding.instance;
     final end = (startingIndex + count).clamp(0, album.photos.length);

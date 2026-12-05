@@ -46,6 +46,31 @@ class GalleryPageRoute<T> extends PageRoute<T> {
     return builder(context);
   }
 
+  static final Animatable<double> _reduceFadeTween =
+      Tween<double>(begin: 0.0, end: 1.0).chain(
+        CurveTween(curve: const Interval(0.0, 0.42, curve: Curves.easeOut)),
+      );
+
+  static final Animatable<double> _enterFadeTween =
+      Tween<double>(begin: 0.0, end: 1.0).chain(
+        CurveTween(curve: AppMotion.switchCurve),
+      );
+
+  static final Animatable<Offset> _enterSlideTween =
+      Tween<Offset>(begin: const Offset(0.0, 0.025), end: Offset.zero).chain(
+        CurveTween(curve: AppMotion.switchCurve),
+      );
+
+  static final Animatable<double> _enterScaleTween =
+      Tween<double>(begin: 0.972, end: 1.0).chain(
+        CurveTween(curve: AppMotion.switchCurve),
+      );
+
+  static final Animatable<double> _exitScaleTween =
+      Tween<double>(begin: 1.0, end: 0.97).chain(
+        CurveTween(curve: AppMotion.switchCurve),
+      );
+
   @override
   Widget buildTransitions(
     BuildContext context,
@@ -57,42 +82,23 @@ class GalleryPageRoute<T> extends PageRoute<T> {
     final Widget isolatedChild = RepaintBoundary(child: child);
 
     if (reduceMotion) {
-      final CurvedAnimation fadeAnim = CurvedAnimation(
-        parent: animation,
-        curve: const Interval(0.0, 0.42, curve: Curves.easeOut),
-        reverseCurve: const Interval(0.55, 1.0, curve: Curves.easeIn),
-      );
       return FadeTransition(
-        opacity: fadeAnim,
+        opacity: _reduceFadeTween.animate(animation),
         child: isolatedChild,
       );
     }
 
-    final CurvedAnimation enterCurve = CurvedAnimation(
-      parent: animation,
-      curve: AppMotion.switchCurve,
-      reverseCurve: AppMotion.switchCurve.flipped,
-    );
-    final CurvedAnimation exitCurve = CurvedAnimation(
-      parent: secondaryAnimation,
-      curve: AppMotion.switchCurve,
-      reverseCurve: AppMotion.switchCurve.flipped,
-    );
-
     final Widget backAdjusted = ScaleTransition(
-      scale: Tween<double>(begin: 1.0, end: 0.97).animate(exitCurve),
+      scale: _exitScaleTween.animate(secondaryAnimation),
       child: isolatedChild,
     );
 
     final Widget foreground = FadeTransition(
-      opacity: enterCurve,
+      opacity: _enterFadeTween.animate(animation),
       child: SlideTransition(
-        position: Tween<Offset>(
-          begin: const Offset(0.0, 0.025),
-          end: Offset.zero,
-        ).animate(enterCurve),
+        position: _enterSlideTween.animate(animation),
         child: ScaleTransition(
-          scale: Tween<double>(begin: 0.972, end: 1.0).animate(enterCurve),
+          scale: _enterScaleTween.animate(animation),
           child: backAdjusted,
         ),
       ),

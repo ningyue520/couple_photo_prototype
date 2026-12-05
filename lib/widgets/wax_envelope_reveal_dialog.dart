@@ -64,7 +64,7 @@ Future<bool> showTimeCapsuleRevealExperience(
     },
     transitionBuilder: (ctx, animation, _, child) {
       return FadeTransition(
-        opacity: CurvedAnimation(parent: animation, curve: Curves.easeOutCubic),
+        opacity: CurveTween(curve: Curves.easeOutCubic).animate(animation),
         child: child,
       );
     },
@@ -495,12 +495,13 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
     final reduceMotion = AppMotion.reduceMotionOf(context);
     setState(() => _startedReveal = true);
     _ambientCtrl.stop();
+    // 破蜡一经触发立即持久化，杜绝动效未满 2150ms 时按返回键漏调 onOpened
+    _notifyOpenedOnce();
     _scheduleThreeStageHaptics();
 
     if (reduceMotion) {
       _revealCtrl.value = 1.0;
       setState(() => _interactiveReadingReady = true);
-      _notifyOpenedOnce();
       return;
     }
 
@@ -789,133 +790,154 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
     final media = MediaQuery.of(context);
     final screenWidth = media.size.width;
     final compact = screenWidth <= 345;
+    final compactHeight = media.size.height < 660 || compact;
 
-    return Scaffold(
-      key: const Key('wax_envelope_reveal_dialog'),
-      backgroundColor: Colors.transparent,
-      body: Stack(
-        fit: StackFit.expand,
-        children: <Widget>[
-          if (!reduceMotion)
-            BackdropFilter(
-              filter: ui.ImageFilter.blur(sigmaX: 10, sigmaY: 10),
-              child: const SizedBox.expand(),
-            ),
-          SafeArea(
-            child: AnimatedBuilder(
-              animation: Listenable.merge(<Listenable>[
-                _revealCtrl,
-                _ambientCtrl,
-              ]),
-              builder: (context, _) {
-                final t = _revealCtrl.value; // 0..1 -> 0..2150ms
-                // 1850ms (t=0.860) 后阅读画布开始无缝融合就位，带 45° 纸面收尾微光
-                final letterSettleT =
-                    ((t - 0.80) / 0.20).clamp(0.0, 1.0);
-                final letterSheenT =
-                    ((t - 0.86) / 0.14).clamp(0.0, 1.0);
-                final showFullCanvas =
-                    _interactiveReadingReady || t >= 0.80;
-
-                return Stack(
-                  fit: StackFit.expand,
-                  children: <Widget>[
-                    // 舞台层：待拆信封 + 物理破蜡 + 3D 掀封口 + 独立不透明信纸抽出 + 空信封沉退淡出
-                    if (!_interactiveReadingReady)
-                      _buildUnifiedUnboxingStage(
-                        theme: theme,
-                        compact: compact,
-                        t: t,
-                        ambientPhase: _ambientCtrl.value,
-                      ),
-
-                    // 阅读画布层：在 1720ms..2150ms 无缝衔接承接已完全展开的信纸，零断层跳切！
-                    // 保持固定树深度 + FadeTransition 走硬件 OpacityLayer（opacity == 1.0 稳态自动跳过合成）。
-                    if (showFullCanvas)
-                      FadeTransition(
-                        opacity: AlwaysStoppedAnimation<double>(
-                          _interactiveReadingReady
-                              ? 1.0
-                              : Curves.easeOutCubic.transform(letterSettleT),
-                        ),
-                        child: Transform.translate(
-                          offset: Offset(
-                            0,
-                            _interactiveReadingReady
-                                ? 0.0
-                                : (1.0 -
-                                        Curves.easeOutCubic.transform(
-                                          letterSettleT,
-                                        )) *
-                                    16.0,
-                          ),
-                          child: RepaintBoundary(
-                            child: _buildReadingCanvas(
-                              theme,
-                              compact,
-                              sheenProgress: _interactiveReadingReady
-                                  ? 0.0
-                                  : letterSheenT,
-                            ),
-                          ),
-                        ),
-                      ),
-                  ],
-                );
-              },
-            ),
-          ),
-
-          // 未破蜡态右下角「稍后在拾光启封」绝不挡路
-          if (!_startedReveal && !widget.skipEnvelopeToLetter)
-            Positioned(
-              right: 16,
-              bottom: media.padding.bottom + 18,
-              child: SpringPressable(
-                key: const Key('wax_envelope_later_btn'),
-                onTap: () {
-                  V3HapticsBridge.trigger('light_tap');
-                  widget.onLater?.call();
-                  Navigator.of(context).pop(false);
-                },
-                borderRadius: 999,
-                rippleColor: Colors.white,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 14,
-                    vertical: 9,
-                  ),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(999),
-                    color: const Color(0x881F1D1B),
-                    border: Border.all(
-                      color: Colors.white.withValues(alpha: 0.22),
-                      width: 0.6,
-                    ),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      Icon(
-                        Icons.schedule_rounded,
-                        size: 14,
-                        color: Colors.white.withValues(alpha: 0.85),
-                      ),
-                      const SizedBox(width: 5),
-                      Text(
-                        widget.isReplay ? '关闭' : '稍后在拾光启封',
-                        style: ThemeTypography.metaStyle(
-                          color: Colors.white.withValues(alpha: 0.92),
-                          fontSize: 12,
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                    ],
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        if (_startedReveal || widget.skipEnvelopeToLetter) {
+          Navigator.of(context).pop(true);
+        } else {
+          if (!widget.isReplay) {
+            widget.onLater?.call();
+          }
+          Navigator.of(context).pop(false);
+        }
+      },
+      child: Scaffold(
+        key: const Key('wax_envelope_reveal_dialog'),
+        backgroundColor: Colors.transparent,
+        body: Stack(
+          fit: StackFit.expand,
+          children: <Widget>[
+            if (!reduceMotion)
+              Positioned.fill(
+                child: RepaintBoundary(
+                  child: BackdropFilter(
+                    filter: ui.ImageFilter.blur(sigmaX: 10, sigmaY: 10),
+                    child: const SizedBox.expand(),
                   ),
                 ),
               ),
+            SafeArea(
+              child: AnimatedBuilder(
+                animation: Listenable.merge(<Listenable>[
+                  _revealCtrl,
+                  _ambientCtrl,
+                ]),
+                builder: (context, _) {
+                  final t = _revealCtrl.value; // 0..1 -> 0..2150ms
+                  // 1850ms (t=0.860) 后阅读画布开始无缝融合就位，带 45° 纸面收尾微光
+                  final letterSettleT =
+                      ((t - 0.80) / 0.20).clamp(0.0, 1.0);
+                  final letterSheenT =
+                      ((t - 0.86) / 0.14).clamp(0.0, 1.0);
+                  final showFullCanvas =
+                      _interactiveReadingReady || t >= 0.80;
+
+                  return Stack(
+                    fit: StackFit.expand,
+                    children: <Widget>[
+                      // 舞台层：待拆信封 + 物理破蜡 + 3D 掀封口 + 独立不透明信纸抽出 + 空信封沉退淡出
+                      if (!_interactiveReadingReady)
+                        _buildUnifiedUnboxingStage(
+                          theme: theme,
+                          compact: compact,
+                          compactHeight: compactHeight,
+                          t: t,
+                          ambientPhase: _ambientCtrl.value,
+                        ),
+
+                      // 阅读画布层：在 1720ms..2150ms 无缝衔接承接已完全展开的信纸，零断层跳切！
+                      // 保持固定树深度 + FadeTransition 走硬件 OpacityLayer（opacity == 1.0 稳态自动跳过合成）。
+                      if (showFullCanvas)
+                        FadeTransition(
+                          opacity: AlwaysStoppedAnimation<double>(
+                            _interactiveReadingReady
+                                ? 1.0
+                                : Curves.easeOutCubic.transform(letterSettleT),
+                          ),
+                          child: Transform.translate(
+                            offset: Offset(
+                              0,
+                              _interactiveReadingReady
+                                  ? 0.0
+                                  : (1.0 -
+                                          Curves.easeOutCubic.transform(
+                                            letterSettleT,
+                                          )) *
+                                      16.0,
+                            ),
+                            child: RepaintBoundary(
+                              child: _buildReadingCanvas(
+                                theme,
+                                compact,
+                                sheenProgress: _interactiveReadingReady
+                                    ? 0.0
+                                    : letterSheenT,
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  );
+                },
+              ),
             ),
-        ],
+
+            // 未破蜡态「稍后在拾光启封」：窄矮屏置右上安全区防与中央启封按钮重叠，标准屏置右下安全区
+            if (!_startedReveal && !widget.skipEnvelopeToLetter)
+              Positioned(
+                top: compactHeight ? media.padding.top + 10 : null,
+                right: compactHeight ? 14 : 16,
+                bottom: compactHeight ? null : media.padding.bottom + 18,
+                child: SpringPressable(
+                  key: const Key('wax_envelope_later_btn'),
+                  onTap: () {
+                    V3HapticsBridge.trigger('light_tap');
+                    widget.onLater?.call();
+                    Navigator.of(context).pop(false);
+                  },
+                  borderRadius: 999,
+                  rippleColor: Colors.white,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 9,
+                    ),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(999),
+                      color: const Color(0x881F1D1B),
+                      border: Border.all(
+                        color: Colors.white.withValues(alpha: 0.22),
+                        width: 0.6,
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Icon(
+                          Icons.schedule_rounded,
+                          size: 14,
+                          color: Colors.white.withValues(alpha: 0.85),
+                        ),
+                        const SizedBox(width: 5),
+                        Text(
+                          widget.isReplay ? '关闭' : '稍后在拾光启封',
+                          style: ThemeTypography.metaStyle(
+                            color: Colors.white.withValues(alpha: 0.92),
+                            fontSize: 12,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
       ),
     );
   }
@@ -924,6 +946,7 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
   Widget _buildUnifiedUnboxingStage({
     required AdaptivePhotoTheme theme,
     required bool compact,
+    required bool compactHeight,
     required double t,
     required double ambientPhase,
   }) {
@@ -989,7 +1012,12 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
 
     return Center(
       child: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(16, 18, 16, 72),
+        padding: EdgeInsets.fromLTRB(
+          16,
+          compactHeight ? 58 : 18,
+          16,
+          compactHeight ? 24 : 88,
+        ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
@@ -1067,8 +1095,10 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
                     if (envelopeOpacity > 0.01)
                       Transform.translate(
                         offset: Offset(0, envelopeSinkY + 14),
-                        child: Opacity(
-                          opacity: envelopeOpacity,
+                        child: FadeTransition(
+                          opacity: AlwaysStoppedAnimation<double>(
+                            envelopeOpacity,
+                          ),
                           child: SizedBox(
                             width: envWidth,
                             height: envHeight,
@@ -1163,8 +1193,10 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
                     if (envelopeOpacity > 0.01)
                       Transform.translate(
                         offset: Offset(0, envelopeSinkY + 14),
-                        child: Opacity(
-                          opacity: envelopeOpacity,
+                        child: FadeTransition(
+                          opacity: AlwaysStoppedAnimation<double>(
+                            envelopeOpacity,
+                          ),
                           child: SizedBox(
                             width: envWidth,
                             height: envHeight,
@@ -1191,8 +1223,10 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
                     if (envelopeOpacity > 0.01 && !flapPast90)
                       Transform.translate(
                         offset: Offset(0, envelopeSinkY + 14),
-                        child: Opacity(
-                          opacity: envelopeOpacity,
+                        child: FadeTransition(
+                          opacity: AlwaysStoppedAnimation<double>(
+                            envelopeOpacity,
+                          ),
                           child: SizedBox(
                             width: envWidth,
                             height: envHeight,
@@ -1319,14 +1353,21 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
     final polaroidSlideX = ui.lerpDouble(4.0, 14.0, pullT)!;
     final polaroidLiftY = ui.lerpDouble(-6.0, -18.0, pullT)!;
 
+    final Color polaroidFrameBg = theme.isLight
+        ? const Color(0xFFFCFBF8)
+        : Color.lerp(theme.paperFrameBg, const Color(0xFFE6E2DA), 0.18)!;
+    final Color polaroidBorderColor = theme.isLight
+        ? const Color(0x221C1917)
+        : theme.cardBorderColor;
+
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
       child: Transform.translate(
         offset: Offset(0, offsetY),
         child: Transform.scale(
           scale: scale,
-          child: Opacity(
-            opacity: handoffOpacity,
+          child: FadeTransition(
+            opacity: AlwaysStoppedAnimation<double>(handoffOpacity),
             child: Stack(
               clipBehavior: Clip.none,
               children: <Widget>[
@@ -1403,10 +1444,10 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
                         height: 76,
                         padding: const EdgeInsets.fromLTRB(5, 5, 5, 14),
                         decoration: BoxDecoration(
-                          color: const Color(0xFFFCFBF8),
+                          color: polaroidFrameBg,
                           borderRadius: BorderRadius.circular(5),
                           border: Border.all(
-                            color: const Color(0x221C1917),
+                            color: polaroidBorderColor,
                             width: 0.6,
                           ),
                           boxShadow: <BoxShadow>[
@@ -1590,27 +1631,32 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
                           width: theme.cardBorderWidth,
                         ),
                       ),
-                      child: Stack(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: <Widget>[
-                          // 右下角永久淡雅「有机融蜡已破蜡火漆残印」
-                          Positioned(
-                            right: 0,
-                            bottom: capsule.hasVoiceNote ? 74 : 0,
-                            child: IgnorePointer(
-                              child: Opacity(
-                                opacity: 0.26,
-                                child: WaxSealMedallionWidget(
-                                  key: const Key('capsule_broken_wax_remnant'),
-                                  style: style,
-                                  size: 58,
-                                  brokenRemnant: true,
+                          Stack(
+                            children: <Widget>[
+                              // 右下角永久淡雅「有机融蜡已破蜡火漆残印」（独立锚定于署名区右下，永不压盖下方留声条）
+                              Positioned(
+                                right: 0,
+                                bottom: 0,
+                                child: IgnorePointer(
+                                  child: Opacity(
+                                    opacity: 0.26,
+                                    child: WaxSealMedallionWidget(
+                                      key: const Key(
+                                        'capsule_broken_wax_remnant',
+                                      ),
+                                      style: style,
+                                      size: 58,
+                                      brokenRemnant: true,
+                                    ),
+                                  ),
                                 ),
                               ),
-                            ),
-                          ),
-                          Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: <Widget>[
+                              Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: <Widget>[
                               Text(
                                 '封存于 $createdDot · 启封于 $openedDot · 跨越 $daysSpanned 天',
                                 key: const Key('capsule_letter_header_meta'),
@@ -1780,21 +1826,23 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
                                   const SizedBox(width: 58),
                                 ],
                               ),
-                              if (capsule.hasVoiceNote) ...<Widget>[
-                                const SizedBox(height: 16),
-                                Divider(height: 1, color: theme.dividerColor),
-                                const SizedBox(height: 14),
-                                VoiceNoteRecorderPlayerBar(
-                                  key: const Key('capsule_reveal_voice_bar'),
-                                  theme: theme,
-                                  targetKey: 'capsule_${capsule.id}',
-                                  note: capsule.voiceNote,
-                                  readOnly: true,
-                                  compact: compact,
-                                ),
-                              ],
+                                ],
+                              ),
                             ],
                           ),
+                          if (capsule.hasVoiceNote) ...<Widget>[
+                            const SizedBox(height: 16),
+                            Divider(height: 1, color: theme.dividerColor),
+                            const SizedBox(height: 14),
+                            VoiceNoteRecorderPlayerBar(
+                              key: const Key('capsule_reveal_voice_bar'),
+                              theme: theme,
+                              targetKey: 'capsule_${capsule.id}',
+                              note: capsule.voiceNote,
+                              readOnly: true,
+                              compact: compact,
+                            ),
+                          ],
                         ],
                       ),
                     ),

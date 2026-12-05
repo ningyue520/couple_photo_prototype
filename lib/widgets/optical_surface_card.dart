@@ -14,6 +14,7 @@ class OpticalRimOverlay extends StatelessWidget {
     required this.borderRadius,
     required this.child,
     this.strokeWidth = 0.65,
+    this.inset = 0.0,
     this.enabled = true,
   });
 
@@ -21,6 +22,7 @@ class OpticalRimOverlay extends StatelessWidget {
   final double borderRadius;
   final Widget child;
   final double strokeWidth;
+  final double inset;
   final bool enabled;
 
   @override
@@ -33,6 +35,7 @@ class OpticalRimOverlay extends StatelessWidget {
         specularColor: theme.topSpecularColor,
         borderRadius: borderRadius,
         strokeWidth: strokeWidth,
+        extraInset: inset,
       ),
       child: child,
     );
@@ -44,11 +47,13 @@ class _OpticalTopRimPainter extends CustomPainter {
     required this.specularColor,
     required this.borderRadius,
     required this.strokeWidth,
+    this.extraInset = 0.0,
   });
 
   final Color specularColor;
   final double borderRadius;
   final double strokeWidth;
+  final double extraInset;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -56,15 +61,19 @@ class _OpticalTopRimPainter extends CustomPainter {
       return;
     }
 
-    final inset = strokeWidth * 0.5;
+    final double safeExtra = extraInset.isFinite && extraInset > 0 ? extraInset : 0.0;
+    final inset = safeExtra + strokeWidth * 0.5;
     final innerWidth = size.width - inset * 2;
     final innerHeight = size.height - inset * 2;
     if (innerWidth <= 1.0 || innerHeight <= 1.0) {
       return;
     }
 
-    final double safeRadius = borderRadius.isFinite && borderRadius > 0
-        ? math.min(borderRadius, math.min(innerWidth * 0.5, innerHeight * 0.5))
+    final double adjustedRadius = borderRadius.isFinite
+        ? math.max(0.0, borderRadius - safeExtra)
+        : 0.0;
+    final double safeRadius = adjustedRadius > 0
+        ? math.min(adjustedRadius, math.min(innerWidth * 0.5, innerHeight * 0.5))
         : 0.0;
 
     final path = Path();
@@ -125,7 +134,8 @@ class _OpticalTopRimPainter extends CustomPainter {
   bool shouldRepaint(covariant _OpticalTopRimPainter oldDelegate) {
     return oldDelegate.specularColor != specularColor ||
         oldDelegate.borderRadius != borderRadius ||
-        oldDelegate.strokeWidth != strokeWidth;
+        oldDelegate.strokeWidth != strokeWidth ||
+        oldDelegate.extraInset != extraInset;
   }
 }
 
@@ -195,7 +205,7 @@ class OpticalSurfaceCard extends StatelessWidget {
       ),
       child: OpticalRimOverlay(
         theme: theme,
-        borderRadius: radius,
+        borderRadius: math.max(0.0, radius - resolvedBorderWidth),
         strokeWidth: rimStrokeWidth,
         enabled: showRim,
         child: content,

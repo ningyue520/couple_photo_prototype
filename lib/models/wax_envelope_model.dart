@@ -217,6 +217,7 @@ class WaxEnvelopeCommitResult {
     this.packageType,
     this.importedPhotoFiles = const <String, String>{},
     this.importedMotionFiles = const <String, String>{},
+    this.importedVoiceFiles = const <String, String>{},
     this.importedAudioPath,
     this.albumPayloadJson,
     this.whispersJson,
@@ -231,6 +232,7 @@ class WaxEnvelopeCommitResult {
   /// `entryKey/originalPath -> 落盘后本机私有路径` 的映射表（同时兼容原生返回 Map 或 List）。
   final Map<String, String> importedPhotoFiles;
   final Map<String, String> importedMotionFiles;
+  final Map<String, String> importedVoiceFiles;
   final String? importedAudioPath;
   final String? albumPayloadJson;
   final String? whispersJson;
@@ -254,6 +256,7 @@ class WaxEnvelopeCommitResult {
       packageType: WaxEnvelopePackageType.fromWire(raw['packageType']),
       importedPhotoFiles: _parsePathMapping(raw['importedPhotoFiles']),
       importedMotionFiles: _parsePathMapping(raw['importedMotionFiles']),
+      importedVoiceFiles: _parsePathMapping(raw['importedVoiceFiles']),
       importedAudioPath: _optionalNonEmpty(raw['importedAudioPath']),
       albumPayloadJson: _optionalNonEmpty(raw['albumPayloadJson']),
       whispersJson: _optionalNonEmpty(raw['whispersJson']),

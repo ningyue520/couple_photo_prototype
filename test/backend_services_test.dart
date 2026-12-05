@@ -411,7 +411,8 @@ void main() {
           (photo) => PhotoImageProviders.forTier(
             photo.assetPath,
             tier: PhotoDecodeTier.editorialCard,
-            logicalScreenWidth: 390,
+            // 与 PhotoWarmupService.warmupEditorialBatch / DeskAlbumLayout 的 0.92 宽度系数对齐
+            logicalScreenWidth: 390 * 0.92,
             devicePixelRatio: 2,
           ),
         );

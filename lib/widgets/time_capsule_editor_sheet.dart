@@ -397,20 +397,39 @@ class _TimeCapsuleEditorSheetBodyState
       _committed = true;
 
       if (_exportForPartner) {
-        final pass = _passphraseCtrl.text.trim();
-        await widget.envelopeService.exportTimeCapsule(
-          capsulePayloadJson: jsonEncode(entry.toJson()),
-          photoPaths: entry.attachedPhotoPaths,
-          voiceNote: entry.voiceNote,
-          greeting:
-              '一封封存至 ${TimeCapsuleEntry.formatDotDateTime(entry.unlockAtMs)} 的时光胶囊信',
-          senderLabel: sender,
-          themeId: widget.libraryStore.galleryTheme.storageValue,
-          unlockAtMs: entry.unlockAtMs,
-          sealStyle: entry.sealStyle.storageKey,
-          passphrase: pass.isEmpty ? null : pass,
-          deliveryMode: WaxEnvelopeDeliveryMode.share,
-        );
+        try {
+          final pass = _passphraseCtrl.text.trim();
+          final exportRes = await widget.envelopeService.exportTimeCapsule(
+            capsulePayloadJson: jsonEncode(entry.toJson()),
+            photoPaths: entry.attachedPhotoPaths,
+            voiceNote: entry.voiceNote,
+            greeting:
+                '一封封存至 ${TimeCapsuleEntry.formatDotDateTime(entry.unlockAtMs)} 的时光胶囊信',
+            senderLabel: sender,
+            themeId: widget.libraryStore.effectiveGalleryTheme().storageValue,
+            unlockAtMs: entry.unlockAtMs,
+            sealStyle: entry.sealStyle.storageKey,
+            passphrase: pass.isEmpty ? null : pass,
+            deliveryMode: WaxEnvelopeDeliveryMode.share,
+          );
+          if (!exportRes.isOk && !exportRes.isCancelled && mounted) {
+            GlassToast.show(
+              widget.hostContext.mounted ? widget.hostContext : context,
+              '已本地封存，可在列表点「寄给 TA」重新分享',
+              theme: widget.theme,
+              icon: Icons.info_outline_rounded,
+            );
+          }
+        } catch (_) {
+          if (mounted) {
+            GlassToast.show(
+              widget.hostContext.mounted ? widget.hostContext : context,
+              '已本地封存，可在列表点「寄给 TA」重新分享',
+              theme: widget.theme,
+              icon: Icons.info_outline_rounded,
+            );
+          }
+        }
       }
 
       if (!mounted) return;
@@ -540,10 +559,10 @@ class _TimeCapsuleEditorSheetBodyState
     final screenWidth = media.size.width;
     final dpr = media.devicePixelRatio;
     final compact = screenWidth <= 345;
-    final maxH = (media.size.height - media.viewInsets.bottom - 20).clamp(
-      340.0,
-      media.size.height * 0.92,
-    );
+    final textScale = media.textScaler.scale(1.0);
+    final bottomSafe = math.max(media.viewInsets.bottom, media.padding.bottom);
+    final maxH = (media.size.height - media.padding.top - bottomSafe - 20)
+        .clamp(320.0, media.size.height * 0.92);
     final reduceMotion = AppMotion.reduceMotionOf(context);
     final now = DateTime.now();
     final upcomingAnniversaries = widget.libraryStore
@@ -553,7 +572,7 @@ class _TimeCapsuleEditorSheetBodyState
     final publicPhotos = _publicPhotos();
 
     return Padding(
-      padding: EdgeInsets.fromLTRB(10, 0, 10, media.viewInsets.bottom + 10),
+      padding: EdgeInsets.fromLTRB(10, 0, 10, bottomSafe + 10),
       child: ConstrainedBox(
         constraints: BoxConstraints(maxHeight: maxH),
         child: Container(
@@ -856,86 +875,101 @@ class _TimeCapsuleEditorSheetBodyState
                               ),
                             ),
                             const SizedBox(height: 8),
-                            StaticMatrixGrid(
-                              crossAxisCount: 2,
-                              crossAxisSpacing: 8,
-                              mainAxisSpacing: 8,
-                              childAspectRatio: compact ? 2.0 : 2.38,
-                              children: WaxSealStyle.values.map((style) {
-                                final active = _sealStyle == style;
-                                return GestureDetector(
-                                  key: ValueKey<String>(
-                                    'capsule_seal_style_${style.storageKey}',
-                                  ),
-                                  onTap: () {
-                                    V3HapticsBridge.trigger('light_tap');
-                                    setState(() => _sealStyle = style);
-                                  },
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 8,
-                                      vertical: 6,
+                            MediaQuery.withClampedTextScaling(
+                              maxScaleFactor: compact ? 1.12 : 1.22,
+                              child: StaticMatrixGrid(
+                                crossAxisCount: 2,
+                                crossAxisSpacing: 8,
+                                mainAxisSpacing: 8,
+                                childAspectRatio: compact
+                                    ? 1.78
+                                    : (textScale > 1.2 ? 1.96 : 2.18),
+                                children: WaxSealStyle.values.map((style) {
+                                  final active = _sealStyle == style;
+                                  return GestureDetector(
+                                    key: ValueKey<String>(
+                                      'capsule_seal_style_${style.storageKey}',
                                     ),
-                                    decoration: BoxDecoration(
-                                      borderRadius: BorderRadius.circular(14),
-                                      color: active
-                                          ? style.waxColor.withValues(
-                                              alpha: theme.isLight
-                                                  ? 0.10
-                                                  : 0.22,
-                                            )
-                                          : theme.cardSurfaceBg,
-                                      border: Border.all(
+                                    onTap: () {
+                                      V3HapticsBridge.trigger('light_tap');
+                                      setState(() => _sealStyle = style);
+                                    },
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 8,
+                                        vertical: 6,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        borderRadius: BorderRadius.circular(14),
                                         color: active
-                                            ? style.waxColor
-                                            : theme.cardBorderColor,
-                                        width: active
-                                            ? 1.1
-                                            : theme.cardBorderWidth,
+                                            ? style.waxColor.withValues(
+                                                alpha: theme.isLight
+                                                    ? 0.10
+                                                    : 0.22,
+                                              )
+                                            : theme.cardSurfaceBg,
+                                        border: Border.all(
+                                          color: active
+                                              ? style.waxColor
+                                              : theme.cardBorderColor,
+                                          width: active
+                                              ? 1.1
+                                              : theme.cardBorderWidth,
+                                        ),
+                                      ),
+                                      child: Row(
+                                        children: <Widget>[
+                                          WaxSealMedallionWidget(
+                                            style: style,
+                                            size: 28,
+                                          ),
+                                          const SizedBox(width: 6),
+                                          Expanded(
+                                            child: Column(
+                                              mainAxisSize: MainAxisSize.min,
+                                              mainAxisAlignment:
+                                                  MainAxisAlignment.center,
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.start,
+                                              children: <Widget>[
+                                                Text(
+                                                  style.label,
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  style:
+                                                      ThemeTypography.metaStyle(
+                                                        color:
+                                                            theme.textPrimary,
+                                                        fontSize: 11.4,
+                                                        fontWeight:
+                                                            FontWeight.w600,
+                                                        height: 1.2,
+                                                      ),
+                                                ),
+                                                const SizedBox(height: 1),
+                                                Text(
+                                                  style.subtitle,
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  style:
+                                                      ThemeTypography.metaStyle(
+                                                        color:
+                                                            theme.textSecondary,
+                                                        fontSize: 9.8,
+                                                        height: 1.2,
+                                                      ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        ],
                                       ),
                                     ),
-                                    child: Row(
-                                      children: <Widget>[
-                                        WaxSealMedallionWidget(
-                                          style: style,
-                                          size: 28,
-                                        ),
-                                        const SizedBox(width: 6),
-                                        Expanded(
-                                          child: Column(
-                                            mainAxisAlignment:
-                                                MainAxisAlignment.center,
-                                            crossAxisAlignment:
-                                                CrossAxisAlignment.start,
-                                            children: <Widget>[
-                                              Text(
-                                                style.label,
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
-                                                style: ThemeTypography.metaStyle(
-                                                  color: theme.textPrimary,
-                                                  fontSize: 11.6,
-                                                  fontWeight: FontWeight.w600,
-                                                ),
-                                              ),
-                                              const SizedBox(height: 1),
-                                              Text(
-                                                style.subtitle,
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
-                                                style: ThemeTypography.metaStyle(
-                                                  color: theme.textSecondary,
-                                                  fontSize: 9.8,
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                );
-                              }).toList(growable: false),
+                                  );
+                                }).toList(growable: false),
+                              ),
                             ),
                             const SizedBox(height: 14),
 
@@ -958,12 +992,10 @@ class _TimeCapsuleEditorSheetBodyState
                                   const SizedBox(width: 8),
                                   Text(
                                     '${_selectedPhotoPaths.length}/$_maxAttachedPhotos',
-                                    style: ThemeTypography.metaStyle(
+                                    style: ThemeTypography.monoMetaStyle(
                                       color: theme.accent,
                                       fontSize: 11.2,
-                                    ).copyWith(
-                                      fontFeatures:
-                                          ThemeTypography.tabularFigures,
+                                      fontWeight: FontWeight.w600,
                                     ),
                                   ),
                                 ],
@@ -1402,11 +1434,11 @@ class _TimeCapsuleEditorSheetBodyState
               const SizedBox(width: 5),
               Text(
                 dateStr,
-                style: ThemeTypography.metaStyle(
+                style: ThemeTypography.monoMetaStyle(
                   color: theme.textPrimary,
                   fontSize: 11.4,
                   fontWeight: FontWeight.w600,
-                ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+                ),
               ),
               Container(
                 width: 0.6,
@@ -1416,11 +1448,11 @@ class _TimeCapsuleEditorSheetBodyState
               ),
               Text(
                 timeStr,
-                style: ThemeTypography.metaStyle(
+                style: ThemeTypography.monoMetaStyle(
                   color: isCustomActive ? theme.accent : theme.textPrimary,
                   fontSize: 11.4,
                   fontWeight: FontWeight.w600,
-                ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+                ),
               ),
               const SizedBox(width: 2),
               Icon(
@@ -1620,12 +1652,10 @@ class _UnifiedMechanicalDateTimeWheelSheetState
                             key: const Key('capsule_wheel_preview_label'),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: ThemeTypography.metaStyle(
+                            style: ThemeTypography.monoMetaStyle(
                               color: theme.accent,
                               fontSize: 11.4,
                               fontWeight: FontWeight.w600,
-                            ).copyWith(
-                              fontFeatures: ThemeTypography.tabularFigures,
                             ),
                           ),
                         ],
@@ -1852,7 +1882,7 @@ class _UnifiedMechanicalDateTimeWheelSheetState
               child: Text(
                 labelBuilder(index),
                 maxLines: 1,
-                style: ThemeTypography.bodyStyle(
+                style: ThemeTypography.numeralStyle(
                   color: isSelected
                       ? theme.textPrimary
                       : theme.textSecondary.withValues(alpha: 0.65),
@@ -1860,7 +1890,7 @@ class _UnifiedMechanicalDateTimeWheelSheetState
                       ? (isSelected ? 14.5 : 12.2)
                       : (isSelected ? 16.5 : 13.5),
                   fontWeight: isSelected ? FontWeight.w700 : FontWeight.w400,
-                ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+                ),
               ),
             ),
           );
@@ -1941,8 +1971,8 @@ class _BrassWaxPressStage extends StatelessWidget {
     final medallionOpacity =
         (embossT * 0.82 + liftT * 0.18).clamp(0.0, 1.0);
 
-    return Opacity(
-      opacity: stageOpacity,
+    return FadeTransition(
+      opacity: AlwaysStoppedAnimation<double>(stageOpacity),
       child: Center(
         child: Container(
           width: 192,
@@ -1979,8 +2009,8 @@ class _BrassWaxPressStage extends StatelessWidget {
 
               // 2) 由虚渐实显形的真实立体火漆浮雕印章
               if (medallionOpacity > 0.02)
-                Opacity(
-                  opacity: medallionOpacity,
+                FadeTransition(
+                  opacity: AlwaysStoppedAnimation<double>(medallionOpacity),
                   child: Transform.scale(
                     scale: 0.94 + 0.06 * liftT,
                     child: WaxSealMedallionWidget(
@@ -2014,8 +2044,8 @@ class _BrassWaxPressStage extends StatelessWidget {
                   offset: Offset(0, stampOffsetY),
                   child: Transform.scale(
                     scale: stampScale,
-                    child: Opacity(
-                      opacity: stampOpacity,
+                    child: FadeTransition(
+                      opacity: AlwaysStoppedAnimation<double>(stampOpacity),
                       child: const CustomPaint(
                         size: Size(92, 92),
                         painter: _BrassStampHeadPainter(),

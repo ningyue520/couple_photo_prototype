@@ -224,6 +224,8 @@ class AlbumLibraryStore extends ChangeNotifier {
       <String, List<String>>{};
   List<LibraryPhotoEntry>? _orderedPhotoEntries;
   List<LibraryPhotoEntry>? _motionPhotoEntriesCache;
+  List<LibraryPhotoEntry>? _publicCouplePhotosCache;
+  int _publicCouplePhotosCacheRev = -1;
   List<AlbumModel>? _sortedAlbumsCache;
   List<TrashItemModel>? _sortedTrashCache;
   final Map<String, List<AlbumModel>> _categoryAlbumsCache =
@@ -289,6 +291,8 @@ class AlbumLibraryStore extends ChangeNotifier {
   void _invalidateQueryCaches() {
     _orderedPhotoEntries = null;
     _motionPhotoEntriesCache = null;
+    _publicCouplePhotosCache = null;
+    _publicCouplePhotosCacheRev = -1;
     _sortedAlbumsCache = null;
     _sortedTrashCache = null;
     _categoryAlbumsCache.clear();
@@ -2072,9 +2076,17 @@ class AlbumLibraryStore extends ChangeNotifier {
     return List<LibraryPhotoEntry>.unmodifiable(matched);
   }
 
-  /// 查询公开活跃照片中的「双人合照」（严禁包含回收站与暗室）。
-  List<LibraryPhotoEntry> publicCouplePhotos() =>
-      publicPhotosForVisionCategory(VisionCategory.couple);
+  /// 查询公开活跃照片中的「双人合照」（按 libraryRevision 缓存不可变 List，严禁包含回收站与暗室）。
+  List<LibraryPhotoEntry> publicCouplePhotos() {
+    final cached = _publicCouplePhotosCache;
+    if (cached != null && _publicCouplePhotosCacheRev == _libraryRevision) {
+      return cached;
+    }
+    final computed = publicPhotosForVisionCategory(VisionCategory.couple);
+    _publicCouplePhotosCache = computed;
+    _publicCouplePhotosCacheRev = _libraryRevision;
+    return computed;
+  }
 
   /// 聚合 8 大视觉聚落的公开活跃照片列表（仅返回非空聚落，供搜索空态横滑卡展示）。
   Map<VisionCategory, List<LibraryPhotoEntry>> publicVisionClusters() {
@@ -2313,8 +2325,7 @@ class AlbumLibraryStore extends ChangeNotifier {
     );
   }
 
-  List<LibraryPhotoEntry> allPhotoEntries() =>
-      List<LibraryPhotoEntry>.of(orderedPhotoEntries);
+  List<LibraryPhotoEntry> allPhotoEntries() => orderedPhotoEntries;
 
   List<LibraryPhotoEntry> get orderedPhotoEntries =>
       _orderedPhotoEntries ??= _buildOrderedPhotoEntries();
@@ -2699,6 +2710,11 @@ class AlbumLibraryStore extends ChangeNotifier {
     if (notify && _themeScheduleMode == ThemeScheduleMode.system) {
       _notifyPreferencesChanged();
     }
+  }
+
+  /// 昼夜随光定时边界到达时调用：递增 `_preferencesRevision` 并通知全部监听页面同步切换主题。
+  void notifyThemeScheduleBoundaryChanged() {
+    _notifyPreferencesChanged();
   }
 
   void setThemeScheduleMode(ThemeScheduleMode mode) {
@@ -3350,12 +3366,17 @@ class AlbumLibraryStore extends ChangeNotifier {
     final nextBgmTitle = shouldClearBgm
         ? null
         : (cleanBgmTitle ?? (isReplacingBgmPath ? '自定义配乐' : null));
+    final coverChanged =
+        coverPhotoId != null && coverPhotoId != current.coverPhotoId;
     _albums[idx] = current.copyWith(
       title: title?.trim().isNotEmpty == true ? title!.trim() : null,
       subtitle: subtitle?.trim(),
       date: date?.trim().isNotEmpty == true ? date!.trim() : null,
       category: nextCat,
       coverPhotoId: coverPhotoId,
+      coverAlignmentX: coverChanged ? 0.0 : null,
+      coverAlignmentY: coverChanged ? 0.0 : null,
+      coverScale: coverChanged ? 1.0 : null,
       isPinned: isPinned,
       bgmPath: nextBgmPath,
       bgmTitle: nextBgmTitle,
@@ -3746,14 +3767,24 @@ class AlbumLibraryStore extends ChangeNotifier {
         ? toAlbum.coverPhotoId
         : (mergedTarget.isNotEmpty ? mergedTarget.first.id : '');
 
+    final resetFromCrop =
+        remaining.isEmpty || nextFromCover != fromAlbum.coverPhotoId;
+    final resetToCrop =
+        mergedTarget.isEmpty || nextToCover != toAlbum.coverPhotoId;
     _albums[fromIdx] = fromAlbum.copyWith(
       photos: remaining,
       coverPhotoId: nextFromCover,
+      coverAlignmentX: resetFromCrop ? 0.0 : null,
+      coverAlignmentY: resetFromCrop ? 0.0 : null,
+      coverScale: resetFromCrop ? 1.0 : null,
       closingLine: '那天一共 ${remaining.length} 张，下一次去哪呢',
     );
     _albums[toIdx] = toAlbum.copyWith(
       photos: mergedTarget,
       coverPhotoId: nextToCover,
+      coverAlignmentX: resetToCrop ? 0.0 : null,
+      coverAlignmentY: resetToCrop ? 0.0 : null,
+      coverScale: resetToCrop ? 1.0 : null,
       closingLine: '那天一共 ${mergedTarget.length} 张，下一次去哪呢',
     );
     notifyListeners();
@@ -3808,11 +3839,16 @@ class AlbumLibraryStore extends ChangeNotifier {
           }
         }
       }
+      final nextCover = remaining.any((p) => p.id == album.coverPhotoId)
+          ? album.coverPhotoId
+          : (remaining.isEmpty ? '' : remaining.first.id);
+      final resetCrop = remaining.isEmpty || nextCover != album.coverPhotoId;
       updates[index] = album.copyWith(
         photos: remaining,
-        coverPhotoId: remaining.any((p) => p.id == album.coverPhotoId)
-            ? album.coverPhotoId
-            : (remaining.isEmpty ? '' : remaining.first.id),
+        coverPhotoId: nextCover,
+        coverAlignmentX: resetCrop ? 0.0 : null,
+        coverAlignmentY: resetCrop ? 0.0 : null,
+        coverScale: resetCrop ? 1.0 : null,
         closingLine: '那天一共 ${remaining.length} 张，下一次去哪呢',
       );
     }
@@ -3935,6 +3971,9 @@ class AlbumLibraryStore extends ChangeNotifier {
             List<({int index, PhotoItem photo})> removed,
             String previousCoverPhotoId,
             String mutatedCoverPhotoId,
+            double previousCoverAlignmentX,
+            double previousCoverAlignmentY,
+            double previousCoverScale,
             String previousClosingLine,
             String mutatedClosingLine,
           })
@@ -3960,18 +3999,25 @@ class AlbumLibraryStore extends ChangeNotifier {
       final nextCover = remaining.any((p) => p.id == album.coverPhotoId)
           ? album.coverPhotoId
           : (remaining.isEmpty ? '' : remaining.first.id);
+      final resetCrop = remaining.isEmpty || nextCover != album.coverPhotoId;
       final nextClosingLine = '那天一共 ${remaining.length} 张，下一次去哪呢';
       albumDiffs.add((
         albumId: album.albumId,
         removed: removedWithIndices,
         previousCoverPhotoId: album.coverPhotoId,
         mutatedCoverPhotoId: nextCover,
+        previousCoverAlignmentX: album.coverAlignmentX,
+        previousCoverAlignmentY: album.coverAlignmentY,
+        previousCoverScale: album.coverScale,
         previousClosingLine: album.closingLine,
         mutatedClosingLine: nextClosingLine,
       ));
       _albums[ai] = album.copyWith(
         photos: remaining,
         coverPhotoId: nextCover,
+        coverAlignmentX: resetCrop ? 0.0 : null,
+        coverAlignmentY: resetCrop ? 0.0 : null,
+        coverScale: resetCrop ? 1.0 : null,
         closingLine: nextClosingLine,
       );
       for (final item in removedWithIndices) {
@@ -4039,9 +4085,19 @@ class AlbumLibraryStore extends ChangeNotifier {
                     ? diff.previousClosingLine
                     : '那天一共 ${restoredPhotos.length} 张，下一次去哪呢')
               : currentAlbum.closingLine;
+          final restoreOriginalCrop =
+              restoredCover == diff.previousCoverPhotoId &&
+              currentAlbum.coverPhotoId == diff.mutatedCoverPhotoId;
           _albums[curIdx] = currentAlbum.copyWith(
             photos: restoredPhotos,
             coverPhotoId: restoredCover,
+            coverAlignmentX: restoreOriginalCrop
+                ? diff.previousCoverAlignmentX
+                : null,
+            coverAlignmentY: restoreOriginalCrop
+                ? diff.previousCoverAlignmentY
+                : null,
+            coverScale: restoreOriginalCrop ? diff.previousCoverScale : null,
             closingLine: restoredClosingLine,
           );
         }
@@ -4825,9 +4881,13 @@ class AlbumLibraryStore extends ChangeNotifier {
       final nextCover = remaining.any((p) => p.id == album.coverPhotoId)
           ? album.coverPhotoId
           : (remaining.isEmpty ? '' : remaining.first.id);
+      final resetCrop = remaining.isEmpty || nextCover != album.coverPhotoId;
       _albums[idx] = album.copyWith(
         photos: remaining,
         coverPhotoId: nextCover,
+        coverAlignmentX: resetCrop ? 0.0 : null,
+        coverAlignmentY: resetCrop ? 0.0 : null,
+        coverScale: resetCrop ? 1.0 : null,
         closingLine: '那天一共 ${remaining.length} 张，下一次去哪呢',
       );
     }

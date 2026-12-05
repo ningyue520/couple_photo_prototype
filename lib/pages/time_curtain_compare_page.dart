@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
@@ -89,6 +91,7 @@ class _TimeCurtainComparePageState extends State<TimeCurtainComparePage> {
     V3HapticsBridge.trigger('glass_switch');
     setState(() => _exporting = true);
     File? tempFile;
+    var handedToShare = false;
     try {
       await WidgetsBinding.instance.endOfFrame;
       final boundary =
@@ -105,27 +108,45 @@ class _TimeCurtainComparePageState extends State<TimeCurtainComparePage> {
         }
         return;
       }
-      final image = await boundary.toImage(pixelRatio: 2.5);
-      final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
-      image.dispose();
-      if (byteData == null) {
+      final Size logicalSize = boundary.size;
+      final double longestEdge = math.max(
+        logicalSize.width,
+        logicalSize.height,
+      );
+      final double pixelRatio = longestEdge > 0
+          ? (2400.0 / longestEdge).clamp(1.25, 2.5)
+          : 2.0;
+      final ui.Image image = await boundary.toImage(pixelRatio: pixelRatio);
+      Uint8List? bytes;
+      try {
+        final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
+        if (byteData != null) {
+          bytes = byteData.buffer.asUint8List(
+            byteData.offsetInBytes,
+            byteData.lengthInBytes,
+          );
+        }
+      } finally {
+        image.dispose();
+      }
+      if (bytes == null || bytes.isEmpty) {
         throw StateError('Unable to encode comparison PNG');
       }
-      final bytes = byteData.buffer.asUint8List(
-        byteData.offsetInBytes,
-        byteData.lengthInBytes,
-      );
       final ts = DateTime.now().millisecondsSinceEpoch;
       final fileName = 'withyou_time_curtain_$ts.png';
       final exportDir = Directory(
         '${Directory.systemTemp.path}${Platform.pathSeparator}shared_postcards',
       );
       await exportDir.create(recursive: true);
+      unawaited(_pruneStaleSharedExports(exportDir));
       tempFile = File(
         '${exportDir.path}${Platform.pathSeparator}$fileName',
       );
       await tempFile.writeAsBytes(bytes, flush: true);
 
+      if (share) {
+        handedToShare = true;
+      }
       final result = share
           ? await MediaImportService.instance.shareFile(
               tempFile.path,
@@ -138,6 +159,9 @@ class _TimeCurtainComparePageState extends State<TimeCurtainComparePage> {
               displayName: fileName,
               mimeType: 'image/png',
             );
+      if (share && !result.ok) {
+        handedToShare = false;
+      }
 
       if (!mounted) return;
       if (result.ok) {
@@ -156,6 +180,7 @@ class _TimeCurtainComparePageState extends State<TimeCurtainComparePage> {
         );
       }
     } catch (_) {
+      handedToShare = false;
       if (mounted) {
         GlassToast.show(
           context,
@@ -165,7 +190,7 @@ class _TimeCurtainComparePageState extends State<TimeCurtainComparePage> {
         );
       }
     } finally {
-      if (tempFile != null) {
+      if (!handedToShare && tempFile != null) {
         try {
           if (await tempFile.exists()) {
             await tempFile.delete();
@@ -176,6 +201,19 @@ class _TimeCurtainComparePageState extends State<TimeCurtainComparePage> {
         setState(() => _exporting = false);
       }
     }
+  }
+
+  Future<void> _pruneStaleSharedExports(Directory dir) async {
+    try {
+      final cutoff = DateTime.now().subtract(const Duration(minutes: 10));
+      await for (final entity in dir.list()) {
+        if (entity is! File) continue;
+        final stat = await entity.stat();
+        if (stat.modified.isBefore(cutoff)) {
+          await entity.delete().catchError((Object _) => entity);
+        }
+      }
+    } catch (_) {}
   }
 
   @override
@@ -189,9 +227,17 @@ class _TimeCurtainComparePageState extends State<TimeCurtainComparePage> {
     );
     final percentLeft = (_splitRatio * 100).round();
 
-    return Scaffold(
-      key: const Key('time_curtain_compare_page'),
-      backgroundColor: pack.canvasBase,
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: SystemUiOverlayStyle(
+        statusBarColor: Colors.transparent,
+        statusBarIconBrightness: theme.statusBarIconBrightness,
+        statusBarBrightness: theme.isLight ? Brightness.light : Brightness.dark,
+        systemNavigationBarColor: pack.canvasBase,
+        systemNavigationBarIconBrightness: theme.statusBarIconBrightness,
+      ),
+      child: Scaffold(
+        key: const Key('time_curtain_compare_page'),
+        backgroundColor: pack.canvasBase,
       body: SafeArea(
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -509,6 +555,7 @@ class _TimeCurtainComparePageState extends State<TimeCurtainComparePage> {
             ),
           ],
         ),
+      ),
       ),
     );
   }

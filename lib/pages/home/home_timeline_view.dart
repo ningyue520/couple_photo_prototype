@@ -13,6 +13,7 @@ import '../../theme/app_theme.dart';
 import '../../theme/theme_typography.dart';
 import '../../utils/image_providers.dart';
 import '../../widgets/gallery_photo_card.dart';
+import '../../widgets/keep_alive_tab_stage.dart';
 import '../../widgets/liquid_glass.dart';
 import '../../widgets/spring_pressable.dart';
 import '../../widgets/timeline_fast_scrubber.dart';
@@ -96,7 +97,7 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
       <TimelineFilter, GlobalKey>{
         for (final f in TimelineFilter.values) f: GlobalKey(),
       };
-  late PageController _filterPageCtrl;
+  late final PageController _filterPageCtrl;
   late final ValueNotifier<double> _filterPageValue;
   final ScrollController _chipScrollCtrl = ScrollController();
   final Map<TimelineFilter, ScrollController> _dayScrollControllers =
@@ -107,12 +108,13 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
   String? _pendingDayMonthKey;
   int? _pendingMonthYear;
 
-  // 双指捏合跟踪：仅在双指同时按下时工作，零干扰单指滚滑、横滑 PageView 与长按多选。
+  // 双指捏合跟踪：双指接触即锁死底层 PageView 横滑、列表纵滚与卡片长按，彻底消除手势竞争。
   final Map<int, Offset> _activePointers = <int, Offset>{};
   final ValueNotifier<double> _pinchPreviewScale = ValueNotifier<double>(1.0);
   double _pinchStartDistance = 0.0;
   bool _isPinching = false;
   bool _pinchTriggered = false;
+  bool _multiTouchLocked = false;
 
   int? _programmaticTargetPage;
   int _programmaticAnimToken = 0;
@@ -146,10 +148,21 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
   void didUpdateWidget(covariant HomeTimelineView oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.isSelecting && _zoomLevel != TimelineZoomLevel.day) {
-      _setZoomLevel(TimelineZoomLevel.day, haptic: false);
+      // 原地同步状态，并将外部回调与页面对齐推迟至 post-frame，避免在生命周期内同步触发 setState/回调。
+      _zoomLevel = TimelineZoomLevel.day;
+      _pendingDayMonthKey = null;
+      _pendingMonthYear = null;
+      final targetIdx = _indexOfFilter(widget.timelineFilter);
+      _filterPageValue.value = targetIdx.toDouble();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _syncFilterPageToActiveImmediate();
+        widget.onZoomLevelChanged?.call(TimelineZoomLevel.day);
+      });
     }
-    if (widget.isSelecting && _isPinching) {
+    if (widget.isSelecting && (_isPinching || _multiTouchLocked)) {
       _resetPinchState();
+      _multiTouchLocked = false;
     }
     if (oldWidget.timelineFilter != widget.timelineFilter) {
       final targetIdx = _indexOfFilter(widget.timelineFilter);
@@ -160,6 +173,17 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
         }
       } else {
         _filterPageValue.value = targetIdx.toDouble();
+        // 按月视图下原地切换筛选数据时顺滑同步单实例 PageView 页码，并把按月滚动归顶
+        if (_filterPageCtrl.hasClients) {
+          _filterPageCtrl.jumpToPage(targetIdx);
+        }
+        if (_zoomLevel == TimelineZoomLevel.month &&
+            _pendingMonthYear == null &&
+            _monthScrollCtrl.hasClients &&
+            _monthScrollCtrl.positions.length == 1 &&
+            _monthScrollCtrl.offset > 0) {
+          _monthScrollCtrl.jumpTo(0.0);
+        }
       }
     }
   }
@@ -187,14 +211,16 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
     return _dayScrollControllers.putIfAbsent(filter, ScrollController.new);
   }
 
-  void _rebuildPageControllerForActiveFilter() {
+  void _syncFilterPageToActiveImmediate() {
     final targetIdx = _indexOfFilter(widget.timelineFilter);
-    final oldCtrl = _filterPageCtrl;
-    oldCtrl.removeListener(_onFilterPageScroll);
-    _filterPageCtrl = PageController(initialPage: targetIdx);
-    _filterPageCtrl.addListener(_onFilterPageScroll);
     _filterPageValue.value = targetIdx.toDouble();
-    oldCtrl.dispose();
+    if (_filterPageCtrl.hasClients && _filterPageCtrl.positions.length == 1) {
+      final currentPage = _filterPageCtrl.page?.round() ?? targetIdx;
+      if (currentPage != targetIdx) {
+        _programmaticTargetPage = null;
+        _filterPageCtrl.jumpToPage(targetIdx);
+      }
+    }
   }
 
   void _setZoomLevel(
@@ -215,13 +241,18 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
       unawaited(HapticsService.instance.trigger(HapticCue.glassSwitch));
     }
     setState(() {
-      if (returningToDay) {
-        _rebuildPageControllerForActiveFilter();
-      }
       _zoomLevel = next;
       _pendingDayMonthKey = targetMonthKey;
       _pendingMonthYear = targetYear;
     });
+    if (returningToDay) {
+      _syncFilterPageToActiveImmediate();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _zoomLevel == TimelineZoomLevel.day) {
+          _syncFilterPageToActiveImmediate();
+        }
+      });
+    }
     widget.onZoomLevelChanged?.call(next);
 
     if (targetMonthKey != null && next == TimelineZoomLevel.day) {
@@ -231,25 +262,35 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
     }
   }
 
-  void _scheduleJumpToDayMonth(String monthKey) {
+  void _scheduleJumpToDayMonth(String monthKey, {int retry = 0}) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted ||
           _zoomLevel != TimelineZoomLevel.day ||
           _pendingDayMonthKey != monthKey) {
         return;
       }
-      _pendingDayMonthKey = null;
+      _syncFilterPageToActiveImmediate();
       final ctrl = _dayScrollControllerFor(widget.timelineFilter);
-      if (!ctrl.hasClients || ctrl.positions.length != 1) return;
+      if (!ctrl.hasClients || ctrl.positions.length != 1) {
+        if (retry < 3) {
+          _scheduleJumpToDayMonth(monthKey, retry: retry + 1);
+        } else {
+          _pendingDayMonthKey = null;
+        }
+        return;
+      }
+      _pendingDayMonthKey = null;
       final screenWidth = MediaQuery.sizeOf(context).width;
+      final textScale = MediaQuery.textScalerOf(context).scale(1.0);
       final memo = _memoizedPageFor(
         widget.timelineFilter,
         widget.filteredEntries,
       );
-      final stops = _buildScrubberStops(
-        memo.groups,
+      final stops = _scrubberStopsFor(
+        memo,
         screenWidth: screenWidth,
         gridColumns: widget.gridColumns,
+        textScale: textScale,
       );
       TimelineScrubberStop? match;
       for (final s in stops) {
@@ -275,18 +316,23 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
     });
   }
 
-  void _scheduleJumpToMonthYear(int year) {
+  void _scheduleJumpToMonthYear(int year, {int retry = 0}) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted ||
           _zoomLevel != TimelineZoomLevel.month ||
           _pendingMonthYear != year) {
         return;
       }
-      _pendingMonthYear = null;
       if (!_monthScrollCtrl.hasClients ||
           _monthScrollCtrl.positions.length != 1) {
+        if (retry < 3) {
+          _scheduleJumpToMonthYear(year, retry: retry + 1);
+        } else {
+          _pendingMonthYear = null;
+        }
         return;
       }
+      _pendingMonthYear = null;
       final months = _memoizedMonths(widget.filteredEntries);
       final screenWidth = MediaQuery.sizeOf(context).width;
       final bool narrow = screenWidth <= 345;
@@ -331,11 +377,24 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
     }
   }
 
+  void _setMultiTouchLocked(bool locked) {
+    if (_multiTouchLocked == locked) return;
+    if (mounted) {
+      setState(() => _multiTouchLocked = locked);
+    } else {
+      _multiTouchLocked = locked;
+    }
+  }
+
   void _handlePointerDown(PointerDownEvent event) {
     _activePointers[event.pointer] = event.position;
     if (widget.isSelecting) {
       _resetPinchState();
+      _setMultiTouchLocked(false);
       return;
+    }
+    if (_activePointers.length >= 2) {
+      _setMultiTouchLocked(true);
     }
     if (_activePointers.length == 2) {
       final pts = _activePointers.values.toList(growable: false);
@@ -386,6 +445,7 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
     _activePointers.remove(pointerId);
     if (_activePointers.length < 2) {
       _resetPinchState();
+      _setMultiTouchLocked(false);
     }
   }
 
@@ -554,12 +614,23 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
     }
     final map = <String, List<LibraryPhotoEntry>>{};
     final indexMap = <String, int>{};
+    final activeIds = <String>{};
     for (var i = 0; i < entries.length; i++) {
       final entry = entries[i];
+      activeIds.add(entry.photo.id);
       indexMap[widget.compositeKeyFor(entry)] = i;
       map
           .putIfAbsent(entry.photo.dateLabel, () => <LibraryPhotoEntry>[])
           .add(entry);
+    }
+    // 修剪已删除/移出当前筛选的过期 GlobalKey，防止大库删改后 Map 只增不减。
+    if (_ownedPhotoKeys.isNotEmpty) {
+      final prefix = '${filter.name}::';
+      _ownedPhotoKeys.removeWhere(
+        (key, _) =>
+            key.startsWith(prefix) &&
+            !activeIds.contains(key.substring(prefix.length)),
+      );
     }
     final groups = map.entries
         .map((e) => (dateLabel: e.key, entries: e.value))
@@ -591,10 +662,31 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
     return _cachedYears;
   }
 
+  List<TimelineScrubberStop> _scrubberStopsFor(
+    _MemoizedTimelinePage memo, {
+    required double screenWidth,
+    required int gridColumns,
+    required double textScale,
+  }) {
+    final String cacheKey =
+        '${screenWidth.round()}_${gridColumns}_${textScale.clamp(1.0, 2.0).toStringAsFixed(2)}';
+    final cached = memo.stopsCache[cacheKey];
+    if (cached != null) return cached;
+    final built = _buildScrubberStops(
+      memo.groups,
+      screenWidth: screenWidth,
+      gridColumns: gridColumns,
+      textScale: textScale,
+    );
+    memo.stopsCache[cacheKey] = built;
+    return built;
+  }
+
   List<TimelineScrubberStop> _buildScrubberStops(
     List<({String dateLabel, List<LibraryPhotoEntry> entries})> groups, {
     required double screenWidth,
     required int gridColumns,
+    double textScale = 1.0,
   }) {
     if (groups.isEmpty) return const <TimelineScrubberStop>[];
     final double spacing = gridColumns == 4 ? 5.0 : 8.0;
@@ -605,7 +697,7 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
     );
     final double itemW = gridW / gridColumns;
     final double itemH = itemW / aspect;
-    const double headerH = 42.0;
+    final double headerH = 42.0 + (textScale.clamp(1.0, 1.8) - 1.0) * 14.0;
 
     final rawStops = <({String key, String label, double offset})>[];
     final seenMonths = <String>{};
@@ -679,36 +771,44 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
                 Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 20),
+                  padding: EdgeInsets.symmetric(horizontal: narrow ? 16 : 20),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: <Widget>[
-                      SizedBox(
-                        width: double.infinity,
-                        child: Wrap(
-                          alignment: WrapAlignment.spaceBetween,
-                          crossAxisAlignment: WrapCrossAlignment.center,
-                          spacing: 10,
-                          runSpacing: 8,
-                          children: <Widget>[
-                            Text(
-                              '全部时光',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              textScaler: MediaQuery.textScalerOf(
-                                context,
-                              ).clamp(maxScaleFactor: 1.35),
-                              style: AppTheme.albumTitleStyle.copyWith(
-                                fontSize: 28,
-                                color: theme.textPrimary,
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        children: <Widget>[
+                          Expanded(
+                            child: Align(
+                              alignment: Alignment.centerLeft,
+                              child: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                alignment: Alignment.centerLeft,
+                                child: Text(
+                                  '全部时光',
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  textScaler: MediaQuery.textScalerOf(
+                                    context,
+                                  ).clamp(maxScaleFactor: 1.25),
+                                  style: AppTheme.albumTitleStyle.copyWith(
+                                    fontSize: screenWidth <= 360 ? 25 : 28,
+                                    color: theme.textPrimary,
+                                  ),
+                                ),
                               ),
                             ),
-                            Row(
+                          ),
+                          const SizedBox(width: 8),
+                          MediaQuery.withClampedTextScaling(
+                            maxScaleFactor: 1.15,
+                            child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: <Widget>[
                                 _SlidingColumnsSelector(
                                   theme: theme,
                                   gridColumns: gridColumns,
+                                  compact: screenWidth <= 360,
                                   onChanged: (cols) {
                                     if (_zoomLevel != TimelineZoomLevel.day) {
                                       _setZoomLevel(
@@ -719,7 +819,7 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
                                     widget.onGridColumnsChanged(cols);
                                   },
                                 ),
-                                const SizedBox(width: 8),
+                                SizedBox(width: narrow ? 6 : 8),
                                 Builder(
                                   builder: (context) {
                                     final canSelect =
@@ -753,15 +853,14 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
                                           fillColor: isSelecting
                                               ? theme.controlActiveBg
                                               : theme.glassFillElevated,
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 12,
+                                          padding: EdgeInsets.symmetric(
+                                            horizontal: narrow ? 10 : 12,
                                             vertical: 7,
                                           ),
                                           child: Text(
                                             isSelecting ? '完成' : '选择',
-                                            textScaler: MediaQuery.textScalerOf(
-                                              context,
-                                            ).clamp(maxScaleFactor: 1.2),
+                                            maxLines: 1,
+                                            softWrap: false,
                                             style: ThemeTypography.metaStyle(
                                               fontSize: 12,
                                               fontWeight: FontWeight.w500,
@@ -777,8 +876,8 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
                                 ),
                               ],
                             ),
-                          ],
-                        ),
+                          ),
+                        ],
                       ),
                       const SizedBox(height: 6),
                       Row(
@@ -865,35 +964,41 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
                 }
                 return Transform.scale(scale: previewScale, child: child);
               },
-              child: AnimatedSwitcher(
+              child: KeepAliveTabStage<TimelineZoomLevel>(
+                values: TimelineZoomLevel.values,
+                activeTab: _zoomLevel,
+                slideDistance: 0.0,
                 duration: reduceMotion
                     ? Duration.zero
                     : const Duration(milliseconds: 220),
-                switchInCurve: Curves.easeOutCubic,
-                switchOutCurve: Curves.easeInCubic,
-                child: switch (_zoomLevel) {
-                  TimelineZoomLevel.day => PageView.builder(
-                    key: const Key('timeline_filter_page_view'),
-                    controller: _filterPageCtrl,
-                    physics: isSelecting
-                        ? const NeverScrollableScrollPhysics()
-                        : const BouncingScrollPhysics(),
-                    onPageChanged: _handlePageChanged,
-                    itemCount: TimelineFilter.values.length,
-                    itemBuilder: (context, pageIndex) {
-                      final pageFilter = TimelineFilter.values[pageIndex];
-                      return _buildFilterPageBody(context, pageFilter);
-                    },
-                  ),
-                  TimelineZoomLevel.month => KeyedSubtree(
-                    key: ValueKey<String>(
-                      'timeline_month_view_${widget.timelineFilter.name}',
+                reverseDuration: reduceMotion
+                    ? Duration.zero
+                    : const Duration(milliseconds: 85),
+                tabBuilder: (context, level, isLevelActive) {
+                  final ScrollPhysics? lockedPhysics = _multiTouchLocked
+                      ? const NeverScrollableScrollPhysics()
+                      : null;
+                  return switch (level) {
+                    TimelineZoomLevel.day => PageView.builder(
+                      key: const Key('timeline_filter_page_view'),
+                      controller: _filterPageCtrl,
+                      physics: (isSelecting || _multiTouchLocked)
+                          ? const NeverScrollableScrollPhysics()
+                          : const BouncingScrollPhysics(),
+                      onPageChanged: _handlePageChanged,
+                      itemCount: TimelineFilter.values.length,
+                      itemBuilder: (context, pageIndex) {
+                        final pageFilter = TimelineFilter.values[pageIndex];
+                        return _buildFilterPageBody(context, pageFilter);
+                      },
                     ),
-                    child: TimelineMonthGalleryView(
+                    TimelineZoomLevel.month => TimelineMonthGalleryView(
+                      key: const ValueKey<String>('timeline_month_view'),
                       theme: theme,
                       months: _memoizedMonths(activeEntries),
                       safeBottom: widget.safeBottom,
                       scrollController: _monthScrollCtrl,
+                      physics: lockedPhysics,
                       onScrollMetricsChanged: widget.onScrollMetricsChanged,
                       emptyStateSliver: _buildEmptyStateSliver(
                         theme,
@@ -905,15 +1010,12 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
                         targetMonthKey: monthGroup.monthKey,
                       ),
                     ),
-                  ),
-                  TimelineZoomLevel.year => KeyedSubtree(
-                    key: ValueKey<String>(
-                      'timeline_year_view_${widget.timelineFilter.name}',
-                    ),
-                    child: TimelineYearGalleryView(
+                    TimelineZoomLevel.year => TimelineYearGalleryView(
+                      key: const ValueKey<String>('timeline_year_view'),
                       theme: theme,
                       years: _memoizedYears(activeEntries),
                       safeBottom: widget.safeBottom,
+                      physics: lockedPhysics,
                       onScrollMetricsChanged: widget.onScrollMetricsChanged,
                       emptyStateSliver: _buildEmptyStateSliver(
                         theme,
@@ -925,7 +1027,7 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
                         targetYear: yearGroup.year,
                       ),
                     ),
-                  ),
+                  };
                 },
               ),
             ),
@@ -999,7 +1101,7 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
       hasScrollBody: false,
       fillOverscroll: false,
       child: Padding(
-        padding: EdgeInsets.fromLTRB(32, 0, 32, safeBottom + 76),
+        padding: EdgeInsets.fromLTRB(32, 0, 32, safeBottom + 108),
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: <Widget>[
@@ -1085,6 +1187,7 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
     final indexMap = memo.indexMap;
     final screenWidth = MediaQuery.sizeOf(context).width;
     final dpr = MediaQuery.devicePixelRatioOf(context);
+    final textScale = MediaQuery.textScalerOf(context).scale(1.0);
     final decodeTier = gridColumns <= 2
         ? PhotoDecodeTier.editorialCard
         : PhotoDecodeTier.microGrid;
@@ -1094,10 +1197,11 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
         pageFilter == widget.timelineFilter &&
         entries.length >= TimelineFastScrubber.minPhotoThreshold;
     final stops = scrubberEnabled
-        ? _buildScrubberStops(
-            groups,
+        ? _scrubberStopsFor(
+            memo,
             screenWidth: screenWidth,
             gridColumns: gridColumns,
+            textScale: textScale,
           )
         : const <TimelineScrubberStop>[];
 
@@ -1109,9 +1213,11 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
             key: PageStorageKey<String>('home_timeline_page_${pageFilter.name}'),
             controller: scrollCtrl,
             scrollCacheExtent: const ScrollCacheExtent.viewport(1.0),
-            physics: const BouncingScrollPhysics(
-              parent: AlwaysScrollableScrollPhysics(),
-            ),
+            physics: _multiTouchLocked
+                ? const NeverScrollableScrollPhysics()
+                : const BouncingScrollPhysics(
+                    parent: AlwaysScrollableScrollPhysics(),
+                  ),
             slivers: <Widget>[
               if (groups.isEmpty)
                 _buildEmptyStateSliver(theme, pageFilter, safeBottom)
@@ -1141,10 +1247,8 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
                             logicalScreenWidth: screenWidth / gridColumns,
                             devicePixelRatio: dpr,
                             isAnimated: entry.photo.isAnimatedImage,
+                            sha256: entry.photo.sha256,
                           );
-                          final hasWhisper = widget.interactionStore
-                              .whispersFor(entry.photo)
-                              .isNotEmpty;
 
                           final photoCard = Stack(
                             fit: StackFit.expand,
@@ -1182,26 +1286,32 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
                                     }
                                   }
                                 },
-                                onLongPress: () {
-                                  V3HapticsBridge.trigger('light_tap');
-                                  widget.onStartSelectEntry(cKey);
-                                },
+                                onLongPress: (_multiTouchLocked || _isPinching)
+                                    ? null
+                                    : () {
+                                        V3HapticsBridge.trigger('light_tap');
+                                        widget.onStartSelectEntry(cKey);
+                                      },
                               ),
                               if (gridColumns <= 3 && !isSelecting)
                                 Positioned(
                                   right: 6,
                                   bottom: 6,
-                                  child: ValueListenableBuilder<int>(
+                                  child: ValueListenableBuilder(
                                     valueListenable: widget.interactionStore
-                                        .extraHeartListenableFor(
+                                        .photoInteractionListenableFor(
                                           entry.photo.id,
                                         ),
-                                    builder: (context, extraHearts, _) {
+                                    builder: (context, _, _) {
                                       final totalHearts =
                                           entry.photo.initialHearts +
-                                          extraHearts;
+                                          widget.interactionStore
+                                              .extraHeartsFor(entry.photo.id);
                                       final hasVoice = widget.interactionStore
                                           .hasVoiceNote(entry.photo.id);
+                                      final hasWhisper = widget.interactionStore
+                                          .whispersFor(entry.photo)
+                                          .isNotEmpty;
                                       if (!hasWhisper &&
                                           !hasVoice &&
                                           totalHearts < 2) {
@@ -1354,7 +1464,7 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
 }
 
 class _MemoizedTimelinePage {
-  const _MemoizedTimelinePage({
+  _MemoizedTimelinePage({
     required this.entriesRef,
     required this.groups,
     required this.indexMap,
@@ -1363,6 +1473,8 @@ class _MemoizedTimelinePage {
   final List<LibraryPhotoEntry> entriesRef;
   final List<({String dateLabel, List<LibraryPhotoEntry> entries})> groups;
   final Map<String, int> indexMap;
+  final Map<String, List<TimelineScrubberStop>> stopsCache =
+      <String, List<TimelineScrubberStop>>{};
 }
 
 /// 顶部极克制「日 / 月 / 年」三档切换（`<= 345dp` 窄屏自动收敛为单枚循环切换胶囊防溢出）。
@@ -1490,11 +1602,13 @@ class _SlidingColumnsSelector extends StatefulWidget {
   const _SlidingColumnsSelector({
     required this.theme,
     required this.gridColumns,
+    this.compact = false,
     required this.onChanged,
   });
 
   final AdaptivePhotoTheme theme;
   final int gridColumns;
+  final bool compact;
   final ValueChanged<int> onChanged;
 
   @override
@@ -1557,8 +1671,9 @@ class _SlidingColumnsSelectorState extends State<_SlidingColumnsSelector>
   @override
   Widget build(BuildContext context) {
     final theme = widget.theme;
-    final textScale = MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 1.2);
-    final double slotWidth = (36.0 * textScale).roundToDouble();
+    final textScale = MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 1.15);
+    final double baseW = widget.compact ? 31.0 : 35.0;
+    final double slotWidth = (baseW * textScale).roundToDouble();
     final double slotHeight = (26.0 * textScale).roundToDouble();
 
     return LiquidGlassContainer(

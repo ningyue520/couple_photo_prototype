@@ -1639,12 +1639,25 @@ class VaultStore extends ChangeNotifier {
     final incomingVoiceNotes = _extractVoiceNotesFromSnapshot(
       tx.interactionsSnapshot,
     );
+    final encryptedVoiceNotes = <String, VoiceNoteAttachment>{};
     for (final entry in incomingVoiceNotes.entries) {
       _assertSessionActive(opEpoch);
-      await _encryptVoiceToVaultBestEffort(
+      final enc = await _encryptVoiceToVault(
         voiceFileName: entry.value.voiceFileName,
         vaultId: entry.key,
+        deleteSource: false,
       );
+      if (enc.ok) {
+        encryptedVoiceNotes[entry.key] = entry.value;
+      } else if (enc.unsupported) {
+        // 无原生插件的纯 Dart 单测环境保留元数据兼容，但绝不误删公开语音文件
+        encryptedVoiceNotes[entry.key] = entry.value;
+      } else {
+        throw VaultException(
+          code: enc.errorCode ?? 'io_error',
+          message: '加密留声语音至暗室失败，已保留原语音以便重试',
+        );
+      }
     }
 
     final movedIdSet = movedIds.toSet();
@@ -1653,7 +1666,7 @@ class VaultStore extends ChangeNotifier {
       ..._items.where((existing) => !movedIdSet.contains(existing.id)),
     ];
     final publishedVoiceNotes = Map<String, VoiceNoteAttachment>.of(_voiceNotes)
-      ..addAll(incomingVoiceNotes);
+      ..addAll(encryptedVoiceNotes);
     final remainingPending = _pendingTransfers
         .where((item) => item.opId != tx.opId)
         .toList(growable: false);
@@ -1678,9 +1691,9 @@ class VaultStore extends ChangeNotifier {
         remainingPending,
       );
     }
-    if (incomingVoiceNotes.isNotEmpty) {
+    if (encryptedVoiceNotes.isNotEmpty) {
       final remainingPublicVoiceFiles = interactionStore.allVoiceFileNames;
-      for (final voice in incomingVoiceNotes.values) {
+      for (final voice in encryptedVoiceNotes.values) {
         unawaited(
           VoiceNoteService.instance.deleteVoiceFileIfUnreferenced(
             voice.voiceFileName,
@@ -1776,16 +1789,27 @@ class VaultStore extends ChangeNotifier {
       } catch (_) {}
     }
 
-    // Step 4: 按原始 ID 与 opId 严格幂等合并去重公开互动（先解密还原附带留声文件至 user_voice/，重放绝不重复）。
+    // Step 4: 按原始 ID 与 opId 严格幂等合并去重公开互动（先以 deleteVaultFile=false 解密还原附带留声文件至 user_voice/，
+    // 校验全部解密成功且公开互动与暗室索引均落盘后再删除原 .wyvm 密文，彻底消除语音丢失风险）。
     final restoringVoiceNotes = _extractVoiceNotesFromSnapshot(
       tx.interactionsSnapshot,
     );
+    final decryptedVoiceVaultIds = <String>[];
     for (final entry in restoringVoiceNotes.entries) {
       _assertSessionActive(opEpoch);
-      await _decryptVoiceFromVaultToPublicBestEffort(
+      final dec = await _decryptVoiceFromVaultToPublic(
         vaultId: entry.key,
         voiceFileName: entry.value.voiceFileName,
+        deleteVaultFile: false,
       );
+      if (dec.ok) {
+        decryptedVoiceVaultIds.add(entry.key);
+      } else if (!dec.unsupported) {
+        throw VaultException(
+          code: dec.errorCode ?? 'io_error',
+          message: '解密暗室留声语音失败，已保留暗室密文以便重试',
+        );
+      }
     }
     if (tx.interactionsSnapshot.isNotEmpty) {
       await interactionStore.importInteractions(
@@ -1847,7 +1871,7 @@ class VaultStore extends ChangeNotifier {
         nextPendingDeletions,
       );
     }
-    for (final vaultId in restoringVoiceNotes.keys) {
+    for (final vaultId in decryptedVoiceVaultIds) {
       if (!remainingVoiceNotes.containsKey(vaultId)) {
         await _deleteVaultVoiceBestEffort(vaultId);
       }
@@ -2078,6 +2102,7 @@ class VaultStore extends ChangeNotifier {
     required AlbumModel importedAlbum,
     required Map<String, String> importedPhotoFiles,
     Map<String, String> importedMotionFiles = const <String, String>{},
+    Map<String, String> importedVoiceFiles = const <String, String>{},
     String? importedAudioPath,
     Map<String, dynamic>? interactionsSnapshot,
   }) async {
@@ -2121,13 +2146,26 @@ class VaultStore extends ChangeNotifier {
 
       final nowMs = DateTime.now().millisecondsSinceEpoch;
       final newVaultItems = <VaultPhotoItem>[];
-      final createdFiles = <String>[];
+      final keptFiles = <String>{};
+      final allPreCreatedFiles = <String>{};
+      for (final raw in importedPhotoFiles.values) {
+        final trimmed = raw.trim();
+        if (trimmed.isNotEmpty) allPreCreatedFiles.add(trimmed);
+      }
+      for (final raw in importedMotionFiles.values) {
+        final trimmed = raw.trim();
+        if (trimmed.isNotEmpty) allPreCreatedFiles.add(trimmed);
+      }
+      for (final raw in importedVoiceFiles.values) {
+        final trimmed = raw.trim();
+        if (trimmed.isNotEmpty) allPreCreatedFiles.add(trimmed);
+      }
       var skippedDuplicateCount = 0;
 
       final cleanBgm = importedAudioPath?.trim();
       final hasVaultBgm = cleanBgm != null && cleanBgm.isNotEmpty;
       if (hasVaultBgm) {
-        createdFiles.add(cleanBgm);
+        allPreCreatedFiles.add(cleanBgm);
       }
 
       for (var i = 0; i < importedAlbum.photos.length; i++) {
@@ -2145,7 +2183,7 @@ class VaultStore extends ChangeNotifier {
         if (vaultFileName == null || vaultFileName.isEmpty) {
           continue;
         }
-        createdFiles.add(vaultFileName);
+        keptFiles.add(vaultFileName);
 
         String? motionVaultName;
         if (photo.motionVideoPath != null &&
@@ -2156,7 +2194,7 @@ class VaultStore extends ChangeNotifier {
             importedMotionFiles,
           );
           if (motionVaultName != null && motionVaultName.isNotEmpty) {
-            createdFiles.add(motionVaultName);
+            keptFiles.add(motionVaultName);
           }
         }
 
@@ -2245,25 +2283,47 @@ class VaultStore extends ChangeNotifier {
       }
 
       if (newVaultItems.isEmpty) {
+        // 全部条目被判定重复跳过时，统一清理原生已预生成的全部 .wyvm 文件（含照片/实况/BGM/语音）防暗室孤儿残留。
+        if (allPreCreatedFiles.isNotEmpty) {
+          await _rollbackCreatedVaultFiles(
+            allPreCreatedFiles.toList(growable: false),
+          );
+        }
         return (
           addedCount: 0,
           skippedDuplicateCount: skippedDuplicateCount,
         );
       }
+      if (hasVaultBgm) {
+        keptFiles.add(cleanBgm);
+      }
 
       _assertSessionActive(opEpoch);
+      final encryptedEnvelopeVoices = <String, VoiceNoteAttachment>{};
       for (final entry in mappedVaultVoices.entries) {
-        await _encryptVoiceToVaultBestEffort(
+        final preEncryptedWyvm = resolveMappedFile(
+          entry.value.voiceFileName,
+          entry.key,
+          importedVoiceFiles,
+        );
+        final enc = await _encryptVoiceToVault(
           voiceFileName: entry.value.voiceFileName,
           vaultId: entry.key,
+          deleteSource: false,
         );
+        if (enc.ok || enc.unsupported) {
+          encryptedEnvelopeVoices[entry.key] = entry.value;
+        } else if (preEncryptedWyvm != null && preEncryptedWyvm.isNotEmpty) {
+          keptFiles.add(preEncryptedWyvm);
+          encryptedEnvelopeVoices[entry.key] = entry.value;
+        }
       }
       final nextItems = List<VaultPhotoItem>.unmodifiable(<VaultPhotoItem>[
         ...newVaultItems,
         ..._items,
       ]);
       final nextVoiceNotes = Map<String, VoiceNoteAttachment>.of(_voiceNotes)
-        ..addAll(mappedVaultVoices);
+        ..addAll(encryptedEnvelopeVoices);
       final persisted = await _service.writeVaultState(
         _encodeVaultStateJson(
           items: nextItems,
@@ -2273,14 +2333,23 @@ class VaultStore extends ChangeNotifier {
         ),
       );
       if (!persisted) {
-        await _rollbackCreatedVaultFiles(createdFiles);
-        for (final vaultId in mappedVaultVoices.keys) {
+        await _rollbackCreatedVaultFiles(
+          allPreCreatedFiles.toList(growable: false),
+        );
+        for (final vaultId in encryptedEnvelopeVoices.keys) {
           await _deleteVaultVoiceBestEffort(vaultId);
         }
         throw const VaultException(
           code: 'io_error',
           message: '写入暗室加密索引失败',
         );
+      }
+      // 清理因重复跳过或未挂接而未被新暗室条目引用的原生预生成 .wyvm 孤儿文件。
+      final unusedPreCreatedFiles = allPreCreatedFiles
+          .where((fileName) => !keptFiles.contains(fileName))
+          .toList(growable: false);
+      if (unusedPreCreatedFiles.isNotEmpty) {
+        await _rollbackCreatedVaultFiles(unusedPreCreatedFiles);
       }
       _assertSessionActive(opEpoch);
       _items = nextItems;
@@ -2496,13 +2565,15 @@ class VaultStore extends ChangeNotifier {
 
   MethodChannel get _resolvedVoiceVaultChannel => _voiceVaultChannel;
 
-  Future<bool> _encryptVoiceToVaultBestEffort({
+  Future<({bool ok, bool unsupported, String? errorCode})>
+  _encryptVoiceToVault({
     required String voiceFileName,
     required String vaultId,
+    bool deleteSource = false,
   }) async {
     if (!VoiceNoteAttachment.isValidFileName(voiceFileName) ||
         vaultId.trim().isEmpty) {
-      return false;
+      return (ok: false, unsupported: false, errorCode: 'invalid_file_name');
     }
     try {
       final raw = await _resolvedVoiceVaultChannel.invokeMethod<Object?>(
@@ -2510,25 +2581,47 @@ class VaultStore extends ChangeNotifier {
         <String, dynamic>{
           'voiceFileName': voiceFileName,
           'vaultId': vaultId.trim(),
+          'deleteSource': deleteSource,
         },
       );
-      if (raw is bool) return raw;
-      if (raw is Map) return raw['ok'] == true;
-      return raw != null;
+      if (raw is bool) {
+        return (
+          ok: raw,
+          unsupported: false,
+          errorCode: raw ? null : 'io_error',
+        );
+      }
+      if (raw is Map) {
+        final ok = raw['ok'] == true;
+        final code = raw['errorCode']?.toString().trim();
+        return (
+          ok: ok,
+          unsupported: false,
+          errorCode: ok ? null : (code != null && code.isNotEmpty ? code : 'io_error'),
+        );
+      }
+      return (
+        ok: raw != null,
+        unsupported: false,
+        errorCode: raw != null ? null : 'io_error',
+      );
     } on MissingPluginException {
-      return false;
-    } on PlatformException {
-      return false;
+      return (ok: false, unsupported: true, errorCode: 'unsupported');
+    } on PlatformException catch (error) {
+      final code = error.code.trim().isNotEmpty ? error.code.trim() : 'io_error';
+      return (ok: false, unsupported: false, errorCode: code);
     }
   }
 
-  Future<bool> _decryptVoiceFromVaultToPublicBestEffort({
+  Future<({bool ok, bool unsupported, String? errorCode})>
+  _decryptVoiceFromVaultToPublic({
     required String vaultId,
     required String voiceFileName,
+    bool deleteVaultFile = false,
   }) async {
     if (!VoiceNoteAttachment.isValidFileName(voiceFileName) ||
         vaultId.trim().isEmpty) {
-      return false;
+      return (ok: false, unsupported: false, errorCode: 'invalid_file_name');
     }
     try {
       final raw = await _resolvedVoiceVaultChannel.invokeMethod<Object?>(
@@ -2536,15 +2629,35 @@ class VaultStore extends ChangeNotifier {
         <String, dynamic>{
           'vaultId': vaultId.trim(),
           'voiceFileName': voiceFileName,
+          'deleteVaultFile': deleteVaultFile,
         },
       );
-      if (raw is bool) return raw;
-      if (raw is Map) return raw['ok'] == true;
-      return raw != null;
+      if (raw is bool) {
+        return (
+          ok: raw,
+          unsupported: false,
+          errorCode: raw ? null : 'io_error',
+        );
+      }
+      if (raw is Map) {
+        final ok = raw['ok'] == true;
+        final code = raw['errorCode']?.toString().trim();
+        return (
+          ok: ok,
+          unsupported: false,
+          errorCode: ok ? null : (code != null && code.isNotEmpty ? code : 'io_error'),
+        );
+      }
+      return (
+        ok: raw != null,
+        unsupported: false,
+        errorCode: raw != null ? null : 'io_error',
+      );
     } on MissingPluginException {
-      return false;
-    } on PlatformException {
-      return false;
+      return (ok: false, unsupported: true, errorCode: 'unsupported');
+    } on PlatformException catch (error) {
+      final code = error.code.trim().isNotEmpty ? error.code.trim() : 'io_error';
+      return (ok: false, unsupported: false, errorCode: code);
     }
   }
 

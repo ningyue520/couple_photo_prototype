@@ -1,11 +1,13 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/vision_cluster_model.dart';
 import '../services/album_library_store.dart';
 import '../services/memory_interaction_store.dart';
 import '../services/offline_vision_service.dart';
+import '../services/rituals_store.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
@@ -20,6 +22,7 @@ Future<void> openVisionClusterPage(
   required AlbumLibraryStore libraryStore,
   required MemoryInteractionStore interactionStore,
   required VisionCategory category,
+  RitualsStore? ritualsStore,
 }) {
   return Navigator.of(context).push<void>(
     MaterialPageRoute<void>(
@@ -28,6 +31,7 @@ Future<void> openVisionClusterPage(
         libraryStore: libraryStore,
         interactionStore: interactionStore,
         category: category,
+        ritualsStore: ritualsStore,
       ),
     ),
   );
@@ -40,12 +44,14 @@ class VisionClusterPage extends StatelessWidget {
     required this.libraryStore,
     required this.interactionStore,
     required this.category,
+    this.ritualsStore,
   });
 
   final AdaptivePhotoTheme theme;
   final AlbumLibraryStore libraryStore;
   final MemoryInteractionStore interactionStore;
   final VisionCategory category;
+  final RitualsStore? ritualsStore;
 
   void _openViewer(
     BuildContext context,
@@ -73,6 +79,7 @@ class VisionClusterPage extends StatelessWidget {
           interactionStore: interactionStore,
           libraryStore: libraryStore,
           thumbnailProviders: thumbProviders,
+          ritualsStore: ritualsStore,
         ),
       ),
     );
@@ -196,23 +203,35 @@ class VisionClusterPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final pack = theme.pack;
-    final mediaQuery = MediaQuery.of(context);
-    final screenWidth = mediaQuery.size.width;
-    final dpr = mediaQuery.devicePixelRatio;
+    final screenWidth = MediaQuery.sizeOf(context).width;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
     final crossAxisCount = screenWidth >= 540 ? 4 : 3;
 
-    return Scaffold(
-      key: const Key('vision_cluster_page'),
-      backgroundColor: pack.canvasBase,
-      body: SafeArea(
-        child: AnimatedBuilder(
-          animation: libraryStore,
-          builder: (context, _) {
-            final entries = libraryStore.publicPhotosForVisionCategory(
-              category,
-            );
-            return Column(
+    return AnimatedBuilder(
+      animation: libraryStore,
+      builder: (context, _) {
+        final liveTheme = AdaptivePhotoTheme.fromGalleryTheme(
+          themeId: libraryStore.effectiveGalleryTheme(),
+          ambientTintEnabled: libraryStore.ambientTintEnabled,
+        );
+        final pack = liveTheme.pack;
+        final entries = libraryStore.publicPhotosForVisionCategory(category);
+        return AnnotatedRegion<SystemUiOverlayStyle>(
+          value: SystemUiOverlayStyle(
+            statusBarColor: Colors.transparent,
+            statusBarIconBrightness: liveTheme.statusBarIconBrightness,
+            statusBarBrightness: liveTheme.isLight
+                ? Brightness.light
+                : Brightness.dark,
+            systemNavigationBarColor: pack.canvasBase,
+            systemNavigationBarIconBrightness:
+                liveTheme.statusBarIconBrightness,
+          ),
+          child: Scaffold(
+            key: const Key('vision_cluster_page'),
+            backgroundColor: pack.canvasBase,
+            body: SafeArea(
+              child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
                 Container(
@@ -395,10 +414,11 @@ class VisionClusterPage extends StatelessWidget {
                         ),
                 ),
               ],
-            );
-          },
-        ),
-      ),
+            ),
+            ),
+          ),
+        );
+      },
     );
   }
 }

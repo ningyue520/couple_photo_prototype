@@ -1,12 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../config/test_lab_flags.dart';
 import '../models/time_capsule_model.dart';
 import '../models/wax_envelope_model.dart';
 import '../services/album_library_store.dart';
+import '../services/memory_interaction_store.dart';
 import '../services/rituals_store.dart';
 import '../services/wax_envelope_service.dart';
 import '../theme/app_theme.dart';
@@ -23,6 +25,7 @@ Future<void> openTimeCapsulesPage(
   required AdaptivePhotoTheme theme,
   required AlbumLibraryStore libraryStore,
   required RitualsStore ritualsStore,
+  MemoryInteractionStore? interactionStore,
   int initialTabIndex = 0,
   String? highlightCapsuleId,
   WaxEnvelopeService? envelopeService,
@@ -34,6 +37,7 @@ Future<void> openTimeCapsulesPage(
         theme: theme,
         libraryStore: libraryStore,
         ritualsStore: ritualsStore,
+        interactionStore: interactionStore,
         initialTabIndex: initialTabIndex,
         highlightCapsuleId: highlightCapsuleId,
         envelopeService: envelopeService,
@@ -48,6 +52,7 @@ class TimeCapsulesPage extends StatefulWidget {
     required this.theme,
     required this.libraryStore,
     required this.ritualsStore,
+    this.interactionStore,
     this.initialTabIndex = 0,
     this.highlightCapsuleId,
     this.envelopeService,
@@ -57,6 +62,7 @@ class TimeCapsulesPage extends StatefulWidget {
   final AdaptivePhotoTheme theme;
   final AlbumLibraryStore libraryStore;
   final RitualsStore ritualsStore;
+  final MemoryInteractionStore? interactionStore;
   final int initialTabIndex;
   final String? highlightCapsuleId;
   final WaxEnvelopeService? envelopeService;
@@ -74,6 +80,11 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
   DateTime get _now => (widget.clock ?? DateTime.now)();
   WaxEnvelopeService get _envelopeService =>
       widget.envelopeService ?? WaxEnvelopeService.instance;
+
+  AdaptivePhotoTheme get _activeTheme => AdaptivePhotoTheme.fromGalleryTheme(
+    themeId: widget.libraryStore.effectiveGalleryTheme(),
+    ambientTintEnabled: widget.libraryStore.ambientTintEnabled,
+  );
 
   @override
   void initState() {
@@ -142,9 +153,10 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
   }
 
   Future<void> _composeNewCapsule() async {
+    final theme = _activeTheme;
     final created = await showTimeCapsuleEditorSheet(
       context,
-      theme: widget.theme,
+      theme: theme,
       libraryStore: widget.libraryStore,
       ritualsStore: widget.ritualsStore,
       envelopeService: _envelopeService,
@@ -154,7 +166,7 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
     GlassToast.show(
       context,
       '已用「${created.sealStyle.label}」火漆封存《${created.title}》',
-      theme: widget.theme,
+      theme: _activeTheme,
       icon: Icons.auto_awesome_rounded,
     );
   }
@@ -164,7 +176,7 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
     var markedOpened = false;
     final opened = await showTimeCapsuleRevealExperience(
       context,
-      theme: widget.theme,
+      theme: _activeTheme,
       capsule: capsule,
       libraryStore: widget.libraryStore,
       isReplay: false,
@@ -199,7 +211,7 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
 
   Future<void> _confirmAndOpenEarly(TimeCapsuleEntry capsule) async {
     V3HapticsBridge.trigger('light_tap');
-    final theme = widget.theme;
+    final theme = _activeTheme;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dCtx) {
@@ -277,7 +289,7 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
     if (!mounted || updated == null) return;
     await showTimeCapsuleRevealExperience(
       context,
-      theme: widget.theme,
+      theme: _activeTheme,
       capsule: updated,
       libraryStore: widget.libraryStore,
       isReplay: false,
@@ -293,7 +305,7 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
   }) async {
     await showTimeCapsuleRevealExperience(
       context,
-      theme: widget.theme,
+      theme: _activeTheme,
       capsule: capsule,
       libraryStore: widget.libraryStore,
       isReplay: isReplay,
@@ -303,105 +315,23 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
 
   Future<void> _sendCapsuleToPartner(TimeCapsuleEntry capsule) async {
     V3HapticsBridge.trigger('light_tap');
-    final theme = widget.theme;
-    final passCtrl = TextEditingController();
+    final theme = _activeTheme;
     final mode = await showDialog<({WaxEnvelopeDeliveryMode mode, String pass})>(
       context: context,
-      builder: (dCtx) {
-        return AlertDialog(
-          key: const Key('capsule_send_partner_dialog'),
-          backgroundColor: theme.paperFrameBg,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(24),
-            side: BorderSide(
-              color: theme.cardBorderColor,
-              width: theme.cardBorderWidth,
-            ),
-          ),
-          title: Text(
-            '寄出火漆时光胶囊',
-            style: ThemeTypography.sectionHeadingStyle(
-              color: theme.textPrimary,
-              fontSize: 16,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              Text(
-                '生成专属 .withyou-capsule 加密火漆包寄给 TA，对方导入后同样保持火漆锁定，静待解封日。',
-                style: AppTheme.bodyStyle.copyWith(
-                  color: theme.textSecondary,
-                  fontSize: 13,
-                  height: 1.5,
-                ),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: passCtrl,
-                maxLength: 16,
-                style: TextStyle(color: theme.textPrimary, fontSize: 13.5),
-                decoration: InputDecoration(
-                  isDense: true,
-                  counterText: '',
-                  labelText: '6 位拆信口令（选填）',
-                  labelStyle: TextStyle(color: theme.textSecondary),
-                  hintText: '留空则明文封缄',
-                ),
-              ),
-            ],
-          ),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.of(dCtx).pop(),
-              child: Text(
-                '取消',
-                style: TextStyle(color: theme.textSecondary),
-              ),
-            ),
-            TextButton(
-              key: const Key('capsule_send_save_saf_btn'),
-              onPressed: () => Navigator.of(dCtx).pop((
-                mode: WaxEnvelopeDeliveryMode.saveSaf,
-                pass: passCtrl.text.trim(),
-              )),
-              child: Text(
-                '另存文件',
-                style: TextStyle(color: theme.textPrimary),
-              ),
-            ),
-            TextButton(
-              key: const Key('capsule_send_share_btn'),
-              onPressed: () => Navigator.of(dCtx).pop((
-                mode: WaxEnvelopeDeliveryMode.share,
-                pass: passCtrl.text.trim(),
-              )),
-              child: Text(
-                '立即分享给 TA',
-                style: TextStyle(
-                  color: theme.accent,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ),
-          ],
-        );
-      },
+      builder: (_) => _SendCapsulePartnerDialog(theme: theme),
     );
-    passCtrl.dispose();
     if (!mounted || mode == null) return;
 
     final result = await _envelopeService.exportTimeCapsule(
       capsulePayloadJson: jsonEncode(capsule.toJson()),
       photoPaths: capsule.attachedPhotoPaths,
+      voiceNote: capsule.voiceNote,
       greeting:
           '一封封存至 ${TimeCapsuleEntry.formatDotDate(capsule.unlockAtMs)} 的时光胶囊信',
       senderLabel: capsule.senderLabel.isNotEmpty
           ? capsule.senderLabel
           : widget.libraryStore.coupleLabel,
-      themeId: widget.libraryStore.galleryTheme.storageValue,
+      themeId: widget.libraryStore.effectiveGalleryTheme().storageValue,
       unlockAtMs: capsule.unlockAtMs,
       sealStyle: capsule.sealStyle.storageKey,
       passphrase: mode.pass.isEmpty ? null : mode.pass,
@@ -415,21 +345,21 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
         mode.mode == WaxEnvelopeDeliveryMode.share
             ? '火漆时光胶囊已准备就绪，请发送给 TA'
             : '已保存 .withyou-capsule 时光胶囊文件',
-        theme: theme,
+        theme: _activeTheme,
         icon: Icons.check_circle_outline_rounded,
       );
     } else if (!result.isCancelled) {
       GlassToast.show(
         context,
         '导出时光胶囊失败，请稍后重试',
-        theme: theme,
+        theme: _activeTheme,
         icon: Icons.error_outline_rounded,
       );
     }
   }
 
   Future<void> _confirmDeleteCapsule(TimeCapsuleEntry capsule) async {
-    final theme = widget.theme;
+    final theme = _activeTheme;
     final ok = await showDialog<bool>(
       context: context,
       builder: (dCtx) => AlertDialog(
@@ -478,12 +408,14 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
     await widget.ritualsStore.deleteTimeCapsule(
       capsule.id,
       libraryStore: widget.libraryStore,
+      externalReferencedVoiceFileNames:
+          widget.interactionStore?.allVoiceFileNames ?? const <String>{},
     );
     if (mounted) {
       GlassToast.show(
         context,
         '已删除《${capsule.title}》',
-        theme: theme,
+        theme: _activeTheme,
         icon: Icons.delete_outline_rounded,
       );
     }
@@ -491,13 +423,13 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = widget.theme;
     return AnimatedBuilder(
       animation: Listenable.merge(<Listenable>[
         widget.ritualsStore,
         widget.libraryStore,
       ]),
       builder: (context, _) {
+        final theme = _activeTheme;
         final media = MediaQuery.of(context);
         final compact = media.size.width <= 345;
         final hPad = compact ? 14.0 : 18.0;
@@ -506,10 +438,17 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
         final openedList = widget.ritualsStore.openedTimeCapsules;
         final dueCount = sealedList.where((c) => c.isDueAt(now)).length;
 
-        return Scaffold(
-          key: const Key('time_capsules_page'),
-          backgroundColor: theme.canvasBase,
-          body: SafeArea(
+        return AnnotatedRegion<SystemUiOverlayStyle>(
+          value: SystemUiOverlayStyle(
+            statusBarColor: Colors.transparent,
+            statusBarIconBrightness: theme.statusBarIconBrightness,
+            systemNavigationBarColor: theme.canvasBase,
+            systemNavigationBarIconBrightness: theme.statusBarIconBrightness,
+          ),
+          child: Scaffold(
+            key: const Key('time_capsules_page'),
+            backgroundColor: theme.canvasBase,
+            body: SafeArea(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
@@ -652,6 +591,7 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
               ],
             ),
           ),
+          ),
         );
       },
     );
@@ -759,27 +699,32 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
                                 horizontal: 7,
                                 vertical: 2,
                               ),
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(999),
-                                color: isDue
-                                    ? style.waxColor.withValues(alpha: 0.16)
-                                    : theme.surfaceSecondary,
-                              ),
-                              child: Text(
-                                countdownText,
-                                key: ValueKey<String>(
-                                  'capsule_countdown_${c.id}',
-                                ),
-                                style: ThemeTypography.metaStyle(
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(999),
                                   color: isDue
-                                      ? style.waxColor
-                                      : theme.textSecondary,
-                                  fontSize: 10.4,
-                                  fontWeight: FontWeight.w600,
-                                ).copyWith(
-                                  fontFeatures: ThemeTypography.tabularFigures,
+                                      ? style.waxColor.withValues(
+                                          alpha: theme.isLight ? 0.14 : 0.28,
+                                        )
+                                      : theme.surfaceSecondary,
                                 ),
-                              ),
+                                child: Text(
+                                  countdownText,
+                                  key: ValueKey<String>(
+                                    'capsule_countdown_${c.id}',
+                                  ),
+                                  style: ThemeTypography.metaStyle(
+                                    color: isDue
+                                        ? (theme.isLight
+                                              ? style.waxShadow
+                                              : style.emblemColor)
+                                        : theme.textSecondary,
+                                    fontSize: 10.4,
+                                    fontWeight: FontWeight.w600,
+                                  ).copyWith(
+                                    fontFeatures:
+                                        ThemeTypography.tabularFigures,
+                                  ),
+                                ),
                             ),
                             if (c.isFromPartner)
                               Container(
@@ -1333,6 +1278,112 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
           ),
         ),
       ),
+    );
+  }
+}
+
+class _SendCapsulePartnerDialog extends StatefulWidget {
+  const _SendCapsulePartnerDialog({required this.theme});
+
+  final AdaptivePhotoTheme theme;
+
+  @override
+  State<_SendCapsulePartnerDialog> createState() =>
+      _SendCapsulePartnerDialogState();
+}
+
+class _SendCapsulePartnerDialogState extends State<_SendCapsulePartnerDialog> {
+  late final TextEditingController _passCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _passCtrl = TextEditingController();
+  }
+
+  @override
+  void dispose() {
+    _passCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = widget.theme;
+    return AlertDialog(
+      key: const Key('capsule_send_partner_dialog'),
+      backgroundColor: theme.paperFrameBg,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(24),
+        side: BorderSide(
+          color: theme.cardBorderColor,
+          width: theme.cardBorderWidth,
+        ),
+      ),
+      title: Text(
+        '寄出火漆时光胶囊',
+        style: ThemeTypography.sectionHeadingStyle(
+          color: theme.textPrimary,
+          fontSize: 16,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Text(
+            '生成专属 .withyou-capsule 加密火漆包寄给 TA，对方导入后同样保持火漆锁定，静待解封日。',
+            style: AppTheme.bodyStyle.copyWith(
+              color: theme.textSecondary,
+              fontSize: 13,
+              height: 1.5,
+            ),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            controller: _passCtrl,
+            maxLength: 16,
+            cursorColor: theme.accent,
+            style: TextStyle(color: theme.textPrimary, fontSize: 13.5),
+            decoration: InputDecoration(
+              isDense: true,
+              counterText: '',
+              labelText: '6 位拆信口令（选填）',
+              labelStyle: TextStyle(color: theme.textSecondary),
+              hintText: '留空则明文封缄',
+            ),
+          ),
+        ],
+      ),
+      actions: <Widget>[
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: Text('取消', style: TextStyle(color: theme.textSecondary)),
+        ),
+        TextButton(
+          key: const Key('capsule_send_save_saf_btn'),
+          onPressed: () => Navigator.of(context).pop((
+            mode: WaxEnvelopeDeliveryMode.saveSaf,
+            pass: _passCtrl.text.trim(),
+          )),
+          child: Text('另存文件', style: TextStyle(color: theme.textPrimary)),
+        ),
+        TextButton(
+          key: const Key('capsule_send_share_btn'),
+          onPressed: () => Navigator.of(context).pop((
+            mode: WaxEnvelopeDeliveryMode.share,
+            pass: _passCtrl.text.trim(),
+          )),
+          child: Text(
+            '立即分享给 TA',
+            style: TextStyle(
+              color: theme.accent,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

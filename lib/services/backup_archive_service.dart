@@ -86,6 +86,8 @@ class BackupExportResult {
     this.motionPhotoCount = 0,
     this.whisperCount = 0,
     this.customAudioCount = 0,
+    this.voiceNoteCount = 0,
+    this.voiceNoteBytes = 0,
     this.isEncrypted = false,
     this.hasVault = false,
     this.vaultItemCount = 0,
@@ -99,6 +101,8 @@ class BackupExportResult {
   final int motionPhotoCount;
   final int whisperCount;
   final int customAudioCount;
+  final int voiceNoteCount;
+  final int voiceNoteBytes;
   final bool isEncrypted;
   final bool hasVault;
   final int vaultItemCount;
@@ -128,6 +132,8 @@ class BackupExportResult {
       motionPhotoCount: _nonNegativeInt(raw['motionPhotoCount']) ?? 0,
       whisperCount: _nonNegativeInt(raw['whisperCount']) ?? 0,
       customAudioCount: _nonNegativeInt(raw['customAudioCount']) ?? 0,
+      voiceNoteCount: _nonNegativeInt(raw['voiceNoteCount']) ?? 0,
+      voiceNoteBytes: _nonNegativeInt(raw['voiceNoteBytes']) ?? 0,
       isEncrypted: raw['isEncrypted'] == true || raw['encrypted'] == true,
       hasVault: raw['hasVault'] == true || vaultCount > 0,
       vaultItemCount: vaultCount,
@@ -149,6 +155,8 @@ class BackupInspectResult {
     this.whisperCount = 0,
     this.customAudioCount = 0,
     this.customAudioBytes = 0,
+    this.voiceNoteCount = 0,
+    this.voiceNoteBytes = 0,
     this.exportedAtMs,
     this.estimatedBytes,
     this.isEncrypted = false,
@@ -170,6 +178,8 @@ class BackupInspectResult {
   final int whisperCount;
   final int customAudioCount;
   final int customAudioBytes;
+  final int voiceNoteCount;
+  final int voiceNoteBytes;
   final int? exportedAtMs;
   final int? estimatedBytes;
   final bool isEncrypted;
@@ -217,6 +227,8 @@ class BackupInspectResult {
       whisperCount: _nonNegativeInt(raw['whisperCount']) ?? 0,
       customAudioCount: _nonNegativeInt(raw['customAudioCount']) ?? 0,
       customAudioBytes: _nonNegativeInt(raw['customAudioBytes']) ?? 0,
+      voiceNoteCount: _nonNegativeInt(raw['voiceNoteCount']) ?? 0,
+      voiceNoteBytes: _nonNegativeInt(raw['voiceNoteBytes']) ?? 0,
       exportedAtMs: _nonNegativeInt(raw['exportedAtMs']),
       estimatedBytes: _nonNegativeInt(raw['estimatedBytes']),
       isEncrypted: isEncrypted,

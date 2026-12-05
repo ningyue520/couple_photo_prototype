@@ -291,10 +291,7 @@ class _VaultGatePageState extends State<VaultGatePage>
         transitionsBuilder: (_, animation, _, child) {
           if (reduceMotion) return child;
           return FadeTransition(
-            opacity: CurvedAnimation(
-              parent: animation,
-              curve: Curves.easeOutCubic,
-            ),
+            opacity: CurveTween(curve: Curves.easeOutCubic).animate(animation),
             child: child,
           );
         },
@@ -613,6 +610,7 @@ class _VaultGatePageState extends State<VaultGatePage>
                         color: theme.accentSoft,
                         border: Border.all(
                           color: theme.accent.withValues(alpha: 0.35),
+                          width: theme.cardBorderWidth,
                         ),
                       ),
                       child: Icon(
@@ -1053,6 +1051,7 @@ class _VaultGatePageState extends State<VaultGatePage>
                       color: theme.accentSoft,
                       border: Border.all(
                         color: theme.accent.withValues(alpha: 0.3),
+                        width: theme.cardBorderWidth,
                       ),
                     ),
                     child: Icon(
@@ -1263,6 +1262,7 @@ class _VaultGatePageState extends State<VaultGatePage>
                         color: canSubmit
                             ? theme.controlActiveBg
                             : theme.cardBorderColor,
+                        width: theme.cardBorderWidth,
                       ),
                     ),
                     child: Center(

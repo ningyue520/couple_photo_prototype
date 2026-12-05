@@ -46,8 +46,8 @@ class SpringPressable extends StatefulWidget {
 
 class _SpringPressableState extends State<SpringPressable>
     with TickerProviderStateMixin {
-  late final AnimationController _scaleController;
-  late final AnimationController _opticalController;
+  AnimationController? _scaleController;
+  AnimationController? _opticalController;
   Offset? _tapPosition;
   bool _isPressed = false;
 
@@ -60,21 +60,25 @@ class _SpringPressableState extends State<SpringPressable>
           ? const Duration(milliseconds: 560)
           : const Duration(milliseconds: 280);
 
-  @override
-  void initState() {
-    super.initState();
-    _scaleController = AnimationController.unbounded(vsync: this, value: 1.0);
-    _opticalController = AnimationController(
+  AnimationController _ensureScaleController() {
+    return _scaleController ??= AnimationController.unbounded(
+      vsync: this,
+      value: 1.0,
+    );
+  }
+
+  AnimationController _ensureOpticalController() {
+    return _opticalController ??= (AnimationController(
       vsync: this,
       duration: _opticalDuration,
-    )..addStatusListener(_onOpticalStatus);
+    )..addStatusListener(_onOpticalStatus));
   }
 
   @override
   void didUpdateWidget(covariant SpringPressable oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.feedbackStyle != widget.feedbackStyle) {
-      _opticalController.duration = _opticalDuration;
+      _opticalController?.duration = _opticalDuration;
     }
   }
 
@@ -89,25 +93,27 @@ class _SpringPressableState extends State<SpringPressable>
 
   @override
   void dispose() {
-    _scaleController.dispose();
+    _scaleController?.dispose();
     _opticalController
-      ..removeStatusListener(_onOpticalStatus)
+      ?..removeStatusListener(_onOpticalStatus)
       ..dispose();
     super.dispose();
   }
 
   void _releaseSpring() {
+    final scaleCtrl = _scaleController;
+    if (scaleCtrl == null) return;
     if (AppMotion.reduceMotionOf(context)) {
-      _scaleController.value = 1.0;
+      scaleCtrl.value = 1.0;
       return;
     }
     final simulation = SpringSimulation(
       AppMotion.pressSpring,
-      _scaleController.value,
+      scaleCtrl.value,
       1.0,
       0.0,
     );
-    _scaleController.animateWith(simulation);
+    scaleCtrl.animateWith(simulation);
   }
 
   void _onTapDown(TapDownDetails details) {
@@ -121,17 +127,19 @@ class _SpringPressableState extends State<SpringPressable>
       }
       return;
     }
+    final scaleCtrl = _ensureScaleController();
+    final opticalCtrl = _ensureOpticalController();
     setState(() {
       _isPressed = true;
       _tapPosition = details.localPosition;
     });
-    _scaleController.stop();
-    _scaleController.animateTo(
+    scaleCtrl.stop();
+    scaleCtrl.animateTo(
       _targetPressedScale,
       duration: AppMotion.pressDown,
       curve: Curves.easeOut,
     );
-    _opticalController.forward(from: 0.0);
+    opticalCtrl.forward(from: 0.0);
     if (widget.enableHaptics) {
       V3HapticsBridge.trigger(widget.hapticCue);
     }
@@ -161,32 +169,27 @@ class _SpringPressableState extends State<SpringPressable>
   @override
   Widget build(BuildContext context) {
     final reduceMotion = AppMotion.reduceMotionOf(context);
-    final bool showOpticalLayer =
-        !reduceMotion && (_isPressed || _opticalController.isAnimating);
+    final opticalCtrl = _opticalController;
+    final bool showOpticalLayer = !reduceMotion &&
+        opticalCtrl != null &&
+        (_isPressed || opticalCtrl.isAnimating);
 
-    final Widget content = showOpticalLayer
-        ? ClipRRect(
-            borderRadius: BorderRadius.circular(widget.borderRadius),
-            child: Stack(
-              fit: StackFit.passthrough,
-              children: <Widget>[
-                widget.child,
-                Positioned.fill(
-                  child: IgnorePointer(
-                    child: CustomPaint(
-                      painter: _OpticalRingAndSparksPainter(
-                        animation: _opticalController,
-                        origin: _tapPosition,
-                        color: widget.rippleColor ?? AppTheme.accentGold,
-                        style: widget.feedbackStyle,
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          )
-        : widget.child;
+    // 保持固定子树拓扑（恒定 CustomPaint 节点），避免按下/松手动态切换 ClipRRect+Stack 触发子 Element 重挂载。
+    final Widget content = CustomPaint(
+      foregroundPainter: showOpticalLayer
+          ? _OpticalRingAndSparksPainter(
+              animation: opticalCtrl,
+              origin: _tapPosition,
+              color: widget.rippleColor ?? AppTheme.accentGold,
+              style: widget.feedbackStyle,
+              borderRadius: widget.borderRadius,
+            )
+          : null,
+      child: widget.child,
+    );
+
+    final Animation<double> scaleAnimation =
+        _scaleController ?? kAlwaysCompleteAnimation;
 
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
@@ -194,16 +197,16 @@ class _SpringPressableState extends State<SpringPressable>
       onTapUp: _onTapUp,
       onTapCancel: _onTapCancel,
       onTap: widget.onTap == null ? null : _handleTap,
-      child: reduceMotion
-          ? content
-          : AnimatedBuilder(
-              animation: _scaleController,
-              builder: (context, child) => Transform.scale(
-                scale: _scaleController.value.clamp(0.85, 1.05),
-                child: child,
-              ),
-              child: content,
-            ),
+      child: AnimatedBuilder(
+        animation: scaleAnimation,
+        builder: (context, child) {
+          final double scale = reduceMotion
+              ? 1.0
+              : (_scaleController?.value.clamp(0.85, 1.05) ?? 1.0);
+          return Transform.scale(scale: scale, child: child);
+        },
+        child: content,
+      ),
     );
   }
 }
@@ -214,12 +217,14 @@ class _OpticalRingAndSparksPainter extends CustomPainter {
     required this.origin,
     required this.color,
     required this.style,
+    required this.borderRadius,
   }) : super(repaint: animation);
 
   final Animation<double> animation;
   final Offset? origin;
   final Color color;
   final SpringFeedbackStyle style;
+  final double borderRadius;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -230,6 +235,18 @@ class _OpticalRingAndSparksPainter extends CustomPainter {
     final maxRadius = (size.longestSide * 0.72).clamp(48.0, 260.0);
     final radius = maxRadius * t;
     final fade = (1.0 - t).clamp(0.0, 1.0);
+
+    canvas.save();
+    if (borderRadius > 0.0) {
+      canvas.clipRRect(
+        RRect.fromRectAndRadius(
+          Offset.zero & size,
+          Radius.circular(borderRadius),
+        ),
+      );
+    } else {
+      canvas.clipRect(Offset.zero & size);
+    }
 
     if (style == SpringFeedbackStyle.subtle) {
       final subtleRadius = (size.longestSide * 0.56).clamp(36.0, 180.0) * t;
@@ -249,6 +266,7 @@ class _OpticalRingAndSparksPainter extends CustomPainter {
           ),
         );
       canvas.drawCircle(origin!, subtleRadius, sweepPaint);
+      canvas.restore();
       return;
     }
 
@@ -289,12 +307,14 @@ class _OpticalRingAndSparksPainter extends CustomPainter {
           (i.isEven ? Colors.white : color).withValues(alpha: fade * 0.88);
       canvas.drawCircle(pos, r, sparkPaint);
     }
+    canvas.restore();
   }
 
   @override
   bool shouldRepaint(covariant _OpticalRingAndSparksPainter oldDelegate) {
     return oldDelegate.origin != origin ||
         oldDelegate.color != color ||
-        oldDelegate.style != style;
+        oldDelegate.style != style ||
+        oldDelegate.borderRadius != borderRadius;
   }
 }

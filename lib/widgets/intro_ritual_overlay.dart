@@ -24,6 +24,8 @@ class IntroRitualOverlay extends StatefulWidget {
 class _IntroRitualOverlayState extends State<IntroRitualOverlay>
     with SingleTickerProviderStateMixin {
   late final AnimationController _controller;
+  late final Animation<double> _overallOpacityAnim;
+  late final Animation<double> _textOpacityAnim;
   bool _completed = false;
 
   @override
@@ -37,6 +39,18 @@ class _IntroRitualOverlayState extends State<IntroRitualOverlay>
           _finish();
         }
       });
+    _overallOpacityAnim = Tween<double>(begin: 1.0, end: 0.0)
+        .chain(
+          CurveTween(curve: const Interval(0.74, 1.0, curve: Curves.easeInOut)),
+        )
+        .animate(_controller);
+    _textOpacityAnim = Tween<double>(begin: 0.0, end: 1.0)
+        .chain(
+          CurveTween(
+            curve: const Interval(0.14, 0.58, curve: Curves.easeOutCubic),
+          ),
+        )
+        .animate(_controller);
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) {
@@ -84,22 +98,19 @@ class _IntroRitualOverlayState extends State<IntroRitualOverlay>
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: _finish,
-      child: AnimatedBuilder(
-        animation: _controller,
-        builder: (context, _) {
-          final t = _controller.value;
-          final mergeT =
-              Curves.easeOutCubic.transform((t / 0.52).clamp(0.0, 1.0));
-          final textT =
-              Curves.easeOutCubic.transform(((t - 0.14) / 0.44).clamp(0.0, 1.0));
-          final fadeOutT =
-              Curves.easeInOut.transform(((t - 0.74) / 0.26).clamp(0.0, 1.0));
-          final overallOpacity = (1.0 - fadeOutT).clamp(0.0, 1.0);
-          final frameInset = (1.0 - mergeT) * 18.0;
+      child: FadeTransition(
+        opacity: _overallOpacityAnim,
+        child: AnimatedBuilder(
+          animation: _controller,
+          builder: (context, _) {
+            final t = _controller.value;
+            final mergeT =
+                Curves.easeOutCubic.transform((t / 0.52).clamp(0.0, 1.0));
+            final textT =
+                Curves.easeOutCubic.transform(((t - 0.14) / 0.44).clamp(0.0, 1.0));
+            final frameInset = (1.0 - mergeT) * 18.0;
 
-          return Opacity(
-            opacity: overallOpacity,
-            child: Container(
+            return Container(
               color: activeTheme.canvasBase,
               alignment: Alignment.center,
               child: Stack(
@@ -191,8 +202,8 @@ class _IntroRitualOverlayState extends State<IntroRitualOverlay>
                               ),
                             ),
                             const SizedBox(height: 18),
-                            Opacity(
-                              opacity: textT,
+                            FadeTransition(
+                              opacity: _textOpacityAnim,
                               child: Transform.translate(
                                 offset: Offset(0, (1.0 - textT) * 8),
                                 child: Column(
@@ -227,9 +238,9 @@ class _IntroRitualOverlayState extends State<IntroRitualOverlay>
                   ),
                 ],
               ),
-            ),
-          );
-        },
+            );
+          },
+        ),
       ),
     );
   }

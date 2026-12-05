@@ -102,26 +102,21 @@ class OfflineGeoCatalog {
 
   static List<OfflineGeoCity>? _cachedCities;
   static Map<String, OfflineGeoCity>? _cityByName;
-  static List<({String token, OfflineGeoCity city})>? _aliasIndex;
+  static List<({String token, RegExp? pattern, OfflineGeoCity city})>?
+  _aliasIndex;
   static List<OfflineProvinceOutline>? _cachedProvinces;
+  static final Map<String, OfflineGeoCity?> _locCache =
+      <String, OfflineGeoCity?>{};
+  static const int _maxLocCache = 512;
 
-  /// 将中国经纬度投影到 `[0, 1] x [0, 1]` 归一化矢量画布（北上南下）。
   static ({double x, double y}) projectChinaLatLng(double lat, double lng) {
-    final x = ((lng - chinaMinLng) / (chinaMaxLng - chinaMinLng)).clamp(
-      0.0,
-      1.0,
-    );
-    final y = (1.0 - (lat - chinaMinLat) / (chinaMaxLat - chinaMinLat)).clamp(
-      0.0,
-      1.0,
-    );
+    final x = ((lng - chinaMinLng) / (chinaMaxLng - chinaMinLng)).clamp(0.0, 1.0);
+    final y = (1.0 - (lat - chinaMinLat) / (chinaMaxLat - chinaMinLat)).clamp(0.0, 1.0);
     return (x: x, y: y);
   }
 
-  /// 全部离线城市列表（~380 座国内外城市）。
   static List<OfflineGeoCity> get cities => _cachedCities ??= _parseCities();
 
-  /// 中国 34 省级行政区精简矢量轮廓列表。
   static List<OfflineProvinceOutline> get chinaProvinces =>
       _cachedProvinces ??= _buildChinaProvinces();
 
@@ -131,26 +126,28 @@ class OfflineGeoCatalog {
     for (final c in cities) {
       map[c.name] = c;
     }
-    _cityByName = map;
-    return map;
+    return _cityByName = map;
   }
 
-  static List<({String token, OfflineGeoCity city})> get _sortedAliasIndex {
+  static List<({String token, RegExp? pattern, OfflineGeoCity city})>
+  get _sortedAliasIndex {
     if (_aliasIndex != null) return _aliasIndex!;
-    final entries = <({String token, OfflineGeoCity city})>[];
+    final entries = <({String token, RegExp? pattern, OfflineGeoCity city})>[];
+    void addToken(String token, OfflineGeoCity city) {
+      if (token.length <= 1) return;
+      final pattern = _isAsciiWord(token)
+          ? RegExp('(^|[^a-z])${RegExp.escape(token)}(\$|[^a-z])')
+          : null;
+      entries.add((token: token, pattern: pattern, city: city));
+    }
     for (final city in cities) {
-      entries.add((token: city.name.toLowerCase(), city: city));
+      addToken(city.name.toLowerCase(), city);
       for (final alias in city.aliases) {
-        final trimmed = alias.trim().toLowerCase();
-        if (trimmed.isNotEmpty) {
-          entries.add((token: trimmed, city: city));
-        }
+        addToken(alias.trim().toLowerCase(), city);
       }
     }
-    // 长词优先，避免短别名抢匹配（如「吉林市」优先于「吉林」）
     entries.sort((a, b) => b.token.length.compareTo(a.token.length));
-    _aliasIndex = entries;
-    return entries;
+    return _aliasIndex = entries;
   }
 
   /// 统一离线地理归因：优先手动补选 `resolvedCity` → EXIF GPS 最近邻 → 手写 `location` 文本匹配。
@@ -261,25 +258,25 @@ class OfflineGeoCatalog {
     return null;
   }
 
-  /// 按手写地点文本离线匹配城市与别名。
   static OfflineGeoCity? resolveFromLocationText(String rawLocation) {
-    final normalized = rawLocation.trim().toLowerCase();
-    if (normalized.isEmpty || _ignoredLocationTokens.contains(normalized)) {
-      return null;
+    final n = rawLocation.trim().toLowerCase();
+    if (n.isEmpty || _ignoredLocationTokens.contains(n)) return null;
+    if (_locCache.containsKey(n)) {
+      final hit = _locCache.remove(n);
+      _locCache[n] = hit;
+      return hit;
     }
-    for (final entry in _sortedAliasIndex) {
-      final token = entry.token;
-      if (token.length <= 1) continue;
-      if (_isAsciiWord(token)) {
-        final pattern = RegExp('(^|[^a-z])${RegExp.escape(token)}(\$|[^a-z])');
-        if (pattern.hasMatch(normalized)) {
-          return entry.city;
-        }
-      } else if (normalized.contains(token)) {
-        return entry.city;
+    OfflineGeoCity? matched;
+    for (final e in _sortedAliasIndex) {
+      final p = e.pattern;
+      if (p != null ? p.hasMatch(n) : n.contains(e.token)) {
+        matched = e.city;
+        break;
       }
     }
-    return null;
+    if (_locCache.length >= _maxLocCache) _locCache.remove(_locCache.keys.first);
+    _locCache[n] = matched;
+    return matched;
   }
 
   /// 供「秘密角落」手动补选城市搜索使用。

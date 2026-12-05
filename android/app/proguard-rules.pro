@@ -33,6 +33,14 @@
 -keep class com.withyou.couple_photo_prototype.SearchIndexTokenizer { *; }
 -keep class com.withyou.couple_photo_prototype.WaxEnvelopeCrypto { *; }
 -keep class com.withyou.couple_photo_prototype.WaxEnvelopeController { *; }
+-keep class com.withyou.couple_photo_prototype.VoiceNoteController { *; }
+-keep class com.withyou.couple_photo_prototype.VoiceNoteSupport { *; }
+-keep class com.withyou.couple_photo_prototype.WidgetSnapshotSupport { *; }
+-keep class com.withyou.couple_photo_prototype.WithYouWidgetRenderer { *; }
+-keep class com.withyou.couple_photo_prototype.StorageMaintenanceGate { *; }
+-keep class com.withyou.couple_photo_prototype.MotionPhotoParser { *; }
+-keep class com.withyou.couple_photo_prototype.LunarCalendarEngine { *; }
+-keep class com.withyou.couple_photo_prototype.ErrorClassifier { *; }
 
 # ML Kit Bundled（离线端侧识图 image-labeling:17.0.9 + face-detection:16.1.7）与 TFLite / VKP / ComponentRegistrar 反射保活
 -keep class com.google.mlkit.** { *; }

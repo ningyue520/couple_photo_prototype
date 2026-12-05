@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../config/test_lab_flags.dart';
@@ -136,6 +137,11 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
 
   DateTime get _now => (widget.clock ?? DateTime.now)();
 
+  AdaptivePhotoTheme get _liveTheme => AdaptivePhotoTheme.fromGalleryTheme(
+    themeId: widget.libraryStore.effectiveGalleryTheme(),
+    ambientTintEnabled: widget.libraryStore.ambientTintEnabled,
+  );
+
   @override
   void initState() {
     super.initState();
@@ -183,7 +189,8 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
     return lower.contains('/private_vault/') ||
         lower.contains('/vault_media/') ||
         lower.contains('/vault_thumbs/') ||
-        lower.endsWith('.wyv');
+        lower.endsWith('.wyv') ||
+        lower.endsWith('.wyvm');
   }
 
   static bool _isVaultLikeAlbumId(String? albumId) {
@@ -215,7 +222,9 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
     }
     if (pid != null && pid.isNotEmpty) {
       final matched = publicById[pid];
-      if (matched != null && !_isVaultLikePath(matched.photo.assetPath)) {
+      if (matched != null &&
+          !_isVaultLikePath(matched.photo.assetPath) &&
+          !_isVaultLikePath(matched.photo.motionVideoPath)) {
         return (state: _BucketPhotoVisualState.publicPhoto, entry: matched);
       }
       return (state: _BucketPhotoVisualState.deletedDegraded, entry: null);
@@ -251,7 +260,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
         : LoveBucketCatalog.findItem(widget.ritualsStore.bucketList, todayId);
     final remaining = widget.ritualsStore.remainingDurationUntilTomorrow(now);
     final countdown = _formatCountdownHhMm(remaining);
-    final theme = widget.theme;
+    final theme = _liveTheme;
 
     final action = await showDialog<String>(
       context: context,
@@ -372,7 +381,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
     GlassToast.show(
       context,
       '已将《${targetItem.title}》设为明日约定',
-      theme: widget.theme,
+      theme: _liveTheme,
       icon: Icons.event_available_outlined,
     );
   }
@@ -380,6 +389,8 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
   Future<void> _openLightUpFlow(
     BucketListItemDef item, {
     BucketCompletionRecord? existing,
+    LibraryPhotoEntry? prefillEntry,
+    String? prefillNote,
     bool isLiveCaptured = false,
   }) async {
     final now = _now;
@@ -394,13 +405,13 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
 
     final selection = await showBucketPhotoPickerSheet(
       context,
-      theme: widget.theme,
+      theme: _liveTheme,
       libraryStore: widget.libraryStore,
       ritualsStore: widget.ritualsStore,
       item: item,
-      initialNote: existing?.note ?? '',
-      initialPhotoId: existing?.photoId,
-      initialLocation: existing?.locationLabel,
+      initialNote: prefillNote ?? existing?.note ?? '',
+      initialPhotoId: prefillEntry?.photo.id ?? existing?.photoId,
+      initialLocation: prefillEntry?.photo.location ?? existing?.locationLabel,
       isWeeklyPromiseToday: isWeeklyToday,
       isLiveCaptured: isLiveCaptured,
       visionService: _vision,
@@ -415,7 +426,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
       final albumId = widget.libraryStore.albums.firstOrNull?.albumId;
       await openTimeFrameCameraPage(
         context,
-        theme: widget.theme,
+        theme: _liveTheme,
         libraryStore: widget.libraryStore,
         initialTargetAlbumId: albumId,
       );
@@ -430,15 +441,9 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
       if (newlyCaptured != null) {
         await _openLightUpFlow(
           item,
-          existing: BucketCompletionRecord(
-            itemId: item.id,
-            completedAtMs: now.millisecondsSinceEpoch,
-            photoId: newlyCaptured.photo.id,
-            albumId: newlyCaptured.album.albumId,
-            photoPathSnapshot: newlyCaptured.photo.assetPath,
-            note: selection.note,
-            locationLabel: newlyCaptured.photo.location,
-          ),
+          existing: existing,
+          prefillEntry: newlyCaptured,
+          prefillNote: selection.note,
           isLiveCaptured: true,
         );
       }
@@ -464,7 +469,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
       existing == null
           ? '已盖章点亮「${item.title}」'
           : '已更新「${item.title}」票根',
-      theme: widget.theme,
+      theme: _liveTheme,
       icon: Icons.auto_awesome_rounded,
     );
 
@@ -503,7 +508,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
       showBonusHint
           ? '第二卷《深海与共鸣》已翻开 · 赠今日新卷首件点亮礼遇'
           : '第二卷《深海与共鸣》已为你翻开',
-      theme: widget.theme,
+      theme: _liveTheme,
       icon: Icons.auto_awesome_rounded,
     );
   }
@@ -525,16 +530,13 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
         transitionDuration: Duration(milliseconds: reduceMotion ? 150 : 300),
         pageBuilder: (dialogCtx, _, _) {
           return _Volume2HiddenCeremonyOverlay(
-            theme: widget.theme,
+            theme: _liveTheme,
             onCommitUnlock: () => widget.ritualsStore.unlockVolume2(now: _now),
           );
         },
         transitionBuilder: (ctx, animation, _, child) {
           return FadeTransition(
-            opacity: CurvedAnimation(
-              parent: animation,
-              curve: Curves.easeOutCubic,
-            ),
+            opacity: animation.drive(CurveTween(curve: Curves.easeOutCubic)),
             child: child,
           );
         },
@@ -559,7 +561,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
   Future<void> _openBucketTestLabSheet() async {
     if (!kWithYouTestLabEnabled) return;
     V3HapticsBridge.trigger('light_tap');
-    final theme = widget.theme;
+    final theme = _liveTheme;
     final action = await showModalBottomSheet<String>(
       context: context,
       backgroundColor: Colors.transparent,
@@ -735,7 +737,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
         transitionDuration: Duration(milliseconds: reduceMotion ? 150 : 300),
         pageBuilder: (dialogCtx, _, _) {
           return _Volume2HiddenCeremonyOverlay(
-            theme: widget.theme,
+            theme: _liveTheme,
             onCommitUnlock: () async {
               if (widget.ritualsStore.isVolume1Completed) {
                 return widget.ritualsStore.unlockVolume2(now: _now);
@@ -746,10 +748,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
         },
         transitionBuilder: (ctx, animation, _, child) {
           return FadeTransition(
-            opacity: CurvedAnimation(
-              parent: animation,
-              curve: Curves.easeOutCubic,
-            ),
+            opacity: animation.drive(CurveTween(curve: Curves.easeOutCubic)),
             child: child,
           );
         },
@@ -777,7 +776,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
     LibraryPhotoEntry? entry,
   ) async {
     V3HapticsBridge.trigger('light_tap');
-    final theme = widget.theme;
+    final theme = _liveTheme;
     final isTodayItem = widget.ritualsStore.isCompletedToday(item.id, _now);
 
     final action = await showModalBottomSheet<String>(
@@ -875,15 +874,28 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
                                   color: const Color(0xFFD4A24C)
                                       .withValues(alpha: 0.18),
                                 ),
-                                child: Text(
-                                  '现场打卡 ✨',
-                                  style: ThemeTypography.metaStyle(
-                                    color: theme.isLight
-                                        ? const Color(0xFF946616)
-                                        : const Color(0xFFF3CF88),
-                                    fontSize: 10.4,
-                                    fontWeight: FontWeight.w600,
-                                  ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    Icon(
+                                      Icons.auto_awesome_rounded,
+                                      size: 11,
+                                      color: theme.isLight
+                                          ? const Color(0xFF946616)
+                                          : const Color(0xFFF3CF88),
+                                    ),
+                                    const SizedBox(width: 3),
+                                    Text(
+                                      '现场打卡',
+                                      style: ThemeTypography.metaStyle(
+                                        color: theme.isLight
+                                            ? const Color(0xFF946616)
+                                            : const Color(0xFFF3CF88),
+                                        fontSize: 10.4,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
                           ],
@@ -1000,6 +1012,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
             interactionStore: widget.interactionStore,
             libraryStore: widget.libraryStore,
             thumbnailProviders: const <String, ImageProvider>{},
+            ritualsStore: widget.ritualsStore,
           ),
         ),
       );
@@ -1013,7 +1026,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
           isTodayItem
               ? '已撤销今日点亮，今日打卡名额已释放'
               : '已取消点亮「${item.title}」',
-          theme: widget.theme,
+          theme: _liveTheme,
           icon: Icons.info_outline_rounded,
         );
       }
@@ -1038,7 +1051,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
       GlassToast.show(
         context,
         '当前清单已全部点亮！可以前往「我们的续篇」续写专属小事',
-        theme: widget.theme,
+        theme: _liveTheme,
         icon: Icons.auto_awesome_rounded,
       );
       return;
@@ -1048,7 +1061,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
     final result = await showDialog<({String action, BucketListItemDef item})>(
       context: context,
       builder: (dCtx) {
-        final theme = widget.theme;
+        final theme = _liveTheme;
         return StatefulBuilder(
           builder: (dCtx, setDialogState) {
             return AlertDialog(
@@ -1126,7 +1139,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
                   ),
                   const SizedBox(height: 8),
                   Text(
-                    '设为「本周约定」并在约定当天现拍点亮，可额外点亮「现场打卡 ✨」金色徽章',
+                    '设为「本周约定」并在约定当天现拍点亮，可额外点亮「现场打卡」金色徽章',
                     style: ThemeTypography.metaStyle(
                       color: theme.textSecondary.withValues(alpha: 0.8),
                       fontSize: 11,
@@ -1198,8 +1211,8 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
       if (!mounted) return;
       GlassToast.show(
         context,
-        '已将《${result.item.title}》设为本周约定，今日现拍点亮可获「现场打卡 ✨」',
-        theme: widget.theme,
+        '已将《${result.item.title}》设为本周约定，今日现拍点亮可获「现场打卡」金色徽章',
+        theme: _liveTheme,
         icon: Icons.auto_awesome_rounded,
       );
     } else if (result.action == 'light') {
@@ -1214,7 +1227,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
     >(
       context: context,
       builder: (dCtx) => _CustomBucketItemDialog(
-        theme: widget.theme,
+        theme: _liveTheme,
         editing: editing,
       ),
     );
@@ -1229,7 +1242,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
         GlassToast.show(
           context,
           '已新增至「我们的续篇」',
-          theme: widget.theme,
+          theme: _liveTheme,
           icon: Icons.check_circle_outline_rounded,
         );
       }
@@ -1244,7 +1257,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
         GlassToast.show(
           context,
           '已更新「${result.title}」',
-          theme: widget.theme,
+          theme: _liveTheme,
           icon: Icons.check_circle_outline_rounded,
         );
       }
@@ -1253,7 +1266,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
 
   Future<void> _openItemOptionsSheet(BucketListItemDef item) async {
     V3HapticsBridge.trigger('light_tap');
-    final theme = widget.theme;
+    final theme = _liveTheme;
     final state = widget.ritualsStore.bucketList;
     final isHidden = state.isHidden(item.id);
     CustomBucketItem? customMatch;
@@ -1356,7 +1369,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
         GlassToast.show(
           context,
           '已将《${item.title}》设为明日约定',
-          theme: widget.theme,
+          theme: _liveTheme,
           icon: Icons.event_available_outlined,
         );
       }
@@ -1368,7 +1381,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
         GlassToast.show(
           context,
           '已删除「${customMatch.title}」',
-          theme: widget.theme,
+          theme: _liveTheme,
           icon: Icons.delete_outline_rounded,
         );
       }
@@ -1378,7 +1391,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
         GlassToast.show(
           context,
           isHidden ? '已恢复显示「${item.title}」' : '已隐藏「${item.title}」',
-          theme: widget.theme,
+          theme: _liveTheme,
           icon: Icons.check_circle_outline_rounded,
         );
       }
@@ -1387,7 +1400,6 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = widget.theme;
     final vaultStore = VaultScope.maybeOf(context);
     final listenables = <Listenable>[
       widget.ritualsStore,
@@ -1398,11 +1410,19 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
     return AnimatedBuilder(
       animation: Listenable.merge(listenables),
       builder: (context, _) {
-        final media = MediaQuery.of(context);
-        final screenWidth = media.size.width;
-        final dpr = media.devicePixelRatio;
+        final theme = _liveTheme;
+        final screenWidth = MediaQuery.sizeOf(context).width;
+        final dpr = MediaQuery.devicePixelRatioOf(context);
+        final textScale = MediaQuery.textScalerOf(context).scale(1.0);
         final bool compact = screenWidth <= 345;
         final double hPad = compact ? 14.0 : 18.0;
+        final double tileWidth = ((screenWidth - hPad * 2 - 10.0) / 2.0)
+            .clamp(120.0, 260.0);
+        final double clampedScale = textScale.clamp(1.0, 1.35);
+        final double gridMainAxisExtent = math.max(
+          196.0,
+          tileWidth / (compact ? 0.72 : 0.78) + (clampedScale - 1.0) * 34.0,
+        );
         final state = widget.ritualsStore.bucketList;
         final now = _now;
         final todayDoneId = widget.ritualsStore.todayCompletedItemId(now);
@@ -1479,10 +1499,19 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
             vol2Unlocked ? effectiveVolume.fullTitle : '我们的续篇 · 专属心愿',
         };
 
-        return Scaffold(
-          key: const Key('love_bucket_list_page'),
-          backgroundColor: theme.canvasBase,
-          body: SafeArea(
+        return AnnotatedRegion<SystemUiOverlayStyle>(
+          value: SystemUiOverlayStyle(
+            statusBarColor: Colors.transparent,
+            statusBarIconBrightness: theme.statusBarIconBrightness,
+            statusBarBrightness:
+                theme.isLight ? Brightness.light : Brightness.dark,
+            systemNavigationBarColor: theme.canvasBase,
+            systemNavigationBarIconBrightness: theme.statusBarIconBrightness,
+          ),
+          child: Scaffold(
+            key: const Key('love_bucket_list_page'),
+            backgroundColor: theme.canvasBase,
+            body: SafeArea(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
@@ -1607,74 +1636,80 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
                 // 顶部卷别切换胶囊（未解锁时严格 2 段零剧透，解锁后自然舒展为 3 段无锁头）
                 Padding(
                   padding: EdgeInsets.fromLTRB(hPad, 2, hPad, 8),
-                  child: Container(
-                    key: const Key('bucket_volume_segment_bar'),
-                    padding: const EdgeInsets.all(3),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(999),
-                      color: theme.surfaceSecondary,
-                      border: Border.all(
-                        color: theme.cardBorderColor,
-                        width: theme.cardBorderWidth,
+                  child: MediaQuery.withClampedTextScaling(
+                    maxScaleFactor: 1.2,
+                    child: Container(
+                      key: const Key('bucket_volume_segment_bar'),
+                      padding: const EdgeInsets.all(3),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(999),
+                        color: theme.surfaceSecondary,
+                        border: Border.all(
+                          color: theme.cardBorderColor,
+                          width: theme.cardBorderWidth,
+                        ),
                       ),
-                    ),
-                    child: Row(
-                      children: visibleVolumes.map((vol) {
-                        final active = effectiveVolume == vol;
-                        final label = vol2Unlocked
-                            ? switch (vol) {
-                                BucketVolume.volume1 => '一·初见烟火',
-                                BucketVolume.volume2 => '二·深海共鸣',
-                                BucketVolume.volume3 => '我们的续篇',
-                              }
-                            : switch (vol) {
-                                BucketVolume.volume1 => '恋爱百事',
-                                BucketVolume.volume2 => '恋爱百事',
-                                BucketVolume.volume3 => '我们的续篇',
-                              };
-                        return Expanded(
-                          child: GestureDetector(
-                            key: ValueKey<String>(
-                              'bucket_volume_tab_${vol.volumeNumber}',
-                            ),
-                            behavior: HitTestBehavior.opaque,
-                            onTap: () {
-                              V3HapticsBridge.trigger('light_tap');
-                              setState(() {
-                                _selectedVolume = vol;
-                                _selectedChapter = null;
-                              });
-                            },
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 6,
-                                vertical: 6.5,
+                      child: Row(
+                        children: visibleVolumes.map((vol) {
+                          final active = effectiveVolume == vol;
+                          final label = vol2Unlocked
+                              ? switch (vol) {
+                                  BucketVolume.volume1 => '一·初见烟火',
+                                  BucketVolume.volume2 => '二·深海共鸣',
+                                  BucketVolume.volume3 => '我们的续篇',
+                                }
+                              : switch (vol) {
+                                  BucketVolume.volume1 => '恋爱百事',
+                                  BucketVolume.volume2 => '恋爱百事',
+                                  BucketVolume.volume3 => '我们的续篇',
+                                };
+                          return Expanded(
+                            child: GestureDetector(
+                              key: ValueKey<String>(
+                                'bucket_volume_tab_${vol.volumeNumber}',
                               ),
-                              alignment: Alignment.center,
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(999),
-                                color: active
-                                    ? theme.paperFrameBg
-                                    : Colors.transparent,
-                              ),
-                              child: Text(
-                                label,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: ThemeTypography.metaStyle(
+                              behavior: HitTestBehavior.opaque,
+                              onTap: () {
+                                V3HapticsBridge.trigger('light_tap');
+                                setState(() {
+                                  _selectedVolume = vol;
+                                  _selectedChapter = null;
+                                });
+                              },
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 6.5,
+                                ),
+                                alignment: Alignment.center,
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(999),
                                   color: active
-                                      ? theme.textPrimary
-                                      : theme.textSecondary,
-                                  fontSize: compact ? 11.2 : 11.8,
-                                  fontWeight: active
-                                      ? FontWeight.w600
-                                      : FontWeight.w500,
+                                      ? theme.paperFrameBg
+                                      : Colors.transparent,
+                                ),
+                                child: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  child: Text(
+                                    label,
+                                    maxLines: 1,
+                                    softWrap: false,
+                                    style: ThemeTypography.metaStyle(
+                                      color: active
+                                          ? theme.textPrimary
+                                          : theme.textSecondary,
+                                      fontSize: compact ? 11.2 : 11.8,
+                                      fontWeight: active
+                                          ? FontWeight.w600
+                                          : FontWeight.w500,
+                                    ),
+                                  ),
                                 ),
                               ),
                             ),
-                          ),
-                        );
-                      }).toList(growable: false),
+                          );
+                        }).toList(growable: false),
+                      ),
                     ),
                   ),
                 ),
@@ -2008,17 +2043,16 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
                         ),
                       ),
 
-                      // 篇章横滑切换胶囊（续篇页隐藏）
+                      // 篇章横滑切换胶囊（续篇页隐藏；去掉固定高度，随字号自然撑开零裁切）
                       if (effectiveVolume != BucketVolume.volume3)
                         SliverToBoxAdapter(
                           child: Padding(
                             padding: const EdgeInsets.only(bottom: 12),
-                            child: SizedBox(
-                              height: 34,
-                              child: ListView(
-                                scrollDirection: Axis.horizontal,
-                                physics: const BouncingScrollPhysics(),
-                                padding: EdgeInsets.symmetric(horizontal: hPad),
+                            child: SingleChildScrollView(
+                              scrollDirection: Axis.horizontal,
+                              physics: const BouncingScrollPhysics(),
+                              padding: EdgeInsets.symmetric(horizontal: hPad),
+                              child: Row(
                                 children: <Widget>[
                                   _buildChapterChip(null, '全部篇章', theme),
                                   for (final ch in volumeChapters) ...<Widget>[
@@ -2102,7 +2136,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
                               crossAxisCount: 2,
                               crossAxisSpacing: 10,
                               mainAxisSpacing: 10,
-                              childAspectRatio: compact ? 0.70 : 0.76,
+                              mainAxisExtent: gridMainAxisExtent,
                             ),
                             itemBuilder: (context, index) {
                               final item = filteredItems[index];
@@ -2170,6 +2204,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
                 ),
               ],
             ),
+          ),
           ),
         );
       },
@@ -2475,9 +2510,11 @@ class _Volume2HiddenCeremonyOverlayState
         fit: StackFit.expand,
         children: <Widget>[
           if (!reduceMotion)
-            BackdropFilter(
-              filter: ui.ImageFilter.blur(sigmaX: 10, sigmaY: 10),
-              child: const SizedBox.expand(),
+            RepaintBoundary(
+              child: BackdropFilter(
+                filter: ui.ImageFilter.blur(sigmaX: 10, sigmaY: 10),
+                child: const SizedBox.expand(),
+              ),
             ),
           SafeArea(
             child: Center(
@@ -2903,11 +2940,25 @@ class _CustomBucketItemDialogState extends State<_CustomBucketItemDialog> {
               key: const Key('bucket_custom_title_input'),
               controller: _titleCtrl,
               maxLength: 32,
+              cursorColor: theme.accent,
               style: TextStyle(color: theme.textPrimary, fontSize: 14),
               decoration: InputDecoration(
                 labelText: '小事标题',
                 labelStyle: TextStyle(color: theme.textSecondary),
                 hintText: '例如：一起去冰岛追极光',
+                hintStyle: TextStyle(
+                  color: theme.textSecondary.withValues(alpha: 0.72),
+                ),
+                counterStyle: TextStyle(
+                  color: theme.textSecondary,
+                  fontSize: 11,
+                ),
+                enabledBorder: UnderlineInputBorder(
+                  borderSide: BorderSide(color: theme.cardBorderColor),
+                ),
+                focusedBorder: UnderlineInputBorder(
+                  borderSide: BorderSide(color: theme.accent, width: 1.4),
+                ),
               ),
             ),
             const SizedBox(height: 6),
@@ -2915,11 +2966,25 @@ class _CustomBucketItemDialogState extends State<_CustomBucketItemDialog> {
               key: const Key('bucket_custom_subtitle_input'),
               controller: _subCtrl,
               maxLength: 50,
+              cursorColor: theme.accent,
               style: TextStyle(color: theme.textPrimary, fontSize: 13.5),
               decoration: InputDecoration(
                 labelText: '心愿副标（选填）',
                 labelStyle: TextStyle(color: theme.textSecondary),
                 hintText: '写一句只属于你们的期待',
+                hintStyle: TextStyle(
+                  color: theme.textSecondary.withValues(alpha: 0.72),
+                ),
+                counterStyle: TextStyle(
+                  color: theme.textSecondary,
+                  fontSize: 11,
+                ),
+                enabledBorder: UnderlineInputBorder(
+                  borderSide: BorderSide(color: theme.cardBorderColor),
+                ),
+                focusedBorder: UnderlineInputBorder(
+                  borderSide: BorderSide(color: theme.accent, width: 1.4),
+                ),
               ),
             ),
             const SizedBox(height: 10),
@@ -3025,125 +3090,163 @@ class _BucketAchievementCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final completed = record != null;
 
-    return GestureDetector(
-      onLongPress: onLongPress,
-      child: SpringPressable(
-        onTap: onTap,
-        borderRadius: 16,
-        pressedScale: 0.975,
-        rippleColor: theme.accent,
-        child: Opacity(
-          opacity: isHidden ? 0.55 : 1.0,
-          child: Container(
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(16),
-              color: completed ? theme.paperFrameBg : theme.cardSurfaceBg,
-              border: Border.all(
-                color: completed
-                    ? theme.accent.withValues(alpha: 0.42)
-                    : theme.cardBorderColor,
-                width: completed ? 0.9 : theme.cardBorderWidth,
+    return MediaQuery.withClampedTextScaling(
+      maxScaleFactor: 1.15,
+      child: GestureDetector(
+        onLongPress: onLongPress,
+        child: SpringPressable(
+          onTap: onTap,
+          borderRadius: 16,
+          pressedScale: 0.975,
+          rippleColor: theme.accent,
+          child: Opacity(
+            opacity: isHidden ? 0.55 : 1.0,
+            child: Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(16),
+                color: completed ? theme.paperFrameBg : theme.cardSurfaceBg,
+                border: Border.all(
+                  color: completed
+                      ? theme.accent.withValues(alpha: 0.42)
+                      : theme.cardBorderColor,
+                  width: completed ? 0.9 : theme.cardBorderWidth,
+                ),
               ),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                Row(
-                  children: <Widget>[
-                    Text(
-                      item.codeLabel,
-                      style: ThemeTypography.metaStyle(
-                        color: completed ? theme.accent : theme.textSecondary,
-                        fontSize: 10.5,
-                        fontWeight: FontWeight.w600,
-                      ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
-                    ),
-                    const Spacer(),
-                    if (record?.isLiveOnSite == true)
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 5,
-                          vertical: 1.5,
-                        ),
-                        margin: const EdgeInsets.only(right: 4),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(999),
-                          color: const Color(0xFFD4A24C)
-                              .withValues(alpha: 0.20),
-                        ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  Row(
+                    children: <Widget>[
+                      Expanded(
                         child: Text(
-                          '现场 ✨',
-                          style: ThemeTypography.metaStyle(
-                            color: theme.isLight
-                                ? const Color(0xFF946616)
-                                : const Color(0xFFF3CF88),
-                            fontSize: 8.8,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      )
-                    else if (isTodayCompleted)
-                      Padding(
-                        padding: const EdgeInsets.only(right: 4),
-                        child: Text(
-                          '今日',
-                          style: ThemeTypography.metaStyle(
-                            color: theme.accent,
-                            fontSize: 9.5,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      )
-                    else if (isWeeklyPromise || isTomorrowPromise)
-                      Padding(
-                        padding: const EdgeInsets.only(right: 4),
-                        child: Text(
-                          isWeeklyPromise ? '本周约' : '明日约',
-                          style: ThemeTypography.metaStyle(
-                            color: theme.accent,
-                            fontSize: 9.2,
+                          item.codeLabel,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: ThemeTypography.monoMetaStyle(
+                            color: completed
+                                ? theme.accent
+                                : theme.textSecondary,
+                            fontSize: 10.5,
                             fontWeight: FontWeight.w600,
                           ),
                         ),
                       ),
-                    Icon(
-                      completed
-                          ? Icons.check_circle_rounded
-                          : Icons.radio_button_unchecked_rounded,
-                      size: 15,
-                      color: completed
-                          ? theme.accent
-                          : theme.textSecondary.withValues(alpha: 0.45),
+                      if (record?.isLiveOnSite == true)
+                        Flexible(
+                          flex: 0,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 5,
+                              vertical: 1.5,
+                            ),
+                            margin: const EdgeInsets.only(left: 4, right: 4),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(999),
+                              color: const Color(0xFFD4A24C)
+                                  .withValues(alpha: 0.20),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                Icon(
+                                  Icons.auto_awesome_rounded,
+                                  size: 9.5,
+                                  color: theme.isLight
+                                      ? const Color(0xFF946616)
+                                      : const Color(0xFFF3CF88),
+                                ),
+                                const SizedBox(width: 2),
+                                Text(
+                                  '现场',
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  style: ThemeTypography.metaStyle(
+                                    color: theme.isLight
+                                        ? const Color(0xFF946616)
+                                        : const Color(0xFFF3CF88),
+                                    fontSize: 8.8,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        )
+                      else if (isTodayCompleted)
+                        Flexible(
+                          flex: 0,
+                          child: Padding(
+                            padding: const EdgeInsets.only(left: 4, right: 4),
+                            child: Text(
+                              '今日',
+                              maxLines: 1,
+                              softWrap: false,
+                              style: ThemeTypography.metaStyle(
+                                color: theme.accent,
+                                fontSize: 9.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        )
+                      else if (isWeeklyPromise || isTomorrowPromise)
+                        Flexible(
+                          flex: 0,
+                          child: Padding(
+                            padding: const EdgeInsets.only(left: 4, right: 4),
+                            child: Text(
+                              isWeeklyPromise ? '本周约' : '明日约',
+                              maxLines: 1,
+                              softWrap: false,
+                              style: ThemeTypography.metaStyle(
+                                color: theme.accent,
+                                fontSize: 9.2,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        )
+                      else
+                        const SizedBox(width: 4),
+                      Icon(
+                        completed
+                            ? Icons.check_circle_rounded
+                            : Icons.radio_button_unchecked_rounded,
+                        size: 15,
+                        color: completed
+                            ? theme.accent
+                            : theme.textSecondary.withValues(alpha: 0.45),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Expanded(child: _buildVisualSlot()),
+                  const SizedBox(height: 8),
+                  Text(
+                    item.title,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.bodyStyle(
+                      color: theme.textPrimary,
+                      fontSize: 12.8,
+                      fontWeight: FontWeight.w600,
                     ),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                Expanded(child: _buildVisualSlot()),
-                const SizedBox(height: 8),
-                Text(
-                  item.title,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.bodyStyle(
-                    color: theme.textPrimary,
-                    fontSize: 12.8,
-                    fontWeight: FontWeight.w600,
                   ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  completed && record!.note.trim().isNotEmpty
-                      ? record!.note.trim()
-                      : item.subtitle,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.metaStyle(
-                    color: theme.textSecondary,
-                    fontSize: 10.6,
+                  const SizedBox(height: 2),
+                  Text(
+                    completed && record!.note.trim().isNotEmpty
+                        ? record!.note.trim()
+                        : item.subtitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.metaStyle(
+                      color: theme.textSecondary,
+                      fontSize: 10.6,
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
@@ -3200,6 +3303,7 @@ class _BucketAchievementCard extends StatelessWidget {
             logicalScreenWidth: screenWidth * 0.45,
             devicePixelRatio: dpr,
             isAnimated: photoEntry!.photo.isAnimatedImage,
+            sha256: photoEntry!.photo.sha256,
           ),
           fit: BoxFit.cover,
           gaplessPlayback: true,
@@ -3356,241 +3460,275 @@ class _BucketQuickLightSheetBodyState
 
   @override
   Widget build(BuildContext context) {
-    final theme = widget.theme;
-    final media = MediaQuery.of(context);
-    final maxH = (media.size.height - media.viewInsets.bottom - 24).clamp(
-      280.0,
-      media.size.height * 0.82,
-    );
-    final candidates = _orderedCandidates();
-    final state = widget.ritualsStore.bucketList;
-    final boundItemId = widget.ritualsStore.findItemBoundToPhoto(
-      widget.entry.photo.id,
-    );
-    final boundTitle = boundItemId == null
-        ? null
-        : (LoveBucketCatalog.findItem(state, boundItemId)?.title ?? boundItemId);
+    return AnimatedBuilder(
+      animation: widget.libraryStore,
+      builder: (context, _) {
+        final theme = AdaptivePhotoTheme.fromGalleryTheme(
+          themeId: widget.libraryStore.effectiveGalleryTheme(),
+          ambientTintEnabled: widget.libraryStore.ambientTintEnabled,
+        );
+        final screenHeight = MediaQuery.sizeOf(context).height;
+        final viewInsetsBottom = MediaQuery.viewInsetsOf(context).bottom;
+        final safeBottom = MediaQuery.paddingOf(context).bottom;
+        final bottomOffset = math.max(viewInsetsBottom, safeBottom);
+        final maxH = (screenHeight - bottomOffset - 24).clamp(
+          260.0,
+          screenHeight * 0.82,
+        );
+        final candidates = _orderedCandidates();
+        final state = widget.ritualsStore.bucketList;
+        final boundItemId = widget.ritualsStore.findItemBoundToPhoto(
+          widget.entry.photo.id,
+        );
+        final boundTitle = boundItemId == null
+            ? null
+            : (LoveBucketCatalog.findItem(state, boundItemId)?.title ??
+                boundItemId);
 
-    return Padding(
-      padding: EdgeInsets.fromLTRB(10, 0, 10, media.viewInsets.bottom + 10),
-      child: ConstrainedBox(
-        constraints: BoxConstraints(maxHeight: maxH),
-        child: Container(
-          key: const Key('bucket_quick_light_sheet'),
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-          decoration: BoxDecoration(
-            color: theme.paperFrameBg,
-            borderRadius: BorderRadius.circular(24),
-            border: Border.all(
-              color: theme.cardBorderColor,
-              width: theme.cardBorderWidth,
-            ),
-          ),
-          child: Material(
-            type: MaterialType.transparency,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                Row(
+        return Padding(
+          padding: EdgeInsets.fromLTRB(10, 0, 10, bottomOffset + 10),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: maxH),
+            child: Container(
+              key: const Key('bucket_quick_light_sheet'),
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+              decoration: BoxDecoration(
+                color: theme.paperFrameBg,
+                borderRadius: BorderRadius.circular(24),
+                border: Border.all(
+                  color: theme.cardBorderColor,
+                  width: theme.cardBorderWidth,
+                ),
+              ),
+              child: Material(
+                type: MaterialType.transparency,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: <Widget>[
-                    Expanded(
-                      child: Text(
-                        '用这张照片点亮恋爱小事',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: ThemeTypography.sectionHeadingStyle(
-                          color: theme.textPrimary,
-                          fontSize: 15.5,
-                          fontWeight: FontWeight.w600,
+                    Row(
+                      children: <Widget>[
+                        Expanded(
+                          child: Text(
+                            '用这张照片点亮恋爱小事',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.sectionHeadingStyle(
+                              color: theme.textPrimary,
+                              fontSize: 15.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                        Semantics(
+                          button: true,
+                          label: '关闭',
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: () => Navigator.of(context).pop(),
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(
+                                minWidth: 44,
+                                minHeight: 44,
+                              ),
+                              child: Center(
+                                child: Container(
+                                  width: 28,
+                                  height: 28,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    color: theme.surfaceSecondary,
+                                  ),
+                                  child: Icon(
+                                    Icons.close_rounded,
+                                    size: 16,
+                                    color: theme.textSecondary,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (boundTitle != null) ...<Widget>[
+                      const SizedBox(height: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 7,
+                        ),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(12),
+                          color: theme.accent.withValues(
+                            alpha: theme.isLight ? 0.10 : 0.20,
+                          ),
+                        ),
+                        child: Text(
+                          '这张照片已点亮《$boundTitle》，每张照片仅限绑定 1 件小事',
+                          style: ThemeTypography.metaStyle(
+                            color: theme.textPrimary,
+                            fontSize: 11.4,
+                          ),
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 8),
+                    Container(
+                      constraints: const BoxConstraints(minHeight: 38),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(999),
+                        color: theme.cardSurfaceBg,
+                        border: Border.all(
+                          color: theme.cardBorderColor,
+                          width: theme.cardBorderWidth,
+                        ),
+                      ),
+                      child: TextField(
+                        controller: _searchCtrl,
+                        onChanged: (v) => setState(() => _query = v),
+                        cursorColor: theme.accent,
+                        style: TextStyle(color: theme.textPrimary, fontSize: 13.5),
+                        decoration: InputDecoration(
+                          isDense: true,
+                          contentPadding: const EdgeInsets.symmetric(vertical: 8),
+                          border: InputBorder.none,
+                          hintText: '搜索想点亮的小事…',
+                          hintStyle: TextStyle(
+                            color: theme.textSecondary.withValues(alpha: 0.7),
+                            fontSize: 13,
+                          ),
                         ),
                       ),
                     ),
-                    SpringPressable(
-                      onTap: () => Navigator.of(context).pop(),
-                      borderRadius: 999,
-                      rippleColor: theme.accent,
-                      child: Container(
-                        width: 28,
-                        height: 28,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: theme.surfaceSecondary,
-                        ),
-                        child: Icon(
-                          Icons.close_rounded,
-                          size: 16,
-                          color: theme.textSecondary,
+                    const SizedBox(height: 10),
+                    Flexible(
+                      child: BoundedLazyList(
+                        itemCount: candidates.length,
+                        estimatedItemExtent: 54,
+                        child: ListView.separated(
+                          itemCount: candidates.length,
+                          separatorBuilder: (_, _) =>
+                              Divider(height: 1, color: theme.dividerColor),
+                          itemBuilder: (context, idx) {
+                            final item = candidates[idx];
+                            final done = state.isCompleted(item.id);
+                            return ListTile(
+                              key: ValueKey<String>(
+                                'bucket_quick_item_${item.id}',
+                              ),
+                              dense: true,
+                              contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 2,
+                                vertical: 2,
+                              ),
+                              leading: Text(
+                                item.codeLabel,
+                                style: ThemeTypography.monoMetaStyle(
+                                  color: done
+                                      ? theme.textSecondary
+                                      : theme.accent,
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              title: Text(
+                                item.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ThemeTypography.bodyStyle(
+                                  color: theme.textPrimary,
+                                  fontSize: 13.5,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                              trailing: Icon(
+                                done
+                                    ? Icons.check_circle_rounded
+                                    : Icons.add_circle_outline_rounded,
+                                size: 18,
+                                color: done
+                                    ? theme.textSecondary
+                                    : theme.accent,
+                              ),
+                              onTap: () async {
+                                final now = DateTime.now();
+                                final alreadyBound = widget.ritualsStore
+                                    .findItemBoundToPhoto(
+                                  widget.entry.photo.id,
+                                  excludeItemId: item.id,
+                                );
+                                if (alreadyBound != null) {
+                                  final title = LoveBucketCatalog.findItem(
+                                    state,
+                                    alreadyBound,
+                                  )?.title;
+                                  GlassToast.show(
+                                    context,
+                                    '这张照片已点亮《${title ?? alreadyBound}》，换一张专属瞬间吧',
+                                    theme: theme,
+                                    icon: Icons.photo_library_outlined,
+                                  );
+                                  return;
+                                }
+                                if (!done &&
+                                    !widget.ritualsStore.canCompleteToday(
+                                      item.id,
+                                      now,
+                                    )) {
+                                  final rem = _formatCountdownHhMm(
+                                    widget.ritualsStore
+                                        .remainingDurationUntilTomorrow(now),
+                                  );
+                                  GlassToast.show(
+                                    context,
+                                    '今天已经点亮过 1 件小事啦 · 距明日可打卡还剩 $rem',
+                                    theme: theme,
+                                    icon: Icons.hourglass_bottom_rounded,
+                                  );
+                                  return;
+                                }
+                                await widget.ritualsStore.completeBucketItem(
+                                  itemId: item.id,
+                                  photoId: widget.entry.photo.id,
+                                  albumId: widget.entry.album.albumId,
+                                  photoPathSnapshot:
+                                      widget.entry.photo.assetPath,
+                                  note:
+                                      widget.entry.photo.caption.trim().isNotEmpty
+                                          ? widget.entry.photo.caption.trim()
+                                          : '把这一帧温柔瞬间收进恋爱百事志',
+                                  locationLabel: widget.entry.photo.location,
+                                  now: now,
+                                );
+                                if (!context.mounted) return;
+                                Navigator.of(context).pop();
+                                if (widget.hostContext.mounted) {
+                                  V3HapticsBridge.trigger('heart_bloom');
+                                  GlassToast.show(
+                                    widget.hostContext,
+                                    '已用这张照片点亮「${item.title}」',
+                                    theme: theme,
+                                    icon: Icons.auto_awesome_rounded,
+                                  );
+                                }
+                              },
+                            );
+                          },
                         ),
                       ),
                     ),
                   ],
                 ),
-                if (boundTitle != null) ...<Widget>[
-                  const SizedBox(height: 8),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 7,
-                    ),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(12),
-                      color: theme.accent.withValues(
-                        alpha: theme.isLight ? 0.10 : 0.20,
-                      ),
-                    ),
-                    child: Text(
-                      '这张照片已点亮《$boundTitle》，每张照片仅限绑定 1 件小事',
-                      style: ThemeTypography.metaStyle(
-                        color: theme.textPrimary,
-                        fontSize: 11.4,
-                      ),
-                    ),
-                  ),
-                ],
-                const SizedBox(height: 10),
-                Container(
-                  height: 38,
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(999),
-                    color: theme.cardSurfaceBg,
-                    border: Border.all(
-                      color: theme.cardBorderColor,
-                      width: theme.cardBorderWidth,
-                    ),
-                  ),
-                  child: TextField(
-                    controller: _searchCtrl,
-                    onChanged: (v) => setState(() => _query = v),
-                    style: TextStyle(color: theme.textPrimary, fontSize: 13.5),
-                    decoration: InputDecoration(
-                      isDense: true,
-                      border: InputBorder.none,
-                      hintText: '搜索想点亮的小事…',
-                      hintStyle: TextStyle(
-                        color: theme.textSecondary.withValues(alpha: 0.7),
-                        fontSize: 13,
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 10),
-                Flexible(
-                  child: BoundedLazyList(
-                    itemCount: candidates.length,
-                    estimatedItemExtent: 54,
-                    child: ListView.separated(
-                      itemCount: candidates.length,
-                      separatorBuilder: (_, _) =>
-                          Divider(height: 1, color: theme.dividerColor),
-                      itemBuilder: (context, idx) {
-                      final item = candidates[idx];
-                      final done = state.isCompleted(item.id);
-                      return ListTile(
-                        key: ValueKey<String>('bucket_quick_item_${item.id}'),
-                        dense: true,
-                        contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 2,
-                          vertical: 2,
-                        ),
-                        leading: Text(
-                          item.codeLabel,
-                          style: ThemeTypography.metaStyle(
-                            color: done ? theme.textSecondary : theme.accent,
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                          ).copyWith(
-                            fontFeatures: ThemeTypography.tabularFigures,
-                          ),
-                        ),
-                        title: Text(
-                          item.title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: ThemeTypography.bodyStyle(
-                            color: theme.textPrimary,
-                            fontSize: 13.5,
-                            fontWeight: FontWeight.w500,
-                          ),
-                        ),
-                        trailing: Icon(
-                          done
-                              ? Icons.check_circle_rounded
-                              : Icons.add_circle_outline_rounded,
-                          size: 18,
-                          color: done ? theme.textSecondary : theme.accent,
-                        ),
-                        onTap: () async {
-                          final now = DateTime.now();
-                          final alreadyBound = widget.ritualsStore
-                              .findItemBoundToPhoto(
-                            widget.entry.photo.id,
-                            excludeItemId: item.id,
-                          );
-                          if (alreadyBound != null) {
-                            final title = LoveBucketCatalog.findItem(
-                              state,
-                              alreadyBound,
-                            )?.title;
-                            GlassToast.show(
-                              context,
-                              '这张照片已点亮《${title ?? alreadyBound}》，换一张专属瞬间吧',
-                              theme: theme,
-                              icon: Icons.photo_library_outlined,
-                            );
-                            return;
-                          }
-                          if (!done &&
-                              !widget.ritualsStore.canCompleteToday(
-                                item.id,
-                                now,
-                              )) {
-                            final rem = _formatCountdownHhMm(
-                              widget.ritualsStore
-                                  .remainingDurationUntilTomorrow(now),
-                            );
-                            GlassToast.show(
-                              context,
-                              '今天已经点亮过 1 件小事啦 · 距明日可打卡还剩 $rem',
-                              theme: theme,
-                              icon: Icons.hourglass_bottom_rounded,
-                            );
-                            return;
-                          }
-                          await widget.ritualsStore.completeBucketItem(
-                            itemId: item.id,
-                            photoId: widget.entry.photo.id,
-                            albumId: widget.entry.album.albumId,
-                            photoPathSnapshot: widget.entry.photo.assetPath,
-                            note: widget.entry.photo.caption.trim().isNotEmpty
-                                ? widget.entry.photo.caption.trim()
-                                : '把这一帧温柔瞬间收进恋爱百事志',
-                            locationLabel: widget.entry.photo.location,
-                            now: now,
-                          );
-                          if (!context.mounted) return;
-                          Navigator.of(context).pop();
-                          if (widget.hostContext.mounted) {
-                            V3HapticsBridge.trigger('heart_bloom');
-                            GlassToast.show(
-                              widget.hostContext,
-                              '已用这张照片点亮「${item.title}」',
-                              theme: theme,
-                              icon: Icons.auto_awesome_rounded,
-                            );
-                          }
-                        },
-                      );
-                    },
-                  ),
-                  ),
-                ),
-              ],
+              ),
             ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 }

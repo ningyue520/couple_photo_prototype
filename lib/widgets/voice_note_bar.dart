@@ -510,31 +510,35 @@ class _VoiceNoteRecorderPlayerBarState extends State<VoiceNoteRecorderPlayerBar>
         children: <Widget>[
           Row(
             children: <Widget>[
-              AnimatedBuilder(
-                animation: _pulseCtrl,
-                builder: (context, _) {
-                  final alpha = 0.45 + 0.55 * _pulseCtrl.value;
-                  return Container(
-                    width: 7,
-                    height: 7,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: theme.dangerColor.withValues(alpha: alpha),
-                    ),
-                  );
-                },
+              RepaintBoundary(
+                child: AnimatedBuilder(
+                  animation: _pulseCtrl,
+                  builder: (context, _) {
+                    final alpha = 0.45 + 0.55 * _pulseCtrl.value;
+                    return Container(
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: theme.dangerColor.withValues(alpha: alpha),
+                      ),
+                    );
+                  },
+                ),
               ),
               const SizedBox(width: 8),
               Expanded(
                 child: SizedBox(
                   height: compact ? 22 : 26,
-                  child: CustomPaint(
-                    painter: _VoiceWaveformPainter(
-                      bars: bars,
-                      progress: 1.0,
-                      activeColor: theme.accent,
-                      inactiveColor: theme.textSecondary.withValues(
-                        alpha: 0.24,
+                  child: RepaintBoundary(
+                    child: CustomPaint(
+                      painter: _VoiceWaveformPainter(
+                        bars: bars,
+                        progress: 1.0,
+                        activeColor: theme.accent,
+                        inactiveColor: theme.textSecondary.withValues(
+                          alpha: 0.24,
+                        ),
                       ),
                     ),
                   ),
@@ -658,14 +662,14 @@ class _VoiceNoteRecorderPlayerBarState extends State<VoiceNoteRecorderPlayerBar>
     return LayoutBuilder(
       builder: (context, constraints) {
         final bool stackEditRow =
-            !widget.readOnly && (compact || constraints.maxWidth < 292);
+            !widget.readOnly && (compact || constraints.maxWidth < 332);
         return Container(
           key: const Key('voice_note_player_panel'),
           padding: EdgeInsets.fromLTRB(
             compact ? 10 : 12,
             compact ? 8.5 : 10,
             compact ? 10 : 12,
-            compact ? 8.5 : 10,
+            stackEditRow ? (compact ? 2.5 : 4) : (compact ? 8.5 : 10),
           ),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(16),
@@ -750,7 +754,7 @@ class _VoiceNoteRecorderPlayerBarState extends State<VoiceNoteRecorderPlayerBar>
                       color: theme.textSecondary,
                       onTap: () => _startRecording(isRerecord: true),
                     ),
-                    const SizedBox(width: 2),
+                    const SizedBox(width: 10),
                     _buildInlineActionIcon(
                       key: const Key('voice_note_delete_btn'),
                       icon: Icons.delete_outline_rounded,
@@ -762,7 +766,7 @@ class _VoiceNoteRecorderPlayerBarState extends State<VoiceNoteRecorderPlayerBar>
                 ],
               ),
               if (stackEditRow) ...<Widget>[
-                const SizedBox(height: 6),
+                const SizedBox(height: 2),
                 Row(
                   children: <Widget>[
                     Expanded(
@@ -779,42 +783,67 @@ class _VoiceNoteRecorderPlayerBarState extends State<VoiceNoteRecorderPlayerBar>
                       ),
                     ),
                     const SizedBox(width: 6),
-                    GestureDetector(
-                      key: const Key('voice_note_rerecord_btn'),
-                      behavior: HitTestBehavior.opaque,
-                      onTap: () => _startRecording(isRerecord: true),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 2,
-                        ),
-                        child: Text(
-                          '重录',
-                          maxLines: 1,
-                          style: ThemeTypography.metaStyle(
-                            color: theme.textSecondary,
-                            fontSize: 10.8,
-                            fontWeight: FontWeight.w500,
+                    Semantics(
+                      button: true,
+                      excludeSemantics: true,
+                      label: '重录留声',
+                      child: GestureDetector(
+                        key: const Key('voice_note_rerecord_btn'),
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () => _startRecording(isRerecord: true),
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(
+                            minWidth: 40,
+                            minHeight: 40,
+                          ),
+                          child: Center(
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                              ),
+                              child: Text(
+                                '重录',
+                                maxLines: 1,
+                                style: ThemeTypography.metaStyle(
+                                  color: theme.textSecondary,
+                                  fontSize: 10.8,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            ),
                           ),
                         ),
                       ),
                     ),
-                    GestureDetector(
-                      key: const Key('voice_note_delete_btn'),
-                      behavior: HitTestBehavior.opaque,
-                      onTap: _handleDelete,
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 2,
-                        ),
-                        child: Text(
-                          '删除',
-                          maxLines: 1,
-                          style: ThemeTypography.metaStyle(
-                            color: theme.dangerColor,
-                            fontSize: 10.8,
-                            fontWeight: FontWeight.w500,
+                    const SizedBox(width: 10),
+                    Semantics(
+                      button: true,
+                      excludeSemantics: true,
+                      label: '删除留声',
+                      child: GestureDetector(
+                        key: const Key('voice_note_delete_btn'),
+                        behavior: HitTestBehavior.opaque,
+                        onTap: _handleDelete,
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(
+                            minWidth: 40,
+                            minHeight: 40,
+                          ),
+                          child: Center(
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                              ),
+                              child: Text(
+                                '删除',
+                                maxLines: 1,
+                                style: ThemeTypography.metaStyle(
+                                  color: theme.dangerColor,
+                                  fontSize: 10.8,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            ),
                           ),
                         ),
                       ),
@@ -858,9 +887,12 @@ class _VoiceNoteRecorderPlayerBarState extends State<VoiceNoteRecorderPlayerBar>
           key: key,
           behavior: HitTestBehavior.opaque,
           onTap: onTap,
-          child: Padding(
-            padding: const EdgeInsets.all(5),
-            child: Icon(icon, size: 16, color: color),
+          child: SizedBox(
+            width: 40,
+            height: 40,
+            child: Center(
+              child: Icon(icon, size: 16, color: color),
+            ),
           ),
         ),
       ),
@@ -971,12 +1003,14 @@ class _InteractiveWaveformScrubber extends StatelessWidget {
           child: SizedBox(
             height: height,
             width: double.infinity,
-            child: CustomPaint(
-              painter: _VoiceWaveformPainter(
-                bars: bars,
-                progress: progress,
-                activeColor: activeColor,
-                inactiveColor: inactiveColor,
+            child: RepaintBoundary(
+              child: CustomPaint(
+                painter: _VoiceWaveformPainter(
+                  bars: bars,
+                  progress: progress,
+                  activeColor: activeColor,
+                  inactiveColor: inactiveColor,
+                ),
               ),
             ),
           ),

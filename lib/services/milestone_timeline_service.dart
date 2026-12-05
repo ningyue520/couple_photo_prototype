@@ -21,8 +21,13 @@ class MilestoneTimelineService {
   static const List<int> _photoCountMilestones = <int>[100, 300, 500, 1000];
   static const List<int> _togetherDaysMilestones = <int>[100, 365, 520, 1000];
   static const Set<int> _cityCountMilestones = <int>{5, 10};
+  static const int _maxCityCountMilestone = 10;
   static const int _maxValidEpochMs = 4102444800000;
   static const int _maxAnniversaryYears = 100;
+  static final RegExp _datePattern = RegExp(
+    r'(\d{4})[./-](\d{1,2})[./-](\d{1,2})',
+  );
+  static final RegExp _hourMinutePattern = RegExp(r'^(\d{1,2}):(\d{2})');
 
   /// 判断路径是否属于私密暗室或加密媒资，任何情况严禁进入公开里程碑。
   static bool isForbiddenPrivatePath(String? rawPath) {
@@ -35,7 +40,8 @@ class MilestoneTimelineService {
         normalized.contains('vault_media/') ||
         normalized.contains('/vault_thumbs/') ||
         normalized.contains('vault_thumbs/') ||
-        normalized.endsWith('.wyv');
+        normalized.endsWith('.wyv') ||
+        normalized.endsWith('.wyvm');
   }
 
   /// 构建「我们的里程碑」纵轴节点列表。
@@ -80,6 +86,7 @@ class MilestoneTimelineService {
         final timed = _TimedPublicPhoto(
           entry: entry,
           date: resolved.date,
+          dayOrdinal: _dayOrdinalOf(resolved.date),
           sortMs: resolved.sortMs,
         );
         timedPhotos.add(timed);
@@ -87,8 +94,11 @@ class MilestoneTimelineService {
       }
     }
 
-    // 稳定正序排序：先按拍摄/创建时间戳，再按照片 ID 稳定破平
+    // 稳定正序排序：先按自然日序数、再按拍摄/创建时间戳、再按照片 ID 稳定破平，
+    // 保证 dayOrdinal 严格非递减以支持 O(log N) 二分检索。
     timedPhotos.sort((a, b) {
+      final dayCmp = a.dayOrdinal.compareTo(b.dayOrdinal);
+      if (dayCmp != 0) return dayCmp;
       final cmp = a.sortMs.compareTo(b.sortMs);
       if (cmp != 0) return cmp;
       return a.entry.photo.id.compareTo(b.entry.photo.id);
@@ -271,6 +281,9 @@ class MilestoneTimelineService {
             photoEntry: item.entry,
           ),
         );
+        if (cityCount >= _maxCityCountMilestone) {
+          break;
+        }
       }
     }
 
@@ -403,14 +416,13 @@ class MilestoneTimelineService {
       interactionStore: interactionStore,
     );
 
-    // 2) 若 ±3 天内无照，则取跨入该新年后的首张公开照片
-    if (matched == null) {
-      for (final item in timedPhotos) {
-        if (!item.date.isBefore(targetNewYear) &&
-            item.date.year == targetNewYear.year) {
-          matched = item;
-          break;
-        }
+    // 2) 若 ±3 天内无照，则经二分查找跨入该新年后的首张公开照片
+    if (matched == null && timedPhotos.isNotEmpty) {
+      final targetOrdinal = _dayOrdinalOf(targetNewYear);
+      final idx = _lowerBoundDayOrdinal(timedPhotos, targetOrdinal);
+      if (idx < timedPhotos.length &&
+          timedPhotos[idx].date.year == targetNewYear.year) {
+        matched = timedPhotos[idx];
       }
     }
 
@@ -585,13 +597,20 @@ class MilestoneTimelineService {
     required int maxDeltaDays,
     required MemoryInteractionStore interactionStore,
   }) {
+    if (timedPhotos.isEmpty) return null;
+    final int targetOrdinal = _dayOrdinalOf(targetDate);
+    final int minOrdinal = targetOrdinal - maxDeltaDays;
+    final int maxOrdinal = targetOrdinal + maxDeltaDays;
+    final int startIdx = _lowerBoundDayOrdinal(timedPhotos, minOrdinal);
+
     _TimedPublicPhoto? best;
     var bestAbsDays = maxDeltaDays + 1;
     var bestScore = -1;
 
-    for (final item in timedPhotos) {
-      final deltaDays = _calendarDayDiff(item.date, targetDate).abs();
-      if (deltaDays > maxDeltaDays) continue;
+    for (var i = startIdx; i < timedPhotos.length; i++) {
+      final item = timedPhotos[i];
+      if (item.dayOrdinal > maxOrdinal) break;
+      final deltaDays = (item.dayOrdinal - targetOrdinal).abs();
       final score =
           (item.entry.photo.isCouplePhoto ? 1000 : 0) +
           interactionStore.heartCountFor(item.entry.photo) * 10;
@@ -605,10 +624,27 @@ class MilestoneTimelineService {
     return best;
   }
 
-  static int _calendarDayDiff(DateTime a, DateTime b) {
-    final utcA = DateTime.utc(a.year, a.month, a.day);
-    final utcB = DateTime.utc(b.year, b.month, b.day);
-    return utcA.difference(utcB).inDays;
+  static int _lowerBoundDayOrdinal(
+    List<_TimedPublicPhoto> sorted,
+    int minOrdinal,
+  ) {
+    var low = 0;
+    var high = sorted.length;
+    while (low < high) {
+      final mid = (low + high) >> 1;
+      if (sorted[mid].dayOrdinal < minOrdinal) {
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
+    }
+    return low;
+  }
+
+  static int _dayOrdinalOf(DateTime date) {
+    return DateTime.utc(date.year, date.month, date.day)
+            .millisecondsSinceEpoch ~/
+        Duration.millisecondsPerDay;
   }
 
   static DateTime _anniversaryDateForYear(DateTime start, int year) {
@@ -690,9 +726,7 @@ class MilestoneTimelineService {
   static DateTime? _parseDateString(String raw) {
     final clean = raw.trim();
     if (clean.isEmpty) return null;
-    final match = RegExp(r'(\d{4})[./-](\d{1,2})[./-](\d{1,2})').firstMatch(
-      clean,
-    );
+    final match = _datePattern.firstMatch(clean);
     if (match == null) return null;
     final y = int.tryParse(match.group(1)!);
     final m = int.tryParse(match.group(2)!);
@@ -714,7 +748,7 @@ class MilestoneTimelineService {
   }
 
   static ({int hour, int minute}) _parseHourMinute(String raw) {
-    final match = RegExp(r'^(\d{1,2}):(\d{2})').firstMatch(raw.trim());
+    final match = _hourMinutePattern.firstMatch(raw.trim());
     if (match == null) return (hour: 12, minute: 0);
     final h = int.tryParse(match.group(1)!) ?? 12;
     final m = int.tryParse(match.group(2)!) ?? 0;
@@ -729,11 +763,13 @@ class _TimedPublicPhoto {
   const _TimedPublicPhoto({
     required this.entry,
     required this.date,
+    required this.dayOrdinal,
     required this.sortMs,
   });
 
   final LibraryPhotoEntry entry;
   final DateTime date;
+  final int dayOrdinal;
   final int sortMs;
 }
 

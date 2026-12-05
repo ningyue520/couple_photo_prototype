@@ -253,8 +253,7 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
     final Color handleColor = theme.textSecondary.withValues(
       alpha: isLight ? 0.28 : 0.34,
     );
-    final Color shadowInk =
-        isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
+    final Color shadowInk = theme.pack.opticalShadowInk;
     final double avail =
         (screenSize.height - effectiveInset - safeTop).clamp(120.0, 640.0);
     final double maxHeight = effectiveInset > 0 ? avail : (avail * 0.90);
@@ -1731,8 +1730,7 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
     final Color fieldBg = isLight
         ? theme.surfaceSecondary.withValues(alpha: 0.55)
         : theme.surfaceSecondary.withValues(alpha: 0.85);
-    final Color shadowInk =
-        isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
+    final Color shadowInk = theme.pack.opticalShadowInk;
     final double avail =
         (screenSize.height - effectiveInset - safeTop).clamp(120.0, 560.0);
     final double maxHeight = effectiveInset > 0 ? avail : (avail * 0.90);

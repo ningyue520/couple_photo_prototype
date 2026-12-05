@@ -128,29 +128,92 @@ class AppTheme {
     color: textSecondary,
   );
 
-  static ThemeData buildTheme() {
+  static ThemeData buildTheme({
+    bool isLight = false,
+    GalleryThemePack? pack,
+  }) {
+    final bool effectiveLight = pack != null ? !pack.isDark : isLight;
+    final Color effectiveBg = pack?.canvasBase ??
+        (effectiveLight ? GalleryThemePack.warmPaper.canvasBase : pageBg);
+    final Color effectiveSurface = pack?.cardSurface ??
+        (effectiveLight ? cardSurface : const Color(0xFF1C1A18));
+    final Color effectiveOnSurface = pack?.textPrimary ??
+        (effectiveLight ? textInkDark : textPrimary);
+    final Color effectiveSecondaryText = pack?.textSecondary ??
+        (effectiveLight ? textInkMuted : textSecondary);
+    final Color effectiveAccent = pack?.accent ?? accentRose;
+    final Color effectiveOnAccent = pack?.onAccent ?? onAccent;
+    final Color effectiveSecondary = pack?.secondaryAccent ?? accentGold;
+    final Color effectiveDanger = pack?.dangerColor ??
+        (effectiveLight ? dangerRoseLight : dangerRoseDark);
+    final Color effectiveBorder = pack?.cardBorder ??
+        (effectiveLight
+            ? textInkDark.withValues(alpha: 0.14)
+            : cardBorder);
+    final ColorScheme colorScheme = effectiveLight
+        ? ColorScheme.light(
+            primary: effectiveAccent,
+            onPrimary: effectiveOnAccent,
+            surface: effectiveSurface,
+            onSurface: effectiveOnSurface,
+            secondary: effectiveSecondary,
+            onSecondary: effectiveOnAccent,
+            error: effectiveDanger,
+            onError: onAccent,
+          )
+        : ColorScheme.dark(
+            primary: effectiveAccent,
+            onPrimary: effectiveOnAccent,
+            surface: effectiveSurface,
+            onSurface: effectiveOnSurface,
+            secondary: effectiveSecondary,
+            onSecondary: obsidianDeep,
+            error: effectiveDanger,
+            onError: onAccent,
+          );
+
     return ThemeData(
       useMaterial3: true,
-      brightness: Brightness.dark,
-      scaffoldBackgroundColor: pageBg,
-      colorScheme: const ColorScheme.dark(
-        primary: accentRose,
-        onPrimary: onAccent,
-        surface: Color(0xFF1C1A18),
-        onSurface: textPrimary,
-        secondary: accentGold,
-        onSecondary: obsidianDeep,
+      brightness: effectiveLight ? Brightness.light : Brightness.dark,
+      scaffoldBackgroundColor: effectiveBg,
+      colorScheme: colorScheme,
+      textSelectionTheme: TextSelectionThemeData(
+        cursorColor: effectiveAccent,
+        selectionColor: effectiveAccent.withValues(alpha: 0.24),
+        selectionHandleColor: effectiveAccent,
       ),
-      appBarTheme: const AppBarTheme(
+      inputDecorationTheme: InputDecorationTheme(
+        hintStyle: TextStyle(color: effectiveSecondaryText),
+        labelStyle: TextStyle(color: effectiveSecondaryText),
+        enabledBorder: UnderlineInputBorder(
+          borderSide: BorderSide(color: effectiveBorder, width: 0.8),
+        ),
+        focusedBorder: UnderlineInputBorder(
+          borderSide: BorderSide(color: effectiveAccent, width: 1.2),
+        ),
+      ),
+      dialogTheme: DialogThemeData(
+        backgroundColor: effectiveSurface,
+        surfaceTintColor: Colors.transparent,
+      ),
+      timePickerTheme: TimePickerThemeData(
+        backgroundColor: effectiveSurface,
+        hourMinuteTextColor: effectiveOnSurface,
+        dialTextColor: effectiveOnSurface,
+        entryModeIconColor: effectiveSecondaryText,
+      ),
+      appBarTheme: AppBarTheme(
         backgroundColor: Colors.transparent,
-        foregroundColor: textPrimary,
+        foregroundColor: effectiveOnSurface,
         elevation: 0,
         scrolledUnderElevation: 0,
       ),
       bottomSheetTheme: BottomSheetThemeData(
         backgroundColor: Colors.transparent,
         surfaceTintColor: Colors.transparent,
-        modalBarrierColor: Colors.black.withValues(alpha: 0.42),
+        modalBarrierColor: (pack?.opticalShadowInk ?? Colors.black).withValues(
+          alpha: effectiveLight ? 0.34 : 0.42,
+        ),
         clipBehavior: Clip.antiAlias,
       ),
     );
@@ -253,8 +316,8 @@ class AdaptivePhotoTheme {
       return Colors.transparent;
     }
     final base = Color.lerp(
-      const Color(0x520E0D0C),
-      const Color(0x1C2F2A26),
+      _darkRefPack.opticalShadowInk.withValues(alpha: 0.32),
+      _lightRefPack.opticalShadowInk.withValues(alpha: 0.11),
       lightFactor,
     )!;
     return base.withValues(alpha: (base.a * shadowStrength).clamp(0.0, 0.72));
@@ -339,10 +402,10 @@ class AdaptivePhotoTheme {
   Color get photoShadowColor => shadowStrength <= 0.01
       ? Colors.transparent
       : (isLight
-          ? const Color(0x222F2A26).withValues(
+          ? pack.opticalShadowInk.withValues(
               alpha: (0.14 * shadowStrength).clamp(0.0, 0.36),
             )
-          : const Color(0xFF0E0D0C).withValues(alpha: 0.44));
+          : pack.opticalShadowInk.withValues(alpha: 0.44));
 
   Color get photoAmbientGlowColor => shadowStrength <= 0.01
       ? Colors.transparent

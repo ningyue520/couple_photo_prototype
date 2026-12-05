@@ -21,6 +21,7 @@ import androidx.work.WorkerParameters
 import org.json.JSONObject
 import java.io.File
 import java.nio.charset.StandardCharsets
+import java.util.Calendar
 import java.util.concurrent.TimeUnit
 
 /**
@@ -36,9 +37,93 @@ class RitualReminderWorker(
     companion object {
         const val PERIODIC_WORK_NAME = "withyou_ritual_periodic_work"
         const val IMMEDIATE_WORK_NAME = "withyou_ritual_immediate_work"
+        const val THEME_BOUNDARY_WORK_NAME = "withyou_ritual_theme_boundary_work"
         const val NOTIFICATION_CHANNEL_ID = "withyou_rituals_reminders"
         private const val DEDUP_PREFS_NAME = "withyou_ritual_reminder_dedup"
         private const val MAX_DEDUP_KEYS = 200
+        private const val BOUNDARY_JITTER_BUFFER_MS = 2_000L
+
+        /**
+         * 计算距离下一个入昼/入夜边界点的毫秒延迟（含 2 秒缓冲避免提前 1ms 触发）；
+         * 当 `dayStartMinutes == nightStartMinutes` 时无昼夜边界，返回 `null`。
+         */
+        fun computeNextThemeBoundaryDelayMs(
+            dayStartMinutes: Int,
+            nightStartMinutes: Int,
+            nowMs: Long = System.currentTimeMillis(),
+        ): Long? {
+            val day = dayStartMinutes.coerceIn(0, WidgetSnapshotSupport.MINUTES_PER_DAY - 1)
+            val night = nightStartMinutes.coerceIn(0, WidgetSnapshotSupport.MINUTES_PER_DAY - 1)
+            if (day == night) return null
+
+            val cal = Calendar.getInstance().apply { timeInMillis = nowMs }
+            val currentMinuteOfDay = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+            val elapsedInMinuteMs = cal.get(Calendar.SECOND) * 1000L + cal.get(Calendar.MILLISECOND)
+            val currentOffsetMs = currentMinuteOfDay * 60_000L + elapsedInMinuteMs
+            val dayPeriodMs = WidgetSnapshotSupport.MINUTES_PER_DAY * 60_000L
+
+            var minDelayMs = Long.MAX_VALUE
+            for (boundaryMinute in listOf(day, night)) {
+                val boundaryOffsetMs = boundaryMinute * 60_000L
+                val rawDelay = if (boundaryOffsetMs > currentOffsetMs) {
+                    boundaryOffsetMs - currentOffsetMs
+                } else {
+                    dayPeriodMs - currentOffsetMs + boundaryOffsetMs
+                }
+                if (rawDelay < minDelayMs) {
+                    minDelayMs = rawDelay
+                }
+            }
+            return (minDelayMs + BOUNDARY_JITTER_BUFFER_MS).coerceAtLeast(BOUNDARY_JITTER_BUFFER_MS)
+        }
+
+        /**
+         * 当小组件未单独覆写主题且处于 `schedule` 定时昼夜模式时，按 `dayStartMinutes`/`nightStartMinutes`
+         * 编排唯一一次性 `OneTimeWorkRequest(initialDelay)` 精准刷新；其他模式则取消旧边界任务。
+         */
+        fun scheduleThemeBoundaryIfNeeded(
+            context: Context,
+            snapshot: WidgetSnapshotSupport.WidgetSnapshotData,
+            nowMs: Long = System.currentTimeMillis(),
+        ) {
+            try {
+                val wm = WorkManager.getInstance(context.applicationContext)
+                val shouldSchedule = !snapshot.hasThemeOverride &&
+                    WidgetSnapshotSupport.normalizeScheduleMode(snapshot.themeScheduleMode) == "schedule"
+                val delayMs = if (shouldSchedule) {
+                    computeNextThemeBoundaryDelayMs(
+                        dayStartMinutes = snapshot.dayStartMinutes,
+                        nightStartMinutes = snapshot.nightStartMinutes,
+                        nowMs = nowMs,
+                    )
+                } else {
+                    null
+                }
+                if (delayMs == null) {
+                    wm.cancelUniqueWork(THEME_BOUNDARY_WORK_NAME)
+                    return
+                }
+                val request = OneTimeWorkRequestBuilder<RitualReminderWorker>()
+                    .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
+                    .setConstraints(Constraints.NONE)
+                    .build()
+                wm.enqueueUniqueWork(
+                    THEME_BOUNDARY_WORK_NAME,
+                    ExistingWorkPolicy.REPLACE,
+                    request,
+                )
+            } catch (_: Throwable) {
+            }
+        }
+
+        /** 取消已注册的定时昼夜边界刷新任务。 */
+        fun cancelThemeBoundary(context: Context) {
+            try {
+                WorkManager.getInstance(context.applicationContext)
+                    .cancelUniqueWork(THEME_BOUNDARY_WORK_NAME)
+            } catch (_: Throwable) {
+            }
+        }
 
         /** 按小时注册/更新 WorkManager 周期刷新与每日提醒检查（最小间隔 1 小时，显式零联网约束）。 */
         fun schedulePeriodic(context: Context, refreshHours: Int = 6) {
@@ -74,10 +159,11 @@ class RitualReminderWorker(
             }
         }
 
-        /** 开机或系统时间变化后根据本地持久化配置重新挂载 WorkManager 周期任务。 */
+        /** 开机或系统时间变化后根据本地持久化配置重新挂载 WorkManager 周期任务与昼夜边界任务。 */
         fun rescheduleFromDisk(context: Context) {
             val snapshot = WithYouWidgetRenderer.readSnapshotFromDisk(context)
             schedulePeriodic(context, snapshot.refreshHours)
+            scheduleThemeBoundaryIfNeeded(context, snapshot)
             enqueueImmediate(context)
         }
     }
@@ -86,6 +172,8 @@ class RitualReminderWorker(
         return try {
             BaseWithYouAppWidgetProvider.refreshAllWidgets(applicationContext)
             dispatchDueRemindersIfPermitted(applicationContext)
+            val snapshot = WithYouWidgetRenderer.readSnapshotFromDisk(applicationContext)
+            scheduleThemeBoundaryIfNeeded(applicationContext, snapshot)
             Result.success()
         } catch (_: Throwable) {
             Result.success()

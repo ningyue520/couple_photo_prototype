@@ -80,6 +80,7 @@ Future<AlbumCoverCropResult?> showAlbumCoverCropSheet(
   return showModalBottomSheet<AlbumCoverCropResult>(
     context: context,
     isScrollControlled: true,
+    enableDrag: false,
     backgroundColor: Colors.transparent,
     builder: (sheetCtx) {
       return AlbumCoverCropSheet(
@@ -127,10 +128,10 @@ class AlbumCoverCropSheet extends StatefulWidget {
 class _AlbumCoverCropSheetState extends State<AlbumCoverCropSheet> {
   static const double _minScale = 1.0;
   static const double _maxScale = 2.5;
+  // 与展示端 AlbumCoverCropImage.defaultAlignment(0, -0.22) 保持一致，避免未裁切封面打开/重置后反跳位。
+  static const double _defaultAlignmentY = -0.22;
 
-  late double _alignmentX;
-  late double _alignmentY;
-  late double _scale;
+  late final ValueNotifier<({double x, double y, double scale})> _cropState;
 
   double _gestureStartScale = 1.0;
   Offset _lastFocalPoint = Offset.zero;
@@ -138,22 +139,31 @@ class _AlbumCoverCropSheetState extends State<AlbumCoverCropSheet> {
   @override
   void initState() {
     super.initState();
-    _alignmentX = widget.album.coverAlignmentX.clamp(-1.0, 1.0);
-    _alignmentY = widget.album.coverAlignmentY.clamp(-1.0, 1.0);
-    _scale = widget.album.coverScale.clamp(_minScale, _maxScale);
+    final bool hasCustom = widget.album.hasCustomCoverCrop;
+    _cropState = ValueNotifier<({double x, double y, double scale})>((
+      x: hasCustom ? widget.album.coverAlignmentX.clamp(-1.0, 1.0) : 0.0,
+      y: hasCustom
+          ? widget.album.coverAlignmentY.clamp(-1.0, 1.0)
+          : _defaultAlignmentY,
+      scale: hasCustom
+          ? widget.album.coverScale.clamp(_minScale, _maxScale)
+          : _minScale,
+    ));
+  }
+
+  @override
+  void dispose() {
+    _cropState.dispose();
+    super.dispose();
   }
 
   void _resetCenter() {
     HapticsService.instance.trigger(HapticCue.lightTap);
-    setState(() {
-      _alignmentX = 0.0;
-      _alignmentY = 0.0;
-      _scale = 1.0;
-    });
+    _cropState.value = (x: 0.0, y: _defaultAlignmentY, scale: _minScale);
   }
 
   void _handleScaleStart(ScaleStartDetails details) {
-    _gestureStartScale = _scale;
+    _gestureStartScale = _cropState.value.scale;
     _lastFocalPoint = details.localFocalPoint;
   }
 
@@ -161,6 +171,7 @@ class _AlbumCoverCropSheetState extends State<AlbumCoverCropSheet> {
     final Offset delta = details.localFocalPoint - _lastFocalPoint;
     _lastFocalPoint = details.localFocalPoint;
 
+    final current = _cropState.value;
     final double nextScale = (_gestureStartScale * details.scale).clamp(
       _minScale,
       _maxScale,
@@ -169,23 +180,19 @@ class _AlbumCoverCropSheetState extends State<AlbumCoverCropSheet> {
     final double h = math.max(120.0, viewportSize.height);
     // 手指右拖让画面内容往右移，对应对齐点向左微移（反向映射符合直觉跟手）
     final double sensitivity = 1.8 / math.sqrt(nextScale);
-    final double nextX = (_alignmentX - (delta.dx / w) * sensitivity).clamp(
+    final double nextX = (current.x - (delta.dx / w) * sensitivity).clamp(
       -1.0,
       1.0,
     );
-    final double nextY = (_alignmentY - (delta.dy / h) * sensitivity).clamp(
+    final double nextY = (current.y - (delta.dy / h) * sensitivity).clamp(
       -1.0,
       1.0,
     );
 
-    if ((nextScale - _scale).abs() > 0.001 ||
-        (nextX - _alignmentX).abs() > 0.001 ||
-        (nextY - _alignmentY).abs() > 0.001) {
-      setState(() {
-        _scale = nextScale;
-        _alignmentX = nextX;
-        _alignmentY = nextY;
-      });
+    if ((nextScale - current.scale).abs() > 0.001 ||
+        (nextX - current.x).abs() > 0.001 ||
+        (nextY - current.y).abs() > 0.001) {
+      _cropState.value = (x: nextX, y: nextY, scale: nextScale);
     }
   }
 
@@ -201,7 +208,7 @@ class _AlbumCoverCropSheetState extends State<AlbumCoverCropSheet> {
       680.0,
     );
     final double previewMaxH = compactH
-        ? (screenSize.height * 0.36).clamp(160.0, 230.0)
+        ? (screenSize.height * 0.34).clamp(152.0, 220.0)
         : (screenSize.height * 0.42).clamp(210.0, 320.0);
     final double previewW = math.min(
       screenSize.width - (narrow ? 56.0 : 72.0),
@@ -211,13 +218,13 @@ class _AlbumCoverCropSheetState extends State<AlbumCoverCropSheet> {
     final double finalH = math.min(previewH, previewMaxH);
     final double finalW = finalH * 0.75;
 
-    final Alignment currentAlignment = Alignment(_alignmentX, _alignmentY);
     final provider = PhotoImageProviders.stillForTier(
       widget.coverPhoto.assetPath,
       tier: PhotoDecodeTier.fullHero,
       logicalScreenWidth: screenSize.width,
       devicePixelRatio: dpr,
       isAnimated: widget.coverPhoto.isAnimatedImage,
+      sha256: widget.coverPhoto.sha256,
     );
 
     return MediaQuery.withClampedTextScaling(
@@ -235,27 +242,32 @@ class _AlbumCoverCropSheetState extends State<AlbumCoverCropSheet> {
             child: OpticalRimOverlay(
               theme: theme,
               borderRadius: 24,
+              inset: theme.cardBorderWidth,
               child: Container(
                 key: const Key('album_cover_crop_sheet'),
                 decoration: BoxDecoration(
                   color: theme.paperFrameBg,
                   borderRadius: BorderRadius.circular(24),
-                  border: Border.all(color: theme.cardBorderColor, width: 0.6),
+                  border: Border.all(
+                    color: theme.cardBorderColor,
+                    width: theme.cardBorderWidth,
+                  ),
                   boxShadow: theme.opticalCardShadows(),
                 ),
                 child: Material(
                   type: MaterialType.transparency,
-                  child: SingleChildScrollView(
+                  child: Padding(
                     padding: EdgeInsets.fromLTRB(
                       narrow ? 14 : 18,
                       10,
                       narrow ? 14 : 18,
-                      16,
+                      14,
                     ),
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: <Widget>[
+                        // 固定顶栏与交互画布区：脱离外层滚动容器，彻底消除单指上下拖图与滚动的竞争
                         Center(
                           child: Container(
                             width: 34,
@@ -302,19 +314,26 @@ class _AlbumCoverCropSheetState extends State<AlbumCoverCropSheet> {
                               onTap: widget.onCancel,
                               borderRadius: 999,
                               rippleColor: theme.accent,
-                              child: Padding(
-                                padding: const EdgeInsets.all(6),
-                                child: Icon(
-                                  Icons.close_rounded,
-                                  size: 20,
-                                  color: theme.textSecondary,
+                              child: ConstrainedBox(
+                                constraints: const BoxConstraints(
+                                  minWidth: 40,
+                                  minHeight: 40,
+                                ),
+                                child: Center(
+                                  widthFactor: 1.0,
+                                  heightFactor: 1.0,
+                                  child: Icon(
+                                    Icons.close_rounded,
+                                    size: 20,
+                                    color: theme.textSecondary,
+                                  ),
                                 ),
                               ),
                             ),
                           ],
                         ),
-                        SizedBox(height: compactH ? 10 : 14),
-                        // 3:4 交互裁切画布 + 双比例虚线安全参考框
+                        SizedBox(height: compactH ? 8 : 14),
+                        // 3:4 交互裁切画布 + 双比例虚线安全参考框（ValueNotifier 局部驱动 + RepaintBoundary 隔离）
                         Center(
                           child: SizedBox(
                             width: finalW,
@@ -331,25 +350,43 @@ class _AlbumCoverCropSheetState extends State<AlbumCoverCropSheet> {
                                   fit: StackFit.expand,
                                   children: <Widget>[
                                     ColoredBox(color: theme.surfaceSecondary),
-                                    ClipRect(
-                                      child: Transform.scale(
-                                        scale: _scale,
-                                        alignment: currentAlignment,
-                                        child: Image(
-                                          image: provider,
-                                          fit: BoxFit.cover,
-                                          alignment: currentAlignment,
-                                          gaplessPlayback: true,
-                                          errorBuilder: (_, _, _) => ColoredBox(
-                                            color: theme.surfaceSecondary,
-                                          ),
-                                        ),
+                                    RepaintBoundary(
+                                      child: ValueListenableBuilder<
+                                        ({double x, double y, double scale})
+                                      >(
+                                        valueListenable: _cropState,
+                                        builder: (context, crop, _) {
+                                          final align = Alignment(
+                                            crop.x,
+                                            crop.y,
+                                          );
+                                          return ClipRect(
+                                            child: Transform.scale(
+                                              scale: crop.scale,
+                                              alignment: align,
+                                              child: Image(
+                                                image: provider,
+                                                fit: BoxFit.cover,
+                                                alignment: align,
+                                                gaplessPlayback: true,
+                                                errorBuilder: (_, _, _) =>
+                                                    ColoredBox(
+                                                      color: theme
+                                                          .surfaceSecondary,
+                                                    ),
+                                              ),
+                                            ),
+                                          );
+                                        },
                                       ),
                                     ),
-                                    // 双比例虚线安全框：外侧主画报 3:4 边界 + 中部宽画报/分册卡片裁切参考
-                                    IgnorePointer(
-                                      child: CustomPaint(
-                                        painter: _CoverSafeFrameGuidesPainter(),
+                                    // 双比例虚线安全框：外侧主画报 3:4 边界 + 中部宽画报/分册卡片裁切参考（静态隔离重绘）
+                                    RepaintBoundary(
+                                      child: IgnorePointer(
+                                        child: CustomPaint(
+                                          painter:
+                                              _CoverSafeFrameGuidesPainter(),
+                                        ),
                                       ),
                                     ),
                                     // 极克制底部比例图例标签（极端窄画布下自动等比缩微防溢出）
@@ -392,125 +429,163 @@ class _AlbumCoverCropSheetState extends State<AlbumCoverCropSheet> {
                             ),
                           ),
                         ),
-                        SizedBox(height: compactH ? 8 : 12),
-                        // 轻量等宽构图坐标 + 精细缩放滑条（方便单手微调）
-                        Row(
-                          children: <Widget>[
-                            Text(
-                              '缩放 ${_scale.toStringAsFixed(2)}×',
-                              maxLines: 1,
-                              softWrap: false,
-                              style: ThemeTypography.monoMetaStyle(
-                                color: theme.textSecondary,
-                                fontSize: 11.2,
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: SliderTheme(
-                                data: SliderTheme.of(context).copyWith(
-                                  trackHeight: 2.2,
-                                  thumbShape: const RoundSliderThumbShape(
-                                    enabledThumbRadius: 7,
-                                  ),
-                                  overlayShape: const RoundSliderOverlayShape(
-                                    overlayRadius: 14,
-                                  ),
-                                  activeTrackColor: theme.accent,
-                                  inactiveTrackColor: theme.dividerColor,
-                                  thumbColor: theme.controlActiveBg,
-                                ),
-                                child: Slider(
-                                  key: const Key(
-                                    'album_cover_crop_scale_slider',
-                                  ),
-                                  min: _minScale,
-                                  max: _maxScale,
-                                  value: _scale,
-                                  onChanged: (v) {
-                                    setState(() {
-                                      _scale = v.clamp(_minScale, _maxScale);
-                                    });
+                        SizedBox(height: compactH ? 6 : 12),
+                        // 底部微调控制区：极端矮屏允许独立轻滚，不与上方画布拖拽手势冲突
+                        Flexible(
+                          child: SingleChildScrollView(
+                            physics: const BouncingScrollPhysics(),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: <Widget>[
+                                ValueListenableBuilder<
+                                  ({double x, double y, double scale})
+                                >(
+                                  valueListenable: _cropState,
+                                  builder: (context, crop, _) {
+                                    return Row(
+                                      children: <Widget>[
+                                        Text(
+                                          '缩放 ${crop.scale.toStringAsFixed(2)}×',
+                                          maxLines: 1,
+                                          softWrap: false,
+                                          style: ThemeTypography.monoMetaStyle(
+                                            color: theme.textSecondary,
+                                            fontSize: 11.2,
+                                          ),
+                                        ),
+                                        const SizedBox(width: 8),
+                                        Expanded(
+                                          child: SliderTheme(
+                                            data: SliderTheme.of(context)
+                                                .copyWith(
+                                                  trackHeight: 2.2,
+                                                  thumbShape:
+                                                      const RoundSliderThumbShape(
+                                                        enabledThumbRadius: 7,
+                                                      ),
+                                                  overlayShape:
+                                                      const RoundSliderOverlayShape(
+                                                        overlayRadius: 14,
+                                                      ),
+                                                  activeTrackColor:
+                                                      theme.accent,
+                                                  inactiveTrackColor:
+                                                      theme.dividerColor,
+                                                  thumbColor:
+                                                      theme.controlActiveBg,
+                                                ),
+                                            child: Slider(
+                                              key: const Key(
+                                                'album_cover_crop_scale_slider',
+                                              ),
+                                              min: _minScale,
+                                              max: _maxScale,
+                                              value: crop.scale,
+                                              onChanged: (v) {
+                                                _cropState.value = (
+                                                  x: crop.x,
+                                                  y: crop.y,
+                                                  scale: v.clamp(
+                                                    _minScale,
+                                                    _maxScale,
+                                                  ),
+                                                );
+                                              },
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    );
                                   },
                                 ),
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 8),
-                        Row(
-                          children: <Widget>[
-                            Expanded(
-                              child: SpringPressable(
-                                key: const Key('album_cover_crop_reset_btn'),
-                                onTap: _resetCenter,
-                                borderRadius: 999,
-                                rippleColor: theme.accent,
-                                child: Container(
-                                  alignment: Alignment.center,
-                                  padding: const EdgeInsets.symmetric(
-                                    vertical: 10.5,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    borderRadius: BorderRadius.circular(999),
-                                    color: theme.cardSurfaceBg,
-                                    border: Border.all(
-                                      color: theme.cardBorderColor,
-                                      width: 0.6,
+                                const SizedBox(height: 6),
+                                Row(
+                                  children: <Widget>[
+                                    Expanded(
+                                      child: SpringPressable(
+                                        key: const Key(
+                                          'album_cover_crop_reset_btn',
+                                        ),
+                                        onTap: _resetCenter,
+                                        borderRadius: 999,
+                                        rippleColor: theme.accent,
+                                        child: Container(
+                                          alignment: Alignment.center,
+                                          padding: const EdgeInsets.symmetric(
+                                            vertical: 10.5,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            borderRadius: BorderRadius.circular(
+                                              999,
+                                            ),
+                                            color: theme.cardSurfaceBg,
+                                            border: Border.all(
+                                              color: theme.cardBorderColor,
+                                              width: theme.cardBorderWidth,
+                                            ),
+                                          ),
+                                          child: Text(
+                                            '重置居中',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: ThemeTypography.metaStyle(
+                                              color: theme.textPrimary,
+                                              fontSize: 13.0,
+                                              fontWeight: FontWeight.w500,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
                                     ),
-                                  ),
-                                  child: Text(
-                                    '重置居中',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: ThemeTypography.metaStyle(
-                                      color: theme.textPrimary,
-                                      fontSize: 13.0,
-                                      fontWeight: FontWeight.w500,
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      flex: 2,
+                                      child: SpringPressable(
+                                        key: const Key(
+                                          'album_cover_crop_save_btn',
+                                        ),
+                                        onTap: () {
+                                          final cur = _cropState.value;
+                                          widget.onSave(
+                                            AlbumCoverCropResult(
+                                              alignmentX: cur.x,
+                                              alignmentY: cur.y,
+                                              scale: cur.scale,
+                                            ),
+                                          );
+                                        },
+                                        borderRadius: 999,
+                                        rippleColor: theme.accent,
+                                        child: Container(
+                                          alignment: Alignment.center,
+                                          padding: const EdgeInsets.symmetric(
+                                            vertical: 10.5,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            borderRadius: BorderRadius.circular(
+                                              999,
+                                            ),
+                                            color: theme.controlActiveBg,
+                                          ),
+                                          child: Text(
+                                            '保存构图',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: ThemeTypography.metaStyle(
+                                              color: theme.controlActiveFg,
+                                              fontSize: 13.2,
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
                                     ),
-                                  ),
+                                  ],
                                 ),
-                              ),
+                              ],
                             ),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              flex: 2,
-                              child: SpringPressable(
-                                key: const Key('album_cover_crop_save_btn'),
-                                onTap: () {
-                                  widget.onSave(
-                                    AlbumCoverCropResult(
-                                      alignmentX: _alignmentX,
-                                      alignmentY: _alignmentY,
-                                      scale: _scale,
-                                    ),
-                                  );
-                                },
-                                borderRadius: 999,
-                                rippleColor: theme.accent,
-                                child: Container(
-                                  alignment: Alignment.center,
-                                  padding: const EdgeInsets.symmetric(
-                                    vertical: 10.5,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    borderRadius: BorderRadius.circular(999),
-                                    color: theme.controlActiveBg,
-                                  ),
-                                  child: Text(
-                                    '保存构图',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: ThemeTypography.metaStyle(
-                                      color: theme.controlActiveFg,
-                                      fontSize: 13.2,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
+                          ),
                         ),
                       ],
                     ),
@@ -551,26 +626,27 @@ class _GuideTag extends StatelessWidget {
   }
 }
 
-/// 双比例虚线安全参考框画笔：
+/// 双比例虚线安全参考框画笔（按画布尺寸静态缓存合并后的虚线 Path，杜绝每帧 computeMetrics / extractPath）：
 /// 1. 外圈 3:4 主画报内缩安全框；
 /// 2. 中部横幅/分册竖卡双比例虚线裁切安全区，同时微描柔和暗边确保亮暗照片皆清晰。
 class _CoverSafeFrameGuidesPainter extends CustomPainter {
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (size.isEmpty) return;
+  static Size? _cachedSize;
+  static Path? _cachedOuterDashed;
+  static Path? _cachedInnerDashed;
 
-    // 1. 外圈 3:4 主画报安全框（内缩 6px）
+  static void _ensurePaths(Size size) {
+    if (_cachedSize == size &&
+        _cachedOuterDashed != null &&
+        _cachedInnerDashed != null) {
+      return;
+    }
+    _cachedSize = size;
     final outerRect = Rect.fromLTWH(6, 6, size.width - 12, size.height - 12);
-    _drawDashedRRect(
-      canvas,
+    _cachedOuterDashed = _buildDashedPath(
       RRect.fromRectAndRadius(outerRect, const Radius.circular(11)),
       dash: 5.5,
       gap: 4.0,
-      color: Colors.white.withValues(alpha: 0.72),
-      strokeWidth: 1.0,
     );
-
-    // 2. 分册宽卡 / 首页主画报居中裁切安全框（约 1.52:1 宽比）
     final double cardW = size.width - 14;
     final double cardH = (cardW / 1.52).clamp(24.0, size.height - 28);
     final Rect innerRect = Rect.fromCenter(
@@ -578,46 +654,58 @@ class _CoverSafeFrameGuidesPainter extends CustomPainter {
       width: cardW,
       height: cardH,
     );
-    _drawDashedRRect(
-      canvas,
+    _cachedInnerDashed = _buildDashedPath(
       RRect.fromRectAndRadius(innerRect, const Radius.circular(9)),
       dash: 4.0,
       gap: 3.5,
-      color: Colors.white.withValues(alpha: 0.90),
-      strokeWidth: 1.0,
     );
   }
 
-  void _drawDashedRRect(
-    Canvas canvas,
+  static Path _buildDashedPath(
     RRect rrect, {
     required double dash,
     required double gap,
-    required Color color,
-    required double strokeWidth,
   }) {
-    final path = Path()..addRRect(rrect);
-    final shadowPaint = Paint()
-      ..color = Colors.black.withValues(alpha: 0.28)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = strokeWidth + 1.0
-      ..strokeCap = StrokeCap.round;
-    final paint = Paint()
-      ..color = color
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = strokeWidth
-      ..strokeCap = StrokeCap.round;
-
-    for (final metric in path.computeMetrics()) {
+    final source = Path()..addRRect(rrect);
+    final dashed = Path();
+    for (final metric in source.computeMetrics()) {
       var dist = 0.0;
       while (dist < metric.length) {
         final next = math.min(dist + dash, metric.length);
-        final seg = metric.extractPath(dist, next);
-        canvas.drawPath(seg, shadowPaint);
-        canvas.drawPath(seg, paint);
+        dashed.addPath(metric.extractPath(dist, next), Offset.zero);
         dist += dash + gap;
       }
     }
+    return dashed;
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
+    _ensurePaths(size);
+
+    final shadowPaint = Paint()
+      ..color = Colors.black.withValues(alpha: 0.28)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2.0
+      ..strokeCap = StrokeCap.round;
+
+    final outerPaint = Paint()
+      ..color = Colors.white.withValues(alpha: 0.72)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.0
+      ..strokeCap = StrokeCap.round;
+
+    final innerPaint = Paint()
+      ..color = Colors.white.withValues(alpha: 0.90)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.0
+      ..strokeCap = StrokeCap.round;
+
+    canvas.drawPath(_cachedOuterDashed!, shadowPaint);
+    canvas.drawPath(_cachedOuterDashed!, outerPaint);
+    canvas.drawPath(_cachedInnerDashed!, shadowPaint);
+    canvas.drawPath(_cachedInnerDashed!, innerPaint);
   }
 
   @override

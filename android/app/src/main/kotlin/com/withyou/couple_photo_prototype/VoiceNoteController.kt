@@ -77,9 +77,15 @@ class VoiceNoteController(
     private var eventSink: EventChannel.EventSink? = null
     private var pendingPermissionResult: MethodChannel.Result? = null
 
-    // ---- 录音会话态（统一在主线程读写，activeTempFileName 供后台清理跳过） ----
+    // ---- 录音会话态（主线程管理状态机，MediaRecorder 硬件管线与磁盘 I/O 全在 ioExecutor 串行执行） ----
+    private val recordGeneration = AtomicLong(0L)
     private var mediaRecorder: MediaRecorder? = null
     private var isRecording = false
+    private var isStartingRecording = false
+    private var isFinalizingRecording = false
+    private var activeRecordGeneration = 0L
+    private var finalizingGeneration = 0L
+    private val pendingFinalizeCallbacks = ArrayList<(Map<String, Any>) -> Unit>()
     private var recordTempFile: File? = null
     @Volatile
     private var activeRecordingTempName: String? = null
@@ -90,9 +96,11 @@ class VoiceNoteController(
     private val recordSamples = ArrayList<Float>(128)
     private var recordFocusRequest: Any? = null
     private val recordFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
-        if (change == AudioManager.AUDIOFOCUS_LOSS) {
+        if (change == AudioManager.AUDIOFOCUS_LOSS ||
+            change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+        ) {
             runOnMainThread {
-                if (isRecording) {
+                if (isRecording || isStartingRecording) {
                     cancelRecordingInternal(emitCancelled = true, reason = "audio_focus_lost")
                 }
             }
@@ -117,19 +125,21 @@ class VoiceNoteController(
                 ),
             )
             if (elapsedMs >= recordMaxDurationMs) {
-                handleAutoStopRecording()
+                handleAutoStopRecording(activeRecordGeneration)
             } else {
                 mainHandler.postDelayed(this, AMPLITUDE_POLL_INTERVAL_MS)
             }
         }
     }
 
-    // ---- 播放会话态（受主线程与 playbackGeneration 共同保护） ----
+    // ---- 播放会话态（受主线程与 playbackGeneration 共同保护，跨线程字段加 @Volatile） ----
     private val playbackGeneration = AtomicLong(0L)
     private var mediaPlayer: MediaPlayer? = null
     private var playbackPrepared = false
+    @Volatile
     private var playbackLogicalName: String? = null
     private var playbackVaultId: String? = null
+    @Volatile
     private var playbackIsVault = false
     private var playbackDurationMs = 0
     private var playbackVaultTempFile: File? = null
@@ -204,7 +214,7 @@ class VoiceNoteController(
             }
             "startRecording" -> {
                 val maxDurationMs = call.argument<Number>("maxDurationMs")?.toInt()
-                result.success(handleStartRecording(maxDurationMs))
+                handleStartRecording(maxDurationMs, result)
             }
             "stopRecording" -> {
                 handleStopRecording(result)
@@ -215,14 +225,13 @@ class VoiceNoteController(
             }
             "play" -> {
                 val voiceFileName = call.argument<String>("voiceFileName")
-                val positionMs = call.argument<Number>("positionMs")?.toInt()
+                val explicitPositionMs = call.argument<Number>("positionMs")?.toInt()
                     ?: call.argument<Number>("startPositionMs")?.toInt()
-                    ?: 0
                 val isVault = call.argument<Boolean>("isVault") ?: false
                 val vaultId = call.argument<String>("vaultId")
                 handlePlay(
                     voiceFileName = voiceFileName,
-                    positionMs = positionMs.coerceAtLeast(0),
+                    positionMs = explicitPositionMs?.coerceAtLeast(0),
                     isVault = isVault,
                     vaultId = vaultId,
                     result = result,
@@ -269,7 +278,7 @@ class VoiceNoteController(
     /** 供 `MainActivity.onPause()` 调用：安全停止录音与播放，释放麦克风/解码器/音频焦点并抹除暗室临时语音。 */
     fun onHostPause() {
         runOnMainThread {
-            if (isRecording) {
+            if (isRecording || isStartingRecording) {
                 cancelRecordingInternal(emitCancelled = true, reason = "host_paused")
             }
             stopPlaybackInternal(emitCompleted = true, reason = "host_paused")
@@ -291,6 +300,7 @@ class VoiceNoteController(
     /** 供 `MainActivity.onDestroy()` 调用：释放所有原生硬件资源、回调与临时文件。 */
     fun dispose() {
         disposed = true
+        recordGeneration.incrementAndGet()
         playbackGeneration.incrementAndGet()
         val pendingPerm = pendingPermissionResult
         pendingPermissionResult = null
@@ -298,9 +308,18 @@ class VoiceNoteController(
             pendingPerm?.success(false)
         } catch (_: Exception) {
         }
+        val staleFinalizeCallbacks = ArrayList(pendingFinalizeCallbacks)
+        pendingFinalizeCallbacks.clear()
+        isFinalizingRecording = false
+        for (cb in staleFinalizeCallbacks) {
+            try {
+                cb(mapOf("ok" to false, "errorCode" to ErrorClassifier.CODE_CANCELLED))
+            } catch (_: Exception) {
+            }
+        }
         mainHandler.removeCallbacks(amplitudePollRunnable)
         mainHandler.removeCallbacks(playbackPollRunnable)
-        cancelRecordingInternal(emitCancelled = false, reason = "disposed")
+        cancelRecordingInternal(emitCancelled = false, reason = "disposed", releaseSynchronously = true)
         stopPlaybackInternal(emitCompleted = false, reason = "disposed")
         purgeVaultVoiceTempBestEffort()
         eventSink = null
@@ -345,27 +364,23 @@ class VoiceNoteController(
     }
 
     // =========================================================================
-    // 离线 AAC 录制（44.1kHz / 64kbps / Mono / 60s 上限 / 原子提交）
+    // 离线 AAC 录制（44.1kHz / 64kbps / Mono / 60s 上限 / 全异步 ioExecutor + 原子提交）
     // =========================================================================
 
-    private fun handleStartRecording(requestedMaxDurationMs: Int?): Map<String, Any> {
+    private fun handleStartRecording(requestedMaxDurationMs: Int?, result: MethodChannel.Result) {
         if (!hasRecordAudioPermission()) {
             ErrorClassifier.DiagnosticRing.record("voice_note", "start_record", ErrorClassifier.CODE_PERMISSION_DENIED)
-            return mapOf("ok" to false, "errorCode" to ErrorClassifier.CODE_PERMISSION_DENIED)
+            result.success(mapOf("ok" to false, "errorCode" to ErrorClassifier.CODE_PERMISSION_DENIED))
+            return
         }
         if (storageGate.isExclusiveActive) {
             ErrorClassifier.DiagnosticRing.record("voice_note", "start_record", ErrorClassifier.CODE_RESTORE_IN_PROGRESS)
-            return mapOf("ok" to false, "errorCode" to ErrorClassifier.CODE_RESTORE_IN_PROGRESS)
+            result.success(mapOf("ok" to false, "errorCode" to ErrorClassifier.CODE_RESTORE_IN_PROGRESS))
+            return
         }
-        if (isRecording) {
-            return mapOf("ok" to false, "errorCode" to ErrorClassifier.CODE_BUSY)
-        }
-        if (!voiceDir.isDirectory && !voiceDir.mkdirs()) {
-            return mapOf("ok" to false, "errorCode" to ErrorClassifier.CODE_IO_ERROR)
-        }
-        if (voiceDir.usableSpace in 1L until MIN_FREE_SPACE_BYTES) {
-            ErrorClassifier.DiagnosticRing.record("voice_note", "start_record", ErrorClassifier.CODE_DISK_FULL)
-            return mapOf("ok" to false, "errorCode" to ErrorClassifier.CODE_DISK_FULL)
+        if (isRecording || isStartingRecording || isFinalizingRecording) {
+            result.success(mapOf("ok" to false, "errorCode" to ErrorClassifier.CODE_BUSY))
+            return
         }
 
         // 录音前优雅停止语音播放并申请瞬态焦点，自动 duck/暂停背景剧场 BGM
@@ -375,84 +390,189 @@ class VoiceNoteController(
         val effectiveMax = (requestedMaxDurationMs ?: VoiceNoteSupport.MAX_DURATION_MS)
             .coerceIn(VoiceNoteSupport.MIN_DURATION_MS, VoiceNoteSupport.MAX_DURATION_MS)
         val targetName = VoiceNoteSupport.generateVoiceFileName()
-        val tmpFile = File(voiceDir, ".$targetName.tmp")
-        if (tmpFile.exists()) {
-            tmpFile.delete()
-        }
+        val gen = recordGeneration.incrementAndGet()
+        isStartingRecording = true
+        activeRecordGeneration = gen
+        recordAutoStopping = false
+        recordSamples.clear()
 
-        var recorder: MediaRecorder? = null
-        return try {
-            recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                MediaRecorder(appContext)
-            } else {
-                @Suppress("DEPRECATION")
-                MediaRecorder()
-            }
-            recorder.setAudioSource(MediaRecorder.AudioSource.MIC)
-            recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-            recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-            recorder.setAudioEncodingBitRate(RECORD_BITRATE_BPS)
-            recorder.setAudioSamplingRate(RECORD_SAMPLE_RATE_HZ)
-            recorder.setAudioChannels(RECORD_CHANNELS)
-            recorder.setMaxDuration(effectiveMax)
-            recorder.setMaxFileSize(VoiceNoteSupport.MAX_VOICE_FILE_BYTES.toLong())
-            recorder.setOutputFile(tmpFile.absolutePath)
-            recorder.setOnInfoListener { _, what, _ ->
-                if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED ||
-                    what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED
-                ) {
-                    runOnMainThread { handleAutoStopRecording() }
+        try {
+            ioExecutor.execute {
+                if (disposed || recordGeneration.get() != gen) {
+                    runOnMainThread {
+                        if (activeRecordGeneration == gen) {
+                            isStartingRecording = false
+                            abandonRecordAudioFocus()
+                        }
+                        result.success(mapOf("ok" to false, "errorCode" to ErrorClassifier.CODE_CANCELLED))
+                    }
+                    return@execute
                 }
-            }
-            recorder.setOnErrorListener { _, _, _ ->
+
+                val dir = voiceDir
+                if (!dir.isDirectory && !dir.mkdirs()) {
+                    runOnMainThread {
+                        if (activeRecordGeneration == gen) {
+                            isStartingRecording = false
+                            abandonRecordAudioFocus()
+                        }
+                        result.success(mapOf("ok" to false, "errorCode" to ErrorClassifier.CODE_IO_ERROR))
+                    }
+                    return@execute
+                }
+                if (dir.usableSpace in 1L until MIN_FREE_SPACE_BYTES) {
+                    ErrorClassifier.DiagnosticRing.record("voice_note", "start_record", ErrorClassifier.CODE_DISK_FULL)
+                    runOnMainThread {
+                        if (activeRecordGeneration == gen) {
+                            isStartingRecording = false
+                            abandonRecordAudioFocus()
+                        }
+                        result.success(mapOf("ok" to false, "errorCode" to ErrorClassifier.CODE_DISK_FULL))
+                    }
+                    return@execute
+                }
+
+                val tmpFile = File(dir, ".$targetName.tmp")
+                if (tmpFile.exists()) {
+                    try { tmpFile.delete() } catch (_: Exception) {}
+                }
+                if (recordGeneration.get() == gen) {
+                    activeRecordingTempName = tmpFile.name
+                }
+
+                var recorder: MediaRecorder? = null
+                try {
+                    recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        MediaRecorder(appContext)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        MediaRecorder()
+                    }
+                    recorder.setAudioSource(MediaRecorder.AudioSource.MIC)
+                    recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                    recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                    recorder.setAudioEncodingBitRate(RECORD_BITRATE_BPS)
+                    recorder.setAudioSamplingRate(RECORD_SAMPLE_RATE_HZ)
+                    recorder.setAudioChannels(RECORD_CHANNELS)
+                    recorder.setMaxDuration(effectiveMax)
+                    recorder.setMaxFileSize(VoiceNoteSupport.MAX_VOICE_FILE_BYTES.toLong())
+                    recorder.setOutputFile(tmpFile.absolutePath)
+                    recorder.setOnInfoListener { _, what, _ ->
+                        if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED ||
+                            what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED
+                        ) {
+                            runOnMainThread { handleAutoStopRecording(gen) }
+                        }
+                    }
+                    recorder.setOnErrorListener { _, _, _ ->
+                        runOnMainThread {
+                            if (activeRecordGeneration == gen && (isRecording || isStartingRecording)) {
+                                ErrorClassifier.DiagnosticRing.record(
+                                    "voice_note",
+                                    "record_runtime",
+                                    ErrorClassifier.CODE_IO_ERROR,
+                                )
+                                cancelRecordingInternal(emitCancelled = true, reason = "record_error")
+                            }
+                        }
+                    }
+                    recorder.prepare()
+                    recorder.start()
+                } catch (error: Throwable) {
+                    releaseRecorderQuietly(recorder, stopFirst = false)
+                    try { tmpFile.delete() } catch (_: Exception) {}
+                    if (recordGeneration.get() == gen && activeRecordingTempName == tmpFile.name) {
+                        activeRecordingTempName = null
+                    }
+                    val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
+                    ErrorClassifier.DiagnosticRing.record("voice_note", "start_record", code)
+                    runOnMainThread {
+                        if (activeRecordGeneration == gen) {
+                            isStartingRecording = false
+                            abandonRecordAudioFocus()
+                        }
+                        result.success(mapOf("ok" to false, "errorCode" to code))
+                    }
+                    return@execute
+                }
+
+                if (disposed || recordGeneration.get() != gen) {
+                    releaseRecorderQuietly(recorder, stopFirst = true)
+                    try { tmpFile.delete() } catch (_: Exception) {}
+                    if (recordGeneration.get() == gen && activeRecordingTempName == tmpFile.name) {
+                        activeRecordingTempName = null
+                    }
+                    runOnMainThread {
+                        if (activeRecordGeneration == gen) {
+                            isStartingRecording = false
+                            abandonRecordAudioFocus()
+                        }
+                        result.success(mapOf("ok" to false, "errorCode" to ErrorClassifier.CODE_CANCELLED))
+                    }
+                    return@execute
+                }
+
+                val readyRecorder = recorder
+                val startedAtMs = SystemClock.elapsedRealtime()
                 runOnMainThread {
-                    ErrorClassifier.DiagnosticRing.record("voice_note", "record_runtime", ErrorClassifier.CODE_IO_ERROR)
-                    cancelRecordingInternal(emitCancelled = true, reason = "record_error")
+                    if (disposed || recordGeneration.get() != gen) {
+                        dispatchRecorderCleanup(readyRecorder, tmpFile, stopFirst = true)
+                        result.success(mapOf("ok" to false, "errorCode" to ErrorClassifier.CODE_CANCELLED))
+                        return@runOnMainThread
+                    }
+
+                    isStartingRecording = false
+                    mediaRecorder = readyRecorder
+                    isRecording = true
+                    recordTempFile = tmpFile
+                    activeRecordingTempName = tmpFile.name
+                    recordTargetFileName = targetName
+                    recordStartRealtimeMs = startedAtMs
+                    recordMaxDurationMs = effectiveMax
+                    recordAutoStopping = false
+                    recordSamples.clear()
+
+                    mainHandler.removeCallbacks(amplitudePollRunnable)
+                    mainHandler.postDelayed(amplitudePollRunnable, AMPLITUDE_POLL_INTERVAL_MS)
+
+                    ErrorClassifier.DiagnosticRing.record("voice_note", "start_record", "ok")
+                    result.success(mapOf("ok" to true))
                 }
             }
-            recorder.prepare()
-            recorder.start()
-
-            mediaRecorder = recorder
-            isRecording = true
-            recordTempFile = tmpFile
-            activeRecordingTempName = tmpFile.name
-            recordTargetFileName = targetName
-            recordStartRealtimeMs = SystemClock.elapsedRealtime()
-            recordMaxDurationMs = effectiveMax
-            recordAutoStopping = false
-            recordSamples.clear()
-
-            mainHandler.removeCallbacks(amplitudePollRunnable)
-            mainHandler.postDelayed(amplitudePollRunnable, AMPLITUDE_POLL_INTERVAL_MS)
-
-            ErrorClassifier.DiagnosticRing.record("voice_note", "start_record", "ok")
-            mapOf("ok" to true)
-        } catch (error: Throwable) {
-            try { recorder?.reset() } catch (_: Exception) {}
-            try { recorder?.release() } catch (_: Exception) {}
-            try { tmpFile.delete() } catch (_: Exception) {}
-            abandonRecordAudioFocus()
-            val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
-            ErrorClassifier.DiagnosticRing.record("voice_note", "start_record", code)
-            mapOf("ok" to false, "errorCode" to code)
+        } catch (_: Throwable) {
+            if (activeRecordGeneration == gen) {
+                isStartingRecording = false
+                activeRecordingTempName = null
+                abandonRecordAudioFocus()
+            }
+            result.success(mapOf("ok" to false, "errorCode" to ErrorClassifier.CODE_BUSY))
         }
     }
 
     private fun handleStopRecording(result: MethodChannel.Result) {
+        if (isFinalizingRecording) {
+            pendingFinalizeCallbacks.add { payload -> result.success(payload) }
+            return
+        }
+        if (isStartingRecording) {
+            cancelRecordingInternal(emitCancelled = false, reason = "too_short")
+            result.success(mapOf("ok" to false, "errorCode" to "too_short"))
+            return
+        }
         if (!isRecording) {
             result.success(mapOf("ok" to false, "errorCode" to "not_recording"))
             return
         }
-        finalizeRecordingAsync(isAutoStopped = false) { payload ->
+        finalizeRecordingAsync(isAutoStopped = false, expectedGen = activeRecordGeneration) { payload ->
             result.success(payload)
         }
     }
 
-    private fun handleAutoStopRecording() {
+    private fun handleAutoStopRecording(expectedGen: Long? = null) {
         if (!isRecording || recordAutoStopping) return
+        if (expectedGen != null && activeRecordGeneration != expectedGen) return
         recordAutoStopping = true
-        finalizeRecordingAsync(isAutoStopped = true) { payload ->
+        finalizeRecordingAsync(isAutoStopped = true, expectedGen = activeRecordGeneration) { payload ->
             if (payload["ok"] == true) {
                 val event = LinkedHashMap<String, Any?>(payload)
                 event["type"] = "record_auto_stopped"
@@ -470,6 +590,7 @@ class VoiceNoteController(
 
     private fun finalizeRecordingAsync(
         isAutoStopped: Boolean,
+        expectedGen: Long,
         onComplete: (Map<String, Any>) -> Unit,
     ) {
         mainHandler.removeCallbacks(amplitudePollRunnable)
@@ -487,125 +608,173 @@ class VoiceNoteController(
         recordAutoStopping = false
         recordSamples.clear()
 
-        var stopSucceeded = false
-        try {
-            recorder?.setOnInfoListener(null)
-            recorder?.setOnErrorListener(null)
-            recorder?.stop()
-            stopSucceeded = true
-        } catch (_: Throwable) {
-            stopSucceeded = false
-        } finally {
-            try { recorder?.reset() } catch (_: Exception) {}
-            try { recorder?.release() } catch (_: Exception) {}
-            abandonRecordAudioFocus()
-        }
+        isFinalizingRecording = true
+        finalizingGeneration = expectedGen
+        pendingFinalizeCallbacks.add(onComplete)
 
-        if (tmpFile == null || targetName == null || !VoiceNoteSupport.isValidVoiceFileName(targetName)) {
-            activeRecordingTempName = null
-            try { tmpFile?.delete() } catch (_: Exception) {}
-            onComplete(mapOf("ok" to false, "errorCode" to ErrorClassifier.CODE_IO_ERROR))
-            return
-        }
-
-        if (!isAutoStopped && elapsedMs < VoiceNoteSupport.MIN_DURATION_MS) {
-            activeRecordingTempName = null
-            try { tmpFile.delete() } catch (_: Exception) {}
-            onComplete(mapOf("ok" to false, "errorCode" to "too_short"))
-            return
-        }
-
-        if (!stopSucceeded) {
-            activeRecordingTempName = null
-            try { tmpFile.delete() } catch (_: Exception) {}
-            val code = if (elapsedMs < VoiceNoteSupport.MIN_DURATION_MS) "too_short" else ErrorClassifier.CODE_IO_ERROR
-            ErrorClassifier.DiagnosticRing.record("voice_note", "stop_record", code)
-            onComplete(mapOf("ok" to false, "errorCode" to code))
-            return
-        }
-
-        ioExecutor.execute {
-            val payload: Map<String, Any> = try {
-                if (!tmpFile.isFile || tmpFile.length() < 12L) {
-                    tmpFile.delete()
-                    mapOf("ok" to false, "errorCode" to "too_short")
-                } else if (tmpFile.length() > VoiceNoteSupport.MAX_VOICE_FILE_BYTES.toLong()) {
-                    tmpFile.delete()
-                    mapOf("ok" to false, "errorCode" to ErrorClassifier.CODE_AUDIO_TOO_LARGE)
-                } else if (!VoiceNoteSupport.isValidM4aFile(tmpFile)) {
-                    tmpFile.delete()
-                    mapOf("ok" to false, "errorCode" to ErrorClassifier.CODE_UNSUPPORTED_AUDIO)
+        val finishOnMain: (Map<String, Any>) -> Unit = { payload ->
+            runOnMainThread {
+                val callbacks = if (finalizingGeneration == expectedGen) {
+                    isFinalizingRecording = false
+                    ArrayList(pendingFinalizeCallbacks).also { pendingFinalizeCallbacks.clear() }
                 } else {
-                    val probedDuration = probeDurationMs(tmpFile)
-                    val resolvedDuration = (if (probedDuration > 0) probedDuration else elapsedMs)
-                        .coerceIn(0, maxLimit)
-                    if (!isAutoStopped && resolvedDuration < VoiceNoteSupport.MIN_DURATION_MS) {
-                        tmpFile.delete()
-                        mapOf("ok" to false, "errorCode" to "too_short")
-                    } else {
-                        val finalDuration = resolvedDuration.coerceIn(VoiceNoteSupport.MIN_DURATION_MS, maxLimit)
-                        val finalFile = File(voiceDir, targetName)
-                        storageGate.withSharedAccess {
-                            try {
-                                FileOutputStream(tmpFile, true).use { fos ->
-                                    fos.fd.sync()
-                                }
-                            } catch (_: Exception) {
-                            }
-                            Os.rename(tmpFile.absolutePath, finalFile.absolutePath)
-                        }
-                        val sha256 = VoiceNoteSupport.sha256Hex(finalFile)
-                        val fileSizeBytes = finalFile.length()
-                        val waveformBars = VoiceNoteSupport
-                            .resampleWaveform(samplesCopy, VoiceNoteSupport.DEFAULT_WAVEFORM_BARS)
-                            .map { it.toDouble() }
-                        ErrorClassifier.DiagnosticRing.record("voice_note", "stop_record", "ok")
-                        mapOf(
-                            "ok" to true,
-                            "voiceFileName" to targetName,
-                            "durationMs" to finalDuration,
-                            "waveformBars" to waveformBars,
-                            "sha256" to sha256,
-                            "fileSizeBytes" to fileSizeBytes,
-                        )
+                    emptyList()
+                }
+                for (cb in callbacks) {
+                    try {
+                        cb(payload)
+                    } catch (_: Exception) {
                     }
                 }
-            } catch (error: Throwable) {
-                try { tmpFile.delete() } catch (_: Exception) {}
-                val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
-                ErrorClassifier.DiagnosticRing.record("voice_note", "stop_record", code)
-                mapOf("ok" to false, "errorCode" to code)
-            } finally {
+            }
+        }
+
+        try {
+            ioExecutor.execute {
+                val payload: Map<String, Any> = try {
+                    var stopSucceeded = false
+                    try {
+                        recorder?.setOnInfoListener(null)
+                        recorder?.setOnErrorListener(null)
+                        recorder?.stop()
+                        stopSucceeded = true
+                    } catch (_: Throwable) {
+                        stopSucceeded = false
+                    } finally {
+                        releaseRecorderQuietly(recorder, stopFirst = false)
+                        runOnMainThread {
+                            if (recordGeneration.get() == expectedGen) {
+                                abandonRecordAudioFocus()
+                            }
+                        }
+                    }
+
+                    if (tmpFile == null || targetName == null || !VoiceNoteSupport.isValidVoiceFileName(targetName)) {
+                        try { tmpFile?.delete() } catch (_: Exception) {}
+                        mapOf("ok" to false, "errorCode" to ErrorClassifier.CODE_IO_ERROR)
+                    } else if (!isAutoStopped && elapsedMs < VoiceNoteSupport.MIN_DURATION_MS) {
+                        try { tmpFile.delete() } catch (_: Exception) {}
+                        mapOf("ok" to false, "errorCode" to "too_short")
+                    } else if (!stopSucceeded && !isAutoStopped) {
+                        try { tmpFile.delete() } catch (_: Exception) {}
+                        val code = if (elapsedMs < VoiceNoteSupport.MIN_DURATION_MS) {
+                            "too_short"
+                        } else {
+                            ErrorClassifier.CODE_IO_ERROR
+                        }
+                        ErrorClassifier.DiagnosticRing.record("voice_note", "stop_record", code)
+                        mapOf("ok" to false, "errorCode" to code)
+                    } else if (!tmpFile.isFile || tmpFile.length() < 12L) {
+                        try { tmpFile.delete() } catch (_: Exception) {}
+                        val code = if (!stopSucceeded) ErrorClassifier.CODE_IO_ERROR else "too_short"
+                        ErrorClassifier.DiagnosticRing.record("voice_note", "stop_record", code)
+                        mapOf("ok" to false, "errorCode" to code)
+                    } else if (tmpFile.length() > VoiceNoteSupport.MAX_VOICE_FILE_BYTES.toLong()) {
+                        try { tmpFile.delete() } catch (_: Exception) {}
+                        mapOf("ok" to false, "errorCode" to ErrorClassifier.CODE_AUDIO_TOO_LARGE)
+                    } else if (!VoiceNoteSupport.isValidM4aFile(tmpFile)) {
+                        try { tmpFile.delete() } catch (_: Exception) {}
+                        val code = if (!stopSucceeded) ErrorClassifier.CODE_IO_ERROR else ErrorClassifier.CODE_UNSUPPORTED_AUDIO
+                        ErrorClassifier.DiagnosticRing.record("voice_note", "stop_record", code)
+                        mapOf("ok" to false, "errorCode" to code)
+                    } else {
+                        val probedDuration = probeDurationMs(tmpFile)
+                        val resolvedDuration = (if (probedDuration > 0) probedDuration else elapsedMs)
+                            .coerceIn(0, maxLimit)
+                        val meetsDuration = if (!stopSucceeded) {
+                            // 60s 自动停录由底层先行停录导致 stop() 抛异常时，需确认文件有效且时长达标方可提交
+                            resolvedDuration >= VoiceNoteSupport.MIN_DURATION_MS
+                        } else {
+                            isAutoStopped || resolvedDuration >= VoiceNoteSupport.MIN_DURATION_MS
+                        }
+                        if (!meetsDuration) {
+                            try { tmpFile.delete() } catch (_: Exception) {}
+                            mapOf("ok" to false, "errorCode" to "too_short")
+                        } else {
+                            val finalDuration = resolvedDuration.coerceIn(VoiceNoteSupport.MIN_DURATION_MS, maxLimit)
+                            val finalFile = File(voiceDir, targetName)
+                            storageGate.withSharedAccess {
+                                try {
+                                    FileOutputStream(tmpFile, true).use { fos ->
+                                        fos.fd.sync()
+                                    }
+                                } catch (_: Exception) {
+                                }
+                                Os.rename(tmpFile.absolutePath, finalFile.absolutePath)
+                            }
+                            val sha256 = VoiceNoteSupport.sha256Hex(finalFile)
+                            val fileSizeBytes = finalFile.length()
+                            val waveformBars = VoiceNoteSupport
+                                .resampleWaveform(samplesCopy, VoiceNoteSupport.DEFAULT_WAVEFORM_BARS)
+                                .map { it.toDouble() }
+                            ErrorClassifier.DiagnosticRing.record("voice_note", "stop_record", "ok")
+                            mapOf(
+                                "ok" to true,
+                                "voiceFileName" to targetName,
+                                "durationMs" to finalDuration,
+                                "waveformBars" to waveformBars,
+                                "sha256" to sha256,
+                                "fileSizeBytes" to fileSizeBytes,
+                            )
+                        }
+                    }
+                } catch (error: Throwable) {
+                    try { tmpFile?.delete() } catch (_: Exception) {}
+                    val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
+                    ErrorClassifier.DiagnosticRing.record("voice_note", "stop_record", code)
+                    mapOf("ok" to false, "errorCode" to code)
+                } finally {
+                    if (tmpFile != null &&
+                        recordGeneration.get() == expectedGen &&
+                        activeRecordingTempName == tmpFile.name
+                    ) {
+                        activeRecordingTempName = null
+                    }
+                }
+                finishOnMain(payload)
+            }
+        } catch (_: Throwable) {
+            releaseRecorderQuietly(recorder, stopFirst = false)
+            try { tmpFile?.delete() } catch (_: Exception) {}
+            if (tmpFile != null &&
+                recordGeneration.get() == expectedGen &&
+                activeRecordingTempName == tmpFile.name
+            ) {
                 activeRecordingTempName = null
             }
-            runOnMainThread {
-                onComplete(payload)
-            }
+            abandonRecordAudioFocus()
+            finishOnMain(mapOf("ok" to false, "errorCode" to ErrorClassifier.CODE_IO_ERROR))
         }
     }
 
-    private fun cancelRecordingInternal(emitCancelled: Boolean, reason: String) {
+    private fun cancelRecordingInternal(
+        emitCancelled: Boolean,
+        reason: String,
+        releaseSynchronously: Boolean = false,
+    ) {
         mainHandler.removeCallbacks(amplitudePollRunnable)
         val recorder = mediaRecorder
         val tmpFile = recordTempFile
-        val wasRecording = isRecording || recorder != null
+        val wasRecording = isRecording || isStartingRecording || recorder != null
 
+        recordGeneration.incrementAndGet()
         mediaRecorder = null
         isRecording = false
+        isStartingRecording = false
         recordTempFile = null
         activeRecordingTempName = null
         recordTargetFileName = null
         recordAutoStopping = false
         recordSamples.clear()
 
-        if (recorder != null) {
-            try { recorder.setOnInfoListener(null) } catch (_: Exception) {}
-            try { recorder.setOnErrorListener(null) } catch (_: Exception) {}
-            try { recorder.stop() } catch (_: Exception) {}
-            try { recorder.reset() } catch (_: Exception) {}
-            try { recorder.release() } catch (_: Exception) {}
+        if (recorder != null || tmpFile != null) {
+            if (releaseSynchronously) {
+                releaseRecorderQuietly(recorder, stopFirst = true)
+                try { tmpFile?.delete() } catch (_: Exception) {}
+            } else {
+                dispatchRecorderCleanup(recorder, tmpFile, stopFirst = true)
+            }
         }
-        try { tmpFile?.delete() } catch (_: Exception) {}
         abandonRecordAudioFocus()
 
         if (wasRecording && emitCancelled) {
@@ -618,25 +787,53 @@ class VoiceNoteController(
         }
     }
 
+    private fun releaseRecorderQuietly(recorder: MediaRecorder?, stopFirst: Boolean) {
+        if (recorder == null) return
+        try { recorder.setOnInfoListener(null) } catch (_: Exception) {}
+        try { recorder.setOnErrorListener(null) } catch (_: Exception) {}
+        if (stopFirst) {
+            try { recorder.stop() } catch (_: Throwable) {}
+        }
+        try { recorder.reset() } catch (_: Exception) {}
+        try { recorder.release() } catch (_: Exception) {}
+    }
+
+    private fun dispatchRecorderCleanup(
+        recorder: MediaRecorder?,
+        tmpFile: File?,
+        stopFirst: Boolean,
+    ) {
+        if (recorder == null && tmpFile == null) return
+        try {
+            ioExecutor.execute {
+                releaseRecorderQuietly(recorder, stopFirst = stopFirst)
+                try { tmpFile?.delete() } catch (_: Exception) {}
+            }
+        } catch (_: Throwable) {
+            releaseRecorderQuietly(recorder, stopFirst = stopFirst)
+            try { tmpFile?.delete() } catch (_: Exception) {}
+        }
+    }
+
     // =========================================================================
     // 语音播放（支持公开 user_voice/ 与暗室受控临时解密播放）
     // =========================================================================
 
     private fun handlePlay(
         voiceFileName: String?,
-        positionMs: Int,
+        positionMs: Int?,
         isVault: Boolean,
         vaultId: String?,
         result: MethodChannel.Result,
     ) {
-        if (isRecording) {
+        if (isRecording || isStartingRecording || isFinalizingRecording) {
             result.success(false)
             return
         }
         val trimmedName = voiceFileName?.trim().orEmpty()
         val trimmedVaultId = vaultId?.trim()?.takeIf { it.isNotEmpty() }
 
-        // 若同一条语音正处于暂停态且无需重开暗室解密，直接续播
+        // 若同一条语音正处于暂停态且无需重开暗室解密，直接续播（显式 positionMs == 0 时支持 seekTo(0) 从头重播）
         val existingMp = mediaPlayer
         val sameLogicalKey = if (isVault) {
             playbackIsVault && playbackVaultId == (trimmedVaultId ?: trimmedName) && playbackLogicalName == (trimmedName.ifEmpty { trimmedVaultId ?: "" })
@@ -649,13 +846,24 @@ class VoiceNoteController(
                 return
             }
             try {
-                if (positionMs > 0) {
+                if (positionMs != null) {
                     val dur = playbackDurationMs.coerceAtLeast(safeDuration(existingMp))
-                    val targetPos = if (dur > 0) positionMs.coerceIn(0, dur) else positionMs
+                    val targetPos = if (dur > 0) positionMs.coerceIn(0, dur) else positionMs.coerceAtLeast(0)
                     existingMp.seekTo(targetPos)
                 }
                 existingMp.setVolume(1.0f, 1.0f)
                 existingMp.start()
+                val dur = playbackDurationMs.coerceAtLeast(safeDuration(existingMp))
+                playbackDurationMs = dur
+                emitEvent(
+                    mapOf(
+                        "type" to "playback_progress",
+                        "voiceFileName" to (playbackLogicalName ?: ""),
+                        "positionMs" to safeCurrentPosition(existingMp),
+                        "durationMs" to dur,
+                        "isPlaying" to true,
+                    ),
+                )
                 startPlaybackProgressPolling()
                 result.success(true)
                 return
@@ -752,7 +960,7 @@ class VoiceNoteController(
             val readyPlayer = preparedPlayer
             val readyTempFile = tempVaultFile
             runOnMainThread {
-                if (disposed || playbackGeneration.get() != gen || isRecording) {
+                if (disposed || playbackGeneration.get() != gen || isRecording || isStartingRecording || isFinalizingRecording) {
                     try { readyPlayer.reset() } catch (_: Exception) {}
                     try { readyPlayer.release() } catch (_: Exception) {}
                     readyTempFile?.let(::secureDeleteFile)
@@ -806,8 +1014,9 @@ class VoiceNoteController(
                 }
 
                 try {
-                    if (positionMs > 0) {
-                        val target = if (durationMs > 0) positionMs.coerceIn(0, durationMs) else positionMs
+                    val requestedStartPos = (positionMs ?: 0).coerceAtLeast(0)
+                    if (requestedStartPos > 0) {
+                        val target = if (durationMs > 0) requestedStartPos.coerceIn(0, durationMs) else requestedStartPos
                         readyPlayer.seekTo(target)
                     }
                     readyPlayer.setVolume(1.0f, 1.0f)

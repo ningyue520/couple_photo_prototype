@@ -115,6 +115,7 @@ class MediaImportController(
     private val filesDir = activity.filesDir
     private val photosDir = File(filesDir, "user_photos").apply { mkdirs() }
     private val audioDir = File(filesDir, "user_audio").apply { mkdirs() }
+    private val voiceDir = File(filesDir, VoiceNoteSupport.USER_VOICE_DIR_NAME)
     private val journalDir = File(filesDir, "media_imports").apply { mkdirs() }
     private val cameraCacheDir = File(activity.cacheDir, "camera_cache").apply { mkdirs() }
     private val instanceOperationIds = Collections.synchronizedSet(mutableSetOf<String>())
@@ -1556,6 +1557,8 @@ class MediaImportController(
         var motionBytes = 0L
         var audioCount = 0
         var audioBytes = 0L
+        var voiceNoteCount = 0
+        var voiceNoteBytes = 0L
 
         photosDir.listFiles()?.forEach { file ->
             if (!file.isFile) return@forEach
@@ -1574,6 +1577,14 @@ class MediaImportController(
             audioCount++
             audioBytes += file.length().coerceAtLeast(0L)
         }
+        if (voiceDir.isDirectory) {
+            voiceDir.listFiles()?.forEach { file ->
+                if (!file.isFile || file.name.endsWith(".part") || file.name.endsWith(".tmp")) return@forEach
+                if (!VoiceNoteSupport.isValidVoiceFileName(file.name)) return@forEach
+                voiceNoteCount++
+                voiceNoteBytes += file.length().coerceAtLeast(0L)
+            }
+        }
 
         val thumbCacheBytes = MediaFingerprintAndThumbEngine.currentThumbCacheBytes(activity)
         val vaultBytes = computeVaultStorageBytes()
@@ -1587,6 +1598,8 @@ class MediaImportController(
             "motionBytes" to motionBytes,
             "audioCount" to audioCount,
             "audioBytes" to audioBytes,
+            "voiceNoteCount" to voiceNoteCount,
+            "voiceNoteBytes" to voiceNoteBytes,
             "thumbCacheBytes" to thumbCacheBytes,
             "vaultBytes" to vaultBytes,
         )

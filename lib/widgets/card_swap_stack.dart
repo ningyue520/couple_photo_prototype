@@ -143,6 +143,7 @@ class _CardSwapStackState extends State<CardSwapStack>
           logicalScreenWidth: widget.screenWidth * 0.35,
           devicePixelRatio: widget.devicePixelRatio,
           isAnimated: photo.isAnimatedImage,
+          sha256: photo.sha256,
         ),
         fit: BoxFit.cover,
         gaplessPlayback: true,
@@ -151,6 +152,7 @@ class _CardSwapStackState extends State<CardSwapStack>
         child: _SlabFrame(
           slabBg: slabBg,
           hairlineBorder: hairlineBorder,
+          shadowInk: pack.opticalShadowInk,
           outerRadius: slabOuterRadius,
           innerRadius: slabInnerRadius,
           isFront: true,
@@ -436,6 +438,7 @@ class _CardSwapStackState extends State<CardSwapStack>
                     child: _SlabFrame(
                       slabBg: slabBg.withValues(alpha: 0.72),
                       hairlineBorder: hairlineBorder,
+                      shadowInk: pack.opticalShadowInk,
                       outerRadius: slabOuterRadius,
                       innerRadius: slabInnerRadius,
                       isFront: false,
@@ -460,6 +463,7 @@ class _CardSwapStackState extends State<CardSwapStack>
                     child: _SlabFrame(
                       slabBg: slabBg,
                       hairlineBorder: hairlineBorder,
+                      shadowInk: pack.opticalShadowInk,
                       outerRadius: slabOuterRadius,
                       innerRadius: slabInnerRadius,
                       isFront: true,
@@ -538,6 +542,7 @@ class _CardSwapStackState extends State<CardSwapStack>
                         child: _SlabFrame(
                           slabBg: slabBg.withValues(alpha: 0.76),
                           hairlineBorder: hairlineBorder,
+                          shadowInk: pack.opticalShadowInk,
                           outerRadius: slabOuterRadius,
                           innerRadius: slabInnerRadius,
                           isFront: false,
@@ -607,6 +612,7 @@ class _SlabFrame extends StatelessWidget {
   const _SlabFrame({
     required this.slabBg,
     required this.hairlineBorder,
+    required this.shadowInk,
     required this.outerRadius,
     required this.innerRadius,
     required this.isFront,
@@ -615,6 +621,7 @@ class _SlabFrame extends StatelessWidget {
 
   final Color slabBg;
   final Color hairlineBorder;
+  final Color shadowInk;
   final double outerRadius;
   final double innerRadius;
   final bool isFront;
@@ -631,7 +638,7 @@ class _SlabFrame extends StatelessWidget {
         boxShadow: isFront
             ? <BoxShadow>[
                 BoxShadow(
-                  color: const Color(0xFF2F2A26).withValues(alpha: 0.07),
+                  color: shadowInk.withValues(alpha: 0.07),
                   blurRadius: 6,
                   offset: const Offset(0, 2),
                 ),

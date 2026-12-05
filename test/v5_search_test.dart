@@ -66,7 +66,8 @@ void main() {
       expect(readNotes, ['newer']);
       expect(matches.map((hit) => hit.entry.photo.id), ['newer', 'older']);
       expect(store.orderedPhotoEntries, same(ordered));
-      store.allPhotoEntries().clear();
+      expect(store.allPhotoEntries(), same(ordered));
+      expect(() => store.allPhotoEntries().clear(), throwsUnsupportedError);
       expect(store.orderedPhotoEntries, hasLength(2));
 
       store.updatePhotoMeta(

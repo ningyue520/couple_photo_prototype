@@ -18,12 +18,22 @@ abstract class BaseWithYouAppWidgetProvider(
     private val layoutResId: Int,
 ) : AppWidgetProvider() {
 
+    override fun onReceive(context: Context, intent: Intent) {
+        super.onReceive(context, intent)
+        val action = intent.action ?: return
+        if (action == Intent.ACTION_CONFIGURATION_CHANGED) {
+            refreshAllWidgets(context)
+        }
+    }
+
     override fun onUpdate(
         context: Context,
         appWidgetManager: AppWidgetManager,
         appWidgetIds: IntArray,
     ) {
         updateWidgets(context, appWidgetManager, appWidgetIds, sizeSpec, layoutResId)
+        val snapshot = WithYouWidgetRenderer.readSnapshotFromDisk(context)
+        RitualReminderWorker.scheduleThemeBoundaryIfNeeded(context, snapshot)
     }
 
     companion object {

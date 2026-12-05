@@ -694,27 +694,37 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
     final canRead = _permissionStatus?.canReadMedia == true;
     final isLimited = _permissionStatus == LocalGalleryPermissionStatus.limited;
 
-    return Scaffold(
-      key: const Key('local_media_picker_page'),
-      backgroundColor: theme.canvasBase,
-      body: SafeArea(
-        child: Stack(
-          children: <Widget>[
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                _buildTopBar(theme, canRead: canRead),
-                if (_pendingDraftImport != null) _buildDraftRecoveryBar(theme),
-                if (isLimited) _buildLimitedAccessBanner(theme),
-                if (canRead) _buildFilterRow(theme),
-                Expanded(
-                  child: _buildBodyContent(theme, canRead: canRead),
-                ),
-                if (canRead) _buildBottomBar(theme),
-              ],
-            ),
-            if (_importing) _buildImportingOverlay(theme),
-          ],
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: SystemUiOverlayStyle(
+        statusBarColor: Colors.transparent,
+        statusBarIconBrightness: theme.statusBarIconBrightness,
+        statusBarBrightness: theme.isLight ? Brightness.light : Brightness.dark,
+        systemNavigationBarColor: theme.canvasBase,
+        systemNavigationBarIconBrightness: theme.statusBarIconBrightness,
+      ),
+      child: Scaffold(
+        key: const Key('local_media_picker_page'),
+        backgroundColor: theme.canvasBase,
+        body: SafeArea(
+          child: Stack(
+            children: <Widget>[
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  _buildTopBar(theme, canRead: canRead),
+                  if (_pendingDraftImport != null)
+                    _buildDraftRecoveryBar(theme),
+                  if (isLimited) _buildLimitedAccessBanner(theme),
+                  if (canRead) _buildFilterRow(theme),
+                  Expanded(
+                    child: _buildBodyContent(theme, canRead: canRead),
+                  ),
+                  if (canRead) _buildBottomBar(theme),
+                ],
+              ),
+              if (_importing) _buildImportingOverlay(theme),
+            ],
+          ),
         ),
       ),
     );

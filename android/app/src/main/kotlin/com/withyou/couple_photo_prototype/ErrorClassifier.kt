@@ -49,6 +49,8 @@ object ErrorClassifier {
     private val FORBIDDEN_STORAGE_SUBSTRINGS = listOf(
         "user_photos",
         "user_audio",
+        "user_voice",
+        "vault_voice_tmp",
         "library_state",
         "memories_state",
         "vault_media",

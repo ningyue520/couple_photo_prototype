@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 
@@ -541,9 +540,14 @@ class _TimeFrameResultSheetState extends State<_TimeFrameResultSheet> {
     required String badge,
     required AdaptivePhotoTheme theme,
   }) {
-    final ImageProvider provider = path.startsWith('assets/')
-        ? PhotoImageProviders.thumbnail(path, cacheWidth: 420)
-        : FileImage(File(path));
+    final screenWidth = MediaQuery.sizeOf(context).width;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final ImageProvider provider = PhotoImageProviders.stillForTier(
+      path,
+      tier: PhotoDecodeTier.editorialCard,
+      logicalScreenWidth: screenWidth * 0.5,
+      devicePixelRatio: dpr,
+    );
     return ClipRRect(
       borderRadius: BorderRadius.circular(12),
       child: Stack(

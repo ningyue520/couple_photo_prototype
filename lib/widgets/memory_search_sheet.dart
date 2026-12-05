@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
@@ -76,6 +77,35 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
   int _nativeQueryGen = 0;
   List<SearchIndexMatch> _nativeMatches = const <SearchIndexMatch>[];
 
+  // 按 libraryRevision 缓存单遍视觉聚落、快捷标签与动态照片列表，杜绝键盘弹出期间每帧重复全库扫描。
+  int _cachedLibRev = -1;
+  Map<VisionCategory, List<LibraryPhotoEntry>> _cachedClusterMap =
+      const <VisionCategory, List<LibraryPhotoEntry>>{};
+  List<({VisionCategory category, List<LibraryPhotoEntry> entries})>
+  _cachedNonEmptyClusters =
+      const <({VisionCategory category, List<LibraryPhotoEntry> entries})>[];
+  List<String> _cachedQuickTags = const <String>[];
+  List<LibraryPhotoEntry> _cachedMotionEntries = const <LibraryPhotoEntry>[];
+
+  void _ensureCatalogMemoized() {
+    final int libRev = widget.libraryStore.libraryRevision;
+    if (libRev == _cachedLibRev) return;
+    _cachedLibRev = libRev;
+    _cachedClusterMap = widget.libraryStore.publicVisionClusters();
+    _cachedNonEmptyClusters = List.unmodifiable(
+      <({VisionCategory category, List<LibraryPhotoEntry> entries})>[
+        for (final cat in VisionCategory.values)
+          if ((_cachedClusterMap[cat] ?? const <LibraryPhotoEntry>[])
+              .isNotEmpty)
+            (category: cat, entries: _cachedClusterMap[cat]!),
+      ],
+    );
+    _cachedQuickTags = _buildQuickTags();
+    _cachedMotionEntries = widget.libraryStore.motionPhotoCount > 0
+        ? widget.libraryStore.allMotionPhotoEntries()
+        : const <LibraryPhotoEntry>[];
+  }
+
   @override
   void dispose() {
     _queryDebounce?.cancel();
@@ -143,10 +173,12 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
       }
     }
 
-    // 3. 结合 VisionCategory 自然词关键词匹配离线 autoTags
+    // 3. 结合 VisionCategory 自然词关键词匹配离线 autoTags（复用单遍聚落缓存）
+    _ensureCatalogMemoized();
     final matchedCats = VisionCategory.matchQueryKeywords(trimmed);
     for (final cat in matchedCats) {
-      final catEntries = widget.libraryStore.publicPhotosForVisionCategory(cat);
+      final catEntries =
+          _cachedClusterMap[cat] ?? const <LibraryPhotoEntry>[];
       for (final entry in catEntries) {
         if (seenIds.add(entry.photo.id)) {
           merged.add((entry: entry, matchHint: '智能聚落 · ${cat.label}'));
@@ -158,15 +190,8 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
 
   List<({VisionCategory category, List<LibraryPhotoEntry> entries})>
   _nonEmptyVisionClusters() {
-    final result =
-        <({VisionCategory category, List<LibraryPhotoEntry> entries})>[];
-    for (final cat in VisionCategory.values) {
-      final list = widget.libraryStore.publicPhotosForVisionCategory(cat);
-      if (list.isNotEmpty) {
-        result.add((category: cat, entries: list));
-      }
-    }
-    return result;
+    _ensureCatalogMemoized();
+    return _cachedNonEmptyClusters;
   }
 
   List<String> _buildQuickTags() {
@@ -209,14 +234,20 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
   @override
   Widget build(BuildContext context) {
     final theme = widget.theme;
-    final media = MediaQuery.of(context);
+    final size = MediaQuery.sizeOf(context);
+    final topPadding = MediaQuery.paddingOf(context).top;
+    final bottomPadding = MediaQuery.paddingOf(context).bottom;
+    final viewInsetsBottom = MediaQuery.viewInsetsOf(context).bottom;
+    final bottomOffset = math.max(viewInsetsBottom, bottomPadding);
     final double availableH =
-        media.size.height - media.padding.top - media.viewInsets.bottom - 24;
+        size.height - topPadding - bottomOffset - 24;
     final double ceilingH =
-        (media.size.height * 0.88) > 220.0 ? (media.size.height * 0.88) : 220.0;
+        (size.height * 0.88) > 220.0 ? (size.height * 0.88) : 220.0;
     final maxH = availableH.clamp(220.0, ceilingH);
-    final dpr = media.devicePixelRatio;
-    final quickTags = _buildQuickTags();
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+
+    _ensureCatalogMemoized();
+    final quickTags = _cachedQuickTags;
     final trimmed = _query.trim();
 
     final matchedAlbums = trimmed.isEmpty
@@ -228,22 +259,22 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     final visionClusters = trimmed.isEmpty
         ? _nonEmptyVisionClusters()
         : const <({VisionCategory category, List<LibraryPhotoEntry> entries})>[];
-    final motionEntries = trimmed.isEmpty && widget.libraryStore.motionPhotoCount > 0
-        ? widget.libraryStore.allMotionPhotoEntries()
+    final motionEntries = trimmed.isEmpty
+        ? _cachedMotionEntries
         : const <LibraryPhotoEntry>[];
     final bool hasMotionCard = motionEntries.isNotEmpty;
     final int totalClusterCards =
         (hasMotionCard ? 1 : 0) + visionClusters.length;
 
     return Padding(
-      padding: EdgeInsets.fromLTRB(10, 0, 10, media.viewInsets.bottom + 10),
+      padding: EdgeInsets.fromLTRB(10, 0, 10, bottomOffset + 10),
       child: ConstrainedBox(
         constraints: BoxConstraints(maxHeight: maxH),
         child: LiquidGlassContainer(
           theme: theme,
           fillColor: theme.glassFillElevated,
           borderRadius: 28,
-          blurSigma: 12,
+          enableBlur: false,
           padding: const EdgeInsets.fromLTRB(18, 14, 18, 14),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -269,7 +300,10 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
                       decoration: BoxDecoration(
                         borderRadius: BorderRadius.circular(999),
                         color: theme.paperFrameBg,
-                        border: Border.all(color: theme.cardBorderColor),
+                        border: Border.all(
+                          color: theme.cardBorderColor,
+                          width: theme.cardBorderWidth,
+                        ),
                       ),
                       child: Row(
                         children: <Widget>[
@@ -420,6 +454,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
                                                   devicePixelRatio: dpr,
                                                   isAnimated:
                                                       cover.isAnimatedImage,
+                                                  sha256: cover.sha256,
                                                 ),
                                                 fit: BoxFit.cover,
                                                 gaplessPlayback: true,
@@ -567,6 +602,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
                                                 devicePixelRatio: dpr,
                                                 isAnimated:
                                                     cover.isAnimatedImage,
+                                                sha256: cover.sha256,
                                               ),
                                               fit: BoxFit.cover,
                                               gaplessPlayback: true,
@@ -665,6 +701,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
                                           color: theme.cardSurfaceBg,
                                           border: Border.all(
                                             color: theme.cardBorderColor,
+                                            width: theme.cardBorderWidth,
                                           ),
                                         ),
                                         child: Text(
@@ -856,7 +893,10 @@ class _SearchAlbumRow extends StatelessWidget {
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(16),
             color: theme.cardSurfaceBg,
-            border: Border.all(color: theme.cardBorderColor),
+            border: Border.all(
+              color: theme.cardBorderColor,
+              width: theme.cardBorderWidth,
+            ),
           ),
           child: Row(
             children: <Widget>[
@@ -873,6 +913,7 @@ class _SearchAlbumRow extends StatelessWidget {
                             logicalScreenWidth: 360,
                             devicePixelRatio: dpr,
                             isAnimated: cover.isAnimatedImage,
+                            sha256: cover.sha256,
                           ),
                           fit: BoxFit.cover,
                           errorBuilder: (_, _, _) => ColoredBox(
@@ -965,7 +1006,10 @@ class _SearchPhotoRow extends StatelessWidget {
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(16),
             color: theme.cardSurfaceBg,
-            border: Border.all(color: theme.cardBorderColor),
+            border: Border.all(
+              color: theme.cardBorderColor,
+              width: theme.cardBorderWidth,
+            ),
           ),
           child: Row(
             children: <Widget>[
@@ -981,6 +1025,7 @@ class _SearchPhotoRow extends StatelessWidget {
                       logicalScreenWidth: 360,
                       devicePixelRatio: dpr,
                       isAnimated: photo.isAnimatedImage,
+                      sha256: photo.sha256,
                     ),
                     fit: BoxFit.cover,
                     errorBuilder: (_, _, _) => ColoredBox(

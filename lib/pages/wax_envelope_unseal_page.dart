@@ -2,10 +2,12 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
 import '../models/time_capsule_model.dart';
+import '../models/voice_note_model.dart';
 import '../models/wax_envelope_model.dart';
 import '../services/album_library_store.dart';
 import '../services/memory_interaction_store.dart';
@@ -297,6 +299,19 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
           .where((p) => p.trim().isNotEmpty)
           .toSet()
           .toList(growable: false);
+      VoiceNoteAttachment? resolvedVoiceNote = parsed.voiceNote;
+      if (resolvedVoiceNote != null) {
+        final mappedVoiceName = _resolveImportedVoiceFileName(
+          resolvedVoiceNote.voiceFileName,
+          commit.importedVoiceFiles,
+        );
+        if (mappedVoiceName != null &&
+            mappedVoiceName != resolvedVoiceNote.voiceFileName) {
+          resolvedVoiceNote = resolvedVoiceNote.copyWith(
+            voiceFileName: mappedVoiceName,
+          );
+        }
+      }
       final partnerEntry = parsed.copyWith(
         attachedPhotoPaths: mappedPhotos.isNotEmpty
             ? mappedPhotos
@@ -306,6 +321,7 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
         senderLabel: parsed.senderLabel.trim().isNotEmpty
             ? parsed.senderLabel
             : inspect.coverMeta.senderLabel,
+        voiceNote: resolvedVoiceNote,
       );
       await widget.ritualsStore.importPartnerCapsule(
         partnerEntry,
@@ -345,6 +361,7 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
           importedAlbum: importedAlbum,
           importedPhotoFiles: commit.importedPhotoFiles,
           importedMotionFiles: commit.importedMotionFiles,
+          importedVoiceFiles: commit.importedVoiceFiles,
           importedAudioPath: commit.importedAudioPath,
           interactionsSnapshot: interactionsSnapshot,
         );
@@ -375,6 +392,7 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
           final remapped = _remapInteractionsSnapshot(
             decodedWhispers,
             outcome.photoIdMap,
+            importedVoiceFiles: commit.importedVoiceFiles,
           );
           await widget.interactionStore.importInteractions(remapped);
         }
@@ -395,12 +413,36 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
     }
   }
 
+  static String? _resolveImportedVoiceFileName(
+    String rawName,
+    Map<String, String> importedVoiceFiles,
+  ) {
+    final trimmed = rawName.trim();
+    if (trimmed.isEmpty) return null;
+    if (importedVoiceFiles.isNotEmpty) {
+      final leaf = trimmed.replaceAll('\\', '/').split('/').last;
+      final candidate =
+          importedVoiceFiles[trimmed] ??
+          importedVoiceFiles['voice/$leaf'] ??
+          importedVoiceFiles[leaf];
+      if (candidate != null) {
+        final cleanCandidate = candidate.trim().replaceAll('\\', '/').split('/').last;
+        if (VoiceNoteAttachment.isValidFileName(cleanCandidate)) {
+          return cleanCandidate;
+        }
+      }
+    }
+    return VoiceNoteAttachment.isValidFileName(trimmed) ? trimmed : null;
+  }
+
   Map<String, dynamic> _remapInteractionsSnapshot(
     Map<String, dynamic> raw,
-    Map<String, String> photoIdMap,
-  ) {
+    Map<String, String> photoIdMap, {
+    Map<String, String> importedVoiceFiles = const <String, String>{},
+  }) {
     final remappedHearts = <String, dynamic>{};
     final remappedWhispers = <String, dynamic>{};
+    final remappedVoiceNotes = <String, dynamic>{};
     final rawHearts = raw['hearts'];
     if (rawHearts is Map) {
       for (final entry in rawHearts.entries) {
@@ -415,9 +457,29 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
         if (mappedId != null) remappedWhispers[mappedId] = entry.value;
       }
     }
+    final rawVoiceNotes = raw['voiceNotes'];
+    if (rawVoiceNotes is Map) {
+      for (final entry in rawVoiceNotes.entries) {
+        final mappedId = photoIdMap[entry.key.toString()];
+        if (mappedId == null) continue;
+        final VoiceNoteAttachment? parsed = entry.value is VoiceNoteAttachment
+            ? entry.value as VoiceNoteAttachment
+            : VoiceNoteAttachment.fromJson(entry.value);
+        if (parsed == null) continue;
+        final resolvedName = _resolveImportedVoiceFileName(
+          parsed.voiceFileName,
+          importedVoiceFiles,
+        );
+        if (resolvedName == null) continue;
+        remappedVoiceNotes[mappedId] = parsed
+            .copyWith(voiceFileName: resolvedName)
+            .toJson();
+      }
+    }
     return <String, dynamic>{
       'hearts': remappedHearts,
       'whispers': remappedWhispers,
+      if (remappedVoiceNotes.isNotEmpty) 'voiceNotes': remappedVoiceNotes,
     };
   }
 
@@ -452,59 +514,76 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
 
   @override
   Widget build(BuildContext context) {
-    final pack = widget.libraryStore.activeThemePack;
-    final inspect = _inspect;
+    return ListenableBuilder(
+      listenable: widget.libraryStore,
+      builder: (context, _) {
+        final pack = widget.libraryStore.activeThemePack;
+        final inspect = _inspect;
+        final iconBrightness = pack.isDark ? Brightness.light : Brightness.dark;
 
-    return Scaffold(
-      key: const Key('wax_envelope_unseal_page'),
-      backgroundColor: pack.canvasBase,
-      body: SafeArea(
-        child: Column(
-          children: <Widget>[
-            _buildTopBar(context, pack),
-            Expanded(
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.fromLTRB(18, 12, 18, 28),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: <Widget>[
-                    if (inspect == null || inspect.isFailure)
-                      _buildPickerEmptyCard(pack),
-                    if (inspect != null && inspect.needsPassphrase)
-                      _buildPassphraseCard(pack, inspect),
-                    if (inspect != null && inspect.isReady)
-                      inspect.packageType == WaxEnvelopePackageType.timeCapsule
-                          ? _buildCapsuleReadyCard(pack, inspect)
-                          : _buildAlbumReadyCard(pack, inspect),
-                    if (_errorText != null) ...<Widget>[
-                      const SizedBox(height: 12),
-                      Container(
-                        padding: const EdgeInsets.all(12),
-                        decoration: BoxDecoration(
-                          color: const Color(0x14B33A3A),
-                          borderRadius: BorderRadius.circular(12),
-                          border: Border.all(
-                            color: const Color(0x40B33A3A),
-                            width: 0.6,
-                          ),
-                        ),
-                        child: Text(
-                          _errorText!,
-                          key: const Key('wax_unseal_error_text'),
-                          style: ThemeTypography.metaStyle(
-                            color: const Color(0xFFB33A3A),
-                            fontSize: 12.5,
-                          ),
-                        ),
+        return AnnotatedRegion<SystemUiOverlayStyle>(
+          value: SystemUiOverlayStyle(
+            statusBarColor: Colors.transparent,
+            statusBarIconBrightness: iconBrightness,
+            statusBarBrightness: pack.isDark ? Brightness.dark : Brightness.light,
+            systemNavigationBarColor: pack.canvasBase,
+            systemNavigationBarIconBrightness: iconBrightness,
+            systemNavigationBarContrastEnforced: false,
+          ),
+          child: Scaffold(
+            key: const Key('wax_envelope_unseal_page'),
+            backgroundColor: pack.canvasBase,
+            body: SafeArea(
+              child: Column(
+                children: <Widget>[
+                  _buildTopBar(context, pack),
+                  Expanded(
+                    child: SingleChildScrollView(
+                      padding: const EdgeInsets.fromLTRB(18, 12, 18, 28),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: <Widget>[
+                          if (inspect == null || inspect.isFailure)
+                            _buildPickerEmptyCard(pack),
+                          if (inspect != null && inspect.needsPassphrase)
+                            _buildPassphraseCard(pack, inspect),
+                          if (inspect != null && inspect.isReady)
+                            inspect.packageType ==
+                                    WaxEnvelopePackageType.timeCapsule
+                                ? _buildCapsuleReadyCard(pack, inspect)
+                                : _buildAlbumReadyCard(pack, inspect),
+                          if (_errorText != null) ...<Widget>[
+                            const SizedBox(height: 12),
+                            Container(
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                color: pack.dangerColor.withValues(alpha: 0.10),
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(
+                                  color: pack.dangerColor.withValues(alpha: 0.32),
+                                  width: 0.6,
+                                ),
+                              ),
+                              child: Text(
+                                _errorText!,
+                                key: const Key('wax_unseal_error_text'),
+                                style: ThemeTypography.metaStyle(
+                                  color: pack.dangerColor,
+                                  fontSize: 12.5,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
                       ),
-                    ],
-                  ],
-                ),
+                    ),
+                  ),
+                ],
               ),
             ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 

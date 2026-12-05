@@ -644,9 +644,54 @@ class _EditPhotoMetaDialogState extends State<_EditPhotoMetaDialog> {
   }
 
   Future<void> _pickPhotoTime() async {
+    final theme = widget.theme;
+    final pack = theme.pack;
     final picked = await showTimePicker(
       context: context,
       initialTime: _parseTimeLabel(_timeLabel),
+      builder: (pickerCtx, child) {
+        final brightness = theme.isLight ? Brightness.light : Brightness.dark;
+        final colorScheme = theme.isLight
+            ? ColorScheme.light(
+                primary: pack.accent,
+                onPrimary: pack.onAccent,
+                surface: pack.paperSurface,
+                onSurface: pack.textPrimary,
+                secondary: pack.secondaryAccent,
+                onSecondary: pack.onAccent,
+              )
+            : ColorScheme.dark(
+                primary: pack.accent,
+                onPrimary: pack.onAccent,
+                surface: pack.paperSurface,
+                onSurface: pack.textPrimary,
+                secondary: pack.secondaryAccent,
+                onSecondary: pack.onAccent,
+              );
+        return Theme(
+          data: Theme.of(pickerCtx).copyWith(
+            brightness: brightness,
+            colorScheme: colorScheme,
+            dialogTheme: DialogThemeData(
+              backgroundColor: pack.paperSurface,
+              surfaceTintColor: Colors.transparent,
+            ),
+            timePickerTheme: TimePickerThemeData(
+              backgroundColor: pack.paperSurface,
+              hourMinuteColor: pack.surfaceSecondary,
+              hourMinuteTextColor: pack.textPrimary,
+              dialBackgroundColor: pack.surfaceSecondary,
+              dialHandColor: pack.accent,
+              dialTextColor: pack.textPrimary,
+              entryModeIconColor: pack.textSecondary,
+              dayPeriodColor: pack.surfaceSecondary,
+              dayPeriodTextColor: pack.textPrimary,
+              helpTextStyle: TextStyle(color: pack.textSecondary),
+            ),
+          ),
+          child: child ?? const SizedBox.shrink(),
+        );
+      },
     );
     if (picked != null && mounted) {
       final hh = picked.hour.toString().padLeft(2, '0');

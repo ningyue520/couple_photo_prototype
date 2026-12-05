@@ -6,6 +6,7 @@ import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../theme/app_theme.dart';
+import 'theme_transition_scope.dart';
 
 /// Apple Music 级 GPU 片元着色器（GLSL）自适应流光丝绸画布：
 /// - 采用零整页重建管线：色板插值、时间推进与倾角监听均由底层 `CustomPainter(repaint: ...)` 直接驱动；
@@ -44,6 +45,8 @@ class _SilkShaderCanvasState extends State<SilkShaderCanvas>
   late final Ticker _ticker;
   late final AnimationController _paletteCtrl;
   final ValueNotifier<double> _timeNotifier = ValueNotifier<double>(0.0);
+  final ValueNotifier<int> _paletteSyncNotifier = ValueNotifier<int>(0);
+  DateTime? _lastPaletteUpdateAt;
 
   Duration? _lastElapsed;
   double _accumulatedDt = 0.0;
@@ -79,7 +82,11 @@ class _SilkShaderCanvasState extends State<SilkShaderCanvas>
   }
 
   void _rebuildPaintRepaint() {
-    final listenables = <Listenable>[_timeNotifier, _paletteCtrl];
+    final listenables = <Listenable>[
+      _timeNotifier,
+      _paletteCtrl,
+      _paletteSyncNotifier,
+    ];
     if (widget.tiltListenable != null) {
       listenables.add(widget.tiltListenable!);
     }
@@ -138,15 +145,28 @@ class _SilkShaderCanvasState extends State<SilkShaderCanvas>
         (nextLightFactor - _toLightFactor).abs() > 0.001;
 
     if (paletteChanged) {
-      _fromPalette = _currentPalette();
-      _fromLightFactor = _currentLightFactor();
-      _toPalette = nextPalette;
-      _toLightFactor = nextLightFactor;
+      final now = DateTime.now();
+      final bool isContinuousExternalStream =
+          AdaptiveThemeTransition.isAnimatingOf(context) ||
+          (_lastPaletteUpdateAt != null &&
+              now.difference(_lastPaletteUpdateAt!).inMilliseconds < 64);
+      _lastPaletteUpdateAt = now;
 
       final reduceMotion = MediaQuery.disableAnimationsOf(context);
-      if (reduceMotion) {
+      if (reduceMotion || isContinuousExternalStream) {
+        // 外层 `AdaptiveThemeTransition` 或手势正在逐帧插值时直接贴合，避免叠加 360ms 双重插值。
+        _paletteCtrl.stop();
+        _fromPalette = nextPalette;
+        _toPalette = nextPalette;
+        _fromLightFactor = nextLightFactor;
+        _toLightFactor = nextLightFactor;
         _paletteCtrl.value = 1.0;
+        _paletteSyncNotifier.value++;
       } else {
+        _fromPalette = _currentPalette();
+        _fromLightFactor = _currentLightFactor();
+        _toPalette = nextPalette;
+        _toLightFactor = nextLightFactor;
         _paletteCtrl.forward(from: 0.0);
       }
     }
@@ -192,6 +212,7 @@ class _SilkShaderCanvasState extends State<SilkShaderCanvas>
     _ticker.dispose();
     _paletteCtrl.dispose();
     _timeNotifier.dispose();
+    _paletteSyncNotifier.dispose();
     _shader?.dispose();
     super.dispose();
   }

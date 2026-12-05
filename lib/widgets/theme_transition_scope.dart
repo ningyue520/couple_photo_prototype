@@ -22,9 +22,30 @@ class AdaptiveThemeTransition extends StatefulWidget {
   final Duration duration;
   final Curve curve;
 
+  /// 查询外层是否正在进行 `AdaptiveThemeTransition` 逐帧主题过渡，
+  /// 供 `SilkShaderCanvas` 等底层画布直接贴合外层插值而避免双重动画叠加。
+  static bool isAnimatingOf(BuildContext context) {
+    final scope = context
+        .getInheritedWidgetOfExactType<_ThemeTransitionStatusScope>();
+    return scope?.isTransitioning ?? false;
+  }
+
   @override
   State<AdaptiveThemeTransition> createState() =>
       _AdaptiveThemeTransitionState();
+}
+
+class _ThemeTransitionStatusScope extends InheritedWidget {
+  const _ThemeTransitionStatusScope({
+    required this.isTransitioning,
+    required super.child,
+  });
+
+  final bool isTransitioning;
+
+  @override
+  bool updateShouldNotify(covariant _ThemeTransitionStatusScope oldWidget) =>
+      oldWidget.isTransitioning != isTransitioning;
 }
 
 class _AdaptiveThemeTransitionState extends State<AdaptiveThemeTransition>
@@ -58,6 +79,7 @@ class _AdaptiveThemeTransitionState extends State<AdaptiveThemeTransition>
   void didUpdateWidget(covariant AdaptiveThemeTransition oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.curve != widget.curve) {
+      _curved.dispose();
       _curved = CurvedAnimation(parent: _controller, curve: widget.curve);
     }
     if (oldWidget.duration != widget.duration) {
@@ -99,6 +121,7 @@ class _AdaptiveThemeTransitionState extends State<AdaptiveThemeTransition>
 
   @override
   void dispose() {
+    _curved.dispose();
     _controller.dispose();
     super.dispose();
   }
@@ -108,10 +131,14 @@ class _AdaptiveThemeTransitionState extends State<AdaptiveThemeTransition>
     return AnimatedBuilder(
       animation: _controller,
       builder: (context, _) {
-        final resolved = _controller.value >= 0.999
+        final bool isTransitioning = _controller.value < 0.999;
+        final resolved = !isTransitioning
             ? _toTheme
             : AdaptivePhotoTheme.lerp(_fromTheme, _toTheme, _curved.value);
-        return widget.builder(context, resolved);
+        return _ThemeTransitionStatusScope(
+          isTransitioning: isTransitioning,
+          child: widget.builder(context, resolved),
+        );
       },
     );
   }

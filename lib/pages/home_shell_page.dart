@@ -115,6 +115,29 @@ class _HomeShellPageState extends State<HomeShellPage>
   String _lastThemeSyncSignature = '';
   bool _visionPausedForScroll = false;
   List<String> _syncedTabs = const <String>['全部'];
+  late Listenable _shellCombinedListenable;
+
+  int _timelineCacheLibRev = -1;
+  int _timelineCacheIntRev = -1;
+  List<LibraryPhotoEntry>? _timelineCacheAllRef;
+  final Map<TimelineFilter, List<LibraryPhotoEntry>> _timelineFilterCache =
+      <TimelineFilter, List<LibraryPhotoEntry>>{};
+
+  GalleryThemeId? _cachedMaterialThemeId;
+  ThemeData? _cachedMaterialThemeData;
+
+  ThemeData _materialThemeFor(AdaptivePhotoTheme theme) {
+    final pack = theme.pack;
+    if (_cachedMaterialThemeData != null && _cachedMaterialThemeId == pack.id) {
+      return _cachedMaterialThemeData!;
+    }
+    _cachedMaterialThemeId = pack.id;
+    _cachedMaterialThemeData = AppTheme.buildTheme(
+      isLight: !pack.isDark,
+      pack: pack,
+    );
+    return _cachedMaterialThemeData!;
+  }
 
   RitualsStore get _effectiveRitualsStore {
     return widget.ritualsStore ?? (_ownedRitualsStore ??= RitualsStore());
@@ -161,6 +184,7 @@ class _HomeShellPageState extends State<HomeShellPage>
     _themeScheduleTimer = Timer(delay, () {
       _themeScheduleTimer = null;
       if (!mounted) return;
+      widget.libraryStore.notifyThemeScheduleBoundaryChanged();
       setState(() {});
       _syncWidgetThemeIfReady();
       _syncThemeScheduleTimer();
@@ -171,6 +195,10 @@ class _HomeShellPageState extends State<HomeShellPage>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _shellCombinedListenable = Listenable.merge(<Listenable>[
+      widget.libraryStore,
+      widget.interactionStore,
+    ]);
     _currentPlatformBrightness = _readPlatformBrightness();
     widget.libraryStore.updatePlatformBrightness(
       _currentPlatformBrightness,
@@ -267,6 +295,17 @@ class _HomeShellPageState extends State<HomeShellPage>
   @override
   void didUpdateWidget(covariant HomeShellPage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.libraryStore != widget.libraryStore ||
+        oldWidget.interactionStore != widget.interactionStore) {
+      _shellCombinedListenable = Listenable.merge(<Listenable>[
+        widget.libraryStore,
+        widget.interactionStore,
+      ]);
+      _timelineFilterCache.clear();
+      _timelineCacheLibRev = -1;
+      _timelineCacheIntRev = -1;
+      _timelineCacheAllRef = null;
+    }
     if (oldWidget.libraryStore != widget.libraryStore) {
       oldWidget.libraryStore.removeListener(_onLibraryStoreChanged);
       _currentPlatformBrightness = _readPlatformBrightness();
@@ -315,8 +354,12 @@ class _HomeShellPageState extends State<HomeShellPage>
       );
       final brightnessChanged = next != _currentPlatformBrightness;
       _currentPlatformBrightness = next;
-      store.updatePlatformBrightness(next, notify: false);
+      store.updatePlatformBrightness(next, notify: brightnessChanged);
       final after = store.effectiveGalleryTheme(platformBrightness: next);
+      if (store.themeScheduleMode == ThemeScheduleMode.schedule &&
+          before != after) {
+        store.notifyThemeScheduleBoundaryChanged();
+      }
       _syncThemeScheduleTimer();
       if (mounted &&
           (brightnessChanged ||
@@ -412,12 +455,6 @@ class _HomeShellPageState extends State<HomeShellPage>
         _dockDimmed.value = false;
       }
       _dockRestoreTimer?.cancel();
-    _visionResumeTimer?.cancel();
-    _dueCapsuleTimer?.cancel();
-    if (_visionPausedForScroll) {
-      _visionPausedForScroll = false;
-      unawaited(OfflineVisionService.instance.resume());
-    }
     } else if (_dockDimmed.value) {
       _scheduleDockRestore();
     }
@@ -425,12 +462,6 @@ class _HomeShellPageState extends State<HomeShellPage>
 
   void _scheduleDockRestore() {
     _dockRestoreTimer?.cancel();
-    _visionResumeTimer?.cancel();
-    _dueCapsuleTimer?.cancel();
-    if (_visionPausedForScroll) {
-      _visionPausedForScroll = false;
-      unawaited(OfflineVisionService.instance.resume());
-    }
     _dockRestoreTimer = Timer(const Duration(milliseconds: 280), () {
       if (mounted && _dockDimmed.value) {
         _dockDimmed.value = false;
@@ -546,31 +577,55 @@ class _HomeShellPageState extends State<HomeShellPage>
     TimelineFilter? filterOverride,
   }) {
     final activeFilter = filterOverride ?? _timelineFilter;
+    final int libRev = widget.libraryStore.libraryRevision;
+    final int intRev = widget.interactionStore.interactionRevision;
+    if (libRev != _timelineCacheLibRev || !identical(all, _timelineCacheAllRef)) {
+      _timelineFilterCache.clear();
+      _timelineCacheLibRev = libRev;
+      _timelineCacheIntRev = intRev;
+      _timelineCacheAllRef = all;
+    } else if (intRev != _timelineCacheIntRev) {
+      _timelineFilterCache.remove(TimelineFilter.hearts);
+      _timelineFilterCache.remove(TimelineFilter.whispers);
+      _timelineCacheIntRev = intRev;
+    }
+
+    final cached = _timelineFilterCache[activeFilter];
+    if (cached != null) return cached;
+
+    final List<LibraryPhotoEntry> computed;
     switch (activeFilter) {
       case TimelineFilter.all:
-        return all;
+        computed = all;
       case TimelineFilter.coupleTogether:
-        return widget.libraryStore.publicCouplePhotos();
+        computed = List<LibraryPhotoEntry>.unmodifiable(
+          widget.libraryStore.publicCouplePhotos(),
+        );
       case TimelineFilter.motion:
-        return all.where((entry) => entry.photo.isMotion).toList(growable: false);
+        computed = List<LibraryPhotoEntry>.unmodifiable(
+          all.where((entry) => entry.photo.isMotion),
+        );
       case TimelineFilter.still:
-        return all
-            .where((entry) => !entry.photo.isMotion)
-            .toList(growable: false);
+        computed = List<LibraryPhotoEntry>.unmodifiable(
+          all.where((entry) => !entry.photo.isMotion),
+        );
       case TimelineFilter.hearts:
         final liked = all.where((entry) {
           final total = entry.photo.initialHearts +
               widget.interactionStore.extraHeartsFor(entry.photo.id);
           return total >= 2;
-        }).toList(growable: false);
-        if (liked.isNotEmpty) return liked;
-        // 若暂时没有高于 1 的心动，回退展示至少有 1 颗心的，保持空态可预期
-        return const <LibraryPhotoEntry>[];
+        });
+        // 仅展示手动点过心（总心动 >= 2）的照片；暂无时保持空态可预期
+        computed = List<LibraryPhotoEntry>.unmodifiable(liked);
       case TimelineFilter.whispers:
-        return all.where((entry) {
-          return widget.interactionStore.whispersFor(entry.photo).isNotEmpty;
-        }).toList(growable: false);
+        computed = List<LibraryPhotoEntry>.unmodifiable(
+          all.where(
+            (entry) => widget.interactionStore.whispersFor(entry.photo).isNotEmpty,
+          ),
+        );
     }
+    _timelineFilterCache[activeFilter] = computed;
+    return computed;
   }
 
   void _openThemePaletteSheet(AdaptivePhotoTheme theme) {
@@ -1379,8 +1434,7 @@ class _HomeShellPageState extends State<HomeShellPage>
     _importFlowBusy = true;
     try {
       V3HapticsBridge.trigger('light_tap');
-      final Color shadowInk =
-          theme.isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
+      final Color shadowInk = theme.pack.opticalShadowInk;
       final action = await showModalBottomSheet<String>(
         context: context,
         isScrollControlled: true,
@@ -2045,6 +2099,7 @@ class _HomeShellPageState extends State<HomeShellPage>
         logicalScreenWidth: screenWidth / _gridColumns,
         devicePixelRatio: dpr,
         isAnimated: entry.photo.isAnimatedImage,
+        sha256: entry.photo.sha256,
       );
     }
 
@@ -2077,9 +2132,10 @@ class _HomeShellPageState extends State<HomeShellPage>
                 ctx,
                 libraryStore: widget.libraryStore,
                 entry: entry,
-                theme: AdaptivePhotoTheme.fromPhoto(
-                  entry.photo,
-                  atmosphere: widget.libraryStore.themeAtmosphere,
+                theme: AdaptivePhotoTheme.fromGalleryTheme(
+                  themeId: _effectiveThemeId(widget.libraryStore),
+                  photo: entry.photo,
+                  ambientTintEnabled: widget.libraryStore.ambientTintEnabled,
                 ),
               );
             },
@@ -2087,9 +2143,10 @@ class _HomeShellPageState extends State<HomeShellPage>
               final targetId = await showMovePhotosSheet(
                 ctx,
                 libraryStore: widget.libraryStore,
-                theme: AdaptivePhotoTheme.fromPhoto(
-                  entry.photo,
-                  atmosphere: widget.libraryStore.themeAtmosphere,
+                theme: AdaptivePhotoTheme.fromGalleryTheme(
+                  themeId: _effectiveThemeId(widget.libraryStore),
+                  photo: entry.photo,
+                  ambientTintEnabled: widget.libraryStore.ambientTintEnabled,
                 ),
                 excludeAlbumId: entry.album.albumId,
               );
@@ -2468,10 +2525,17 @@ class _HomeShellPageState extends State<HomeShellPage>
 
   @override
   Widget build(BuildContext context) {
-    // V9.0-M1 细粒度重建隔离：顶层壳体仅订阅 libraryStore，
-    // 彻底阻断看图/单卡点心导致的整个首页 Shell 与非相关 Tab 重建。
+    // V9.0-M1 细粒度重建隔离：默认顶层壳体仅订阅 libraryStore，
+    // 彻底阻断看图/单卡点心导致的整个首页 Shell 与非相关 Tab 重建；
+    // 仅当「照片」Tab 处于「心动/悄悄话」筛选激活时叠加订阅 interactionStore 以保持顶层多选/返回态同步。
+    final bool needsTopInteractionScope =
+        _activeTab == HomeTab.timeline &&
+        (_timelineFilter == TimelineFilter.hearts ||
+            _timelineFilter == TimelineFilter.whispers);
     return AnimatedBuilder(
-      animation: widget.libraryStore,
+      animation: needsTopInteractionScope
+          ? _shellCombinedListenable
+          : widget.libraryStore,
       builder: (context, _) {
         final store = widget.libraryStore;
         final tabs = _categoryTabs(store);
@@ -2504,7 +2568,9 @@ class _HomeShellPageState extends State<HomeShellPage>
         const tilt = Offset.zero;
         final safeBottom = MediaQuery.paddingOf(context).bottom;
 
-        return AdaptiveThemeTransition(
+        return Theme(
+          data: _materialThemeFor(resolvedTargetTheme),
+          child: AdaptiveThemeTransition(
           theme: resolvedTargetTheme,
           builder: (context, theme) => PopScope(
           canPop: !(_activeTab == HomeTab.timeline && effectiveTimelineSelecting),
@@ -2755,6 +2821,7 @@ class _HomeShellPageState extends State<HomeShellPage>
                                     _handleDockPlusPressed(theme),
                                 onSelectTab: (tab) {
                                   if (_activeTab == tab) return;
+                                  FocusManager.instance.primaryFocus?.unfocus();
                                   _dockDimmed.value = false;
                                   setState(() {
                                     _activeTab = tab;
@@ -2777,6 +2844,7 @@ class _HomeShellPageState extends State<HomeShellPage>
               ],
             ),
           ),
+        ),
         ),
         ),
         );

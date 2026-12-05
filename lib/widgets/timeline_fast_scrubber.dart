@@ -68,9 +68,11 @@ class _TimelineFastScrubberState extends State<TimelineFastScrubber> {
   static const double _handleHeight = 42.0;
 
   Timer? _hideTimer;
+  bool _hadScrollWhileTimerPending = false;
   bool _visible = false;
   bool _dragging = false;
   double _thumbProgress = 0.0;
+  double? _lastJumpedPixels;
   String? _activeMonthKey;
   String _activeLabel = '';
 
@@ -117,15 +119,34 @@ class _TimelineFastScrubberState extends State<TimelineFastScrubber> {
     super.dispose();
   }
 
-  void _scheduleAutoHide() {
-    _hideTimer?.cancel();
-    _hideTimer = Timer(TimelineFastScrubber.autoFadeDelay, () {
+  void _scheduleAutoHide({bool forceReset = false}) {
+    if (forceReset) {
+      _hideTimer?.cancel();
       _hideTimer = null;
-      if (!mounted || _dragging) return;
-      if (_visible) {
-        setState(() => _visible = false);
-      }
-    });
+      _hadScrollWhileTimerPending = false;
+    } else if (_hideTimer != null) {
+      // 120Hz 连续滚动期间仅标记活跃，避免每帧销毁并新建 Timer 对象。
+      _hadScrollWhileTimerPending = true;
+      return;
+    }
+    _hadScrollWhileTimerPending = false;
+    _hideTimer = Timer(TimelineFastScrubber.autoFadeDelay, _onAutoHideTimerFired);
+  }
+
+  void _onAutoHideTimerFired() {
+    _hideTimer = null;
+    if (!mounted || _dragging) return;
+    if (_hadScrollWhileTimerPending) {
+      _hadScrollWhileTimerPending = false;
+      _hideTimer = Timer(
+        TimelineFastScrubber.autoFadeDelay,
+        _onAutoHideTimerFired,
+      );
+      return;
+    }
+    if (_visible) {
+      setState(() => _visible = false);
+    }
   }
 
   void _onHostScroll() {
@@ -195,47 +216,78 @@ class _TimelineFastScrubberState extends State<TimelineFastScrubber> {
     return stops[best];
   }
 
-  void _scrubToLocalDy(double localDy, double trackHeight) {
+  void _scrubToLocalDy(
+    double localDy,
+    double trackHeight, {
+    bool isStart = false,
+  }) {
     if (!_isActive) return;
     final usable = math.max(1.0, trackHeight - _handleHeight);
     final t = ((localDy - _handleHeight * 0.5) / usable).clamp(0.0, 1.0);
-    final stop = _stopForTrackProgress(t);
+
+    double? targetPixels;
+    double maxExtent = 0.0;
+    if (widget.scrollController.hasClients &&
+        widget.scrollController.positions.length == 1) {
+      final pos = widget.scrollController.position;
+      maxExtent = pos.maxScrollExtent;
+      if (maxExtent > 0.0) {
+        targetPixels = (t * maxExtent).clamp(0.0, maxExtent);
+      }
+    }
+
+    // 按连续滚动位置反推当前月份气泡；保证 t=0 到顶、t=1 直达 maxScrollExtent 底部不卡阶梯。
+    final TimelineScrubberStop stop;
+    if (targetPixels != null &&
+        maxExtent > 0.5 &&
+        widget.stops.last.estimatedOffset <= maxExtent + 1.0) {
+      stop = _stopForScrollPixels(targetPixels, t);
+    } else {
+      stop = _stopForTrackProgress(t);
+    }
+
     final bool monthChanged = _activeMonthKey != stop.monthKey;
+    final bool needsPixelJump =
+        targetPixels != null &&
+        (_lastJumpedPixels == null ||
+            (targetPixels - _lastJumpedPixels!).abs() >= 0.5);
+    final bool needsUiUpdate =
+        isStart ||
+        !_dragging ||
+        !_visible ||
+        monthChanged ||
+        (t - _thumbProgress).abs() >= 0.002;
 
     if (monthChanged) {
       unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
     }
 
-    setState(() {
-      _dragging = true;
-      _visible = true;
-      _thumbProgress = t;
-      _activeMonthKey = stop.monthKey;
-      _activeLabel = stop.displayLabel;
-    });
-
-    if (widget.scrollController.hasClients &&
-        widget.scrollController.positions.length == 1) {
-      final pos = widget.scrollController.position;
-      final maxExtent = pos.maxScrollExtent;
-      if (maxExtent > 0.0) {
-        final double lastEst = widget.stops.last.estimatedOffset;
-        final double rawTarget = lastEst > 1.0
-            ? stop.estimatedOffset
-            : (t * maxExtent);
-        final double clampedTarget = rawTarget.clamp(0.0, maxExtent);
-        widget.scrollController.jumpTo(clampedTarget);
-      }
+    if (needsUiUpdate) {
+      setState(() {
+        _dragging = true;
+        _visible = true;
+        _thumbProgress = t;
+        _activeMonthKey = stop.monthKey;
+        _activeLabel = stop.displayLabel;
+      });
     }
-    widget.onJumpToStop?.call(stop);
+
+    if (needsPixelJump) {
+      _lastJumpedPixels = targetPixels;
+      widget.scrollController.jumpTo(targetPixels);
+    }
+    if (isStart || monthChanged) {
+      widget.onJumpToStop?.call(stop);
+    }
   }
 
   void _endDrag() {
     if (!mounted) return;
+    _lastJumpedPixels = null;
     if (_dragging) {
       setState(() => _dragging = false);
     }
-    _scheduleAutoHide();
+    _scheduleAutoHide(forceReset: true);
   }
 
   @override
@@ -260,124 +312,152 @@ class _TimelineFastScrubberState extends State<TimelineFastScrubber> {
           }
           final usable = math.max(1.0, trackHeight - _handleHeight);
           final thumbTop = (_thumbProgress.clamp(0.0, 1.0) * usable);
+          final double clampedScale = MediaQuery.textScalerOf(context)
+              .scale(1.0)
+              .clamp(1.0, 1.3);
+          final double estPillHeight = 24.0 + 12.0 * clampedScale;
+          final bool interactive = _visible || _dragging;
 
           return SizedBox(
-            width: _dragging ? 148.0 : 28.0,
+            width: 28.0,
             height: trackHeight,
             child: Stack(
               clipBehavior: Clip.none,
               children: <Widget>[
-                // 拖动时在抓手左侧柔和浮现的纯色等宽年月胶囊
+                // 拖动时在抓手左侧柔和浮现的自适应宽度等宽年月胶囊（防大字号贴边裁切）
                 if (_dragging && _activeLabel.isNotEmpty)
                   Positioned(
-                    right: 26,
-                    top: (thumbTop + _handleHeight * 0.5 - 16.0).clamp(
-                      0.0,
-                      math.max(0.0, trackHeight - 32.0),
-                    ),
+                    right: 28,
+                    top: (thumbTop + _handleHeight * 0.5 - estPillHeight * 0.5)
+                        .clamp(
+                          0.0,
+                          math.max(0.0, trackHeight - estPillHeight),
+                        ),
                     child: IgnorePointer(
-                      child: Container(
-                        key: const Key('timeline_fast_scrubber_pill'),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 11,
-                          vertical: 6,
-                        ),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(999),
-                          color: theme.paperFrameBg,
-                          border: Border.all(
-                            color: theme.cardBorderColor,
-                            width: 0.6,
+                      child: MediaQuery.withClampedTextScaling(
+                        maxScaleFactor: 1.3,
+                        child: Container(
+                          key: const Key('timeline_fast_scrubber_pill'),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 11,
+                            vertical: 6,
                           ),
-                          boxShadow: theme.opticalCardShadows(compact: true),
-                        ),
-                        child: Text(
-                          _activeLabel,
-                          maxLines: 1,
-                          softWrap: false,
-                          style: ThemeTypography.monoMetaStyle(
-                            color: theme.textPrimary,
-                            fontSize: 12.0,
-                            letterSpacing: 0.5,
-                            fontWeight: FontWeight.w600,
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
+                            color: theme.paperFrameBg,
+                            border: Border.all(
+                              color: theme.cardBorderColor,
+                              width: theme.cardBorderWidth,
+                            ),
+                            boxShadow: theme.opticalCardShadows(compact: true),
+                          ),
+                          child: Text(
+                            _activeLabel,
+                            maxLines: 1,
+                            softWrap: false,
+                            style: ThemeTypography.monoMetaStyle(
+                              color: theme.textPrimary,
+                              fontSize: 12.0,
+                              letterSpacing: 0.5,
+                              fontWeight: FontWeight.w600,
+                            ),
                           ),
                         ),
                       ),
                     ),
                   ),
 
-                // 右缘极细触控与拖拽轨
+                // 右缘极细触控与拖拽轨：隐藏态彻底释放触控，绝不劫持用户右手沿右缘正常滑动照片墙
                 Positioned(
                   top: 0,
                   bottom: 0,
                   right: 0,
                   width: 28,
-                  child: Semantics(
-                    label: '按月份快速跳转',
-                    slider: true,
-                    value: _activeLabel,
-                    child: GestureDetector(
-                      key: const Key('timeline_fast_scrubber'),
-                      behavior: HitTestBehavior.translucent,
-                      onVerticalDragStart: (details) {
-                        _hideTimer?.cancel();
-                        _scrubToLocalDy(details.localPosition.dy, trackHeight);
-                      },
-                      onVerticalDragUpdate: (details) {
-                        _scrubToLocalDy(details.localPosition.dy, trackHeight);
-                      },
-                      onVerticalDragEnd: (_) => _endDrag(),
-                      onVerticalDragCancel: _endDrag,
-                      child: AnimatedOpacity(
-                        opacity: (_visible || _dragging) ? 1.0 : 0.0,
-                        duration: fadeDuration,
-                        curve: Curves.easeOutCubic,
-                        child: Stack(
-                          children: <Widget>[
-                            // 极微细轨道线（拖动时浮现，静止隐藏保持画面极净）
-                            if (_dragging)
+                  child: IgnorePointer(
+                    ignoring: !interactive,
+                    child: Semantics(
+                      label: '按月份快速跳转',
+                      slider: true,
+                      value: _activeLabel,
+                      child: GestureDetector(
+                        key: const Key('timeline_fast_scrubber'),
+                        behavior: HitTestBehavior.translucent,
+                        onVerticalDragStart: interactive
+                            ? (details) {
+                                _hideTimer?.cancel();
+                                _hideTimer = null;
+                                _hadScrollWhileTimerPending = false;
+                                _lastJumpedPixels = null;
+                                _scrubToLocalDy(
+                                  details.localPosition.dy,
+                                  trackHeight,
+                                  isStart: true,
+                                );
+                              }
+                            : null,
+                        onVerticalDragUpdate: interactive
+                            ? (details) {
+                                _scrubToLocalDy(
+                                  details.localPosition.dy,
+                                  trackHeight,
+                                );
+                              }
+                            : null,
+                        onVerticalDragEnd: interactive
+                            ? (_) => _endDrag()
+                            : null,
+                        onVerticalDragCancel: interactive ? _endDrag : null,
+                        child: AnimatedOpacity(
+                          opacity: interactive ? 1.0 : 0.0,
+                          duration: fadeDuration,
+                          curve: Curves.easeOutCubic,
+                          child: Stack(
+                            children: <Widget>[
+                              // 极微细轨道线（拖动时浮现，静止隐藏保持画面极净）
+                              if (_dragging)
+                                Positioned(
+                                  right: 7.5,
+                                  top: 8,
+                                  bottom: 8,
+                                  width: 1.0,
+                                  child: DecoratedBox(
+                                    decoration: BoxDecoration(
+                                      color: theme.dividerColor.withValues(
+                                        alpha: 0.55,
+                                      ),
+                                      borderRadius: BorderRadius.circular(99),
+                                    ),
+                                  ),
+                                ),
+                              // 极细圆角纯色抓手
                               Positioned(
-                                right: 7.5,
-                                top: 8,
-                                bottom: 8,
-                                width: 1.0,
-                                child: DecoratedBox(
+                                right: 4,
+                                top: thumbTop,
+                                child: AnimatedContainer(
+                                  key: const Key('timeline_fast_scrubber_handle'),
+                                  duration: reduceMotion
+                                      ? Duration.zero
+                                      : const Duration(milliseconds: 140),
+                                  width: _dragging ? 8.0 : 5.0,
+                                  height: _handleHeight,
                                   decoration: BoxDecoration(
-                                    color: theme.dividerColor.withValues(
-                                      alpha: 0.55,
+                                    borderRadius: BorderRadius.circular(999),
+                                    color: _dragging
+                                        ? theme.accent
+                                        : theme.textSecondary.withValues(
+                                            alpha: theme.isLight ? 0.45 : 0.55,
+                                          ),
+                                    border: Border.all(
+                                      color: theme.paperFrameBg.withValues(
+                                        alpha: 0.85,
+                                      ),
+                                      width: theme.cardBorderWidth,
                                     ),
-                                    borderRadius: BorderRadius.circular(99),
                                   ),
                                 ),
                               ),
-                            // 极细圆角纯色抓手
-                            Positioned(
-                              right: 4,
-                              top: thumbTop,
-                              child: AnimatedContainer(
-                                key: const Key('timeline_fast_scrubber_handle'),
-                                duration: reduceMotion
-                                    ? Duration.zero
-                                    : const Duration(milliseconds: 140),
-                                width: _dragging ? 8.0 : 5.0,
-                                height: _handleHeight,
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(999),
-                                  color: _dragging
-                                      ? theme.accent
-                                      : theme.textSecondary.withValues(
-                                          alpha: theme.isLight ? 0.45 : 0.55,
-                                        ),
-                                  border: Border.all(
-                                    color: theme.paperFrameBg.withValues(
-                                      alpha: 0.85,
-                                    ),
-                                    width: 0.6,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
+                            ],
+                          ),
                         ),
                       ),
                     ),

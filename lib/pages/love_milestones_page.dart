@@ -71,13 +71,25 @@ class LoveMilestonesPage extends StatefulWidget {
 
 class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
   bool _descending = true;
+  int _ritualsRevision = 0;
+
+  // 按 (libraryRevision, interactionRevision, ritualsVersion) 记忆化节点，正/倒序仅 O(k) 复用。
+  int _cachedLibRev = -1;
+  int _cachedInterRev = -1;
+  int _cachedRitualsRev = -1;
+  Object? _cachedRitualsState;
+  String _cachedTodayKey = '';
+  List<LoveMilestoneNode> _cachedDescNodes = const <LoveMilestoneNode>[];
+  List<LoveMilestoneNode>? _cachedAscNodes;
+  bool? _cachedRowsDescending;
+  List<_TimelineSliverRow> _cachedRows = const <_TimelineSliverRow>[];
 
   @override
   void initState() {
     super.initState();
     widget.libraryStore.addListener(_onStoreChanged);
     widget.interactionStore.addListener(_onStoreChanged);
-    widget.ritualsStore?.addListener(_onStoreChanged);
+    widget.ritualsStore?.addListener(_onRitualsChanged);
   }
 
   @override
@@ -86,14 +98,18 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
     if (oldWidget.libraryStore != widget.libraryStore) {
       oldWidget.libraryStore.removeListener(_onStoreChanged);
       widget.libraryStore.addListener(_onStoreChanged);
+      _cachedLibRev = -1;
     }
     if (oldWidget.interactionStore != widget.interactionStore) {
       oldWidget.interactionStore.removeListener(_onStoreChanged);
       widget.interactionStore.addListener(_onStoreChanged);
+      _cachedInterRev = -1;
     }
     if (oldWidget.ritualsStore != widget.ritualsStore) {
-      oldWidget.ritualsStore?.removeListener(_onStoreChanged);
-      widget.ritualsStore?.addListener(_onStoreChanged);
+      oldWidget.ritualsStore?.removeListener(_onRitualsChanged);
+      widget.ritualsStore?.addListener(_onRitualsChanged);
+      _ritualsRevision++;
+      _cachedRitualsRev = -1;
     }
   }
 
@@ -101,7 +117,7 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
   void dispose() {
     widget.libraryStore.removeListener(_onStoreChanged);
     widget.interactionStore.removeListener(_onStoreChanged);
-    widget.ritualsStore?.removeListener(_onStoreChanged);
+    widget.ritualsStore?.removeListener(_onRitualsChanged);
     super.dispose();
   }
 
@@ -109,6 +125,58 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
     if (mounted) {
       setState(() {});
     }
+  }
+
+  void _onRitualsChanged() {
+    _ritualsRevision++;
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  ({List<LoveMilestoneNode> nodes, List<_TimelineSliverRow> rows})
+  _resolveMemoizedTimeline() {
+    final now = DateTime.now();
+    final todayKey = '${now.year}-${now.month}-${now.day}';
+    final int libRev = widget.libraryStore.libraryRevision;
+    final int interRev = widget.interactionStore.interactionRevision;
+    final Object? ritualsState = widget.ritualsStore?.state;
+    final bool storeChanged =
+        libRev != _cachedLibRev ||
+        interRev != _cachedInterRev ||
+        _ritualsRevision != _cachedRitualsRev ||
+        !identical(ritualsState, _cachedRitualsState) ||
+        todayKey != _cachedTodayKey;
+
+    if (storeChanged) {
+      _cachedDescNodes = MilestoneTimelineService.build(
+        libraryStore: widget.libraryStore,
+        interactionStore: widget.interactionStore,
+        ritualsStore: widget.ritualsStore,
+        descending: true,
+        now: now,
+      );
+      _cachedAscNodes = null;
+      _cachedRowsDescending = null;
+      _cachedLibRev = libRev;
+      _cachedInterRev = interRev;
+      _cachedRitualsRev = _ritualsRevision;
+      _cachedRitualsState = ritualsState;
+      _cachedTodayKey = todayKey;
+    }
+
+    final List<LoveMilestoneNode> nodes = _descending
+        ? _cachedDescNodes
+        : (_cachedAscNodes ??= List<LoveMilestoneNode>.unmodifiable(
+            _cachedDescNodes.reversed,
+          ));
+
+    if (_cachedRowsDescending != _descending) {
+      _cachedRows = _buildFlattenedRows(nodes);
+      _cachedRowsDescending = _descending;
+    }
+
+    return (nodes: nodes, rows: _cachedRows);
   }
 
   AdaptivePhotoTheme _resolveTheme() {
@@ -138,7 +206,8 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
         theme: theme,
         capsule: capsule,
         libraryStore: widget.libraryStore,
-        isReplay: true,
+        isReplay: false,
+        skipEnvelopeToLetter: true,
         mediaService: widget.mediaService,
       );
       return;
@@ -271,21 +340,17 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
   @override
   Widget build(BuildContext context) {
     final theme = _resolveTheme();
-    final media = MediaQuery.of(context);
-    final screenWidth = media.size.width;
-    final dpr = media.devicePixelRatio;
+    final screenWidth = MediaQuery.sizeOf(context).width;
+    final bottomPadding = MediaQuery.paddingOf(context).bottom;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
     final bool isWide = screenWidth >= 560;
     final bool isCompact = screenWidth <= 350;
     final double hPad = isWide ? 28.0 : (isCompact ? 14.0 : 20.0);
     final double maxStageWidth = isWide ? 560.0 : double.infinity;
 
-    final nodes = MilestoneTimelineService.build(
-      libraryStore: widget.libraryStore,
-      interactionStore: widget.interactionStore,
-      ritualsStore: widget.ritualsStore,
-      descending: _descending,
-    );
-    final rows = _buildFlattenedRows(nodes);
+    final memoized = _resolveMemoizedTimeline();
+    final nodes = memoized.nodes;
+    final rows = memoized.rows;
 
     Widget constrainStage(Widget child) {
       if (!isWide) return child;
@@ -314,6 +379,8 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
         statusBarColor: Colors.transparent,
         statusBarIconBrightness: theme.statusBarIconBrightness,
         statusBarBrightness: theme.isLight ? Brightness.light : Brightness.dark,
+        systemNavigationBarColor: theme.canvasBase,
+        systemNavigationBarIconBrightness: theme.statusBarIconBrightness,
       ),
       child: Scaffold(
         key: const Key('love_milestones_page'),
@@ -559,7 +626,7 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
                 ),
 
               SliverToBoxAdapter(
-                child: SizedBox(height: media.padding.bottom + 36),
+                child: SizedBox(height: bottomPadding + 36),
               ),
             ],
           ),
@@ -706,147 +773,150 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
               ),
             ),
           ),
-          // 右侧极净纯色卡片
+          // 右侧极净纯色卡片（RepaintBoundary 隔离光学边与柔影重绘）
           Padding(
             padding: EdgeInsets.only(left: railWidth + (compact ? 6 : 8)),
-            child: SpringPressable(
-              key: Key('milestone_node_${node.id}'),
-              onTap: canOpen ? () => _handleNodeTap(node, theme) : null,
-              borderRadius: cardRadius,
-              pressedScale: 0.985,
-              rippleColor: theme.accent,
-              child: OpticalRimOverlay(
-                theme: theme,
+            child: RepaintBoundary(
+              child: SpringPressable(
+                key: Key('milestone_node_${node.id}'),
+                onTap: canOpen ? () => _handleNodeTap(node, theme) : null,
                 borderRadius: cardRadius,
-                child: Container(
-                  padding: EdgeInsets.fromLTRB(
-                    compact ? 12 : 14,
-                    12,
-                    compact ? 12 : 14,
-                    12,
-                  ),
-                  decoration: BoxDecoration(
-                    color: theme.cardSurfaceBg,
-                    borderRadius: BorderRadius.circular(cardRadius),
-                    border: Border.all(
-                      color: theme.cardBorderColor,
-                      width: theme.cardBorderWidth,
+                pressedScale: 0.985,
+                rippleColor: theme.accent,
+                child: OpticalRimOverlay(
+                  theme: theme,
+                  borderRadius: cardRadius,
+                  inset: theme.cardBorderWidth,
+                  child: Container(
+                    padding: EdgeInsets.fromLTRB(
+                      compact ? 12 : 14,
+                      12,
+                      compact ? 12 : 14,
+                      12,
                     ),
-                    boxShadow: theme.opticalCardShadows(compact: true),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 4,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: <Widget>[
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 7,
-                              vertical: 2.5,
-                            ),
-                            decoration: BoxDecoration(
-                              color: theme.accentSoft,
-                              borderRadius: BorderRadius.circular(6),
-                            ),
-                            child: Text(
-                              node.badgeLabel,
-                              style: ThemeTypography.monoMetaStyle(
-                                color: theme.accent,
-                                fontSize: 10.4,
-                                fontWeight: FontWeight.w600,
-                                letterSpacing: 0.4,
-                              ),
-                            ),
-                          ),
-                          Text(
-                            node.dateLabel,
-                            style: ThemeTypography.monoMetaStyle(
-                              color: theme.textSecondary,
-                              fontSize: 11.2,
-                            ),
-                          ),
-                        ],
+                    decoration: BoxDecoration(
+                      color: theme.cardSurfaceBg,
+                      borderRadius: BorderRadius.circular(cardRadius),
+                      border: Border.all(
+                        color: theme.cardBorderColor,
+                        width: theme.cardBorderWidth,
                       ),
-                      const SizedBox(height: 8),
-                      Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: <Widget>[
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              mainAxisSize: MainAxisSize.min,
-                              children: <Widget>[
-                                Text(
-                                  node.title,
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: ThemeTypography.sectionHeadingStyle(
-                                    color: theme.textPrimary,
-                                    fontSize: compact ? 14.2 : 15.0,
-                                  ),
-                                ),
-                                const SizedBox(height: 3),
-                                Text(
-                                  node.subtitle,
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: ThemeTypography.editorialCaptionStyle(
-                                    color: theme.textSecondary,
-                                    fontSize: compact ? 11.6 : 12.2,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          if (node.photoEntry != null) ...<Widget>[
-                            const SizedBox(width: 10),
-                            _buildNodeThumbnail(
-                              entry: node.photoEntry!,
-                              size: thumbSize,
-                              theme: theme,
-                              screenWidth: screenWidth,
-                              dpr: dpr,
-                            ),
-                          ] else if (node.capsule != null) ...<Widget>[
-                            const SizedBox(width: 10),
-                            _buildCapsuleBadgeThumb(
-                              capsule: node.capsule!,
-                              size: thumbSize,
-                              theme: theme,
-                            ),
-                          ],
-                        ],
-                      ),
-                      if (canOpen) ...<Widget>[
-                        const SizedBox(height: 8),
-                        Row(
-                          mainAxisSize: MainAxisSize.min,
+                      boxShadow: theme.opticalCardShadows(compact: true),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
                           children: <Widget>[
-                            Flexible(
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 7,
+                                vertical: 2.5,
+                              ),
+                              decoration: BoxDecoration(
+                                color: theme.accentSoft,
+                                borderRadius: BorderRadius.circular(6),
+                              ),
                               child: Text(
-                                node.hasCapsule ? '重读这封时光信' : '重温这一帧',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: ThemeTypography.metaStyle(
-                                  color: theme.textSecondary,
-                                  fontSize: 11.0,
+                                node.badgeLabel,
+                                style: ThemeTypography.monoMetaStyle(
+                                  color: theme.accent,
+                                  fontSize: 10.4,
+                                  fontWeight: FontWeight.w600,
+                                  letterSpacing: 0.4,
                                 ),
                               ),
                             ),
-                            const SizedBox(width: 2),
-                            Icon(
-                              Icons.chevron_right_rounded,
-                              size: 14,
-                              color: theme.textSecondary,
+                            Text(
+                              node.dateLabel,
+                              style: ThemeTypography.monoMetaStyle(
+                                color: theme.textSecondary,
+                                fontSize: 11.2,
+                              ),
                             ),
                           ],
                         ),
+                        const SizedBox(height: 8),
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  Text(
+                                    node.title,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: ThemeTypography.sectionHeadingStyle(
+                                      color: theme.textPrimary,
+                                      fontSize: compact ? 14.2 : 15.0,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 3),
+                                  Text(
+                                    node.subtitle,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: ThemeTypography.editorialCaptionStyle(
+                                      color: theme.textSecondary,
+                                      fontSize: compact ? 11.6 : 12.2,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            if (node.photoEntry != null) ...<Widget>[
+                              const SizedBox(width: 10),
+                              _buildNodeThumbnail(
+                                entry: node.photoEntry!,
+                                size: thumbSize,
+                                theme: theme,
+                                screenWidth: screenWidth,
+                                dpr: dpr,
+                              ),
+                            ] else if (node.capsule != null) ...<Widget>[
+                              const SizedBox(width: 10),
+                              _buildCapsuleBadgeThumb(
+                                capsule: node.capsule!,
+                                size: thumbSize,
+                                theme: theme,
+                              ),
+                            ],
+                          ],
+                        ),
+                        if (canOpen) ...<Widget>[
+                          const SizedBox(height: 8),
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              Flexible(
+                                child: Text(
+                                  node.hasCapsule ? '重读这封时光信' : '重温这一帧',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.metaStyle(
+                                    color: theme.textSecondary,
+                                    fontSize: 11.0,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 2),
+                              Icon(
+                                Icons.chevron_right_rounded,
+                                size: 14,
+                                color: theme.textSecondary,
+                              ),
+                            ],
+                          ),
+                        ],
                       ],
-                    ],
+                    ),
                   ),
                 ),
               ),
@@ -914,7 +984,9 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
       child: Icon(
         Icons.mark_email_read_outlined,
         size: 22,
-        color: capsule.sealStyle.waxColor,
+        color: theme.isLight
+            ? capsule.sealStyle.waxShadow
+            : capsule.sealStyle.emblemColor,
       ),
     );
   }
@@ -989,6 +1061,7 @@ class _MilestonePosterExportSheetState
     if (_exporting) return;
     setState(() => _exporting = true);
     String? tempPath;
+    var handedToShare = false;
     try {
       unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
       final rendered = await MilestonePosterRenderer.renderToTempPng(
@@ -997,8 +1070,8 @@ class _MilestonePosterExportSheetState
         togetherDays: widget.togetherDays,
         themePack: GalleryThemePack.of(_selectedThemeId),
       );
-      if (!mounted) return;
       tempPath = rendered?.filePath;
+      if (!mounted) return;
       if (tempPath == null || tempPath.isEmpty) {
         GlassToast.show(
           context,
@@ -1011,6 +1084,9 @@ class _MilestonePosterExportSheetState
 
       final fileName =
           'withyou_milestones_${DateTime.now().millisecondsSinceEpoch}.png';
+      if (share) {
+        handedToShare = true;
+      }
       final result = share
           ? await widget.mediaService.shareFile(
               tempPath,
@@ -1023,6 +1099,9 @@ class _MilestonePosterExportSheetState
               displayName: fileName,
               mimeType: 'image/png',
             );
+      if (share && !result.ok) {
+        handedToShare = false;
+      }
       if (!mounted) return;
 
       if (result.ok) {
@@ -1045,6 +1124,7 @@ class _MilestonePosterExportSheetState
         );
       }
     } catch (_) {
+      handedToShare = false;
       if (mounted) {
         GlassToast.show(
           context,
@@ -1054,7 +1134,7 @@ class _MilestonePosterExportSheetState
         );
       }
     } finally {
-      if (!share && tempPath != null) {
+      if (!handedToShare && tempPath != null) {
         try {
           final file = File(tempPath);
           if (await file.exists()) {
@@ -1071,8 +1151,9 @@ class _MilestonePosterExportSheetState
   @override
   Widget build(BuildContext context) {
     final theme = _sheetTheme;
-    final media = MediaQuery.of(context);
-    final bool compact = media.size.width <= 350;
+    final size = MediaQuery.sizeOf(context);
+    final bottomPadding = MediaQuery.paddingOf(context).bottom;
+    final bool compact = size.width <= 350;
     final featured = MilestonePosterRenderer.selectFeaturedNodes(widget.nodes);
 
     return Padding(
@@ -1080,11 +1161,11 @@ class _MilestonePosterExportSheetState
         10,
         0,
         10,
-        media.padding.bottom > 0 ? media.padding.bottom + 6 : 12,
+        bottomPadding > 0 ? bottomPadding + 6 : 12,
       ),
       child: ConstrainedBox(
         constraints: BoxConstraints(
-          maxHeight: (media.size.height * 0.80).clamp(280.0, 560.0),
+          maxHeight: (size.height * 0.80).clamp(280.0, 560.0),
         ),
         child: Container(
           key: const Key('milestones_export_sheet'),
@@ -1492,11 +1573,16 @@ class MilestonePosterRenderer {
         ),
         textDirection: TextDirection.ltr,
         maxLines: 1,
-      )..layout();
-      countPainter.paint(
-        canvas,
-        Offset(width - padX - countPainter.width, 96),
       );
+      try {
+        countPainter.layout();
+        countPainter.paint(
+          canvas,
+          Offset(width - padX - countPainter.width, 96),
+        );
+      } finally {
+        countPainter.dispose();
+      }
       final countCapPainter = TextPainter(
         text: TextSpan(
           text: 'NODES',
@@ -1508,11 +1594,16 @@ class MilestonePosterRenderer {
         ),
         textDirection: TextDirection.ltr,
         maxLines: 1,
-      )..layout();
-      countCapPainter.paint(
-        canvas,
-        Offset(width - padX - countCapPainter.width, 168),
       );
+      try {
+        countCapPainter.layout();
+        countCapPainter.paint(
+          canvas,
+          Offset(width - padX - countCapPainter.width, 168),
+        );
+      } finally {
+        countCapPainter.dispose();
+      }
 
       // 刊头下 1.2px 细线
       final rulePaint = Paint()
@@ -1606,24 +1697,30 @@ class MilestonePosterRenderer {
           text: TextSpan(text: node.badgeLabel, style: badgeStyle),
           textDirection: TextDirection.ltr,
           maxLines: 1,
-        )..layout();
-        final badgeRect = RRect.fromRectAndRadius(
-          Rect.fromLTWH(
-            cardLeft + 28,
-            cardTop + 22,
-            badgePainter.width + 20,
-            32,
-          ),
-          const Radius.circular(8),
         );
-        canvas.drawRRect(
-          badgeRect,
-          Paint()
-            ..color = themePack.accent.withValues(
-              alpha: themePack.isDark ? 0.22 : 0.12,
+        late final RRect badgeRect;
+        try {
+          badgePainter.layout();
+          badgeRect = RRect.fromRectAndRadius(
+            Rect.fromLTWH(
+              cardLeft + 28,
+              cardTop + 22,
+              badgePainter.width + 20,
+              32,
             ),
-        );
-        badgePainter.paint(canvas, Offset(cardLeft + 38, cardTop + 27));
+            const Radius.circular(8),
+          );
+          canvas.drawRRect(
+            badgeRect,
+            Paint()
+              ..color = themePack.accent.withValues(
+                alpha: themePack.isDark ? 0.22 : 0.12,
+              ),
+          );
+          badgePainter.paint(canvas, Offset(cardLeft + 38, cardTop + 27));
+        } finally {
+          badgePainter.dispose();
+        }
 
         _paintText(
           canvas,
@@ -1703,20 +1800,26 @@ class MilestonePosterRenderer {
         ),
         textDirection: TextDirection.ltr,
         maxLines: 1,
-      )..layout();
-      datePainter.paint(
-        canvas,
-        Offset(width - padX - datePainter.width, footerY),
       );
+      try {
+        datePainter.layout();
+        datePainter.paint(
+          canvas,
+          Offset(width - padX - datePainter.width, footerY),
+        );
+      } finally {
+        datePainter.dispose();
+      }
 
       final picture = recorder.endRecording();
-      final ui.Image image = await picture.toImage(posterWidth, totalHeight);
+      ui.Image? image;
       Uint8List? bytes;
       try {
+        image = await picture.toImage(posterWidth, totalHeight);
         final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
         bytes = byteData?.buffer.asUint8List();
       } finally {
-        image.dispose();
+        image?.dispose();
         picture.dispose();
       }
       if (bytes == null || bytes.isEmpty) return null;
@@ -1727,6 +1830,7 @@ class MilestonePosterRenderer {
       if (!await dir.exists()) {
         await dir.create(recursive: true);
       }
+      unawaited(_pruneStaleSharedExports(dir));
       final ts = DateTime.now().millisecondsSinceEpoch;
       final outFile = File(
         '${dir.path}${Platform.pathSeparator}withyou_milestones_$ts.png',
@@ -1738,6 +1842,19 @@ class MilestonePosterRenderer {
         img.dispose();
       }
     }
+  }
+
+  static Future<void> _pruneStaleSharedExports(Directory dir) async {
+    try {
+      final cutoff = DateTime.now().subtract(const Duration(minutes: 10));
+      await for (final entity in dir.list()) {
+        if (entity is! File) continue;
+        final stat = await entity.stat();
+        if (stat.modified.isBefore(cutoff)) {
+          await entity.delete().catchError((Object _) => entity);
+        }
+      }
+    } catch (_) {}
   }
 
   static void _paintText(
@@ -1753,8 +1870,13 @@ class MilestonePosterRenderer {
       textDirection: TextDirection.ltr,
       maxLines: maxLines,
       ellipsis: '…',
-    )..layout(maxWidth: maxWidth.clamp(1.0, double.infinity));
-    painter.paint(canvas, offset);
+    );
+    try {
+      painter.layout(maxWidth: maxWidth.clamp(1.0, double.infinity));
+      painter.paint(canvas, offset);
+    } finally {
+      painter.dispose();
+    }
   }
 
   static void _paintCoverRoundedImage(
