@@ -240,6 +240,79 @@ class MediaImportController(
     fun capture(result: MethodChannel.Result, detailed: Boolean) =
         launch(result, detailed, capture = true, spaceSaver = false, maxCount = 1)
 
+    /**
+     * 供内置全分类选图器直接按 MediaStore Content URI 批量原图导入：
+     * 复用完整防转码拷入、单趟 SHA-256/dHash、实况伴生提取、断点日志与进度事件管线。
+     */
+    fun importUris(
+        uris: List<String>,
+        result: MethodChannel.Result,
+        detailed: Boolean,
+        spaceSaver: Boolean = false,
+        maxCount: Int = MAX_IMPORT_PHOTOS,
+    ) {
+        if (storageGate.isExclusiveActive) {
+            if (detailed) {
+                result.success(envelope(null, "failure", listOf(itemError(0, ErrorClassifier.CODE_RESTORE_IN_PROGRESS))))
+            } else {
+                result.error(ErrorClassifier.CODE_RESTORE_IN_PROGRESS, "Storage maintenance is in progress.", null)
+            }
+            return
+        }
+        val parsedUris = uris.mapNotNull { raw ->
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) null else try {
+                Uri.parse(trimmed)
+            } catch (_: Exception) {
+                null
+            }
+        }
+        if (parsedUris.isEmpty()) {
+            if (detailed) {
+                result.success(envelope(null, "failure", listOf(itemError(0, "missing_data"))))
+            } else {
+                result.success(emptyList<Any>())
+            }
+            return
+        }
+        val effectiveMaxCount = maxCount.coerceIn(1, MAX_IMPORT_PHOTOS)
+        val id = UUID.randomUUID().toString()
+        val journal = JSONObject()
+            .put("operationId", id)
+            .put("state", "awaiting")
+            .put("capture", false)
+            .put("spaceSaver", spaceSaver)
+            .put("maxCount", effectiveMaxCount)
+            .put("createdAtMs", System.currentTimeMillis())
+            .put("items", JSONArray())
+        try {
+            storageGate.withSharedAccess {
+                writeJournal(id, journal)
+            }
+            instanceOperationIds.add(id)
+            synchronized(lock) { callbacks[id] = Triple(result, detailed, false) }
+            enqueueImportWorker(
+                id = id,
+                capture = false,
+                captureFile = null,
+                uris = parsedUris,
+                spaceSaver = spaceSaver,
+                maxImportCount = effectiveMaxCount,
+            )
+        } catch (error: Exception) {
+            val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
+            ErrorClassifier.DiagnosticRing.record("media_import", "import_uris_init", code)
+            journalFile(id).delete()
+            instanceOperationIds.remove(id)
+            synchronized(lock) { callbacks.remove(id) }
+            if (detailed) {
+                result.success(envelope(null, "failure", listOf(itemError(0, code))))
+            } else {
+                result.error(code, "Could not start URI import.", null)
+            }
+        }
+    }
+
     private fun launch(
         result: MethodChannel.Result,
         detailed: Boolean,
@@ -296,6 +369,7 @@ class MediaImportController(
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 val pickLimit = minOf(effectiveMaxCount, MediaStore.getPickImagesMaxLimit().coerceAtLeast(1))
                 Intent(MediaStore.ACTION_PICK_IMAGES).apply {
+                    type = "image/*"
                     putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, pickLimit)
                 }
             } else documentIntent()
@@ -352,11 +426,30 @@ class MediaImportController(
             if (clip != null) for (i in 0 until clip.itemCount) clip.getItemAt(i).uri?.let(uris::add)
             else data.data?.let(uris::add)
         }
-        val total = if (capture) 1 else uris.size
         val initialJournal = readJournal(id)
         val spaceSaver = !capture && (initialJournal?.optBoolean("spaceSaver", false) == true)
         val maxImportCount = (initialJournal?.optInt("maxCount", MAX_IMPORT_PHOTOS) ?: MAX_IMPORT_PHOTOS)
             .coerceIn(1, MAX_IMPORT_PHOTOS)
+        enqueueImportWorker(
+            id = id,
+            capture = capture,
+            captureFile = captureFile,
+            uris = uris,
+            spaceSaver = spaceSaver,
+            maxImportCount = maxImportCount,
+        )
+        return true
+    }
+
+    private fun enqueueImportWorker(
+        id: String,
+        capture: Boolean,
+        captureFile: File?,
+        uris: List<Uri>,
+        spaceSaver: Boolean,
+        maxImportCount: Int,
+    ) {
+        val total = if (capture) 1 else uris.size
         try {
             synchronized(lock) { running.add(id) }
             storageGate.withSharedAccess {
@@ -422,7 +515,7 @@ class MediaImportController(
                 } catch (t: Throwable) {
                     val code = ErrorClassifier.classify(t, ErrorClassifier.CODE_IO_ERROR)
                     ErrorClassifier.DiagnosticRing.record("media_import", "worker", code)
-                    captureFile.delete()
+                    captureFile?.delete()
                     deleteTempFilesForOperation(id)
                     main.post {
                         instanceOperationIds.remove(id)
@@ -439,15 +532,15 @@ class MediaImportController(
             }
         } catch (_: RejectedExecutionException) {
             synchronized(lock) { running.remove(id) }
-            captureFile.delete()
+            captureFile?.delete()
             finish(id, "failure", listOf(itemError(0, ErrorClassifier.CODE_BUSY)))
         } catch (error: StorageFrozenException) {
             synchronized(lock) { running.remove(id) }
-            captureFile.delete()
+            captureFile?.delete()
             finish(id, "failure", listOf(itemError(0, error.errorCode)))
         } catch (t: Throwable) {
             synchronized(lock) { running.remove(id) }
-            captureFile.delete()
+            captureFile?.delete()
             instanceOperationIds.remove(id)
             val code = ErrorClassifier.classify(t, ErrorClassifier.CODE_IO_ERROR)
             ErrorClassifier.DiagnosticRing.record("media_import", "worker_submit", code)
@@ -460,7 +553,6 @@ class MediaImportController(
                 }
             }
         }
-        return true
     }
 
     private fun copyStreamSyncedAndHash(source: InputStream, destFile: File): String {
@@ -542,7 +634,9 @@ class MediaImportController(
             if (spaceSaver && !isCapture &&
                 maxOf(options.outWidth, options.outHeight) > SPACE_SAVER_TRIGGER_EDGE
             ) {
-                val isAnimated = MotionPhotoParser.isAnimatedGif(temporary) || MotionPhotoParser.isAnimatedWebp(temporary)
+                val isAnimated = MotionPhotoParser.isAnimatedGif(temporary) ||
+                    MotionPhotoParser.isAnimatedWebp(temporary) ||
+                    MotionPhotoParser.isAnimatedPng(temporary)
                 if (!isAnimated) {
                     val embedded = MotionPhotoParser.findEmbeddedVideoCandidates(temporary)
                     precomputedCandidates = embedded

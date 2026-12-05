@@ -9,6 +9,7 @@ import '../services/album_library_store.dart';
 import '../services/diagnostic_log_service.dart';
 import '../services/media_import_service.dart';
 import '../services/memory_interaction_store.dart';
+import '../services/rituals_store.dart';
 import '../services/vault_service.dart';
 import '../services/vault_store.dart';
 import '../theme/app_motion.dart';
@@ -29,14 +30,18 @@ import '../widgets/silk_shader_canvas.dart';
 import '../widgets/spring_pressable.dart';
 import '../widgets/surface_texture_layer.dart';
 import '../widgets/theme_palette_sheet.dart';
+import '../widgets/widget_studio_sheet.dart';
 import 'album_page.dart';
 import 'home/home_floating_dock.dart';
 import 'home/home_header_bar.dart';
 import 'home/home_memories_capsule.dart';
+import 'home/home_moments_tab.dart';
 import 'home/home_timeline_view.dart';
 import 'home/home_types.dart';
 import 'home/layouts/desk_home_view.dart';
+import 'local_media_picker_page.dart';
 import 'memory_player_page.dart';
+import 'moments_theater_hub_page.dart';
 import 'motion_moments_page.dart';
 import 'photo_compare_page.dart';
 import 'photo_viewer_page.dart';
@@ -54,16 +59,19 @@ class HomeShellPage extends StatefulWidget {
     super.key,
     required this.libraryStore,
     required this.interactionStore,
+    this.ritualsStore,
   });
 
   final AlbumLibraryStore libraryStore;
   final MemoryInteractionStore interactionStore;
+  final RitualsStore? ritualsStore;
 
   @override
   State<HomeShellPage> createState() => _HomeShellPageState();
 }
 
-class _HomeShellPageState extends State<HomeShellPage> {
+class _HomeShellPageState extends State<HomeShellPage>
+    with WidgetsBindingObserver {
   final ValueNotifier<String?> _hiddenSourcePhotoId = ValueNotifier<String?>(null);
   final ValueNotifier<bool> _dockDimmed = ValueNotifier<bool>(false);
 
@@ -71,6 +79,7 @@ class _HomeShellPageState extends State<HomeShellPage> {
   int _tabSwitchEpoch = 0;
   TimelineFilter _timelineFilter = TimelineFilter.all;
   String _selectedCategory = '全部';
+  String? _focusedAlbumId;
   final ValueNotifier<double> _categoryPageValue = ValueNotifier<double>(0.0);
   int _gridColumns = 3;
 
@@ -78,16 +87,27 @@ class _HomeShellPageState extends State<HomeShellPage> {
   bool _trashMutationBusy = false;
   bool _isVaultBusy = false;
   bool _importFlowBusy = false;
+  bool _handlingDeepLink = false;
   final Set<String> _selectedCompositeKeys = <String>{};
 
+  RitualsStore? _ownedRitualsStore;
   Timer? _dockRestoreTimer;
   List<String> _syncedTabs = const <String>['全部'];
+
+  RitualsStore get _effectiveRitualsStore {
+    return widget.ritualsStore ?? (_ownedRitualsStore ??= RitualsStore());
+  }
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _syncedTabs = _categoryTabs(widget.libraryStore);
     widget.libraryStore.addListener(_onLibraryStoreChanged);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      unawaited(_checkPendingDeepLink());
+    });
   }
 
   @override
@@ -97,6 +117,19 @@ class _HomeShellPageState extends State<HomeShellPage> {
       oldWidget.libraryStore.removeListener(_onLibraryStoreChanged);
       _syncedTabs = _categoryTabs(widget.libraryStore);
       widget.libraryStore.addListener(_onLibraryStoreChanged);
+    }
+    if (oldWidget.ritualsStore != widget.ritualsStore &&
+        widget.ritualsStore != null &&
+        _ownedRitualsStore != null) {
+      _ownedRitualsStore?.dispose();
+      _ownedRitualsStore = null;
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_checkPendingDeepLink());
     }
   }
 
@@ -125,11 +158,14 @@ class _HomeShellPageState extends State<HomeShellPage> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     widget.libraryStore.removeListener(_onLibraryStoreChanged);
     _dockRestoreTimer?.cancel();
     _categoryPageValue.dispose();
     _hiddenSourcePhotoId.dispose();
     _dockDimmed.dispose();
+    _ownedRitualsStore?.dispose();
+    _ownedRitualsStore = null;
     super.dispose();
   }
 
@@ -521,9 +557,11 @@ class _HomeShellPageState extends State<HomeShellPage> {
       interactionStore: widget.interactionStore,
       theme: theme,
       vaultStore: VaultScope.readMaybeOf(context),
+      ritualsStore: _effectiveRitualsStore,
       mediaService: MediaImportService.instance,
       onOpenTrashBin: _openTrashBin,
       onOpenVault: () => _openVaultEntry(theme),
+      onOpenWidgetStudio: () => _openWidgetStudio(theme),
       onRestored: () {
         if (!mounted) return;
         setState(() {
@@ -537,28 +575,133 @@ class _HomeShellPageState extends State<HomeShellPage> {
     );
   }
 
-  Future<void> _playAlbumMemory(AlbumModel album) async {
-    if (album.photos.isEmpty) {
-      GlassToast.show(
-        context,
-        '这本相册里还没有照片，先添几张进来吧',
-        theme: _resolveCurrentTheme(
-          _filteredTimelineEntries(widget.libraryStore.allPhotoEntries()),
+  Future<void> _openWidgetStudio(AdaptivePhotoTheme theme) async {
+    if (!mounted) return;
+    await showWidgetStudioSheet(
+      context,
+      theme: theme,
+      libraryStore: widget.libraryStore,
+      ritualsStore: _effectiveRitualsStore,
+    );
+  }
+
+  Future<void> _openMomentsTheaterHub(String? initialDateKey) async {
+    V3HapticsBridge.trigger('light_tap');
+    await Navigator.of(context).push<void>(
+      GalleryPageRoute<void>(
+        builder: (_) => MomentsTheaterHubPage(
+          libraryStore: widget.libraryStore,
+          interactionStore: widget.interactionStore,
+          initialDateKey: initialDateKey,
         ),
-        icon: Icons.photo_library_outlined,
-      );
-      return;
-    }
+      ),
+    );
+  }
+
+  Future<void> _playDayMemories(
+    String dateKey,
+    List<LibraryPhotoEntry> entries,
+  ) async {
+    if (entries.isEmpty) return;
+    final photos = entries.map((e) => e.photo).toList(growable: false);
+    final virtualAlbum = AlbumModel(
+      albumId: 'virtual_day_$dateKey',
+      title: '$dateKey 的时光',
+      date: dateKey,
+      subtitle: '当日共 ${photos.length} 帧记忆',
+      coupleLabel: widget.libraryStore.coupleLabel,
+      coverPhotoId: photos.first.id,
+      closingLine: '把这一天的光线与笑声再重温一遍',
+      photos: photos,
+      category: '拾光月历',
+    );
     V3HapticsBridge.trigger('light_tap');
     await Navigator.of(context).push<void>(
       MaterialPageRoute<void>(
         builder: (_) => MemoryPlayerPage(
-          album: album,
+          album: virtualAlbum,
           store: widget.interactionStore,
-          libraryStore: widget.libraryStore,
         ),
       ),
     );
+  }
+
+  Future<void> _checkPendingDeepLink() async {
+    if (!mounted || _handlingDeepLink) return;
+    _handlingDeepLink = true;
+    try {
+      final link = await _effectiveRitualsStore.consumePendingDeepLink();
+      if (!mounted || link == null || link.isEmpty) return;
+
+      final String? tab = (link['tab'] as String?)?.trim();
+      final String? albumId = (link['albumId'] as String?)?.trim();
+      final String? photoId = (link['photoId'] as String?)?.trim();
+      final bool requireVault = link['requireVaultUnlock'] == true;
+
+      // 若全局隐私保护锁开启，先经过 VaultGatePage 验证通过后再进入目标页
+      final vaultStore = VaultScope.readMaybeOf(context);
+      if (vaultStore != null &&
+          vaultStore.isInitialized &&
+          !vaultStore.isUnlocked &&
+          (vaultStore.screenSecureEnabled || requireVault)) {
+        final theme = _resolveCurrentTheme(
+          _filteredTimelineEntries(widget.libraryStore.allPhotoEntries()),
+        );
+        await _openVaultEntry(theme, popOnUnlock: true);
+        if (!mounted || !vaultStore.isUnlocked) return;
+      }
+
+      if (tab == 'moments') {
+        if (_activeTab != HomeTab.moments) {
+          setState(() {
+            _activeTab = HomeTab.moments;
+            _tabSwitchEpoch += 1;
+            _isTimelineSelecting = false;
+            _selectedCompositeKeys.clear();
+          });
+        }
+        return;
+      }
+      if (tab == 'timeline') {
+        if (_activeTab != HomeTab.timeline) {
+          setState(() {
+            _activeTab = HomeTab.timeline;
+            _tabSwitchEpoch += 1;
+          });
+        }
+        return;
+      }
+
+      if (albumId != null && albumId.isNotEmpty) {
+        final album = widget.libraryStore.albumById(albumId);
+        if (album != null) {
+          if (photoId != null && photoId.isNotEmpty) {
+            final idx = album.photos.indexWhere((p) => p.id == photoId);
+            if (idx >= 0) {
+              final entries = album.photos
+                  .map((p) => LibraryPhotoEntry(album: album, photo: p))
+                  .toList(growable: false);
+              await _openPhotoEntriesViewer(entries, idx, resolveRect: null);
+              return;
+            }
+          }
+          await _openAlbum(album);
+          return;
+        }
+      }
+
+      if (photoId != null && photoId.isNotEmpty) {
+        final all = widget.libraryStore.allPhotoEntries();
+        final idx = all.indexWhere((e) => e.photo.id == photoId);
+        if (idx >= 0) {
+          await _openPhotoEntriesViewer(all, idx, resolveRect: null);
+        }
+      }
+    } catch (_) {
+      // 忽略无效深链，保持首页稳定可用
+    } finally {
+      _handlingDeepLink = false;
+    }
   }
 
   Future<void> _playCapsuleMemory(MemoriesCapsulePayload capsule) async {
@@ -622,43 +765,97 @@ class _HomeShellPageState extends State<HomeShellPage> {
     }
   }
 
+  String? _resolvePreferredImportAlbumId() {
+    final store = widget.libraryStore;
+    final focused = _focusedAlbumId;
+    if (focused != null && store.albumById(focused) != null) {
+      return focused;
+    }
+    final categoryAlbums = store.albumsForCategory(_selectedCategory);
+    if (categoryAlbums.isNotEmpty) {
+      return categoryAlbums.first.albumId;
+    }
+    if (store.albums.isNotEmpty) {
+      return store.albums.first.albumId;
+    }
+    return null;
+  }
+
   Future<void> _handleQuickImportFromTimeline(AdaptivePhotoTheme theme) async {
     if (_importFlowBusy) return;
     _importFlowBusy = true;
     try {
-      await _runQuickImportFlow(theme);
+      await _runLocalPickerImportFlow(theme);
     } finally {
       _importFlowBusy = false;
     }
   }
 
-  Future<void> _runQuickImportFlow(AdaptivePhotoTheme theme) async {
-    final records = await showImportPhotosSheet(
+  /// V8.0 极速 1 步直达内置全分类选图器：预选当前聚焦相册，选完一步归类落库，0 二次套娃弹窗。
+  Future<void> _runLocalPickerImportFlow(
+    AdaptivePhotoTheme theme, {
+    String? initialAlbumId,
+    bool lockTargetAlbum = false,
+  }) async {
+    final result = await showLocalMediaPickerPage(
       context,
       theme: theme,
-      spaceSaver: widget.libraryStore.spaceSaverEnabled,
-    );
-    if (records.isEmpty || !mounted) return;
-    final targetAlbumId = await showMovePhotosSheet(
-      context,
       libraryStore: widget.libraryStore,
-      theme: theme,
+      initialAlbumId: initialAlbumId ?? _resolvePreferredImportAlbumId(),
+      lockTargetAlbum: lockTargetAlbum,
     );
+    if (result == null || result.records.isEmpty || !mounted) return;
+    final store = widget.libraryStore;
+    await store.addPhotosToAlbum(result.targetAlbumId, result.records);
+    if (mounted &&
+        await saveImportedPhotos(
+          context,
+          store,
+          result.records,
+          theme: theme,
+        )) {
+      V3HapticsBridge.trigger('heart_bloom');
+    }
+  }
+
+  /// 拍一张立刻收录：一级直连系统相机快拍并收入目标相册。
+  Future<void> _runQuickCaptureFlow(AdaptivePhotoTheme theme) async {
+    final service = MediaImportService.instance;
+    final result = await service.capturePhotoDetailed();
     if (!mounted) return;
-    if (targetAlbumId == null) {
+    final message = formatImportStatusMessage(result);
+    if (message != null) {
       GlassToast.show(
         context,
-        '已导入 ${records.length} 张照片，暂存至「继续上次导入」',
+        message,
         theme: theme,
-        icon: Icons.history_rounded,
-        duration: const Duration(milliseconds: 2200),
+        icon: result.status == MediaImportStatus.failure
+            ? Icons.error_outline_rounded
+            : Icons.info_outline_rounded,
+        duration: const Duration(milliseconds: 2400),
       );
-      return;
     }
+    if (result.photos.isEmpty) return;
+
     final store = widget.libraryStore;
-    await store.addPhotosToAlbum(targetAlbumId, records);
+    String? targetAlbumId = _resolvePreferredImportAlbumId();
+    if (targetAlbumId == null) {
+      final created = await showCreateOrEditAlbumSheet(
+        context,
+        libraryStore: store,
+        theme: theme,
+      );
+      targetAlbumId = created?.albumId;
+    }
+    if (targetAlbumId == null || !mounted) return;
+    await store.addPhotosToAlbum(targetAlbumId, result.photos);
     if (mounted &&
-        await saveImportedPhotos(context, store, records, theme: theme)) {
+        await saveImportedPhotos(
+          context,
+          store,
+          result.photos,
+          theme: theme,
+        )) {
       V3HapticsBridge.trigger('heart_bloom');
     }
   }
@@ -672,6 +869,8 @@ class _HomeShellPageState extends State<HomeShellPage> {
     _importFlowBusy = true;
     try {
       V3HapticsBridge.trigger('light_tap');
+      final Color shadowInk =
+          theme.isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
       final action = await showModalBottomSheet<String>(
         context: context,
         isScrollControlled: true,
@@ -691,58 +890,135 @@ class _HomeShellPageState extends State<HomeShellPage> {
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
               child: ConstrainedBox(
                 constraints: BoxConstraints(maxHeight: maxSheetHeight),
-                child: LiquidGlassContainer(
-                  theme: theme,
-                  fillColor: theme.glassFillElevated,
-                  borderRadius: 24,
-                  blurSigma: 12,
+                child: Container(
+                  key: const Key('home_plus_creation_sheet'),
                   padding: const EdgeInsets.symmetric(vertical: 8),
-                  child: SingleChildScrollView(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: <Widget>[
-                        ListTile(
-                          leading: Icon(Icons.add_photo_alternate_outlined,
-                              color: theme.accent),
-                          title: Text(
-                            '新建一本相册',
-                            style: AppTheme.bodyStyle.copyWith(
-                              color: theme.textPrimary,
-                            ),
-                          ),
-                          subtitle: Text(
-                            '可命名、选分类并立刻导入照片',
-                            style: AppTheme.secondaryMetaStyle.copyWith(
-                              fontSize: 12,
-                              color: theme.textSecondary,
-                            ),
-                          ),
-                          onTap: () => popChoice('new_album'),
+                  decoration: BoxDecoration(
+                    color: theme.paperFrameBg,
+                    borderRadius: BorderRadius.circular(24),
+                    border: Border.all(
+                      color: theme.cardBorderColor,
+                      width: theme.cardBorderWidth,
+                    ),
+                    boxShadow: <BoxShadow>[
+                      BoxShadow(
+                        color: shadowInk.withValues(
+                          alpha: theme.isLight ? 0.08 : 0.30,
                         ),
-                        Divider(height: 1, color: theme.dividerColor),
-                        ListTile(
-                          leading: Icon(Icons.photo_library_outlined,
-                              color: theme.accent),
-                          title: Text(
-                            '导入照片并归类',
-                            style: AppTheme.bodyStyle.copyWith(
-                              color: theme.textPrimary,
+                        blurRadius: 24,
+                        offset: const Offset(0, 8),
+                      ),
+                    ],
+                  ),
+                  child: Material(
+                    type: MaterialType.transparency,
+                    child: SingleChildScrollView(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          ListTile(
+                            key: const Key('plus_action_import_photos'),
+                            leading: Container(
+                              width: 36,
+                              height: 36,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: theme.controlActiveBg,
+                              ),
+                              child: Icon(
+                                Icons.photo_library_outlined,
+                                size: 19,
+                                color: theme.controlActiveFg,
+                              ),
                             ),
-                          ),
-                          onTap: () => popChoice('import_photos'),
-                        ),
-                        Divider(height: 1, color: theme.dividerColor),
-                        ListTile(
-                          leading: Icon(Icons.sell_outlined, color: theme.accent),
-                          title: Text(
-                            '新建相册分类',
-                            style: AppTheme.bodyStyle.copyWith(
-                              color: theme.textPrimary,
+                            title: Text(
+                              '从相册导入照片',
+                              style: AppTheme.bodyStyle.copyWith(
+                                color: theme.textPrimary,
+                                fontWeight: FontWeight.w600,
+                              ),
                             ),
+                            subtitle: Text(
+                              '读取手机全部分类相册，选完一步归类',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: AppTheme.secondaryMetaStyle.copyWith(
+                                fontSize: 12,
+                                color: theme.textSecondary,
+                              ),
+                            ),
+                            trailing: Icon(
+                              Icons.chevron_right_rounded,
+                              size: 18,
+                              color: theme.accent,
+                            ),
+                            onTap: () => popChoice('import_photos'),
                           ),
-                          onTap: () => popChoice('new_category'),
-                        ),
-                      ],
+                          Divider(height: 1, color: theme.dividerColor),
+                          ListTile(
+                            key: const Key('plus_action_capture_photo'),
+                            leading: Icon(
+                              Icons.photo_camera_outlined,
+                              color: theme.accent,
+                            ),
+                            title: Text(
+                              '拍一张立刻收录',
+                              style: AppTheme.bodyStyle.copyWith(
+                                color: theme.textPrimary,
+                              ),
+                            ),
+                            subtitle: Text(
+                              '快拍新瞬间并自动收入当前相册',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: AppTheme.secondaryMetaStyle.copyWith(
+                                fontSize: 12,
+                                color: theme.textSecondary,
+                              ),
+                            ),
+                            onTap: () => popChoice('capture_photo'),
+                          ),
+                          Divider(height: 1, color: theme.dividerColor),
+                          ListTile(
+                            key: const Key('plus_action_new_album'),
+                            leading: Icon(
+                              Icons.add_photo_alternate_outlined,
+                              color: theme.accent,
+                            ),
+                            title: Text(
+                              '新建一本相册',
+                              style: AppTheme.bodyStyle.copyWith(
+                                color: theme.textPrimary,
+                              ),
+                            ),
+                            subtitle: Text(
+                              '可命名、选分类并立刻导入照片',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: AppTheme.secondaryMetaStyle.copyWith(
+                                fontSize: 12,
+                                color: theme.textSecondary,
+                              ),
+                            ),
+                            onTap: () => popChoice('new_album'),
+                          ),
+                          Divider(height: 1, color: theme.dividerColor),
+                          ListTile(
+                            key: const Key('plus_action_new_category'),
+                            leading: Icon(
+                              Icons.sell_outlined,
+                              color: theme.accent,
+                            ),
+                            title: Text(
+                              '新建相册分类',
+                              style: AppTheme.bodyStyle.copyWith(
+                                color: theme.textPrimary,
+                              ),
+                            ),
+                            onTap: () => popChoice('new_category'),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ),
@@ -753,10 +1029,12 @@ class _HomeShellPageState extends State<HomeShellPage> {
       );
 
       if (!mounted) return;
-      if (action == 'new_album') {
+      if (action == 'import_photos') {
+        await _runLocalPickerImportFlow(theme);
+      } else if (action == 'capture_photo') {
+        await _runQuickCaptureFlow(theme);
+      } else if (action == 'new_album') {
         await _handleCreateAlbum(theme);
-      } else if (action == 'import_photos') {
-        await _runQuickImportFlow(theme);
       } else if (action == 'new_category') {
         final name = await showCategoryNameDialog(context, theme: theme);
         if (name != null && widget.libraryStore.addCategory(name)) {
@@ -1018,18 +1296,11 @@ class _HomeShellPageState extends State<HomeShellPage> {
       if (_importFlowBusy) return;
       _importFlowBusy = true;
       try {
-        final records = await showImportPhotosSheet(
-          context,
-          theme: theme,
-          spaceSaver: widget.libraryStore.spaceSaverEnabled,
+        await _runLocalPickerImportFlow(
+          theme,
+          initialAlbumId: album.albumId,
+          lockTargetAlbum: true,
         );
-        if (records.isNotEmpty && mounted) {
-          final store = widget.libraryStore;
-          await store.addPhotosToAlbum(album.albumId, records);
-          if (mounted) {
-            await saveImportedPhotos(context, store, records, theme: theme);
-          }
-        }
       } finally {
         _importFlowBusy = false;
       }
@@ -1597,7 +1868,10 @@ class _HomeShellPageState extends State<HomeShellPage> {
                           theme: theme,
                           animate: false,
                           tyndallIntensity:
-                              _activeTab == HomeTab.albums ? 0.0 : 0.28,
+                              (_activeTab == HomeTab.albums ||
+                                      _activeTab == HomeTab.moments)
+                                  ? 0.0
+                                  : 0.28,
                         ),
                         if (_activeTab == HomeTab.albums)
                           Align(
@@ -1610,7 +1884,7 @@ class _HomeShellPageState extends State<HomeShellPage> {
                               ),
                             ),
                           )
-                        else
+                        else if (_activeTab == HomeTab.timeline)
                           AnimatedSwitcher(
                             duration: theme.pack
                                 .effectiveSwitchDuration(context),
@@ -1661,6 +1935,7 @@ class _HomeShellPageState extends State<HomeShellPage> {
                               libraryStore: store,
                               theme: theme,
                               initialTab: CoupleHubTab.profile,
+                              ritualsStore: _effectiveRitualsStore,
                             ),
                             onSelectCategory: (cat) => _selectCategoryTab(cat),
                             onLongPressCategory: (cat) =>
@@ -1693,7 +1968,33 @@ class _HomeShellPageState extends State<HomeShellPage> {
                               safeBottom: safeBottom,
                             ),
                           )
-                        : HomeTimelineView(
+                        : _activeTab == HomeTab.moments
+                            ? HomeMomentsTab(
+                                theme: theme,
+                                libraryStore: store,
+                                interactionStore: widget.interactionStore,
+                                safeBottom: safeBottom,
+                                onOpenPhotoEntries: (entries, index) =>
+                                    _openPhotoEntriesViewer(
+                                  entries,
+                                  index,
+                                  resolveRect: null,
+                                ),
+                                onPlayDayEntries: _playDayMemories,
+                                onOpenTheaterHub: _openMomentsTheaterHub,
+                                onOpenWidgetStudio: () =>
+                                    _openWidgetStudio(theme),
+                                onOpenAnniversaries: () =>
+                                    showCoupleAnniversarySheet(
+                                  context,
+                                  libraryStore: store,
+                                  theme: theme,
+                                  initialTab: CoupleHubTab.anniversaries,
+                                  ritualsStore: _effectiveRitualsStore,
+                                ),
+                                onScrollDelta: _handleScrollDelta,
+                              )
+                            : HomeTimelineView(
                             theme: theme,
                             interactionStore: widget.interactionStore,
                             filteredEntries: filteredTimeline,
@@ -2192,13 +2493,18 @@ class _HomeShellPageState extends State<HomeShellPage> {
       motionEntryWidget: motionEntryWidget,
       onOpenAlbum: _openAlbum,
       onLongPressAlbum: _showAlbumContextMenu,
-      onPlayAlbum: _playAlbumMemory,
       onCreateAlbum: () => _handleCreateAlbum(theme),
+      onFocusedAlbumChanged: (albumId) {
+        if (category == _selectedCategory) {
+          _focusedAlbumId = albumId;
+        }
+      },
       onCoupleProfileTap: () => showCoupleAnniversarySheet(
         context,
         libraryStore: store,
         theme: theme,
         initialTab: CoupleHubTab.anniversaries,
+        ritualsStore: _effectiveRitualsStore,
       ),
       onOpenMotionMoments: _openMotionMoments,
       onCapsuleQuickTap: () {
@@ -2214,6 +2520,7 @@ class _HomeShellPageState extends State<HomeShellPage> {
             libraryStore: store,
             theme: theme,
             initialTab: CoupleHubTab.anniversaries,
+            ritualsStore: _effectiveRitualsStore,
           );
         }
       },

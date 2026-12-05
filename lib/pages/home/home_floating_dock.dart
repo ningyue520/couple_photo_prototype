@@ -40,6 +40,8 @@ class HomeFloatingDock extends StatelessWidget {
         ? AppMotion.reducedMotionFade
         : const Duration(milliseconds: 240);
 
+    final double screenWidth = MediaQuery.sizeOf(context).width;
+    final bool isNarrow = screenWidth <= 345.0;
     final double outerRadius = pack.dockRadius;
     final double innerRadius = (outerRadius - 6.0).clamp(16.0, 24.0);
     final double plusRadius = (outerRadius - 9.0).clamp(14.0, 20.0);
@@ -65,6 +67,9 @@ class HomeFloatingDock extends StatelessWidget {
             ),
           ];
 
+    final double tabGap = isNarrow ? 2.0 : 3.0;
+    final double plusSize = isNarrow ? 36.0 : 38.0;
+
     return Center(
       child: AnimatedOpacity(
         duration: scrollFadeDuration,
@@ -88,15 +93,17 @@ class HomeFloatingDock extends StatelessWidget {
                 boxShadow: dockShadows,
               ),
               child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 6,
-                  vertical: 5,
+                padding: EdgeInsets.symmetric(
+                  horizontal: isNarrow ? 4.5 : 6.0,
+                  vertical: isNarrow ? 4.5 : 5.0,
                 ),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: <Widget>[
                     _DockTabButton(
+                      key: const Key('dock_tab_albums'),
                       active: activeTab == HomeTab.albums,
+                      isNarrow: isNarrow,
                       icon: Icons.photo_album_outlined,
                       activeIcon: Icons.photo_album_rounded,
                       label: '相册',
@@ -105,9 +112,11 @@ class HomeFloatingDock extends StatelessWidget {
                       switchDuration: switchDuration,
                       onTap: () => onSelectTab(HomeTab.albums),
                     ),
-                    const SizedBox(width: 4),
+                    SizedBox(width: tabGap),
                     _DockTabButton(
+                      key: const Key('dock_tab_timeline'),
                       active: activeTab == HomeTab.timeline,
+                      isNarrow: isNarrow,
                       icon: Icons.grid_view_outlined,
                       activeIcon: Icons.grid_view_rounded,
                       label: '照片',
@@ -116,24 +125,40 @@ class HomeFloatingDock extends StatelessWidget {
                       switchDuration: switchDuration,
                       onTap: () => onSelectTab(HomeTab.timeline),
                     ),
+                    SizedBox(width: tabGap),
+                    _DockTabButton(
+                      key: const Key('dock_tab_moments'),
+                      active: activeTab == HomeTab.moments,
+                      isNarrow: isNarrow,
+                      icon: Icons.auto_awesome_outlined,
+                      activeIcon: Icons.auto_awesome_rounded,
+                      label: '拾光',
+                      theme: theme,
+                      pillRadius: innerRadius,
+                      switchDuration: switchDuration,
+                      onTap: () => onSelectTab(HomeTab.moments),
+                    ),
                     Container(
                       width: 0.7,
                       height: 20,
-                      margin: const EdgeInsets.symmetric(horizontal: 6),
+                      margin: EdgeInsets.symmetric(
+                        horizontal: isNarrow ? 4.5 : 6.0,
+                      ),
                       color: theme.dividerColor,
                     ),
                     Semantics(
                       button: true,
                       label: '新建或导入',
                       child: SpringPressable(
+                        key: const Key('dock_plus_btn'),
                         onTap: onPlusPressed,
                         borderRadius: plusRadius,
                         rippleColor: theme.accent,
                         child: AnimatedContainer(
                           duration: switchDuration,
                           curve: pack.switchCurve,
-                          width: 38,
-                          height: 38,
+                          width: plusSize,
+                          height: plusSize,
                           decoration: BoxDecoration(
                             borderRadius: BorderRadius.circular(plusRadius),
                             color: theme.controlActiveBg,
@@ -159,7 +184,9 @@ class HomeFloatingDock extends StatelessWidget {
 
 class _DockTabButton extends StatelessWidget {
   const _DockTabButton({
+    super.key,
     required this.active,
+    required this.isNarrow,
     required this.icon,
     required this.activeIcon,
     required this.label,
@@ -170,6 +197,7 @@ class _DockTabButton extends StatelessWidget {
   });
 
   final bool active;
+  final bool isNarrow;
   final IconData icon;
   final IconData activeIcon;
   final String label;
@@ -181,10 +209,13 @@ class _DockTabButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final pack = theme.pack;
+    final bool showLabel = !isNarrow || active;
+    final double hPad = isNarrow ? (active ? 11.0 : 10.0) : 13.0;
     return Semantics(
       button: true,
       selected: active,
       label: label,
+      excludeSemantics: true,
       child: SpringPressable(
         onTap: () {
           if (!active) {
@@ -197,7 +228,7 @@ class _DockTabButton extends StatelessWidget {
         child: AnimatedContainer(
           duration: switchDuration,
           curve: pack.switchCurve,
-          padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 8),
+          padding: EdgeInsets.symmetric(horizontal: hPad, vertical: 8),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(pillRadius),
             color: active ? theme.controlActiveBg : Colors.transparent,
@@ -210,15 +241,19 @@ class _DockTabButton extends StatelessWidget {
                 size: 17,
                 color: active ? theme.controlActiveFg : theme.textSecondary,
               ),
-              const SizedBox(width: 6),
-              Text(
-                label,
-                style: ThemeTypography.metaStyle(
-                  fontSize: 13,
-                  fontWeight: active ? FontWeight.w600 : FontWeight.w400,
-                  color: active ? theme.controlActiveFg : theme.textPrimary,
+              if (showLabel) ...<Widget>[
+                SizedBox(width: isNarrow ? 4 : 5),
+                Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.metaStyle(
+                    fontSize: isNarrow ? 12.5 : 13.0,
+                    fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+                    color: active ? theme.controlActiveFg : theme.textPrimary,
+                  ),
                 ),
-              ),
+              ],
             ],
           ),
         ),

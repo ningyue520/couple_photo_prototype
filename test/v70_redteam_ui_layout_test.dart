@@ -2152,7 +2152,7 @@ void main() {
             // 切到「照片」时间流 Tab -> 多选勾选 2 张照片 -> 验证浮条含「对比」「暗室」「整理」「移入相册」「删除」
             await _tapHitTestable(
               tester,
-              find.text('照片'),
+              find.bySemanticsLabel('照片'),
               'HomeShell ${c.tag}',
               '照片Tab',
             );
@@ -2385,7 +2385,7 @@ void main() {
     );
 
     testWidgets(
-      '9.2 AlbumPage 底部尾声卡片「开启双模式回忆剧场」在 320×568 @ 1.5x 下零溢出',
+      '9.2 AlbumPage 底部极净收束尾声（已撤「开启双模式回忆剧场」大卡）在 320×568 @ 1.5x 下零溢出',
       (tester) async {
         addTearDown(tester.view.resetPhysicalSize);
         addTearDown(tester.view.resetDevicePixelRatio);
@@ -2424,7 +2424,11 @@ void main() {
             const Offset(0, -420),
           );
           await _pumpFrames(tester, 300);
-          expect(find.text('开启双模式回忆剧场').hitTestable(), findsOneWidget);
+          expect(find.text('开启双模式回忆剧场'), findsNothing);
+          expect(
+            find.byKey(const Key('album_closing_line_text')),
+            findsOneWidget,
+          );
 
           await tester.pumpWidget(const SizedBox.shrink());
           await tester.pump();

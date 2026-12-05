@@ -206,7 +206,8 @@ class HomeFeaturedAlbumCard extends StatelessWidget {
     required this.highlightNew,
     required this.onOpenAlbum,
     required this.onLongPress,
-    required this.onPlayAlbum,
+    this.onPlayAlbum,
+    this.showPlayButton = true,
     this.coverAspectRatio,
   });
 
@@ -218,7 +219,8 @@ class HomeFeaturedAlbumCard extends StatelessWidget {
   final bool highlightNew;
   final VoidCallback onOpenAlbum;
   final VoidCallback onLongPress;
-  final VoidCallback onPlayAlbum;
+  final VoidCallback? onPlayAlbum;
+  final bool showPlayButton;
   final double? coverAspectRatio;
 
   @override
@@ -235,7 +237,12 @@ class HomeFeaturedAlbumCard extends StatelessWidget {
         child: FramedPhotoShell(
           theme: albumTheme,
           footer: Padding(
-            padding: const EdgeInsets.fromLTRB(14, 11, 12, 13),
+            padding: EdgeInsets.fromLTRB(
+              14,
+              11,
+              (showPlayButton && onPlayAlbum != null) ? 12 : 14,
+              13,
+            ),
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.center,
               children: <Widget>[
@@ -269,15 +276,17 @@ class HomeFeaturedAlbumCard extends StatelessWidget {
                     ],
                   ),
                 ),
-                const SizedBox(width: 12),
-                JewelPlayButton(
-                  size: 44,
-                  tilt: tilt,
-                  theme: albumTheme,
-                  accentColor: albumTheme.accent,
-                  semanticLabel: '放映回忆',
-                  onPressed: onPlayAlbum,
-                ),
+                if (showPlayButton && onPlayAlbum != null) ...<Widget>[
+                  const SizedBox(width: 12),
+                  JewelPlayButton(
+                    size: 44,
+                    tilt: tilt,
+                    theme: albumTheme,
+                    accentColor: albumTheme.accent,
+                    semanticLabel: '放映回忆',
+                    onPressed: onPlayAlbum!,
+                  ),
+                ],
               ],
             ),
           ),
@@ -488,7 +497,8 @@ class HomeHorizontalAlbumCard extends StatefulWidget {
     required this.highlightNew,
     required this.onOpenAlbum,
     required this.onLongPress,
-    required this.onPlayAlbum,
+    this.onPlayAlbum,
+    this.showPlayButton = true,
   });
 
   final AlbumModel album;
@@ -499,7 +509,8 @@ class HomeHorizontalAlbumCard extends StatefulWidget {
   final bool highlightNew;
   final VoidCallback onOpenAlbum;
   final VoidCallback onLongPress;
-  final VoidCallback onPlayAlbum;
+  final VoidCallback? onPlayAlbum;
+  final bool showPlayButton;
 
   @override
   State<HomeHorizontalAlbumCard> createState() =>
@@ -731,34 +742,39 @@ class _HomeHorizontalAlbumCardState extends State<HomeHorizontalAlbumCard> {
                               ],
                             ),
                           ),
-                          const SizedBox(width: 6),
-                          Semantics(
-                            button: true,
-                            label: '放映「${album.title}」',
-                            child: GestureDetector(
-                              behavior: HitTestBehavior.opaque,
-                              onTap: widget.onPlayAlbum,
-                              child: SizedBox(
-                                width: 40,
-                                height: 40,
-                                child: Center(
-                                  child: Container(
-                                    width: 32,
-                                    height: 32,
-                                    decoration: BoxDecoration(
-                                      borderRadius: BorderRadius.circular(playRadius),
-                                      color: pageTheme.controlActiveBg,
-                                    ),
-                                    child: Icon(
-                                      Icons.play_arrow_rounded,
-                                      size: 18,
-                                      color: pageTheme.controlActiveFg,
+                          if (widget.showPlayButton &&
+                              widget.onPlayAlbum != null) ...<Widget>[
+                            const SizedBox(width: 6),
+                            Semantics(
+                              button: true,
+                              label: '放映「${album.title}」',
+                              child: GestureDetector(
+                                behavior: HitTestBehavior.opaque,
+                                onTap: widget.onPlayAlbum,
+                                child: SizedBox(
+                                  width: 40,
+                                  height: 40,
+                                  child: Center(
+                                    child: Container(
+                                      width: 32,
+                                      height: 32,
+                                      decoration: BoxDecoration(
+                                        borderRadius: BorderRadius.circular(
+                                          playRadius,
+                                        ),
+                                        color: pageTheme.controlActiveBg,
+                                      ),
+                                      child: Icon(
+                                        Icons.play_arrow_rounded,
+                                        size: 18,
+                                        color: pageTheme.controlActiveFg,
+                                      ),
                                     ),
                                   ),
                                 ),
                               ),
                             ),
-                          ),
+                          ],
                         ],
                       ),
                     ],

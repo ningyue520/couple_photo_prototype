@@ -10,6 +10,7 @@ import '../services/backup_archive_service.dart';
 import '../services/diagnostic_log_service.dart';
 import '../services/media_import_service.dart';
 import '../services/memory_interaction_store.dart';
+import '../services/rituals_store.dart';
 import '../services/vault_store.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
@@ -18,6 +19,7 @@ import 'gallery_page_route.dart';
 import 'glass_toast.dart';
 import 'pure_switch.dart';
 import 'spring_pressable.dart';
+import 'widget_studio_sheet.dart';
 
 /// 弹出「画廊设置与离线换机」液态玻璃底部面板：
 /// - 省空间高清模式开关（实时持久化至 [AlbumLibraryStore]）
@@ -32,9 +34,11 @@ Future<void> showGallerySettingsSheet(
   VoidCallback? onRestored,
   BackupArchiveService? backupService,
   VaultStore? vaultStore,
+  RitualsStore? ritualsStore,
   MediaImportService? mediaService,
   VoidCallback? onOpenTrashBin,
   VoidCallback? onOpenVault,
+  VoidCallback? onOpenWidgetStudio,
 }) {
   V3HapticsBridge.trigger('light_tap');
   return showModalBottomSheet<void>(
@@ -51,9 +55,11 @@ Future<void> showGallerySettingsSheet(
         onRestored: onRestored,
         backupService: backupService ?? BackupArchiveService.instance,
         vaultStore: vaultStore,
+        ritualsStore: ritualsStore,
         mediaService: mediaService ?? MediaImportService.instance,
         onOpenTrashBin: onOpenTrashBin,
         onOpenVault: onOpenVault,
+        onOpenWidgetStudio: onOpenWidgetStudio,
       );
     },
   );
@@ -69,8 +75,10 @@ class _GallerySettingsSheetContent extends StatefulWidget {
     required this.mediaService,
     this.onRestored,
     this.vaultStore,
+    this.ritualsStore,
     this.onOpenTrashBin,
     this.onOpenVault,
+    this.onOpenWidgetStudio,
   });
 
   final BuildContext hostContext;
@@ -81,8 +89,10 @@ class _GallerySettingsSheetContent extends StatefulWidget {
   final MediaImportService mediaService;
   final VoidCallback? onRestored;
   final VaultStore? vaultStore;
+  final RitualsStore? ritualsStore;
   final VoidCallback? onOpenTrashBin;
   final VoidCallback? onOpenVault;
+  final VoidCallback? onOpenWidgetStudio;
 
   @override
   State<_GallerySettingsSheetContent> createState() =>
@@ -233,6 +243,7 @@ class _GallerySettingsSheetContentState
         action: () async {
           await widget.libraryStore.flushChanges();
           await widget.interactionStore.flush();
+          await widget.ritualsStore?.flushChanges();
           return widget.backupService.exportBackup(
             passphrase: passphrase,
             includeVault: includeVault,
@@ -419,7 +430,15 @@ class _GallerySettingsSheetContentState
       await Future.wait<void>(<Future<void>>[
         widget.libraryStore.reloadFromDisk(),
         widget.interactionStore.reloadFromDisk(),
+        if (widget.ritualsStore != null) widget.ritualsStore!.load(),
       ]);
+      if (widget.ritualsStore != null) {
+        unawaited(
+          widget.ritualsStore!
+              .syncFromLibrary(widget.libraryStore)
+              .catchError((Object _) {}),
+        );
+      }
       if (vaultStore != null) {
         await vaultStore.refreshStatus();
       }
@@ -465,6 +484,43 @@ class _GallerySettingsSheetContentState
         ),
       ),
     );
+  }
+
+  Future<void> _handleOpenWidgetStudio() async {
+    if (_busy || _popped) return;
+    V3HapticsBridge.trigger('light_tap');
+    final hostCtx = widget.hostContext;
+    final navigator = Navigator.of(context);
+    _popped = true;
+    navigator.pop();
+    if (widget.onOpenWidgetStudio != null) {
+      widget.onOpenWidgetStudio!();
+      return;
+    }
+    if (!hostCtx.mounted) return;
+    final provided = widget.ritualsStore;
+    if (provided != null) {
+      await showWidgetStudioSheet(
+        hostCtx,
+        theme: widget.theme,
+        libraryStore: widget.libraryStore,
+        ritualsStore: provided,
+      );
+      return;
+    }
+    final fallbackStore = RitualsStore();
+    try {
+      await fallbackStore.load().catchError((Object _) {});
+      if (!hostCtx.mounted) return;
+      await showWidgetStudioSheet(
+        hostCtx,
+        theme: widget.theme,
+        libraryStore: widget.libraryStore,
+        ritualsStore: fallbackStore,
+      );
+    } finally {
+      fallbackStore.dispose();
+    }
   }
 
   Future<void> _handleOpenVaultGate() async {
@@ -1156,6 +1212,18 @@ class _GallerySettingsSheetContentState
                                 ),
                               ),
                               const SizedBox(height: 14),
+                              _buildSectionTitle('桌面与小组件', theme),
+                              const SizedBox(height: 8),
+                              _buildActionTile(
+                                key: const Key('settings_widget_studio_tile'),
+                                icon: Icons.widgets_outlined,
+                                title: '桌面杂志小组件',
+                                subtitle: '2×2 / 4×2 / 4×4 纯色皮肤预览、防窥纯字与一键添桌',
+                                theme: theme,
+                                disabled: _busy,
+                                onTap: _handleOpenWidgetStudio,
+                              ),
+                              const SizedBox(height: 14),
                               _buildSectionTitle('离线换机与整库备份', theme),
                               const SizedBox(height: 8),
                               _buildActionTile(
@@ -1256,7 +1324,7 @@ class _GallerySettingsSheetContentState
                               vertical: 6,
                             ),
                             child: Text(
-                              '与你同框 · V7.0',
+                              '与你同框 · V8.0',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: AppTheme.secondaryMetaStyle.copyWith(

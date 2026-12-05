@@ -26,6 +26,7 @@ import '../widgets/silk_shader_canvas.dart';
 import '../widgets/spring_pressable.dart';
 import '../widgets/surface_texture_layer.dart';
 import 'album/desk_album_layout.dart';
+import 'local_media_picker_page.dart';
 import 'memory_player_page.dart';
 import 'photo_compare_page.dart';
 import 'photo_viewer_page.dart';
@@ -150,16 +151,23 @@ class _AlbumPageState extends State<AlbumPage> {
     if (_importFlowBusy) return;
     _importFlowBusy = true;
     try {
-      final records = await showImportPhotosSheet(
+      final result = await showLocalMediaPickerPage(
         context,
         theme: theme,
-        spaceSaver: widget.libraryStore.spaceSaverEnabled,
+        libraryStore: widget.libraryStore,
+        initialAlbumId: album.albumId,
+        lockTargetAlbum: true,
       );
-      if (records.isEmpty || !mounted) return;
+      if (result == null || result.records.isEmpty || !mounted) return;
       final store = widget.libraryStore;
-      await store.addPhotosToAlbum(album.albumId, records);
+      await store.addPhotosToAlbum(result.targetAlbumId, result.records);
       if (mounted &&
-          await saveImportedPhotos(context, store, records, theme: theme)) {
+          await saveImportedPhotos(
+            context,
+            store,
+            result.records,
+            theme: theme,
+          )) {
         V3HapticsBridge.trigger('heart_bloom');
       }
     } finally {
@@ -335,9 +343,10 @@ class _AlbumPageState extends State<AlbumPage> {
                       ),
                       Divider(height: 1, color: theme.dividerColor),
                       ListTile(
+                        key: const Key('album_more_play_tile'),
                         leading: Icon(Icons.play_circle_outline_rounded,
                             color: theme.accent),
-                        title: Text('播放这本相册的回忆影片',
+                        title: Text('放映这本相册',
                             style: TextStyle(color: theme.textPrimary)),
                         onTap: () => Navigator.of(sheetCtx).pop('play'),
                       ),
@@ -1278,7 +1287,6 @@ class _AlbumPageState extends State<AlbumPage> {
         } else if (_isHeaderPinned) {
           _scheduleSyncHeaderPinned();
         }
-        const tilt = Offset.zero;
         final safeBottom = MediaQuery.paddingOf(context).bottom;
         final screenSize = MediaQuery.sizeOf(context);
         final heroHeight = (screenSize.height * 0.45).clamp(245.0, 385.0);
@@ -1348,7 +1356,6 @@ class _AlbumPageState extends State<AlbumPage> {
                         context,
                         album: album,
                         theme: theme,
-                        tilt: tilt,
                         height: heroHeight,
                       ),
                     ),
@@ -1408,9 +1415,9 @@ class _AlbumPageState extends State<AlbumPage> {
                         _buildEditorialSliver(album, displayPhotos, theme)
                       else
                         _buildGridSliver(album, displayPhotos, theme),
-                      // 4. 浪漫章末收束与播放回忆邀请
+                      // 4. 极净章末收束留白（剧场入口已收敛至右上角「更多」与「拾光放映室」）
                       SliverToBoxAdapter(
-                        child: _buildClosingFooter(album, theme, tilt),
+                        child: _buildClosingFooter(album, theme),
                       ),
                       SliverToBoxAdapter(
                         child: SizedBox(
@@ -1456,7 +1463,6 @@ class _AlbumPageState extends State<AlbumPage> {
     BuildContext context, {
     required AlbumModel album,
     required AdaptivePhotoTheme theme,
-    required Offset tilt,
     required double height,
   }) {
     final screenWidth = MediaQuery.sizeOf(context).width;
@@ -1645,15 +1651,6 @@ class _AlbumPageState extends State<AlbumPage> {
                       ],
                     ],
                   ),
-                ),
-                const SizedBox(width: 14),
-                JewelPlayButton(
-                  size: 52,
-                  tilt: tilt,
-                  theme: theme,
-                  accentColor: theme.accent,
-                  semanticLabel: '播放回忆',
-                  onPressed: () => _playMemory(album),
                 ),
               ],
             ),
@@ -1971,82 +1968,34 @@ class _AlbumPageState extends State<AlbumPage> {
   Widget _buildClosingFooter(
     AlbumModel album,
     AdaptivePhotoTheme theme,
-    Offset tilt,
   ) {
+    final closingText = album.closingLine.isNotEmpty
+        ? album.closingLine
+        : '那天的风与光线，都藏进了这一册里';
     return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 12, 20, 10),
-      child: Container(
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(theme.cardRadius),
-          color: theme.paperFrameBg,
-          border: Border.all(color: theme.cardBorderColor),
-          boxShadow: <BoxShadow>[
-            BoxShadow(
-              color: theme.subtleShadowColor,
-              blurRadius: 20,
-              offset: const Offset(0, 8),
-            ),
-          ],
-        ),
-        padding: const EdgeInsets.fromLTRB(20, 20, 20, 22),
-        child: Column(
-          children: <Widget>[
-            Container(
-              width: 28,
+      padding: const EdgeInsets.fromLTRB(28, 16, 28, 12),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Container(
+            width: 24,
+            height: 1.0,
+            margin: const EdgeInsets.only(bottom: 12),
+            color: theme.dividerColor,
+          ),
+          Text(
+            closingText,
+            key: const Key('album_closing_line_text'),
+            textAlign: TextAlign.center,
+            maxLines: 3,
+            overflow: TextOverflow.ellipsis,
+            style: AppTheme.secondaryMetaStyle.copyWith(
+              fontSize: 12.5,
               height: 1.5,
-              margin: const EdgeInsets.only(bottom: 14),
-              color: theme.accent.withValues(alpha: 0.45),
+              color: theme.textSecondary,
             ),
-            Text(
-              album.closingLine.isNotEmpty
-                  ? album.closingLine
-                  : '那天的风与光线，都藏进了这一册里',
-              textAlign: TextAlign.center,
-              style: AppTheme.chapterQuoteStyle.copyWith(
-                fontSize: 15.5,
-                color: theme.textPrimary,
-              ),
-            ),
-            const SizedBox(height: 14),
-            SpringPressable(
-              onTap: () => _playMemory(album),
-              borderRadius: 999,
-              rippleColor: theme.accent,
-              feedbackStyle: SpringFeedbackStyle.ritual,
-              child: FittedBox(
-                fit: BoxFit.scaleDown,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 20,
-                    vertical: 10,
-                  ),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(999),
-                    color: theme.controlActiveBg,
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      Icon(Icons.play_arrow_rounded,
-                          size: 18, color: theme.controlActiveFg),
-                      const SizedBox(width: 4),
-                      Text(
-                        '开启双模式回忆剧场',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                          color: theme.controlActiveFg,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }

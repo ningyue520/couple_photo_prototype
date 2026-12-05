@@ -769,8 +769,8 @@ void main() {
           );
           await _pumpFrames(tester, 360);
 
-          // 切到「照片」Tab
-          final timelineTabBtn = find.text('照片');
+          // 切到「照片」Tab（320dp 窄屏下非激活 Tab 隐藏文字但保留完整 Semantics 标签）
+          final timelineTabBtn = find.bySemanticsLabel('照片');
           expect(timelineTabBtn.hitTestable(), findsOneWidget);
           await tester.tap(timelineTabBtn);
           await _pumpFrames(tester, 360);

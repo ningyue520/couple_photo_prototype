@@ -6,6 +6,7 @@ import 'dart:ui' as ui;
 import 'package:couple_photo_prototype/models/album_model.dart';
 import 'package:couple_photo_prototype/pages/album_page.dart';
 import 'package:couple_photo_prototype/pages/home_shell_page.dart';
+import 'package:couple_photo_prototype/pages/local_media_picker_page.dart';
 import 'package:couple_photo_prototype/pages/photo_viewer_page.dart';
 import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/media_import_service.dart';
@@ -1885,6 +1886,27 @@ void main() {
           }
           return true;
         });
+        const localGalleryChannel = MethodChannel(
+          'couple_photo_prototype/local_gallery',
+        );
+        messenger.setMockMethodCallHandler(localGalleryChannel, (call) async {
+          if (call.method == 'checkPermission') {
+            return <String, Object?>{'status': 'granted'};
+          }
+          if (call.method == 'listBuckets') {
+            return <String, Object?>{'buckets': const <Object?>[]};
+          }
+          if (call.method == 'listMedia') {
+            return <String, Object?>{
+              'items': const <Object?>[],
+              'hasMore': false,
+            };
+          }
+          return null;
+        });
+        addTearDown(() {
+          messenger.setMockMethodCallHandler(localGalleryChannel, null);
+        });
 
         final library = AlbumLibraryStore();
         final interactions = MemoryInteractionStore();
@@ -1917,7 +1939,7 @@ void main() {
         final addBtn = find.text('加图').first;
         await tester.tap(addBtn);
         await tester.pump();
-        await tester.tap(addBtn);
+        await tester.tap(addBtn, warnIfMissed: false);
         await tester.pump();
 
         expect(listPendingCalls, 1);
@@ -1925,7 +1947,7 @@ void main() {
         pendingListCompleter.complete(const <Object?>[]);
         await tester.pumpAndSettle();
 
-        expect(find.text('收录新照片'), findsOneWidget);
+        expect(find.byType(LocalMediaPickerPage), findsOneWidget);
         expect(tester.takeException(), isNull);
         await tester.pumpWidget(const SizedBox());
       },

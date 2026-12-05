@@ -25,6 +25,7 @@ object MotionPhotoParser {
     const val MEDIA_TYPE_MOTION_PHOTO = "motion_photo"
     const val MEDIA_TYPE_ANIMATED_GIF = "animated_gif"
     const val MEDIA_TYPE_ANIMATED_WEBP = "animated_webp"
+    const val MEDIA_TYPE_ANIMATED_PNG = "animated_png"
 
     const val SOURCE_XMP_V2 = "xmp_v2"
     const val SOURCE_XMP_V1 = "xmp_v1"
@@ -32,9 +33,14 @@ object MotionPhotoParser {
 
     private const val MAX_MOTION_SCAN_FILE_BYTES = 100L * 1024L * 1024L
     private const val MAX_XMP_PREFIX_SCAN_BYTES = 512 * 1024
+    private const val MAX_XMP_TAIL_SCAN_BYTES = 256 * 1024
+    private const val MAX_QUICK_EOI_TAIL_SCAN_BYTES = 64 * 1024
     private const val MAX_JPEG_SEGMENTS = 256
     private const val MAX_WEBP_CHUNKS = 10_000
+    private const val MAX_PNG_CHUNKS = 4_096
     private const val MAX_MP4_TOP_LEVEL_BOXES = 256
+    private const val OFFSET_TOLERANCE_BACKWARD = 128L
+    private const val OFFSET_TOLERANCE_FORWARD = 4096L
     private const val MIN_EMBEDDED_MP4_OFFSET = 16L
     private const val MIN_EMBEDDED_MP4_LENGTH = 32L
     private const val COPY_BUFFER_SIZE = 32 * 1024
@@ -54,6 +60,25 @@ object MotionPhotoParser {
     private val XMP_STD_HEADER = "http://ns.adobe.com/xap/1.0/\u0000".toByteArray(StandardCharsets.ISO_8859_1)
     private val XMP_EXT_HEADER = "http://ns.adobe.com/xmp/extension/\u0000".toByteArray(StandardCharsets.ISO_8859_1)
     private val SAMSUNG_MARKER = "MotionPhoto_Data".toByteArray(StandardCharsets.US_ASCII)
+    private val PNG_SIGNATURE = byteArrayOf(
+        0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+    )
+    private val QUICK_OEM_MARKERS = listOf(
+        "MotionPhoto_Data",
+        "MotionPhoto",
+        "MicroVideo",
+        "LivePhoto",
+        "Live_Photo",
+        "MiCamera",
+        "OpCamera",
+        "Oplus",
+        "HwCamera",
+        "Meizu",
+        "Flyme",
+        "vivo",
+        "SEFT",
+        "LIVE_",
+    )
 
     private val KNOWN_VIDEO_BRANDS = setOf(
         "isom", "iso2", "iso3", "iso4", "iso5", "iso6",
@@ -74,13 +99,13 @@ object MotionPhotoParser {
     )
 
     private val MOTION_PHOTO_FLAG_REGEX = Regex(
-        """(?i)(?:[A-Za-z0-9_-]+:)?MotionPhoto\s*=\s*["']1["']|<[A-Za-z0-9_-]*:?MotionPhoto>\s*1\s*</[A-Za-z0-9_-]*:?MotionPhoto>""",
+        """(?i)(?:[A-Za-z0-9_-]+:)?(?:MotionPhoto|LivePhoto|IsLivePhoto)\s*=\s*["'](?:1|true)["']|<[A-Za-z0-9_-]*:?(?:MotionPhoto|LivePhoto|IsLivePhoto)>\s*(?:1|true)\s*</[A-Za-z0-9_-]*:?(?:MotionPhoto|LivePhoto|IsLivePhoto)>""",
     )
     private val MICRO_VIDEO_FLAG_REGEX = Regex(
-        """(?i)(?:[A-Za-z0-9_-]+:)?MicroVideo\s*=\s*["']1["']|<[A-Za-z0-9_-]*:?MicroVideo>\s*1\s*</[A-Za-z0-9_-]*:?MicroVideo>""",
+        """(?i)(?:[A-Za-z0-9_-]+:)?(?:MicroVideo|LivePhoto|IsLivePhoto)\s*=\s*["'](?:1|true)["']|<[A-Za-z0-9_-]*:?(?:MicroVideo|LivePhoto|IsLivePhoto)>\s*(?:1|true)\s*</[A-Za-z0-9_-]*:?(?:MicroVideo|LivePhoto|IsLivePhoto)>""",
     )
     private val MICRO_VIDEO_OFFSET_REGEX = Regex(
-        """(?i)(?:[A-Za-z0-9_-]+:)?MicroVideoOffset\s*=\s*["'](\d+)["']|<[A-Za-z0-9_-]*:?MicroVideoOffset>\s*(\d+)\s*</[A-Za-z0-9_-]*:?MicroVideoOffset>""",
+        """(?i)(?:[A-Za-z0-9_-]+:)?(?:MicroVideoOffset|MotionPhotoOffset|LivePhotoOffset|VideoOffset)\s*=\s*["'](\d+)["']|<[A-Za-z0-9_-]*:?(?:MicroVideoOffset|MotionPhotoOffset|LivePhotoOffset|VideoOffset)>\s*(\d+)\s*</[A-Za-z0-9_-]*:?(?:MicroVideoOffset|MotionPhotoOffset|LivePhotoOffset|VideoOffset)>""",
     )
     private val DIRECTORY_BLOCK_REGEX = Regex(
         """(?is)<(?:[A-Za-z0-9_-]+:)?Directory\b[^>]*>.*?</(?:[A-Za-z0-9_-]+:)?Directory>""",
@@ -181,6 +206,11 @@ object MotionPhotoParser {
                 return MotionMediaMetadata(if (animated) MEDIA_TYPE_ANIMATED_WEBP else MEDIA_TYPE_STILL)
             }
 
+            if (isPngHeader(header)) {
+                val animated = isAnimatedPng(photoFile)
+                return MotionMediaMetadata(if (animated) MEDIA_TYPE_ANIMATED_PNG else MEDIA_TYPE_STILL)
+            }
+
             val candidates = precomputedCandidates ?: findEmbeddedVideoCandidates(photoFile)
             for (candidate in candidates) {
                 val extracted = extractAndVerifyCandidate(
@@ -209,46 +239,121 @@ object MotionPhotoParser {
         if (!file.isFile || file.length() < 14L) return false
         return try {
             BufferedInputStream(FileInputStream(file), 8192).use { input ->
-                val header = ByteArray(6)
-                if (!readFully(input, header) || !isGifHeader(header)) return false
-                val lsd = ByteArray(7)
-                if (!readFully(input, lsd)) return false
-                val packed = lsd[4].toInt() and 0xFF
-                if ((packed and 0x80) != 0) {
-                    val gctSize = 3L * (1L shl ((packed and 0x07) + 1))
-                    if (!skipFully(input, gctSize)) return false
-                }
-
-                var frameCount = 0
-                while (true) {
-                    val blockId = input.read()
-                    if (blockId == -1 || blockId == 0x3B) break
-                    when (blockId) {
-                        0x00 -> continue
-                        0x2C -> {
-                            frameCount++
-                            if (frameCount > 1) return true
-                            val descriptor = ByteArray(9)
-                            if (!readFully(input, descriptor)) break
-                            val imgPacked = descriptor[8].toInt() and 0xFF
-                            if ((imgPacked and 0x80) != 0) {
-                                val lctSize = 3L * (1L shl ((imgPacked and 0x07) + 1))
-                                if (!skipFully(input, lctSize)) break
-                            }
-                            if (input.read() == -1) break // LZW minimum code size
-                            if (!skipGifSubBlocks(input)) break
-                        }
-                        0x21 -> {
-                            if (input.read() == -1) break // Extension label
-                            if (!skipGifSubBlocks(input)) break
-                        }
-                        else -> break
-                    }
-                }
-                frameCount > 1
+                isAnimatedGif(input)
             }
         } catch (_: Exception) {
             false
+        }
+    }
+
+    fun isAnimatedGif(input: InputStream): Boolean {
+        return try {
+            val header = ByteArray(6)
+            if (!readFully(input, header) || !isGifHeader(header)) return false
+            val lsd = ByteArray(7)
+            if (!readFully(input, lsd)) return false
+            val packed = lsd[4].toInt() and 0xFF
+            if ((packed and 0x80) != 0) {
+                val gctSize = 3L * (1L shl ((packed and 0x07) + 1))
+                if (!skipFully(input, gctSize)) return false
+            }
+
+            var frameCount = 0
+            while (true) {
+                val blockId = input.read()
+                if (blockId == -1 || blockId == 0x3B) break
+                when (blockId) {
+                    0x00 -> continue
+                    0x2C -> {
+                        frameCount++
+                        if (frameCount > 1) return true
+                        val descriptor = ByteArray(9)
+                        if (!readFully(input, descriptor)) break
+                        val imgPacked = descriptor[8].toInt() and 0xFF
+                        if ((imgPacked and 0x80) != 0) {
+                            val lctSize = 3L * (1L shl ((imgPacked and 0x07) + 1))
+                            if (!skipFully(input, lctSize)) break
+                        }
+                        if (input.read() == -1) break // LZW minimum code size
+                        if (!skipGifSubBlocks(input)) break
+                    }
+                    0x21 -> {
+                        if (input.read() == -1) break // Extension label
+                        if (!skipGifSubBlocks(input)) break
+                    }
+                    else -> break
+                }
+            }
+            frameCount > 1
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * 仅执行多帧 APNG 判定（解析 PNG `acTL` 块且 `num_frames > 1`，单帧或普通 PNG 返回 false）。
+     */
+    fun isAnimatedPng(file: File): Boolean {
+        if (!file.isFile || file.length() < 33L) return false
+        return try {
+            BufferedInputStream(FileInputStream(file), 8192).use { input ->
+                isAnimatedPng(input)
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun isAnimatedPng(input: InputStream): Boolean {
+        return try {
+            val sig = ByteArray(8)
+            if (!readFully(input, sig) || !isPngHeader(sig)) return false
+            val chunkHeader = ByteArray(8)
+            var chunksRead = 0
+            while (chunksRead < MAX_PNG_CHUNKS) {
+                chunksRead++
+                if (!readFully(input, chunkHeader)) break
+                val chunkLength = readUInt32BE(chunkHeader, 0)
+                if (chunkLength < 0L || chunkLength > 64L * 1024L * 1024L) break
+                val type = String(chunkHeader, 4, 4, StandardCharsets.US_ASCII)
+                when (type) {
+                    "acTL" -> {
+                        if (chunkLength >= 8L) {
+                            val actlData = ByteArray(8)
+                            if (!readFully(input, actlData)) return false
+                            val numFrames = readUInt32BE(actlData, 0)
+                            return numFrames > 1L
+                        }
+                        return false
+                    }
+                    "IDAT", "IEND" -> return false
+                    else -> {
+                        // 跳过当前块数据 + 4 字节 CRC
+                        if (!skipFully(input, chunkLength + 4L)) break
+                    }
+                }
+            }
+            false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * 只读极速探测本地图片动态类型（不提取伴生视频，供内置选图器批量识别角标复用）。
+     */
+    fun probeMediaKind(file: File): String {
+        if (!file.isFile || file.length() < 12L) return MEDIA_TYPE_STILL
+        return try {
+            val header = readHeaderBytes(file, 12) ?: return MEDIA_TYPE_STILL
+            when {
+                isGifHeader(header) -> if (isAnimatedGif(file)) MEDIA_TYPE_ANIMATED_GIF else MEDIA_TYPE_STILL
+                isWebpHeader(header) -> if (isAnimatedWebp(file)) MEDIA_TYPE_ANIMATED_WEBP else MEDIA_TYPE_STILL
+                isPngHeader(header) -> if (isAnimatedPng(file)) MEDIA_TYPE_ANIMATED_PNG else MEDIA_TYPE_STILL
+                else -> if (findEmbeddedVideoCandidates(file).isNotEmpty()) MEDIA_TYPE_MOTION_PHOTO else MEDIA_TYPE_STILL
+            }
+        } catch (_: Exception) {
+            MEDIA_TYPE_STILL
         }
     }
 
@@ -342,6 +447,58 @@ object MotionPhotoParser {
     }
 
     /**
+     * 快速检查头部 XMP/APP 段及尾部小窗口是否含实况照片标识或厂商包装，
+     * 防止国产机（魅族/小米/OPPO/vivo/华为等）尾部附加厂商数据或末字节为 FF D9 的实况 JPEG 被过早短路。
+     */
+    internal fun hasQuickMotionXmpOrOemHint(raf: RandomAccessFile, fileSize: Long): Boolean {
+        val headerXmp = mutableListOf<String>()
+        extractJpegApp1Xmp(raf, fileSize, headerXmp)
+        if (headerXmp.any { looksLikeMotionXmp(it) }) {
+            return true
+        }
+        // 检查头部前 32KB 是否包含非标准 APP 段内的厂商实况标签
+        val headScanLen = minOf(fileSize, 32L * 1024L).toInt()
+        if (headScanLen > 16) {
+            val headBytes = ByteArray(headScanLen)
+            raf.seek(0L)
+            raf.readFully(headBytes)
+            val headLatin = String(headBytes, StandardCharsets.ISO_8859_1)
+            if (containsQuickOemHint(headLatin)) {
+                return true
+            }
+        }
+        // 检查尾部小窗口（最多 64KB）是否含 ftyp / OEM 实况标记 / 尾部嵌套缩略图导致末字节恰为 FF D9
+        if (fileSize > 64L) {
+            val tailScanLen = minOf(fileSize, MAX_QUICK_EOI_TAIL_SCAN_BYTES.toLong()).toInt()
+            val tailBytes = ByteArray(tailScanLen)
+            raf.seek(fileSize - tailScanLen.toLong())
+            raf.readFully(tailBytes)
+            val tailLatin = String(tailBytes, StandardCharsets.ISO_8859_1)
+            if (tailLatin.contains("ftyp") || containsQuickOemHint(tailLatin)) {
+                return true
+            }
+            // 若末尾 64KB 内存在次级 SOI (FF D8 FF)，说明尾部可能附加了厂商缩略图（末字节恰好为 FF D9）
+            val startIdx = if (tailScanLen.toLong() == fileSize) 2 else 0
+            for (i in startIdx until tailBytes.size - 2) {
+                if ((tailBytes[i].toInt() and 0xFF) == 0xFF &&
+                    (tailBytes[i + 1].toInt() and 0xFF) == 0xD8 &&
+                    (tailBytes[i + 2].toInt() and 0xFF) == 0xFF
+                ) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun containsQuickOemHint(latin: String): Boolean {
+        for (marker in QUICK_OEM_MARKERS) {
+            if (latin.contains(marker, ignoreCase = true)) return true
+        }
+        return false
+    }
+
+    /**
      * 合并 Extended XMP 多分片原始字节后再统一以 UTF-8 解码，防止多字节 UTF-8 字符跨分片截断乱码。
      */
     internal fun mergeExtendedXmpChunks(parts: List<Pair<Int, ByteArray>>): String {
@@ -358,10 +515,10 @@ object MotionPhotoParser {
 
     /**
      * 查找图片中所有通过 MP4 容器结构校验的候选伴生视频区间，按置信优先级排序：
-     * 1. 普通静态 JPEG EOI 尾部 O(1) 短路
-     * 2. XMP V2 (`Container:Directory` / `GCamera:MotionPhoto`)
-     * 3. XMP V1 (`GCamera:MicroVideo` + `MicroVideoOffset`)
-     * 4. 尾部 MP4 `ftyp` 签名扫描二级兜底
+     * 1. 先检查头部 XMP/OEM 实况标识，仅在确认无实况特征且正常 JPEG EOI 结尾时才 O(1) 短路
+     * 2. XMP V2 (`Container:Directory` / `GCamera:MotionPhoto` / OEM 变体)
+     * 3. XMP V1 (`GCamera:MicroVideo` / `MotionPhotoOffset` / `LivePhotoOffset` + 偏移边界容错对齐)
+     * 4. 尾部 MP4 `ftyp` 签名扫描二级兜底（兼容国产机与 HEIC/HEIF 实况）
      */
     fun findEmbeddedVideoCandidates(photoFile: File): List<EmbeddedVideoRange> {
         if (!photoFile.isFile) return emptyList()
@@ -371,7 +528,7 @@ object MotionPhotoParser {
         }
         return try {
             RandomAccessFile(photoFile, "r").use { raf ->
-                if (isJpegEndingAtEoi(raf, fileSize)) {
+                if (isJpegEndingAtEoi(raf, fileSize) && !hasQuickMotionXmpOrOemHint(raf, fileSize)) {
                     return emptyList()
                 }
                 val validated = mutableListOf<EmbeddedVideoRange>()
@@ -379,15 +536,33 @@ object MotionPhotoParser {
 
                 fun tryAddHint(hint: CandidateHint) {
                     if (hint.offset < MIN_EMBEDDED_MP4_OFFSET || hint.offset >= fileSize) return
-                    val refined = validateAndRefineMp4Range(
+                    val direct = validateAndRefineMp4Range(
                         raf = raf,
                         fileSize = fileSize,
                         startOffset = hint.offset,
                         hintLength = hint.length,
                         source = hint.source,
                     )
-                    if (refined != null && seenOffsets.add(refined.offset)) {
-                        validated.add(refined)
+                    if (direct != null) {
+                        if (seenOffsets.add(direct.offset)) {
+                            validated.add(direct)
+                        }
+                        return
+                    }
+                    // 偏移边界容错扫描：部分国产机型 XMP 偏移存在若干字节误差或前置 OEM 标记
+                    val nearbyOffsets = findNearbyFtypOffsets(raf, fileSize, hint.offset)
+                    for (candidateOffset in nearbyOffsets) {
+                        val refined = validateAndRefineMp4Range(
+                            raf = raf,
+                            fileSize = fileSize,
+                            startOffset = candidateOffset,
+                            hintLength = fileSize - candidateOffset,
+                            source = hint.source,
+                        )
+                        if (refined != null && seenOffsets.add(refined.offset)) {
+                            validated.add(refined)
+                            return
+                        }
                     }
                 }
 
@@ -415,6 +590,36 @@ object MotionPhotoParser {
         } catch (_: Exception) {
             emptyList()
         }
+    }
+
+    private fun findNearbyFtypOffsets(raf: RandomAccessFile, fileSize: Long, baseOffset: Long): List<Long> {
+        val windowStart = (baseOffset - OFFSET_TOLERANCE_BACKWARD).coerceAtLeast(MIN_EMBEDDED_MP4_OFFSET)
+        val windowEnd = (baseOffset + OFFSET_TOLERANCE_FORWARD).coerceAtMost(fileSize)
+        val windowLen = (windowEnd - windowStart).toInt()
+        if (windowLen < 16) return emptyList()
+        val buf = ByteArray(windowLen)
+        raf.seek(windowStart)
+        raf.readFully(buf)
+        val hits = mutableListOf<Long>()
+        var idx = 4
+        while (idx <= buf.size - 4) {
+            if (buf[idx] == 'f'.code.toByte() &&
+                buf[idx + 1] == 't'.code.toByte() &&
+                buf[idx + 2] == 'y'.code.toByte() &&
+                buf[idx + 3] == 'p'.code.toByte()
+            ) {
+                val boxStart = windowStart + idx - 4L
+                if (boxStart >= MIN_EMBEDDED_MP4_OFFSET && boxStart != baseOffset) {
+                    val boxSize = readUInt32BE(buf, idx - 4)
+                    if (boxSize in 16L..256L && boxStart + boxSize <= fileSize) {
+                        hits.add(boxStart)
+                    }
+                }
+            }
+            idx++
+        }
+        hits.sortBy { kotlin.math.abs(it - baseOffset) }
+        return hits
     }
 
     private fun extractAndVerifyCandidate(
@@ -529,7 +734,12 @@ object MotionPhotoParser {
             extractJpegApp1Xmp(raf, fileSize, blocks)
         }
         if (blocks.isEmpty() || blocks.none { looksLikeMotionXmp(it) }) {
-            extractGenericPrefixXmp(raf, fileSize, blocks)
+            extractGenericRangeXmp(raf, 0L, minOf(fileSize, MAX_XMP_PREFIX_SCAN_BYTES.toLong()).toInt(), blocks)
+        }
+        // 部分 HEIC/HEIF 实况图或厂商封装将 XMP/meta 置于文件尾部，若头部未找到则补扫尾部 256KB
+        if (fileSize > MAX_XMP_PREFIX_SCAN_BYTES.toLong() && blocks.none { looksLikeMotionXmp(it) }) {
+            val tailLen = minOf(fileSize, MAX_XMP_TAIL_SCAN_BYTES.toLong()).toInt()
+            extractGenericRangeXmp(raf, fileSize - tailLen.toLong(), tailLen, blocks)
         }
         return blocks
     }
@@ -591,11 +801,15 @@ object MotionPhotoParser {
         }
     }
 
-    private fun extractGenericPrefixXmp(raf: RandomAccessFile, fileSize: Long, out: MutableList<String>) {
-        val readLen = minOf(fileSize, MAX_XMP_PREFIX_SCAN_BYTES.toLong()).toInt()
-        if (readLen <= 0) return
+    private fun extractGenericRangeXmp(
+        raf: RandomAccessFile,
+        startOffset: Long,
+        readLen: Int,
+        out: MutableList<String>,
+    ) {
+        if (readLen <= 0 || startOffset < 0L) return
         val bytes = ByteArray(readLen)
-        raf.seek(0L)
+        raf.seek(startOffset)
         raf.readFully(bytes)
         val latin = String(bytes, StandardCharsets.ISO_8859_1)
 
@@ -635,7 +849,11 @@ object MotionPhotoParser {
     private fun looksLikeMotionXmp(xml: String): Boolean =
         xml.contains("MotionPhoto", ignoreCase = true) ||
             xml.contains("MicroVideo", ignoreCase = true) ||
-            xml.contains("Directory", ignoreCase = true)
+            xml.contains("LivePhoto", ignoreCase = true) ||
+            xml.contains("Live_Photo", ignoreCase = true) ||
+            xml.contains("Directory", ignoreCase = true) ||
+            xml.contains("video/mp4", ignoreCase = true) ||
+            xml.contains("video/quicktime", ignoreCase = true)
 
     private fun parseMotionPhotoV2Hints(xmp: String, fileSize: Long): List<CandidateHint> {
         val hasMotionFlag = MOTION_PHOTO_FLAG_REGEX.containsMatchIn(xmp)
@@ -662,7 +880,10 @@ object MotionPhotoParser {
                 val item = items[i]
                 if (item.length <= 0L) continue
                 val isVideoSemantic = item.semantic.equals("MotionPhoto", ignoreCase = true) ||
-                    item.semantic.equals("MicroVideo", ignoreCase = true)
+                    item.semantic.equals("MicroVideo", ignoreCase = true) ||
+                    item.semantic.equals("LivePhoto", ignoreCase = true) ||
+                    item.semantic.equals("Video", ignoreCase = true) ||
+                    item.semantic.equals("EmbeddedVideo", ignoreCase = true)
                 val isVideoMime = item.mime?.startsWith("video/", ignoreCase = true) == true
                 if (!isVideoSemantic && !(hasMotionFlag && isVideoMime)) continue
 
@@ -687,10 +908,16 @@ object MotionPhotoParser {
     }
 
     private fun parseMotionPhotoV1Hints(xmp: String, fileSize: Long): List<CandidateHint> {
-        val hasMicroVideo = MICRO_VIDEO_FLAG_REGEX.containsMatchIn(xmp)
+        val hasMicroVideo = MICRO_VIDEO_FLAG_REGEX.containsMatchIn(xmp) || MOTION_PHOTO_FLAG_REGEX.containsMatchIn(xmp)
         val matches = MICRO_VIDEO_OFFSET_REGEX.findAll(xmp).toList()
         if (matches.isEmpty()) return emptyList()
-        if (!hasMicroVideo && !xmp.contains("MicroVideo", ignoreCase = true)) return emptyList()
+        if (!hasMicroVideo &&
+            !xmp.contains("MicroVideo", ignoreCase = true) &&
+            !xmp.contains("MotionPhoto", ignoreCase = true) &&
+            !xmp.contains("LivePhoto", ignoreCase = true)
+        ) {
+            return emptyList()
+        }
 
         val hints = mutableListOf<CandidateHint>()
         for (match in matches) {
@@ -853,13 +1080,13 @@ object MotionPhotoParser {
                 }
                 1L -> {
                     if (pos + 16L > fileSize) {
-                        corruptBox = true
+                        if (!hasMoov || !hasMdat) corruptBox = true
                         break
                     }
                     raf.readFully(extSizeBytes)
                     val ext = readUInt64BE(extSizeBytes, 0)
                     if (ext < 16L) {
-                        corruptBox = true
+                        if (!hasMoov || !hasMdat) corruptBox = true
                         break
                     }
                     ext
@@ -868,7 +1095,7 @@ object MotionPhotoParser {
             }
 
             if (boxSize < 8L || pos + boxSize > fileSize) {
-                corruptBox = true
+                if (!hasMoov || !hasMdat) corruptBox = true
                 break
             }
 
@@ -999,6 +1226,14 @@ object MotionPhotoParser {
             bytes[9] == 'E'.code.toByte() &&
             bytes[10] == 'B'.code.toByte() &&
             bytes[11] == 'P'.code.toByte()
+    }
+
+    private fun isPngHeader(bytes: ByteArray): Boolean {
+        if (bytes.size < PNG_SIGNATURE.size) return false
+        for (i in PNG_SIGNATURE.indices) {
+            if (bytes[i] != PNG_SIGNATURE[i]) return false
+        }
+        return true
     }
 
     private fun skipGifSubBlocks(input: InputStream): Boolean {

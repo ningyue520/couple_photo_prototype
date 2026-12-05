@@ -14,6 +14,7 @@ import '../models/trash_item_model.dart';
 import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../utils/image_providers.dart';
+import '../utils/lunar_calendar.dart';
 import 'diagnostic_log_service.dart';
 import 'media_import_service.dart';
 import 'memory_interaction_store.dart';
@@ -244,6 +245,27 @@ class AlbumLibraryStore extends ChangeNotifier {
   ResolvedAnniversary? _nearestAnniversaryCache;
   final Set<String> _recentlyAddedPhotoIds = <String>{};
   String? _recentlyAddedAlbumId;
+  final List<VoidCallback> _snapshotSyncListeners = <VoidCallback>[];
+
+  /// 注册图库/外观变动监听器（用于同步脱敏桌面小组件快照与离线提醒调度）。
+  void addSnapshotSyncListener(VoidCallback listener) {
+    if (!_snapshotSyncListeners.contains(listener)) {
+      _snapshotSyncListeners.add(listener);
+    }
+  }
+
+  /// 移除通过 [addSnapshotSyncListener] 注册的监听器。
+  void removeSnapshotSyncListener(VoidCallback listener) {
+    _snapshotSyncListeners.remove(listener);
+  }
+
+  void _notifySnapshotSyncListeners() {
+    if (_disposed || _snapshotSyncListeners.isEmpty) return;
+    final snapshot = List<VoidCallback>.of(_snapshotSyncListeners);
+    for (final listener in snapshot) {
+      listener();
+    }
+  }
 
   void _invalidateCapsuleCache() {
     _capsuleCacheDateKey = null;
@@ -366,6 +388,8 @@ class AlbumLibraryStore extends ChangeNotifier {
   String get anniversaryDate => _anniversaryDate;
   List<AnniversaryItem> get anniversaries =>
       List<AnniversaryItem>.unmodifiable(_anniversaries);
+  List<ResolvedAnniversary> get resolvedAnniversaries =>
+      resolveAnniversariesOn(DateTime.now());
   ResolvedAnniversary? get nearestAnniversary {
     final now = DateTime.now();
     final key = _formatDate(now);
@@ -413,6 +437,7 @@ class AlbumLibraryStore extends ChangeNotifier {
     _preferencesRevision++;
     if (!_disposed) {
       super.notifyListeners();
+      _notifySnapshotSyncListeners();
     }
   }
 
@@ -422,6 +447,7 @@ class AlbumLibraryStore extends ChangeNotifier {
     _invalidateQueryCaches();
     if (!_disposed) {
       super.notifyListeners();
+      _notifySnapshotSyncListeners();
     }
   }
 
@@ -496,11 +522,31 @@ class AlbumLibraryStore extends ChangeNotifier {
     return '$y.$m.$d';
   }
 
+  /// 计算主纪念日对应的公历日期串（公历直接返回原串，农历自动换算为对应公历串以兼容相伴天数统计）。
+  static String _resolvePrimarySolarDateString(AnniversaryItem item) {
+    if (item.isSolar) return item.date;
+    final lunar = item.parsedLunarDate;
+    if (lunar == null) return '';
+    final solar = LunarCalendar.lunarToSolar(
+      lunar.year,
+      lunar.month,
+      lunar.day,
+      isLeapMonth: lunar.isLeapMonth,
+    );
+    if (solar == null) return '';
+    return '${solar.year.toString().padLeft(4, '0')}.'
+        '${solar.month.toString().padLeft(2, '0')}.'
+        '${solar.day.toString().padLeft(2, '0')}';
+  }
+
   ResolvedAnniversary? _resolveSingleAnniversary(
     AnniversaryItem item,
     DateTime today,
     DateTime todayUtc,
   ) {
+    if (item.isLunar) {
+      return _resolveSingleLunarAnniversary(item, today, todayUtc);
+    }
     final originUtc = _parseDate(item.date);
     if (originUtc == null) return null;
 
@@ -564,6 +610,109 @@ class AlbumLibraryStore extends ChangeNotifier {
       anniversaryNumber: anniversaryNumber,
       elapsedDays: elapsedDays,
     );
+  }
+
+  ResolvedAnniversary? _resolveSingleLunarAnniversary(
+    AnniversaryItem item,
+    DateTime today,
+    DateTime todayUtc,
+  ) {
+    final originLunar = item.parsedLunarDate;
+    if (originLunar == null) return null;
+    final originSolar = LunarCalendar.lunarToSolar(
+      originLunar.year,
+      originLunar.month,
+      originLunar.day,
+      isLeapMonth: originLunar.isLeapMonth,
+    );
+    if (originSolar == null) return null;
+
+    final originUtc = DateTime.utc(
+      originSolar.year,
+      originSolar.month,
+      originSolar.day,
+    );
+    final elapsedDiff = todayUtc.difference(originUtc).inDays;
+    final int? elapsedDays = elapsedDiff >= 0 ? elapsedDiff + 1 : null;
+
+    if (!item.repeatYearly || originUtc.isAfter(todayUtc)) {
+      return ResolvedAnniversary(
+        item: item,
+        nextOccurrence: originSolar,
+        daysUntil: originUtc.difference(todayUtc).inDays,
+        anniversaryNumber: null,
+        elapsedDays: elapsedDays,
+        effectiveLunarDate: originLunar,
+      );
+    }
+
+    final todayLunar = LunarCalendar.solarToLunar(today);
+    if (todayLunar == null) return null;
+
+    ResolvedLunarOccurrence? chosen;
+    for (var yearOffset = 0; yearOffset <= 2; yearOffset++) {
+      final candidateYear = todayLunar.year + yearOffset;
+      final resolved = LunarCalendar.resolveOccurrenceInLunarYear(
+        lunarYear: candidateYear,
+        targetMonth: originLunar.month,
+        targetDay: originLunar.day,
+        targetIsLeapMonth: originLunar.isLeapMonth,
+      );
+      if (resolved == null) continue;
+      final candidateUtc = DateTime.utc(
+        resolved.solarDate.year,
+        resolved.solarDate.month,
+        resolved.solarDate.day,
+      );
+      if (!candidateUtc.isBefore(todayUtc)) {
+        chosen = resolved;
+        break;
+      }
+    }
+    if (chosen == null) return null;
+
+    final nextUtc = DateTime.utc(
+      chosen.solarDate.year,
+      chosen.solarDate.month,
+      chosen.solarDate.day,
+    );
+    final years = chosen.actualLunarDate.year > originLunar.year
+        ? (chosen.actualLunarDate.year - originLunar.year)
+        : null;
+
+    return ResolvedAnniversary(
+      item: item,
+      nextOccurrence: chosen.solarDate,
+      daysUntil: nextUtc.difference(todayUtc).inDays,
+      anniversaryNumber: years,
+      elapsedDays: elapsedDays,
+      isLeapMonthFallback: chosen.isLeapMonthFallback,
+      isLunarDayClamped: chosen.isDayClamped,
+      effectiveLunarDate: chosen.actualLunarDate,
+    );
+  }
+
+  /// 查询指定公历年月内落在每一天的公/农历纪念日（供「拾光」手账月历高亮使用）。
+  Map<int, List<ResolvedAnniversary>> resolveAnniversariesInMonth(
+    int year,
+    int month,
+  ) {
+    if (_anniversaries.isEmpty || month < 1 || month > 12) {
+      return const <int, List<ResolvedAnniversary>>{};
+    }
+    final daysInMonth = DateTime(year, month + 1, 0).day;
+    final byDay = <int, List<ResolvedAnniversary>>{};
+    for (var day = 1; day <= daysInMonth; day++) {
+      final probe = DateTime(year, month, day);
+      final probeUtc = DateTime.utc(year, month, day);
+      for (final item in _anniversaries) {
+        final resolved = _resolveSingleAnniversary(item, probe, probeUtc);
+        if (resolved != null && resolved.daysUntil == 0) {
+          byDay.putIfAbsent(day, () => <ResolvedAnniversary>[]).add(resolved);
+        }
+      }
+    }
+    return byDay;
   }
 
   static int _compareResolvedAnniversary(
@@ -1161,8 +1310,9 @@ class AlbumLibraryStore extends ChangeNotifier {
           );
         }
         final primaryIdx = _anniversaries.indexWhere((e) => e.isPrimary);
-        _anniversaryDate =
-            primaryIdx >= 0 ? _anniversaries[primaryIdx].date : '';
+        _anniversaryDate = primaryIdx >= 0
+            ? _resolvePrimarySolarDateString(_anniversaries[primaryIdx])
+            : '';
       } else {
         final normalizedLegacy = normalizeAnniversaryDate(
           trimmedLegacyAnniversary,
@@ -2179,28 +2329,34 @@ class AlbumLibraryStore extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// 新增一条纪念日记录并自动持久化；严格尊重调用方显式传入的 `isPrimary`。
+  /// 新增一条纪念日记录并自动持久化；严格尊重调用方显式传入的 `isPrimary`，
+  /// 同时兼容公历/农历、闰月、提醒天数与提醒开关。
   AnniversaryItem addAnniversary({
     required String title,
     required String date,
     bool repeatYearly = true,
     bool isPrimary = false,
+    String calendarType = AnniversaryItem.calendarTypeSolar,
+    bool isLeapMonth = false,
+    List<int>? leadDays,
+    bool reminderEnabled = false,
   }) {
     final cleanTitle = title.trim();
     if (cleanTitle.isEmpty) {
       throw ArgumentError.value(title, 'title', 'Anniversary title is empty');
     }
-    final normalizedDate = normalizeAnniversaryDate(date);
+    final normalizedCalendarType = AnniversaryItem.normalizeCalendarType(
+      calendarType,
+    );
+    final effectiveIsLeap =
+        normalizedCalendarType == AnniversaryItem.calendarTypeLunar &&
+        isLeapMonth;
+    final normalizedDate =
+        normalizedCalendarType == AnniversaryItem.calendarTypeLunar
+        ? AnniversaryItem.normalizeLunarDate(date, isLeapMonth: effectiveIsLeap)
+        : normalizeAnniversaryDate(date);
     if (normalizedDate == null) {
       throw const FormatException('Invalid anniversary date');
-    }
-    if (isPrimary) {
-      for (var i = 0; i < _anniversaries.length; i++) {
-        if (_anniversaries[i].isPrimary) {
-          _anniversaries[i] = _anniversaries[i].copyWith(isPrimary: false);
-        }
-      }
-      _anniversaryDate = normalizedDate;
     }
     final item = AnniversaryItem(
       id: _nextAnniversaryId(),
@@ -2208,7 +2364,19 @@ class AlbumLibraryStore extends ChangeNotifier {
       date: normalizedDate,
       repeatYearly: repeatYearly,
       isPrimary: isPrimary,
+      calendarType: normalizedCalendarType,
+      isLeapMonth: effectiveIsLeap,
+      leadDays: AnniversaryItem.normalizeLeadDays(leadDays),
+      reminderEnabled: reminderEnabled,
     );
+    if (isPrimary) {
+      for (var i = 0; i < _anniversaries.length; i++) {
+        if (_anniversaries[i].isPrimary) {
+          _anniversaries[i] = _anniversaries[i].copyWith(isPrimary: false);
+        }
+      }
+      _anniversaryDate = _resolvePrimarySolarDateString(item);
+    }
     _anniversaries.add(item);
     notifyListeners();
     _scheduleWrite();
@@ -2222,6 +2390,10 @@ class AlbumLibraryStore extends ChangeNotifier {
     String? date,
     bool? repeatYearly,
     bool? isPrimary,
+    String? calendarType,
+    bool? isLeapMonth,
+    List<int>? leadDays,
+    bool? reminderEnabled,
   }) {
     final idx = _anniversaries.indexWhere((e) => e.id == id);
     if (idx < 0) return false;
@@ -2231,22 +2403,40 @@ class AlbumLibraryStore extends ChangeNotifier {
     if (nextTitle.isEmpty) {
       throw ArgumentError.value(title, 'title', 'Anniversary title is empty');
     }
-    String nextDate = current.date;
-    if (date != null) {
-      final normalized = normalizeAnniversaryDate(date);
-      if (normalized == null) {
-        throw const FormatException('Invalid anniversary date');
-      }
-      nextDate = normalized;
+    final nextCalendarType = calendarType == null
+        ? current.calendarType
+        : AnniversaryItem.normalizeCalendarType(calendarType);
+    final nextIsLeap = nextCalendarType == AnniversaryItem.calendarTypeLunar
+        ? (isLeapMonth ?? current.isLeapMonth)
+        : false;
+
+    final rawDateToValidate = date ?? current.date;
+    final normalizedDate =
+        nextCalendarType == AnniversaryItem.calendarTypeLunar
+        ? AnniversaryItem.normalizeLunarDate(
+            rawDateToValidate,
+            isLeapMonth: nextIsLeap,
+          )
+        : normalizeAnniversaryDate(rawDateToValidate);
+    if (normalizedDate == null) {
+      throw const FormatException('Invalid anniversary date');
     }
     final nextRepeat = repeatYearly ?? current.repeatYearly;
     final nextPrimary = isPrimary ?? current.isPrimary;
+    final nextLeadDays = leadDays == null
+        ? current.leadDays
+        : AnniversaryItem.normalizeLeadDays(leadDays);
+    final nextReminderEnabled = reminderEnabled ?? current.reminderEnabled;
 
     final updated = current.copyWith(
       title: nextTitle,
-      date: nextDate,
+      date: normalizedDate,
       repeatYearly: nextRepeat,
       isPrimary: nextPrimary,
+      calendarType: nextCalendarType,
+      isLeapMonth: nextIsLeap,
+      leadDays: nextLeadDays,
+      reminderEnabled: nextReminderEnabled,
     );
 
     var changed = updated != current;
@@ -2257,8 +2447,9 @@ class AlbumLibraryStore extends ChangeNotifier {
           changed = true;
         }
       }
-      if (_anniversaryDate != nextDate) {
-        _anniversaryDate = nextDate;
+      final nextPrimarySolarDate = _resolvePrimarySolarDateString(updated);
+      if (_anniversaryDate != nextPrimarySolarDate) {
+        _anniversaryDate = nextPrimarySolarDate;
         changed = true;
       }
     } else if (current.isPrimary) {
@@ -4688,11 +4879,13 @@ class AlbumLibraryStore extends ChangeNotifier {
     _libraryRevision++;
     _invalidateQueryCaches();
     super.notifyListeners();
+    _notifySnapshotSyncListeners();
   }
 
   @override
   void dispose() {
     _disposed = true;
+    _snapshotSyncListeners.clear();
     unawaited(flush().catchError((Object _) {}));
     lastPersistenceErrorNotifier.dispose();
     pendingImportFilesNotifier.dispose();

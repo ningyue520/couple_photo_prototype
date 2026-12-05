@@ -139,12 +139,13 @@ class DeskHomeCategoryPage extends StatefulWidget {
     required this.motionEntryWidget,
     required this.onOpenAlbum,
     required this.onLongPressAlbum,
-    required this.onPlayAlbum,
+    this.onPlayAlbum,
     required this.onCreateAlbum,
     required this.onCoupleProfileTap,
     required this.onOpenMotionMoments,
     required this.onCapsuleQuickTap,
     required this.onScrollDelta,
+    this.onFocusedAlbumChanged,
   });
 
   final String category;
@@ -169,12 +170,13 @@ class DeskHomeCategoryPage extends StatefulWidget {
   final ValueChanged<AlbumModel> onOpenAlbum;
   final void Function(AlbumModel album, AdaptivePhotoTheme albumTheme)
       onLongPressAlbum;
-  final ValueChanged<AlbumModel> onPlayAlbum;
+  final ValueChanged<AlbumModel>? onPlayAlbum;
   final VoidCallback onCreateAlbum;
   final VoidCallback onCoupleProfileTap;
   final VoidCallback onOpenMotionMoments;
   final VoidCallback onCapsuleQuickTap;
   final void Function(double delta, double pixels) onScrollDelta;
+  final ValueChanged<String?>? onFocusedAlbumChanged;
 
   @override
   State<DeskHomeCategoryPage> createState() => _DeskHomeCategoryPageState();
@@ -201,10 +203,16 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
     super.dispose();
   }
 
+  void _setFocusedAlbumId(String? nextId) {
+    if (_focusedAlbumId.value == nextId) return;
+    _focusedAlbumId.value = nextId;
+    widget.onFocusedAlbumChanged?.call(nextId);
+  }
+
   void _syncFocusedAlbum({required String? previousRecentId}) {
     final albums = widget.filteredAlbums;
     if (albums.isEmpty) {
-      _focusedAlbumId.value = null;
+      _setFocusedAlbumId(null);
       return;
     }
 
@@ -224,14 +232,14 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
         if (currentAlbum == null ||
             !currentAlbum.isPinned ||
             recentAlbum.isPinned) {
-          _focusedAlbumId.value = recentId;
+          _setFocusedAlbumId(recentId);
           return;
         }
       }
     }
 
     if (currentAlbum == null) {
-      _focusedAlbumId.value = albums.first.albumId;
+      _setFocusedAlbumId(albums.first.albumId);
     }
   }
 
@@ -249,8 +257,7 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
     if (albums.isEmpty) return;
     final safeIdx = index.clamp(0, albums.length - 1);
     final targetId = albums[safeIdx].albumId;
-    if (_focusedAlbumId.value == targetId) return;
-    _focusedAlbumId.value = targetId;
+    _setFocusedAlbumId(targetId);
   }
 
   @override
@@ -391,7 +398,6 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
                           focusedAlbum,
                           focusedTheme,
                         ),
-                        onPlayAlbum: () => widget.onPlayAlbum(focusedAlbum),
                       );
                     },
                   ),
@@ -473,7 +479,6 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
               compactHeight: isCompactHeight,
               onOpenAlbum: widget.onOpenAlbum,
               onLongPressAlbum: widget.onLongPressAlbum,
-              onPlayAlbum: widget.onPlayAlbum,
               onCreateAlbum: widget.onCreateAlbum,
             ),
 
@@ -508,7 +513,6 @@ class _DeskDrawerSliverSection extends StatefulWidget {
     required this.compactHeight,
     required this.onOpenAlbum,
     required this.onLongPressAlbum,
-    required this.onPlayAlbum,
     required this.onCreateAlbum,
   });
 
@@ -528,7 +532,6 @@ class _DeskDrawerSliverSection extends StatefulWidget {
   final ValueChanged<AlbumModel> onOpenAlbum;
   final void Function(AlbumModel album, AdaptivePhotoTheme albumTheme)
       onLongPressAlbum;
-  final ValueChanged<AlbumModel> onPlayAlbum;
   final VoidCallback onCreateAlbum;
 
   @override
@@ -641,7 +644,7 @@ class _DeskDrawerSliverSectionState extends State<_DeskDrawerSliverSection> {
                           onOpenAlbum: () => widget.onOpenAlbum(album),
                           onLongPress: () =>
                               widget.onLongPressAlbum(album, albumTheme),
-                          onPlayAlbum: () => widget.onPlayAlbum(album),
+                          showPlayButton: false,
                         ),
                       ),
                     ),
@@ -692,7 +695,6 @@ class _DeskMainFrameStage extends StatelessWidget {
     required this.compactHeight,
     required this.onOpenAlbum,
     required this.onLongPress,
-    required this.onPlayAlbum,
   });
 
   final AlbumModel album;
@@ -707,7 +709,6 @@ class _DeskMainFrameStage extends StatelessWidget {
   final bool compactHeight;
   final VoidCallback onOpenAlbum;
   final VoidCallback onLongPress;
-  final VoidCallback onPlayAlbum;
 
   @override
   Widget build(BuildContext context) {
@@ -758,7 +759,7 @@ class _DeskMainFrameStage extends StatelessWidget {
                   coverAspectRatio: compactHeight ? 2.35 : null,
                   onOpenAlbum: onOpenAlbum,
                   onLongPress: onLongPress,
-                  onPlayAlbum: onPlayAlbum,
+                  showPlayButton: false,
                 ),
               ),
             ),

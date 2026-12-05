@@ -262,7 +262,7 @@ void main() {
 
         expect(find.byType(DeskSunlightOverlay), findsOneWidget);
         expect(find.byKey(const Key('desk_main_frame_stage')), findsOneWidget);
-        expect(find.bySemanticsLabel('放映回忆'), findsOneWidget);
+        expect(find.bySemanticsLabel('放映回忆'), findsNothing);
 
         // 320x568 @1.4x 极窄矮屏且存在胶囊时，下排把玩小物可能刚好在首屏下缘，先滚动进视野再校验
         final deckFinder = find.byKey(const Key('desk_album_deck'));
@@ -971,7 +971,7 @@ void main() {
     });
   });
 
-  testWidgets('11. 320x568 @1.5x 有图态：主相框齐宽不缩水、放映回忆首屏稳居 Dock 之上、漫光 0.58x 裁剪且去叠白', (
+  testWidgets('11. 320x568 @1.5x 有图态：主相框齐宽不缩水、去 ▶ 后首屏稳居 Dock 之上、漫光 0.58x 裁剪且去叠白', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(320, 568);
@@ -1020,11 +1020,15 @@ void main() {
       expect(mainStageRect.left, closeTo(deckRect.left, 1.5));
       expect(mainStageRect.right, closeTo(memoRect.right, 1.5));
 
-      // 4) 放映回忆按钮稳居 568px 首屏且位于浮动 Dock 之上直接可命中
-      final playBtn = find.bySemanticsLabel('放映回忆');
+      // 4) V8.0 首页去 ▶ 减负：卡片无深色大圆播放按钮，主相框整卡稳居 568px 首屏 Dock 之上直接可命中
+      expect(find.bySemanticsLabel('放映回忆'), findsNothing);
       final dockRect = tester.getRect(find.byType(HomeFloatingDock));
-      expect(playBtn.hitTestable(), findsOneWidget);
-      expect(tester.getRect(playBtn).bottom, lessThanOrEqualTo(dockRect.top + 1.0));
+      final mainStageFinder = find.byKey(const Key('desk_main_frame_stage'));
+      expect(mainStageFinder.hitTestable(), findsOneWidget);
+      expect(
+        mainStageRect.bottom,
+        lessThanOrEqualTo(dockRect.top + 1.0),
+      );
     });
   });
 

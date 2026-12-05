@@ -1,4 +1,4 @@
-enum HomeTab { albums, timeline }
+enum HomeTab { albums, timeline, moments }
 
 enum TimelineFilter {
   all('全部'),

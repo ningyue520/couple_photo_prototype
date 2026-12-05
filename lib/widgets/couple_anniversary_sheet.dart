@@ -1,10 +1,15 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../services/album_library_store.dart';
+import '../services/rituals_store.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
+import '../utils/lunar_calendar.dart';
 import 'anniversary_date_picker.dart';
 import 'glass_toast.dart';
+import 'pure_switch.dart';
 import 'spring_pressable.dart';
 
 /// 瘦身版 B 轻分段半屏面板的页签枚举。
@@ -16,6 +21,7 @@ Future<void> showCoupleAnniversarySheet(
   required AlbumLibraryStore libraryStore,
   required AdaptivePhotoTheme theme,
   CoupleHubTab initialTab = CoupleHubTab.anniversaries,
+  RitualsStore? ritualsStore,
 }) {
   return showModalBottomSheet<void>(
     context: context,
@@ -26,6 +32,7 @@ Future<void> showCoupleAnniversarySheet(
       libraryStore: libraryStore,
       theme: theme,
       initialTab: initialTab,
+      ritualsStore: ritualsStore,
     ),
   );
 }
@@ -35,11 +42,13 @@ class _CoupleAnniversarySheet extends StatefulWidget {
     required this.libraryStore,
     required this.theme,
     required this.initialTab,
+    this.ritualsStore,
   });
 
   final AlbumLibraryStore libraryStore;
   final AdaptivePhotoTheme theme;
   final CoupleHubTab initialTab;
+  final RitualsStore? ritualsStore;
 
   @override
   State<_CoupleAnniversarySheet> createState() =>
@@ -91,6 +100,7 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
           libraryStore: widget.libraryStore,
           theme: widget.theme,
           existing: existing,
+          ritualsStore: widget.ritualsStore,
         ),
       );
       if (!mounted || result == null) return;
@@ -741,15 +751,29 @@ class _AnniversaryListRow extends StatelessWidget {
                     ),
                   ),
                   const SizedBox(height: 3),
-                  Text(
-                    resolved.panelSubtitle,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: ThemeTypography.metaStyle(
-                      color: theme.textSecondary,
-                      fontSize: 12.5,
-                      height: 1.25,
-                    ),
+                  Row(
+                    children: <Widget>[
+                      Flexible(
+                        child: Text(
+                          resolved.panelSubtitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: ThemeTypography.metaStyle(
+                            color: theme.textSecondary,
+                            fontSize: 12.5,
+                            height: 1.25,
+                          ),
+                        ),
+                      ),
+                      if (resolved.item.reminderEnabled) ...<Widget>[
+                        const SizedBox(width: 4),
+                        Icon(
+                          Icons.notifications_none_rounded,
+                          size: 13,
+                          color: theme.accent,
+                        ),
+                      ],
+                    ],
                   ),
                 ],
               ),
@@ -793,11 +817,13 @@ class _AnniversaryEditorSheet extends StatefulWidget {
     required this.libraryStore,
     required this.theme,
     this.existing,
+    this.ritualsStore,
   });
 
   final AlbumLibraryStore libraryStore;
   final AdaptivePhotoTheme theme;
   final AnniversaryItem? existing;
+  final RitualsStore? ritualsStore;
 
   @override
   State<_AnniversaryEditorSheet> createState() =>
@@ -812,31 +838,80 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
     '首次旅行',
   ];
 
+  static const List<({int days, String label})> _leadDayOptions =
+      <({int days, String label})>[
+        (days: 7, label: '提前 7 天'),
+        (days: 3, label: '提前 3 天'),
+        (days: 1, label: '提前 1 天'),
+        (days: 0, label: '当天'),
+      ];
+
   late final TextEditingController _titleCtrl;
   late String _dateText;
   late bool _repeatYearly;
   late bool _isPrimary;
+  late String _calendarType;
+  late int _lunarYear;
+  late int _lunarMonth;
+  late int _lunarDay;
+  late bool _isLeapMonth;
+  late Set<int> _selectedLeadDays;
+  late bool _reminderEnabled;
   bool _busy = false;
   bool _popped = false;
   String? _errorText;
 
   bool get _isEditing => widget.existing != null;
+  bool get _isLunar => _calendarType == AnniversaryItem.calendarTypeLunar;
+
+  bool get _currentLunarYearHasMatchingLeapMonth =>
+      LunarCalendar.leapMonthOfYear(_lunarYear) == _lunarMonth;
 
   @override
   void initState() {
     super.initState();
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final todayLunar =
+        LunarCalendar.solarToLunar(today) ??
+        LunarDate(year: today.year, month: today.month, day: today.day);
+
     final existing = widget.existing;
     if (existing != null) {
       _titleCtrl = TextEditingController(text: existing.title);
       _dateText = existing.date;
       _repeatYearly = existing.repeatYearly;
       _isPrimary = existing.isPrimary;
+      _calendarType = existing.calendarType;
+      _selectedLeadDays = Set<int>.from(existing.leadDays);
+      _reminderEnabled = existing.reminderEnabled;
+
+      if (existing.isLunar) {
+        final parsed = existing.parsedLunarDate ?? todayLunar;
+        _lunarYear = parsed.year;
+        _lunarMonth = parsed.month;
+        _lunarDay = parsed.day;
+        _isLeapMonth = parsed.isLeapMonth;
+      } else {
+        final solar = _parseInitialPickerDate(existing.date);
+        final converted = LunarCalendar.solarToLunar(solar) ?? todayLunar;
+        _lunarYear = converted.year;
+        _lunarMonth = converted.month;
+        _lunarDay = converted.day;
+        _isLeapMonth = converted.isLeapMonth;
+      }
     } else {
       _titleCtrl = TextEditingController();
-      final now = DateTime.now();
-      _dateText = _formatYmd(DateTime(now.year, now.month, now.day));
+      _dateText = _formatYmd(today);
       _repeatYearly = true;
       _isPrimary = false;
+      _calendarType = AnniversaryItem.calendarTypeSolar;
+      _lunarYear = todayLunar.year;
+      _lunarMonth = todayLunar.month;
+      _lunarDay = todayLunar.day;
+      _isLeapMonth = todayLunar.isLeapMonth;
+      _selectedLeadDays = Set<int>.from(AnniversaryItem.defaultLeadDays);
+      _reminderEnabled = false;
     }
   }
 
@@ -853,6 +928,41 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
     return '$y.$m.$d';
   }
 
+  String _formatLunarStorageDate() {
+    return '${_lunarYear.toString().padLeft(4, '0')}.'
+        '${_lunarMonth.toString().padLeft(2, '0')}.'
+        '${_lunarDay.toString().padLeft(2, '0')}';
+  }
+
+  String _displayDateValue() {
+    if (!_isLunar) {
+      return _dateText.isEmpty ? '请选择日期' : _dateText;
+    }
+    final lunarText = LunarCalendar.formatLunarDate(
+      LunarDate(
+        year: _lunarYear,
+        month: _lunarMonth,
+        day: _lunarDay,
+        isLeapMonth: _isLeapMonth,
+      ),
+      includeYear: true,
+      withPrefix: false,
+    );
+    return lunarText.isEmpty ? '请选择农历日期' : lunarText;
+  }
+
+  String? _lunarSolarReferenceText() {
+    if (!_isLunar) return null;
+    final solar = LunarCalendar.lunarToSolar(
+      _lunarYear,
+      _lunarMonth,
+      _lunarDay,
+      isLeapMonth: _isLeapMonth,
+    );
+    if (solar == null) return null;
+    return '对应公历 ${_formatYmd(solar)}';
+  }
+
   DateTime _parseInitialPickerDate(String raw) {
     final normalized = AlbumLibraryStore.normalizeAnniversaryDate(raw);
     if (normalized != null) {
@@ -867,6 +977,36 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
     return DateTime(now.year, now.month, now.day);
   }
 
+  void _switchCalendarType(String nextType) {
+    if (_busy || _calendarType == nextType) return;
+    V3HapticsBridge.trigger('glass_switch');
+    setState(() {
+      _errorText = null;
+      if (nextType == AnniversaryItem.calendarTypeLunar) {
+        final solar = _parseInitialPickerDate(_dateText);
+        final lunar = LunarCalendar.solarToLunar(solar);
+        if (lunar != null) {
+          _lunarYear = lunar.year;
+          _lunarMonth = lunar.month;
+          _lunarDay = lunar.day;
+          _isLeapMonth = lunar.isLeapMonth;
+        }
+        _calendarType = AnniversaryItem.calendarTypeLunar;
+      } else {
+        final solar = LunarCalendar.lunarToSolar(
+          _lunarYear,
+          _lunarMonth,
+          _lunarDay,
+          isLeapMonth: _isLeapMonth,
+        );
+        if (solar != null) {
+          _dateText = _formatYmd(solar);
+        }
+        _calendarType = AnniversaryItem.calendarTypeSolar;
+      }
+    });
+  }
+
   void _safePop(_AnniversaryEditorOutcome? result) {
     if (_popped || !mounted) return;
     if (ModalRoute.of(context)?.isCurrent != true) return;
@@ -875,6 +1015,10 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
   }
 
   Future<void> _pickDate() async {
+    if (_isLunar) {
+      await _pickLunarDate();
+      return;
+    }
     final now = DateTime.now();
     final initial = _parseInitialPickerDate(_dateText);
     final firstDate = DateTime(1970, 1, 1);
@@ -898,6 +1042,47 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
     }
   }
 
+  Future<void> _pickLunarDate() async {
+    final picked = await showModalBottomSheet<LunarDate>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      barrierColor: const Color(0x521C1917),
+      builder: (_) => _LunarDatePickerSheet(
+        theme: widget.theme,
+        initial: LunarDate(
+          year: _lunarYear,
+          month: _lunarMonth,
+          day: _lunarDay,
+          isLeapMonth: _isLeapMonth,
+        ),
+      ),
+    );
+    if (picked != null && mounted) {
+      setState(() {
+        _lunarYear = picked.year;
+        _lunarMonth = picked.month;
+        _lunarDay = picked.day;
+        _isLeapMonth = picked.isLeapMonth;
+        _errorText = null;
+      });
+    }
+  }
+
+  Future<void> _toggleReminder(bool enabled) async {
+    if (_busy) return;
+    V3HapticsBridge.trigger('light_tap');
+    setState(() {
+      _reminderEnabled = enabled;
+      if (enabled && _selectedLeadDays.isEmpty) {
+        _selectedLeadDays = Set<int>.from(AnniversaryItem.defaultLeadDays);
+      }
+    });
+    if (enabled && widget.ritualsStore != null) {
+      unawaited(widget.ritualsStore!.requestNotificationPermission());
+    }
+  }
+
   Future<void> _save() async {
     if (_busy) return;
     final cleanTitle = _titleCtrl.text.trim();
@@ -905,10 +1090,31 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
       setState(() => _errorText = '请输入纪念日名称');
       return;
     }
-    if (AlbumLibraryStore.normalizeAnniversaryDate(_dateText) == null) {
-      setState(() => _errorText = '请选择有效日期');
-      return;
+
+    final String effectiveDate;
+    final bool effectiveIsLeap;
+    if (_isLunar) {
+      effectiveIsLeap = _isLeapMonth && _currentLunarYearHasMatchingLeapMonth;
+      final lunarDateText = _formatLunarStorageDate();
+      if (AnniversaryItem.normalizeLunarDate(
+            lunarDateText,
+            isLeapMonth: effectiveIsLeap,
+          ) ==
+          null) {
+        setState(() => _errorText = '请选择有效农历日期');
+        return;
+      }
+      effectiveDate = lunarDateText;
+    } else {
+      effectiveIsLeap = false;
+      if (AlbumLibraryStore.normalizeAnniversaryDate(_dateText) == null) {
+        setState(() => _errorText = '请选择有效日期');
+        return;
+      }
+      effectiveDate = _dateText;
     }
+
+    final leadDays = AnniversaryItem.normalizeLeadDays(_selectedLeadDays);
 
     setState(() {
       _busy = true;
@@ -922,20 +1128,31 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
         mutated = store.updateAnniversary(
           widget.existing!.id,
           title: cleanTitle,
-          date: _dateText,
+          date: effectiveDate,
           repeatYearly: _repeatYearly,
           isPrimary: _isPrimary,
+          calendarType: _calendarType,
+          isLeapMonth: effectiveIsLeap,
+          leadDays: leadDays,
+          reminderEnabled: _reminderEnabled,
         );
       } else {
         store.addAnniversary(
           title: cleanTitle,
-          date: _dateText,
+          date: effectiveDate,
           repeatYearly: _repeatYearly,
           isPrimary: _isPrimary,
+          calendarType: _calendarType,
+          isLeapMonth: effectiveIsLeap,
+          leadDays: leadDays,
+          reminderEnabled: _reminderEnabled,
         );
         mutated = true;
       }
       await store.flushChanges();
+      if (widget.ritualsStore != null) {
+        unawaited(widget.ritualsStore!.syncFromLibrary(store));
+      }
       if (!mounted) return;
       _safePop(
         _isEditing
@@ -966,6 +1183,9 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
     try {
       deleted = store.deleteAnniversary(existing.id);
       await store.flushChanges();
+      if (widget.ritualsStore != null) {
+        unawaited(widget.ritualsStore!.syncFromLibrary(store));
+      }
       if (!mounted) return;
       _safePop(_AnniversaryEditorOutcome.deleted);
     } catch (_) {
@@ -1191,6 +1411,72 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
                         ],
                       ),
                       const SizedBox(height: 14),
+                      // 历法选择行（公历 / 农历）
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        child: Row(
+                          children: <Widget>[
+                            Text(
+                              '历法',
+                              style: ThemeTypography.bodyStyle(
+                                color: theme.textPrimary,
+                                fontSize: 14.5,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                            const Spacer(),
+                            Container(
+                              padding: const EdgeInsets.all(3),
+                              decoration: BoxDecoration(
+                                color: isLight
+                                    ? theme.surfaceSecondary
+                                    : theme.canvasBase,
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  _SegmentPillButton(
+                                    buttonKey: const Key(
+                                      'anniversary_calendar_solar',
+                                    ),
+                                    label: '公历',
+                                    selected: !_isLunar,
+                                    activeBg: isLight
+                                        ? theme.paperFrameBg
+                                        : theme.surfaceSecondary,
+                                    theme: theme,
+                                    compact: true,
+                                    onTap: () => _switchCalendarType(
+                                      AnniversaryItem.calendarTypeSolar,
+                                    ),
+                                  ),
+                                  _SegmentPillButton(
+                                    buttonKey: const Key(
+                                      'anniversary_calendar_lunar',
+                                    ),
+                                    label: '农历',
+                                    selected: _isLunar,
+                                    activeBg: isLight
+                                        ? theme.paperFrameBg
+                                        : theme.surfaceSecondary,
+                                    theme: theme,
+                                    compact: true,
+                                    onTap: () => _switchCalendarType(
+                                      AnniversaryItem.calendarTypeLunar,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Divider(
+                        height: 0.6,
+                        thickness: 0.6,
+                        color: theme.dividerColor,
+                      ),
                       // 日期选择行
                       InkWell(
                         key: const Key('anniversary_date_picker_row'),
@@ -1201,7 +1487,7 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
                           child: Row(
                             children: <Widget>[
                               Text(
-                                '日期',
+                                _isLunar ? '农历日期' : '日期',
                                 style: ThemeTypography.bodyStyle(
                                   color: theme.textPrimary,
                                   fontSize: 14.5,
@@ -1210,16 +1496,36 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
                               ),
                               const SizedBox(width: 12),
                               Expanded(
-                                child: Text(
-                                  _dateText.isEmpty ? '请选择日期' : _dateText,
-                                  textAlign: TextAlign.right,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: ThemeTypography.numeralStyle(
-                                    color: theme.accent,
-                                    fontSize: 14.5,
-                                    fontWeight: FontWeight.w600,
-                                  ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.end,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    Text(
+                                      _displayDateValue(),
+                                      textAlign: TextAlign.right,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: ThemeTypography.numeralStyle(
+                                        color: theme.accent,
+                                        fontSize: 14.5,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                    if (_lunarSolarReferenceText()
+                                        case final refText?) ...<Widget>[
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        refText,
+                                        textAlign: TextAlign.right,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: ThemeTypography.metaStyle(
+                                          color: theme.textSecondary,
+                                          fontSize: 11.5,
+                                        ),
+                                      ),
+                                    ],
+                                  ],
                                 ),
                               ),
                               const SizedBox(width: 4),
@@ -1232,6 +1538,41 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
                           ),
                         ),
                       ),
+                      if (_isLunar) ...<Widget>[
+                        Divider(
+                          height: 0.6,
+                          thickness: 0.6,
+                          color: theme.dividerColor,
+                        ),
+                        _EditorToggleRow(
+                          switchKey: const Key('anniversary_leap_switch'),
+                          title: '闰月',
+                          subtitle: _currentLunarYearHasMatchingLeapMonth
+                              ? '$_lunarYear 年有闰${LunarCalendar.formatMonthOnly(_lunarMonth)}，平年将自动按正${LunarCalendar.formatMonthOnly(_lunarMonth)}计算'
+                              : '$_lunarYear 年无闰${LunarCalendar.formatMonthOnly(_lunarMonth)}',
+                          value:
+                              _isLeapMonth &&
+                              _currentLunarYearHasMatchingLeapMonth,
+                          theme: theme,
+                          onChanged:
+                              _busy || !_currentLunarYearHasMatchingLeapMonth
+                              ? null
+                              : (v) {
+                                  final maxDays = v
+                                      ? LunarCalendar.leapMonthDays(_lunarYear)
+                                      : LunarCalendar.monthDays(
+                                          _lunarYear,
+                                          _lunarMonth,
+                                        );
+                                  setState(() {
+                                    _isLeapMonth = v;
+                                    if (_lunarDay > maxDays && maxDays > 0) {
+                                      _lunarDay = maxDays;
+                                    }
+                                  });
+                                },
+                        ),
+                      ],
                       Divider(
                         height: 0.6,
                         thickness: 0.6,
@@ -1264,6 +1605,94 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
                             ? null
                             : (v) => setState(() => _isPrimary = v),
                       ),
+                      Divider(
+                        height: 0.6,
+                        thickness: 0.6,
+                        color: theme.dividerColor,
+                      ),
+                      // 离线本地提醒总开关
+                      _EditorToggleRow(
+                        switchKey: const Key('anniversary_reminder_switch'),
+                        title: '离线到期提醒',
+                        subtitle: '100% 本地定时通知提醒，无需联网',
+                        value: _reminderEnabled,
+                        theme: theme,
+                        onChanged: _busy
+                            ? null
+                            : (v) => unawaited(_toggleReminder(v)),
+                      ),
+                      if (_reminderEnabled) ...<Widget>[
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 10),
+                          child: Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: <Widget>[
+                              for (final opt in _leadDayOptions)
+                                SpringPressable(
+                                  key: ValueKey<String>(
+                                    'anniversary_lead_day_${opt.days}',
+                                  ),
+                                  onTap: _busy
+                                      ? null
+                                      : () {
+                                          V3HapticsBridge.trigger('light_tap');
+                                          setState(() {
+                                            if (_selectedLeadDays.contains(
+                                              opt.days,
+                                            )) {
+                                              if (_selectedLeadDays.length >
+                                                  1) {
+                                                _selectedLeadDays.remove(
+                                                  opt.days,
+                                                );
+                                              }
+                                            } else {
+                                              _selectedLeadDays.add(opt.days);
+                                            }
+                                          });
+                                        },
+                                  borderRadius: 999,
+                                  rippleColor: theme.accent,
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 11,
+                                      vertical: 6,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color:
+                                          _selectedLeadDays.contains(opt.days)
+                                          ? theme.controlActiveBg
+                                          : theme.surfaceSecondary,
+                                      borderRadius: BorderRadius.circular(999),
+                                      border: Border.all(
+                                        color:
+                                            _selectedLeadDays.contains(opt.days)
+                                            ? theme.controlActiveBg
+                                            : theme.cardBorderColor,
+                                        width: 0.6,
+                                      ),
+                                    ),
+                                    child: Text(
+                                      opt.label,
+                                      style: ThemeTypography.metaStyle(
+                                        color:
+                                            _selectedLeadDays.contains(opt.days)
+                                            ? theme.controlActiveFg
+                                            : theme.textPrimary,
+                                        fontSize: 12.0,
+                                        fontWeight:
+                                            _selectedLeadDays.contains(opt.days)
+                                            ? FontWeight.w600
+                                            : FontWeight.w400,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ],
                       if (_errorText case final err?) ...<Widget>[
                         const SizedBox(height: 8),
                         Text(
@@ -1367,20 +1796,340 @@ class _EditorToggleRow extends StatelessWidget {
             ),
           ),
           const SizedBox(width: 8),
-          Switch.adaptive(
-            key: switchKey,
+          PureSwitch(
+            switchKey: switchKey,
             value: value,
-            activeTrackColor: theme.accent,
-            activeThumbColor: theme.onAccent,
-            inactiveTrackColor: theme.surfaceSecondary,
-            inactiveThumbColor:
-                theme.isLight ? theme.paperFrameBg : theme.textSecondary,
-            trackOutlineColor: WidgetStatePropertyAll<Color>(
-              theme.cardBorderColor,
-            ),
+            theme: theme,
             onChanged: onChanged,
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _LunarDatePickerSheet extends StatefulWidget {
+  const _LunarDatePickerSheet({
+    required this.theme,
+    required this.initial,
+  });
+
+  final AdaptivePhotoTheme theme;
+  final LunarDate initial;
+
+  @override
+  State<_LunarDatePickerSheet> createState() => _LunarDatePickerSheetState();
+}
+
+class _LunarDatePickerSheetState extends State<_LunarDatePickerSheet> {
+  late int _year;
+  late int _month;
+  late int _day;
+  late bool _isLeapMonth;
+
+  @override
+  void initState() {
+    super.initState();
+    _year = widget.initial.year.clamp(
+      LunarCalendar.minYear,
+      LunarCalendar.maxYear,
+    );
+    _month = widget.initial.month.clamp(1, 12);
+    _isLeapMonth =
+        widget.initial.isLeapMonth &&
+        LunarCalendar.leapMonthOfYear(_year) == _month;
+    final maxDays = _daysInCurrentMonth();
+    _day = widget.initial.day.clamp(1, maxDays);
+  }
+
+  int _daysInCurrentMonth() {
+    if (_isLeapMonth && LunarCalendar.leapMonthOfYear(_year) == _month) {
+      return LunarCalendar.leapMonthDays(_year);
+    }
+    return LunarCalendar.monthDays(_year, _month);
+  }
+
+  void _normalizeDay() {
+    if (LunarCalendar.leapMonthOfYear(_year) != _month) {
+      _isLeapMonth = false;
+    }
+    final maxDays = _daysInCurrentMonth();
+    if (_day > maxDays) {
+      _day = maxDays;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = widget.theme;
+    final nowYear = DateTime.now().year;
+    final minYear = (nowYear - 70).clamp(
+      LunarCalendar.minYear,
+      LunarCalendar.maxYear,
+    );
+    final maxYear = (nowYear + 10).clamp(
+      LunarCalendar.minYear,
+      LunarCalendar.maxYear,
+    );
+    final daysInMonth = _daysInCurrentMonth();
+    final solar = LunarCalendar.lunarToSolar(
+      _year,
+      _month,
+      _day,
+      isLeapMonth: _isLeapMonth,
+    );
+    final leapOfYear = LunarCalendar.leapMonthOfYear(_year);
+
+    return ConstrainedBox(
+      constraints: BoxConstraints(
+        maxHeight: (MediaQuery.sizeOf(context).height * 0.72).clamp(280, 540),
+      ),
+      child: Container(
+        key: const Key('lunar_date_picker_sheet'),
+        decoration: BoxDecoration(
+          color: theme.paperFrameBg,
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+          border: Border(
+            top: BorderSide(color: theme.cardBorderColor, width: 0.6),
+          ),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Padding(
+              padding: const EdgeInsets.only(top: 10, bottom: 10),
+              child: Center(
+                child: Container(
+                  width: 36,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: theme.textSecondary.withValues(alpha: 0.3),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 0, 16, 10),
+              child: Row(
+                children: <Widget>[
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Text(
+                          '选择农历日期',
+                          style: ThemeTypography.sectionHeadingStyle(
+                            color: theme.textPrimary,
+                            fontSize: 16,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        if (solar != null) ...<Widget>[
+                          const SizedBox(height: 2),
+                          Text(
+                            '对应公历 ${solar.year}.${solar.month.toString().padLeft(2, '0')}.${solar.day.toString().padLeft(2, '0')}',
+                            style: ThemeTypography.metaStyle(
+                              color: theme.textSecondary,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  SpringPressable(
+                    key: const Key('lunar_picker_confirm_btn'),
+                    onTap: () {
+                      Navigator.of(context).pop(
+                        LunarDate(
+                          year: _year,
+                          month: _month,
+                          day: _day,
+                          isLeapMonth: _isLeapMonth,
+                        ),
+                      );
+                    },
+                    borderRadius: 999,
+                    rippleColor: theme.accent,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 7.5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: theme.accent,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        '确定',
+                        style: ThemeTypography.bodyStyle(
+                          color: theme.onAccent,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Divider(height: 0.6, thickness: 0.6, color: theme.dividerColor),
+            Flexible(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(20, 14, 20, 22),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    // 年份加减控制
+                    Row(
+                      children: <Widget>[
+                        Text(
+                          '农历年份',
+                          style: ThemeTypography.metaStyle(
+                            color: theme.textSecondary,
+                            fontSize: 12.5,
+                          ),
+                        ),
+                        const Spacer(),
+                        IconButton(
+                          onPressed: _year > minYear
+                              ? () => setState(() {
+                                  _year--;
+                                  _normalizeDay();
+                                })
+                              : null,
+                          icon: Icon(
+                            Icons.remove_circle_outline_rounded,
+                            size: 20,
+                            color: theme.textPrimary,
+                          ),
+                        ),
+                        Text(
+                          '$_year 年',
+                          style: ThemeTypography.numeralStyle(
+                            color: theme.textPrimary,
+                            fontSize: 15.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        IconButton(
+                          onPressed: _year < maxYear
+                              ? () => setState(() {
+                                  _year++;
+                                  _normalizeDay();
+                                })
+                              : null,
+                          icon: Icon(
+                            Icons.add_circle_outline_rounded,
+                            size: 20,
+                            color: theme.textPrimary,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    Text(
+                      '月份',
+                      style: ThemeTypography.metaStyle(
+                        color: theme.textSecondary,
+                        fontSize: 12.5,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: <Widget>[
+                        for (var m = 1; m <= 12; m++) ...<Widget>[
+                          _buildLunarChip(
+                            label: LunarCalendar.formatMonthOnly(m),
+                            selected: _month == m && !_isLeapMonth,
+                            theme: theme,
+                            onTap: () => setState(() {
+                              _month = m;
+                              _isLeapMonth = false;
+                              _normalizeDay();
+                            }),
+                          ),
+                          if (leapOfYear == m)
+                            _buildLunarChip(
+                              label: LunarCalendar.formatMonthOnly(
+                                m,
+                                isLeapMonth: true,
+                              ),
+                              selected: _month == m && _isLeapMonth,
+                              theme: theme,
+                              onTap: () => setState(() {
+                                _month = m;
+                                _isLeapMonth = true;
+                                _normalizeDay();
+                              }),
+                            ),
+                        ],
+                      ],
+                    ),
+                    const SizedBox(height: 14),
+                    Text(
+                      '日期（共 $daysInMonth 天）',
+                      style: ThemeTypography.metaStyle(
+                        color: theme.textSecondary,
+                        fontSize: 12.5,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: <Widget>[
+                        for (var d = 1; d <= daysInMonth; d++)
+                          _buildLunarChip(
+                            label: LunarCalendar.formatDayOnly(d),
+                            selected: _day == d,
+                            theme: theme,
+                            onTap: () => setState(() => _day = d),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildLunarChip({
+    required String label,
+    required bool selected,
+    required AdaptivePhotoTheme theme,
+    required VoidCallback onTap,
+  }) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: selected ? theme.controlActiveBg : theme.surfaceSecondary,
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(
+            color: selected ? theme.controlActiveBg : theme.cardBorderColor,
+            width: 0.6,
+          ),
+        ),
+        child: Text(
+          label,
+          style: ThemeTypography.metaStyle(
+            color: selected ? theme.controlActiveFg : theme.textPrimary,
+            fontSize: 12,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+          ),
+        ),
       ),
     );
   }

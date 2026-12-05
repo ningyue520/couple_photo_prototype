@@ -85,7 +85,8 @@ enum PhotoMediaType {
   still('still'),
   motionPhoto('motion_photo'),
   animatedGif('animated_gif'),
-  animatedWebp('animated_webp');
+  animatedWebp('animated_webp'),
+  animatedPng('animated_png');
 
   const PhotoMediaType(this.storageValue);
   final String storageValue;
@@ -94,6 +95,7 @@ enum PhotoMediaType {
     'motion_photo' => PhotoMediaType.motionPhoto,
     'animated_gif' => PhotoMediaType.animatedGif,
     'animated_webp' => PhotoMediaType.animatedWebp,
+    'animated_png' => PhotoMediaType.animatedPng,
     _ => PhotoMediaType.still,
   };
 }
@@ -184,10 +186,15 @@ class PhotoItem {
 
   bool get isAnimatedImage =>
       resolvedMediaType == PhotoMediaType.animatedGif ||
-      resolvedMediaType == PhotoMediaType.animatedWebp;
+      resolvedMediaType == PhotoMediaType.animatedWebp ||
+      resolvedMediaType == PhotoMediaType.animatedPng;
 
-  String? get motionBadgeLabel =>
-      isLivePhoto ? 'LIVE' : (isAnimatedImage ? 'GIF' : null);
+  String? get motionBadgeLabel {
+    if (isLivePhoto) return 'LIVE';
+    if (resolvedMediaType == PhotoMediaType.animatedPng) return 'APNG';
+    if (isAnimatedImage) return 'GIF';
+    return null;
+  }
 
   bool get hasLocalMotionVideo =>
       motionVideoPath != null &&

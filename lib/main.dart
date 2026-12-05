@@ -9,6 +9,7 @@ import 'services/album_library_store.dart';
 import 'services/media_import_service.dart';
 import 'services/memory_interaction_store.dart';
 import 'services/photo_warmup_service.dart';
+import 'services/rituals_store.dart';
 import 'services/vault_store.dart';
 import 'theme/app_theme.dart';
 import 'widgets/intro_ritual_overlay.dart';
@@ -38,6 +39,7 @@ class CouplePhotoApp extends StatefulWidget {
     this.albumOverride,
     this.libraryStoreOverride,
     this.vaultStoreOverride,
+    this.ritualsStoreOverride,
     this.skipIntro = false,
     this.maintenanceDelay = const Duration(seconds: 3),
   });
@@ -45,6 +47,7 @@ class CouplePhotoApp extends StatefulWidget {
   final AlbumModel? albumOverride;
   final AlbumLibraryStore? libraryStoreOverride;
   final VaultStore? vaultStoreOverride;
+  final RitualsStore? ritualsStoreOverride;
   final bool skipIntro;
   final Duration maintenanceDelay;
 
@@ -57,10 +60,13 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
   late final MemoryInteractionStore _interactionStore;
   late final AlbumLibraryStore _libraryStore;
   late final VaultStore _vaultStore;
+  late final RitualsStore _ritualsStore;
   late final bool _ownsLibraryStore;
   late final bool _ownsVaultStore;
+  late final bool _ownsRitualsStore;
   late Future<void> _initFuture;
   Timer? _maintenanceTimer;
+  Timer? _widgetSyncDebounceTimer;
   bool _introFinished = false;
   bool _maintenanceCompleted = false;
   bool _disposed = false;
@@ -75,6 +81,8 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     _libraryStore = widget.libraryStoreOverride ?? AlbumLibraryStore();
     _ownsVaultStore = widget.vaultStoreOverride == null;
     _vaultStore = widget.vaultStoreOverride ?? VaultStore();
+    _ownsRitualsStore = widget.ritualsStoreOverride == null;
+    _ritualsStore = widget.ritualsStoreOverride ?? RitualsStore();
     _vaultStore.attachStores(
       libraryStore: _libraryStore,
       interactionStore: _interactionStore,
@@ -82,8 +90,21 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     _libraryStore.attachDurableInteractionCleanup(
       _interactionStore.removePhotoInteractionsDurably,
     );
+    _libraryStore.addListener(_onLibraryChangedForWidgetSync);
 
     _initFuture = _loadStores();
+  }
+
+  void _onLibraryChangedForWidgetSync() {
+    if (_disposed || _isStorageFrozen) return;
+    _widgetSyncDebounceTimer?.cancel();
+    _widgetSyncDebounceTimer = Timer(const Duration(milliseconds: 600), () {
+      _widgetSyncDebounceTimer = null;
+      if (_disposed || _isStorageFrozen) return;
+      unawaited(
+        _ritualsStore.syncFromLibrary(_libraryStore).catchError((Object _) {}),
+      );
+    });
   }
 
   Future<void> _loadStores() async {
@@ -93,7 +114,11 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     await Future.wait<void>(<Future<void>>[
       _interactionStore.load(),
       _libraryStore.load(initialSeedAlbum: widget.albumOverride),
+      _ritualsStore.load().catchError((Object _) {}),
     ]);
+    unawaited(
+      _ritualsStore.syncFromLibrary(_libraryStore).catchError((Object _) {}),
+    );
     unawaited(
       _vaultStore
           .reconcilePendingTransfersOnStartup(
@@ -217,6 +242,7 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     // A failed snapshot stays dirty so a later save can retry it.
     unawaited(_libraryStore.flushChanges().catchError((Object _) {}));
     unawaited(_interactionStore.flush());
+    unawaited(_ritualsStore.flushChanges().catchError((Object _) {}));
   }
 
   @override
@@ -224,6 +250,9 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     _disposed = true;
     _maintenanceTimer?.cancel();
     _maintenanceTimer = null;
+    _widgetSyncDebounceTimer?.cancel();
+    _widgetSyncDebounceTimer = null;
+    _libraryStore.removeListener(_onLibraryChangedForWidgetSync);
     WidgetsBinding.instance.removeObserver(this);
     _interactionStore.dispose();
     if (_ownsLibraryStore) {
@@ -231,6 +260,9 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     }
     if (_ownsVaultStore) {
       _vaultStore.dispose();
+    }
+    if (_ownsRitualsStore) {
+      _ritualsStore.dispose();
     }
     super.dispose();
   }
@@ -308,6 +340,7 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
                 HomeShellPage(
                   libraryStore: _libraryStore,
                   interactionStore: _interactionStore,
+                  ritualsStore: _ritualsStore,
                 ),
                 if (shouldShowIntro)
                   IntroRitualOverlay(

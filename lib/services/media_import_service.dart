@@ -487,6 +487,36 @@ class MediaImportService {
   Future<MediaImportResult> capturePhotoDetailed() =>
       _importDetailed('capturePhotoDetailed');
 
+  /// 通过原生 MediaStore Content URI 列表批量原图零损导入（供内置全分类选图器直连）。
+  Future<MediaImportResult> importUrisDetailed(
+    List<String> uris, {
+    bool spaceSaver = false,
+    int maxCount = maxImportBatchSize,
+  }) async {
+    final clampedMax = maxCount.clamp(1, maxImportBatchSize);
+    final cleanUris = uris
+        .map((uri) => uri.trim())
+        .where((uri) => uri.isNotEmpty)
+        .take(clampedMax)
+        .toList(growable: false);
+    if (cleanUris.isEmpty) {
+      return const MediaImportResult(
+        operationId: null,
+        status: MediaImportStatus.cancelled,
+        photos: <ImportedPhotoRecord>[],
+        failureCount: 0,
+      );
+    }
+    return _importDetailed(
+      'importUrisDetailed',
+      arguments: <String, dynamic>{
+        'uris': cleanUris,
+        'spaceSaver': spaceSaver,
+        'maxCount': clampedMax,
+      },
+    );
+  }
+
   Future<MediaImportResult> _importDetailed(
     String method, {
     Map<String, dynamic>? arguments,

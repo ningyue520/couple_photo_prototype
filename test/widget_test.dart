@@ -139,11 +139,13 @@ void main() {
       expect(find.text('海边那天'), findsOneWidget);
       expect(find.text('相册'), findsOneWidget);
       expect(find.text('照片'), findsOneWidget);
+      expect(find.text('拾光'), findsOneWidget);
 
-      final playButton = find.bySemanticsLabel('放映回忆');
-      expect(playButton, findsOneWidget);
+      // V8.0 首页减负：彻底移除相册卡片右下角深色大圆 ▶ 播放按钮
+      expect(find.bySemanticsLabel('放映回忆'), findsNothing);
+      final featuredTitle = find.text('海边那天');
       expect(
-        tester.getRect(playButton).bottom,
+        tester.getRect(featuredTitle).bottom,
         lessThanOrEqualTo(config.size.height),
       );
     }
@@ -539,7 +541,13 @@ void main() {
     await tester.tap(find.text('海边那天'));
     await pumpFrames(tester, 500);
 
-    await tester.tap(find.bySemanticsLabel('播放回忆'));
+    // V8.0 相册页减负：撤掉封面大圆播片钮与页脚剧场大卡，保留右上角「更多」→「放映这本相册」
+    expect(find.bySemanticsLabel('播放回忆'), findsNothing);
+    expect(find.text('开启双模式回忆剧场'), findsNothing);
+
+    await tester.tap(find.byIcon(Icons.more_horiz_rounded));
+    await pumpFrames(tester, 350);
+    await tester.tap(find.byKey(const Key('album_more_play_tile')));
     await pumpFrames(tester, 500);
     expect(find.byType(MemoryPlayerPage), findsOneWidget);
 

@@ -244,6 +244,34 @@ object MotionParserTest {
         return riff.toByteArray()
     }
 
+    private fun buildPng(apngNumFrames: Int?): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A))
+        fun writeChunk(type: String, data: ByteArray) {
+            writeUInt32BE(out, data.size)
+            out.write(type.toByteArray(StandardCharsets.US_ASCII))
+            out.write(data)
+            writeUInt32BE(out, 0) // dummy CRC for parser test
+        }
+        // Minimal IHDR (13 bytes)
+        val ihdr = ByteArrayOutputStream().apply {
+            writeUInt32BE(this, 16)
+            writeUInt32BE(this, 16)
+            write(byteArrayOf(8, 6, 0, 0, 0))
+        }.toByteArray()
+        writeChunk("IHDR", ihdr)
+        if (apngNumFrames != null) {
+            val actl = ByteArrayOutputStream().apply {
+                writeUInt32BE(this, apngNumFrames)
+                writeUInt32BE(this, 0) // num_plays
+            }.toByteArray()
+            writeChunk("acTL", actl)
+        }
+        writeChunk("IDAT", byteArrayOf(0x78, 0x9C.toByte(), 0x03, 0x00, 0x00, 0x00, 0x00, 0x01))
+        writeChunk("IEND", ByteArray(0))
+        return out.toByteArray()
+    }
+
     @JvmStatic
     fun main(args: Array<String>) {
         val dir = File(args[0])
@@ -606,6 +634,115 @@ object MotionParserTest {
                 "MediaMetadataRetriever rejects zero-duration video",
                 zeroDuration == null,
                 "got=$zeroDuration",
+            )
+        }
+
+        // 12. 国产机实况 JPEG（尾部附带缩略图以 FF D9 结尾，验证不再被 isJpegEndingAtEoi 过早短路）
+        run {
+            val mp4 = buildSyntheticMp4(brand = "mp42", mdatPayload = ByteArray(144) { 0x3D })
+            val vendorThumbTail = buildJpegWithOptionalXmp(null) // 末字节为 FF D9
+            val meizuXmp = """
+                <x:xmpmeta xmlns:x="adobe:ns:meta/">
+                  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+                    <rdf:Description Meizu:LivePhoto="1" Meizu:MotionPhoto="1"/>
+                  </rdf:RDF>
+                </x:xmpmeta>
+            """.trimIndent()
+            val oemJpegWithEoiTail = File(dir, "op9.0.photo").apply {
+                writeBytes(buildJpegWithOptionalXmp(meizuXmp) + mp4 + vendorThumbTail)
+            }
+            val meta = MotionPhotoParser.inspectAndExtract(
+                photoFile = oemJpegWithEoiTail,
+                videoProbe = { MotionPhotoParser.MotionVideoInfo(durationMs = 1920, hasAudio = true) },
+            )
+            assertTrue(
+                "Domestic OEM MotionPhoto ending with FF D9 trailer is not short-circuited",
+                meta.mediaType == MotionPhotoParser.MEDIA_TYPE_MOTION_PHOTO &&
+                    MotionPhotoParser.companionVideoFile(oemJpegWithEoiTail).readBytes().contentEquals(mp4),
+                "meta=$meta",
+            )
+            assertTrue(
+                "probeMediaKind detects domestic OEM MotionPhoto ending with FF D9",
+                MotionPhotoParser.probeMediaKind(oemJpegWithEoiTail) == MotionPhotoParser.MEDIA_TYPE_MOTION_PHOTO,
+            )
+
+            // 无 XMP 但带 OEM 尾部缩略图（末字节 FF D9）的国产实况同样不短路
+            val noXmpOemLive = File(dir, "op9.1.photo").apply {
+                writeBytes(buildJpegWithOptionalXmp(null) + "LIVE_OEM_HDR".toByteArray(StandardCharsets.US_ASCII) + mp4 + vendorThumbTail)
+            }
+            assertTrue(
+                "No-XMP OEM MotionPhoto ending with FF D9 detected via fallback",
+                MotionPhotoParser.probeMediaKind(noXmpOemLive) == MotionPhotoParser.MEDIA_TYPE_MOTION_PHOTO,
+            )
+
+            // 普通静态 JPEG 仍准确归类 still
+            val plainJpeg = File(dir, "op9.2.photo").apply {
+                writeBytes(buildJpegWithOptionalXmp(null))
+            }
+            assertTrue(
+                "Plain static JPEG ending at EOI remains still",
+                MotionPhotoParser.inspectAndExtract(plainJpeg).mediaType == MotionPhotoParser.MEDIA_TYPE_STILL,
+            )
+        }
+
+        // 13. 国产 OEM XMP 偏移边界误差容错（MicroVideoOffset/LivePhotoOffset 偏差与前置标记）
+        run {
+            val mp4 = buildSyntheticMp4(brand = "isom", mdatPayload = ByteArray(112) { 0x5A })
+            val prefixTag = "OPPO_LIVE_PAD_16".toByteArray(StandardCharsets.US_ASCII)
+            val shiftedOffset = mp4.size + prefixTag.size // 指向 prefixTag 而非 ftyp
+            val xmp = """
+                <x:xmpmeta xmlns:x="adobe:ns:meta/">
+                  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+                    <rdf:Description Oplus:LivePhoto="1" Oplus:LivePhotoOffset="$shiftedOffset"/>
+                  </rdf:RDF>
+                </x:xmpmeta>
+            """.trimIndent()
+            val file = File(dir, "op10.0.photo").apply {
+                writeBytes(buildJpegWithOptionalXmp(xmp) + prefixTag + mp4)
+            }
+            val candidates = MotionPhotoParser.findEmbeddedVideoCandidates(file)
+            assertTrue(
+                "OEM offset boundary tolerance aligns to embedded ftyp",
+                candidates.isNotEmpty() && candidates.first().length == mp4.size.toLong(),
+                "got=$candidates",
+            )
+        }
+
+        // 14. 多帧 APNG vs 单帧 APNG vs 静态 PNG
+        run {
+            val multiApng = File(dir, "op11.0.photo").apply { writeBytes(buildPng(apngNumFrames = 4)) }
+            val singleApng = File(dir, "op11.1.photo").apply { writeBytes(buildPng(apngNumFrames = 1)) }
+            val staticPng = File(dir, "op11.2.photo").apply { writeBytes(buildPng(apngNumFrames = null)) }
+            assertTrue(
+                "Multi-frame APNG detected as animated_png",
+                MotionPhotoParser.inspectAndExtract(multiApng).mediaType == MotionPhotoParser.MEDIA_TYPE_ANIMATED_PNG &&
+                    MotionPhotoParser.probeMediaKind(multiApng) == MotionPhotoParser.MEDIA_TYPE_ANIMATED_PNG,
+            )
+            assertTrue(
+                "Single-frame APNG classified as still",
+                MotionPhotoParser.inspectAndExtract(singleApng).mediaType == MotionPhotoParser.MEDIA_TYPE_STILL,
+            )
+            assertTrue(
+                "Static PNG classified as still",
+                MotionPhotoParser.inspectAndExtract(staticPng).mediaType == MotionPhotoParser.MEDIA_TYPE_STILL,
+            )
+        }
+
+        // 15. HEIC/HEIF 实况容器（静态 HEIC 头 + 尾部伴生 MP4 视频）
+        run {
+            val heicFtyp = buildBox("ftyp", "heic\u0000\u0000\u0000\u0000mif1heic".toByteArray(StandardCharsets.ISO_8859_1))
+            val heicBody = heicFtyp + buildBox("meta", ByteArray(48)) + buildBox("mdat", ByteArray(80))
+            val mp4 = buildSyntheticMp4(brand = "mp42", mdatPayload = ByteArray(128) { 0x66 })
+            val liveHeic = File(dir, "op12.0.photo").apply { writeBytes(heicBody + mp4) }
+            val meta = MotionPhotoParser.inspectAndExtract(
+                photoFile = liveHeic,
+                videoProbe = { MotionPhotoParser.MotionVideoInfo(durationMs = 1750, hasAudio = false) },
+            )
+            assertTrue(
+                "HEIC Live/Motion photo extracts companion MP4",
+                meta.mediaType == MotionPhotoParser.MEDIA_TYPE_MOTION_PHOTO &&
+                    MotionPhotoParser.companionVideoFile(liveHeic).readBytes().contentEquals(mp4),
+                "meta=$meta",
             )
         }
 

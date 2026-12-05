@@ -68,6 +68,8 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     private val mediaImport by lazy { MediaImportController(this, storageGate) }
+    private val localGallery by lazy { LocalMediaGalleryController(this) }
+    private val ritualsWidget by lazy { RitualsWidgetController(this, storageGate) }
     private val audioImport by lazy {
         AudioImportController(this) { block -> storageGate.withSharedAccess(block) }
     }
@@ -78,7 +80,10 @@ class MainActivity : FlutterFragmentActivity() {
             storageExecutor = storageExecutor,
             sharedStorageGuard = { block -> storageGate.withSharedAccess(block) },
             exclusiveStorageGuard = { block -> storageGate.withExclusiveAccess(block) },
-            onClearThumbCache = { MediaFingerprintAndThumbEngine.clearThumbCache(this) },
+            onClearThumbCache = {
+                MediaFingerprintAndThumbEngine.clearThumbCache(this)
+                ritualsWidget.onBackupRestored()
+            },
             onVaultReplaced = { runOnUiThread { vaultController.onVaultReplacedByBackupRestore() } },
         )
     }
@@ -147,6 +152,7 @@ class MainActivity : FlutterFragmentActivity() {
                     }
                     if (outcome.handled) {
                         MediaFingerprintAndThumbEngine.clearThumbCache(appContext)
+                        WithYouWidgetRenderer.clearWidgetThumbs(appContext)
                     }
                     if (outcome.status == BackupArchiveEngine.TxRecoveryStatus.ROLLBACK_INCOMPLETE) {
                         ErrorClassifier.DiagnosticRing.record(
@@ -170,6 +176,7 @@ class MainActivity : FlutterFragmentActivity() {
             }
         }
         mediaImport.restore(savedInstanceState)
+        ritualsWidget.captureDeepLinkFromIntent(intent)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
             window.decorView.setRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_HIGH)
         }
@@ -460,6 +467,20 @@ class MainActivity : FlutterFragmentActivity() {
                         ?: MediaImportController.MAX_IMPORT_PHOTOS
                     mediaImport.pick(result, true, spaceSaver, maxCount)
                 }
+                "importUris" -> {
+                    val uris = call.argument<List<*>>("uris")?.mapNotNull { it as? String } ?: emptyList()
+                    val spaceSaver = call.argument<Boolean>("spaceSaver") ?: false
+                    val maxCount = call.argument<Number>("maxCount")?.toInt()
+                        ?: MediaImportController.MAX_IMPORT_PHOTOS
+                    mediaImport.importUris(uris, result, false, spaceSaver, maxCount)
+                }
+                "importUrisDetailed" -> {
+                    val uris = call.argument<List<*>>("uris")?.mapNotNull { it as? String } ?: emptyList()
+                    val spaceSaver = call.argument<Boolean>("spaceSaver") ?: false
+                    val maxCount = call.argument<Number>("maxCount")?.toInt()
+                        ?: MediaImportController.MAX_IMPORT_PHOTOS
+                    mediaImport.importUris(uris, result, true, spaceSaver, maxCount)
+                }
                 "capturePhotoDetailed" -> mediaImport.capture(result, true)
                 "listPendingImports" -> mediaImport.pending(result)
                 "acknowledgeImport" -> mediaImport.acknowledge(call.argument<String>("operationId"), result)
@@ -558,6 +579,12 @@ class MainActivity : FlutterFragmentActivity() {
             }
         })
         vaultController.register(messenger, flutterEngine.renderer)
+        MethodChannel(messenger, LocalMediaGalleryController.METHOD_CHANNEL).setMethodCallHandler { call, result ->
+            localGallery.onMethodCall(call, result)
+        }
+        MethodChannel(messenger, RitualsWidgetController.METHOD_CHANNEL).setMethodCallHandler { call, result ->
+            ritualsWidget.onMethodCall(call, result)
+        }
     }
 
     private fun dispatchEnterStorageFreeze(result: MethodChannel.Result) {
@@ -722,10 +749,18 @@ class MainActivity : FlutterFragmentActivity() {
 
     private fun sanitizeStorageFileName(raw: String?): String? = validateStorageFileName(raw)
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        ritualsWidget.captureDeepLinkFromIntent(intent)
+    }
+
     override fun onRequestPermissionsResult(
         requestCode: Int, permissions: Array<out String>, grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (localGallery.onRequestPermissionsResult(requestCode, permissions, grantResults)) return
+        if (ritualsWidget.onRequestPermissionsResult(requestCode, permissions, grantResults)) return
         postcardExport.onRequestPermissionsResult(requestCode, grantResults)
     }
 
@@ -1114,6 +1149,8 @@ class MainActivity : FlutterFragmentActivity() {
     }
     override fun onDestroy() {
         mediaImport.dispose()
+        localGallery.dispose()
+        ritualsWidget.dispose()
         audioImport.dispose()
         postcardExport.dispose()
         backupArchive.dispose()
