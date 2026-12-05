@@ -243,20 +243,22 @@ class WaxBreakAnimationStage extends StatelessWidget {
             ),
           )
         else if (splitFade > 0.01) ...<Widget>[
-          // 物理劈裂左半片
+          // 物理劈裂左半片（走 FadeTransition + RepaintBoundary 硬件合成层）
           Transform.translate(
             offset: leftOffset,
             child: Transform.rotate(
               angle: leftAngle,
               child: Transform.scale(
                 scale: (1.02 - 0.22 * splitEase).clamp(0.5, 1.1),
-                child: Opacity(
-                  opacity: splitFade,
-                  child: WaxSealMedallionWidget(
-                    style: style,
-                    size: sealSize,
-                    crackProgress: 1.0,
-                    splitHalf: WaxSealSplitHalf.left,
+                child: FadeTransition(
+                  opacity: AlwaysStoppedAnimation<double>(splitFade),
+                  child: RepaintBoundary(
+                    child: WaxSealMedallionWidget(
+                      style: style,
+                      size: sealSize,
+                      crackProgress: 1.0,
+                      splitHalf: WaxSealSplitHalf.left,
+                    ),
                   ),
                 ),
               ),
@@ -269,13 +271,15 @@ class WaxBreakAnimationStage extends StatelessWidget {
               angle: rightAngle,
               child: Transform.scale(
                 scale: (1.02 - 0.22 * splitEase).clamp(0.5, 1.1),
-                child: Opacity(
-                  opacity: splitFade,
-                  child: WaxSealMedallionWidget(
-                    style: style,
-                    size: sealSize,
-                    crackProgress: 1.0,
-                    splitHalf: WaxSealSplitHalf.right,
+                child: FadeTransition(
+                  opacity: AlwaysStoppedAnimation<double>(splitFade),
+                  child: RepaintBoundary(
+                    child: WaxSealMedallionWidget(
+                      style: style,
+                      size: sealSize,
+                      crackProgress: 1.0,
+                      splitHalf: WaxSealSplitHalf.right,
+                    ),
                   ),
                 ),
               ),
@@ -822,11 +826,14 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
                       ),
 
                     // 阅读画布层：在 1720ms..2150ms 无缝衔接承接已完全展开的信纸，零断层跳切！
+                    // 保持固定树深度 + FadeTransition 走硬件 OpacityLayer（opacity == 1.0 稳态自动跳过合成）。
                     if (showFullCanvas)
-                      Opacity(
-                        opacity: _interactiveReadingReady
-                            ? 1.0
-                            : Curves.easeOutCubic.transform(letterSettleT),
+                      FadeTransition(
+                        opacity: AlwaysStoppedAnimation<double>(
+                          _interactiveReadingReady
+                              ? 1.0
+                              : Curves.easeOutCubic.transform(letterSettleT),
+                        ),
                         child: Transform.translate(
                           offset: Offset(
                             0,
@@ -838,12 +845,14 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
                                         )) *
                                     16.0,
                           ),
-                          child: _buildReadingCanvas(
-                            theme,
-                            compact,
-                            sheenProgress: _interactiveReadingReady
-                                ? 0.0
-                                : letterSheenT,
+                          child: RepaintBoundary(
+                            child: _buildReadingCanvas(
+                              theme,
+                              compact,
+                              sheenProgress: _interactiveReadingReady
+                                  ? 0.0
+                                  : letterSheenT,
+                            ),
                           ),
                         ),
                       ),

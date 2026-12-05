@@ -151,6 +151,58 @@ class GalleryThemePack {
   Duration effectiveSwitchDuration(BuildContext context) =>
       AppMotion.reduceMotionOf(context) ? Duration.zero : switchDuration;
 
+  /// V9.0-M1 全色板与数值平滑插值（用于手动切主题、昼夜随光切换与跨分类流光过渡，彻底消除 0.5 处的硬跳闪屏）。
+  static GalleryThemePack lerp(
+    GalleryThemePack a,
+    GalleryThemePack b,
+    double t,
+  ) {
+    final v = t.isNaN ? 0.0 : t.clamp(0.0, 1.0);
+    if (v <= 0.0005 || identical(a, b)) return a;
+    if (v >= 0.9995) return b;
+    final pickB = v >= 0.5;
+    double lerpNum(double x, double y) => x + (y - x) * v;
+    return GalleryThemePack(
+      id: pickB ? b.id : a.id,
+      isDark: pickB ? b.isDark : a.isDark,
+      canvasBase: Color.lerp(a.canvasBase, b.canvasBase, v)!,
+      paperSurface: Color.lerp(a.paperSurface, b.paperSurface, v)!,
+      cardSurface: Color.lerp(a.cardSurface, b.cardSurface, v)!,
+      surfaceSecondary: Color.lerp(a.surfaceSecondary, b.surfaceSecondary, v)!,
+      textPrimary: Color.lerp(a.textPrimary, b.textPrimary, v)!,
+      textSecondary: Color.lerp(a.textSecondary, b.textSecondary, v)!,
+      accent: Color.lerp(a.accent, b.accent, v)!,
+      onAccent: Color.lerp(a.onAccent, b.onAccent, v)!,
+      secondaryAccent: Color.lerp(a.secondaryAccent, b.secondaryAccent, v)!,
+      dangerColor: Color.lerp(a.dangerColor, b.dangerColor, v)!,
+      controlActiveBg: Color.lerp(a.controlActiveBg, b.controlActiveBg, v)!,
+      controlActiveFg: Color.lerp(a.controlActiveFg, b.controlActiveFg, v)!,
+      glassFill: Color.lerp(a.glassFill, b.glassFill, v)!,
+      glassFillElevated:
+          Color.lerp(a.glassFillElevated, b.glassFillElevated, v)!,
+      cardBorder: Color.lerp(a.cardBorder, b.cardBorder, v)!,
+      cardRadius: lerpNum(a.cardRadius, b.cardRadius),
+      photoRadius: lerpNum(a.photoRadius, b.photoRadius),
+      dockRadius: lerpNum(a.dockRadius, b.dockRadius),
+      usesHardEditorialOutline:
+          pickB ? b.usesHardEditorialOutline : a.usesHardEditorialOutline,
+      shadowStrength: lerpNum(a.shadowStrength, b.shadowStrength),
+      cardBorderWidth: lerpNum(a.cardBorderWidth, b.cardBorderWidth),
+      showHeaderSeal: pickB ? b.showHeaderSeal : a.showHeaderSeal,
+      showHeaderEditorialRule:
+          pickB ? b.showHeaderEditorialRule : a.showHeaderEditorialRule,
+      surfaceTexture: pickB ? b.surfaceTexture : a.surfaceTexture,
+      frameStyle: pickB ? b.frameStyle : a.frameStyle,
+      tagStyle: pickB ? b.tagStyle : a.tagStyle,
+      categoryIndicatorStyle:
+          pickB ? b.categoryIndicatorStyle : a.categoryIndicatorStyle,
+      titleLetterSpacing: lerpNum(a.titleLetterSpacing, b.titleLetterSpacing),
+      motionSpring: pickB ? b.motionSpring : a.motionSpring,
+      switchDuration: pickB ? b.switchDuration : a.switchDuration,
+      switchCurve: pickB ? b.switchCurve : a.switchCurve,
+    );
+  }
+
   /// 晨光奶白（默认）：极净暖白纯色画布 + 纯白柔光浮卡 + 温润深暖炭控件（全色阶 WCAG AA >= 4.9:1）。
   static const GalleryThemePack warmPaper = GalleryThemePack(
     id: GalleryThemeId.warmPaper,

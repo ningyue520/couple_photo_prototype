@@ -124,9 +124,13 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
       _ritualsStore.load().catchError((Object _) {}),
     ]);
     _storesLoaded = true;
-    unawaited(
-      _ritualsStore.syncFromLibrary(_libraryStore).catchError((Object _) {}),
-    );
+    // 将桌面小组件快照同步推迟至首帧渲染完成后执行，避免与首页首帧构建争抢主线程与 Binder。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_disposed || _isStorageFrozen) return;
+      unawaited(
+        _ritualsStore.syncFromLibrary(_libraryStore).catchError((Object _) {}),
+      );
+    });
     unawaited(
       _vaultStore
           .reconcilePendingTransfersOnStartup(

@@ -20,6 +20,7 @@ import '../theme/theme_typography.dart';
 import '../utils/couple_label_parser.dart';
 import '../utils/image_providers.dart';
 import 'glass_toast.dart';
+import 'lazy_layout_helpers.dart';
 import 'pure_switch.dart';
 import 'spring_pressable.dart';
 import 'wax_envelope_reveal_dialog.dart';
@@ -768,10 +769,8 @@ class _TimeCapsuleEditorSheetBodyState
                               ),
                             ),
                             const SizedBox(height: 8),
-                            GridView.count(
+                            StaticMatrixGrid(
                               crossAxisCount: 2,
-                              shrinkWrap: true,
-                              physics: const NeverScrollableScrollPhysics(),
                               crossAxisSpacing: 8,
                               mainAxisSpacing: 8,
                               childAspectRatio: compact ? 2.0 : 2.38,

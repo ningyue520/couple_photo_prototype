@@ -1,11 +1,11 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io' show Platform;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../models/album_model.dart';
+import '../utils/background_json_codec.dart';
 import 'diagnostic_log_service.dart';
 
 /// Stores per-photo interactions and persists them through the native channel.
@@ -274,7 +274,7 @@ class MemoryInteractionStore extends ChangeNotifier {
     try {
       var raw = await _invokeReadRaw();
       if (raw == null) return;
-      var decoded = jsonDecode(raw);
+      var decoded = await BackgroundJsonCodec.decode(raw);
       // 兼容少数早期单测仅对无参 read 返回 memories_state、对带参 read 返回 library_state 的桩实现。
       if (decoded is Map<String, dynamic> &&
           !decoded.containsKey('hearts') &&
@@ -284,7 +284,7 @@ class MemoryInteractionStore extends ChangeNotifier {
         final fallbackRaw = await _channel.invokeMethod<String>('read');
         if (fallbackRaw == null) return;
         raw = fallbackRaw;
-        decoded = jsonDecode(fallbackRaw);
+        decoded = await BackgroundJsonCodec.decode(fallbackRaw);
       }
       if (decoded is! Map<String, dynamic>) {
         throw const FormatException('Invalid interaction state');
@@ -800,7 +800,7 @@ class MemoryInteractionStore extends ChangeNotifier {
     if (_storageFrozen) return false;
     final payload = <String, dynamic>{
       'schemaVersion': currentSchemaVersion,
-      'hearts': _hearts,
+      'hearts': Map<String, int>.of(_hearts),
       'whispers': _userWhispers.map(
         (key, value) => MapEntry(key, value.map((w) => w.toJson()).toList()),
       ),
@@ -810,9 +810,16 @@ class MemoryInteractionStore extends ChangeNotifier {
           _appliedVaultTransferOpIds,
         ),
     };
+    final complexity = _hearts.length + _userWhispers.length * 2;
+    final encoded = await BackgroundJsonCodec.encode(
+      payload,
+      complexityHint: complexity,
+    );
+    if (reloadEpoch != _reloadEpoch || _storageFrozen) return false;
+    if (_version != version) return true;
     final args = <String, dynamic>{
       'fileName': _storageFileName,
-      'content': jsonEncode(payload),
+      'content': encoded,
     };
     try {
       Object? result;

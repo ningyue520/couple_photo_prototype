@@ -11,6 +11,7 @@ import 'anniversary_date_picker.dart';
 import 'couple_anniversary_sheet.dart';
 import 'create_album_sheet.dart';
 import 'glass_toast.dart';
+import 'lazy_layout_helpers.dart';
 import 'liquid_glass.dart';
 import 'spring_pressable.dart';
 
@@ -1234,10 +1235,12 @@ Future<String?> showMovePhotosSheet(
                     )
                   else
                     Flexible(
-                      child: ListView.builder(
-                        shrinkWrap: true,
+                      child: BoundedLazyList(
                         itemCount: candidates.length,
-                        itemBuilder: (context, index) {
+                        estimatedItemExtent: 64,
+                        child: ListView.builder(
+                          itemCount: candidates.length,
+                          itemBuilder: (context, index) {
                           final target = candidates[index];
                           final cover = target.coverPhotoOrNull;
                           return InkWell(
@@ -1315,6 +1318,7 @@ Future<String?> showMovePhotosSheet(
                             ),
                           );
                         },
+                      ),
                       ),
                     ),
                 ],

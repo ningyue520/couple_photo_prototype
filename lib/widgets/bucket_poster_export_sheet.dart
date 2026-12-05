@@ -18,6 +18,7 @@ import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
 import 'glass_toast.dart';
+import 'lazy_layout_helpers.dart';
 import 'spring_pressable.dart';
 
 /// 弹出「恋爱 100 件小事 · 阳光桌面高清进度战报长卡」导出面板：
@@ -402,56 +403,53 @@ class _BucketPosterExportSheetBodyState
                               ),
                             if (showcasePhotos.isNotEmpty) ...<Widget>[
                               const SizedBox(height: 12),
-                              GridView.builder(
-                                shrinkWrap: true,
-                                physics: const NeverScrollableScrollPhysics(),
-                                itemCount: showcasePhotos.length,
-                                gridDelegate:
-                                    const SliverGridDelegateWithFixedCrossAxisCount(
-                                  crossAxisCount: 3,
-                                  crossAxisSpacing: 6,
-                                  mainAxisSpacing: 6,
-                                ),
-                                itemBuilder: (context, idx) {
-                                  final slot = showcasePhotos[idx];
-                                  return Container(
-                                    decoration: BoxDecoration(
-                                      borderRadius: BorderRadius.circular(10),
-                                      color: theme.surfaceSecondary,
-                                      border: Border.all(
-                                        color: theme.cardBorderColor,
-                                        width: theme.cardBorderWidth,
+                              StaticMatrixGrid(
+                                crossAxisCount: 3,
+                                crossAxisSpacing: 6,
+                                mainAxisSpacing: 6,
+                                children: List<Widget>.generate(
+                                  showcasePhotos.length,
+                                  (idx) {
+                                    final slot = showcasePhotos[idx];
+                                    return Container(
+                                      decoration: BoxDecoration(
+                                        borderRadius: BorderRadius.circular(10),
+                                        color: theme.surfaceSecondary,
+                                        border: Border.all(
+                                          color: theme.cardBorderColor,
+                                          width: theme.cardBorderWidth,
+                                        ),
                                       ),
-                                    ),
-                                    clipBehavior: Clip.antiAlias,
-                                    child: slot.photo != null
-                                        ? Image(
-                                            image:
-                                                PhotoImageProviders.stillForTier(
-                                              slot.photo!.assetPath,
-                                              tier: PhotoDecodeTier.microGrid,
-                                              logicalScreenWidth:
-                                                  screenWidth / 3,
-                                              devicePixelRatio: dpr,
-                                              isAnimated:
-                                                  slot.photo!.isAnimatedImage,
-                                            ),
-                                            fit: BoxFit.cover,
-                                            gaplessPlayback: true,
-                                            errorBuilder: (_, _, _) =>
-                                                _buildAbstractStamp(
+                                      clipBehavior: Clip.antiAlias,
+                                      child: slot.photo != null
+                                          ? Image(
+                                              image: PhotoImageProviders
+                                                  .stillForTier(
+                                                slot.photo!.assetPath,
+                                                tier: PhotoDecodeTier.microGrid,
+                                                logicalScreenWidth:
+                                                    screenWidth / 3,
+                                                devicePixelRatio: dpr,
+                                                isAnimated:
+                                                    slot.photo!.isAnimatedImage,
+                                              ),
+                                              fit: BoxFit.cover,
+                                              gaplessPlayback: true,
+                                              errorBuilder: (_, _, _) =>
+                                                  _buildAbstractStamp(
+                                                theme: theme,
+                                                code: slot.item.codeLabel,
+                                                isVault: false,
+                                              ),
+                                            )
+                                          : _buildAbstractStamp(
                                               theme: theme,
                                               code: slot.item.codeLabel,
-                                              isVault: false,
+                                              isVault: slot.isVault,
                                             ),
-                                          )
-                                        : _buildAbstractStamp(
-                                            theme: theme,
-                                            code: slot.item.codeLabel,
-                                            isVault: slot.isVault,
-                                          ),
-                                  );
-                                },
+                                    );
+                                  },
+                                ),
                               ),
                             ],
                             const SizedBox(height: 12),

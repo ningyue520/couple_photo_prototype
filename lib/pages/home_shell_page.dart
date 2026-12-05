@@ -26,6 +26,7 @@ import '../widgets/create_album_sheet.dart';
 import '../widgets/gallery_page_route.dart';
 import '../widgets/gallery_settings_sheet.dart';
 import '../widgets/glass_toast.dart';
+import '../widgets/keep_alive_tab_stage.dart';
 import '../widgets/liquid_glass.dart';
 import '../widgets/memory_search_sheet.dart';
 import '../widgets/photo_zoom_route.dart';
@@ -33,6 +34,7 @@ import '../widgets/silk_shader_canvas.dart';
 import '../widgets/spring_pressable.dart';
 import '../widgets/surface_texture_layer.dart';
 import '../widgets/theme_palette_sheet.dart';
+import '../widgets/theme_transition_scope.dart';
 import '../widgets/wax_envelope_reveal_dialog.dart';
 import '../widgets/widget_studio_sheet.dart';
 import 'album_page.dart';
@@ -87,7 +89,6 @@ class _HomeShellPageState extends State<HomeShellPage>
   final ValueNotifier<bool> _dockDimmed = ValueNotifier<bool>(false);
 
   HomeTab _activeTab = HomeTab.albums;
-  int _tabSwitchEpoch = 0;
   TimelineFilter _timelineFilter = TimelineFilter.all;
   String _selectedCategory = '全部';
   String? _focusedAlbumId;
@@ -919,7 +920,6 @@ class _HomeShellPageState extends State<HomeShellPage>
         if (_activeTab != HomeTab.moments) {
           setState(() {
             _activeTab = HomeTab.moments;
-            _tabSwitchEpoch += 1;
             _isTimelineSelecting = false;
             _selectedCompositeKeys.clear();
           });
@@ -930,7 +930,6 @@ class _HomeShellPageState extends State<HomeShellPage>
         if (_activeTab != HomeTab.timeline) {
           setState(() {
             _activeTab = HomeTab.timeline;
-            _tabSwitchEpoch += 1;
           });
         }
         return;
@@ -2338,11 +2337,10 @@ class _HomeShellPageState extends State<HomeShellPage>
 
   @override
   Widget build(BuildContext context) {
+    // V9.0-M1 细粒度重建隔离：顶层壳体仅订阅 libraryStore，
+    // 彻底阻断看图/单卡点心导致的整个首页 Shell 与非相关 Tab 重建。
     return AnimatedBuilder(
-      animation: Listenable.merge(<Listenable>[
-        widget.libraryStore,
-        widget.interactionStore.totalExtraHeartsNotifier,
-      ]),
+      animation: widget.libraryStore,
       builder: (context, _) {
         final store = widget.libraryStore;
         final tabs = _categoryTabs(store);
@@ -2350,10 +2348,17 @@ class _HomeShellPageState extends State<HomeShellPage>
             tabs.contains(_selectedCategory) ? _selectedCategory : '全部';
 
         final allEntries = store.allPhotoEntries();
-        final filteredTimeline = _filteredTimelineEntries(allEntries);
+        final List<LibraryPhotoEntry> activeTimelineEntries =
+            _activeTab == HomeTab.timeline
+                ? _filteredTimelineEntries(allEntries)
+                : const <LibraryPhotoEntry>[];
         final bool effectiveTimelineSelecting =
-            _isTimelineSelecting && filteredTimeline.isNotEmpty;
-        if (_isTimelineSelecting && filteredTimeline.isEmpty) {
+            _activeTab == HomeTab.timeline &&
+            _isTimelineSelecting &&
+            activeTimelineEntries.isNotEmpty;
+        if (_activeTab == HomeTab.timeline &&
+            _isTimelineSelecting &&
+            activeTimelineEntries.isEmpty) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (!mounted) return;
             if (_isTimelineSelecting) {
@@ -2364,11 +2369,13 @@ class _HomeShellPageState extends State<HomeShellPage>
             }
           });
         }
-        final theme = _resolveCurrentTheme(filteredTimeline);
+        final resolvedTargetTheme = _resolveCurrentTheme(activeTimelineEntries);
         const tilt = Offset.zero;
         final safeBottom = MediaQuery.paddingOf(context).bottom;
 
-        return PopScope(
+        return AdaptiveThemeTransition(
+          theme: resolvedTargetTheme,
+          builder: (context, theme) => PopScope(
           canPop: !(_activeTab == HomeTab.timeline && effectiveTimelineSelecting),
           onPopInvokedWithResult: (didPop, _) {
             if (!didPop &&
@@ -2436,187 +2443,121 @@ class _HomeShellPageState extends State<HomeShellPage>
                     ),
                   ),
                 ),
-                AnimatedSwitcher(
-                  duration: AppMotion.reduceMotionOf(context)
-                      ? AppMotion.reducedMotionFade
-                      : const Duration(milliseconds: 260),
-                  switchInCurve: Curves.easeOutCubic,
-                  switchOutCurve: Curves.easeInCubic,
-                  child: KeyedSubtree(
-                    key: ValueKey<String>(
-                      'home_tab_${_activeTab.name}_$_tabSwitchEpoch',
-                    ),
-                    child: _activeTab == HomeTab.albums
-                        ? _HomeAlbumsTabView(
-                            tabs: tabs,
-                            selectedCategory: effectiveCategory,
-                            categoryPageValue: _categoryPageValue,
+                KeepAliveTabStage<HomeTab>(
+                  values: HomeTab.values,
+                  activeTab: _activeTab,
+                  duration: AppMotion.quickSwitch,
+                  tabBuilder: (context, tab, isActive) {
+                    return switch (tab) {
+                      HomeTab.albums => _HomeAlbumsTabView(
+                          tabs: tabs,
+                          selectedCategory: effectiveCategory,
+                          categoryPageValue: _categoryPageValue,
+                          theme: theme,
+                          atmosphere: store.themeAtmosphere,
+                          coupleLabel: store.coupleLabel,
+                          togetherDays: store.togetherDays,
+                          albumCount: store.albums.length,
+                          totalPhotoCount: allEntries.length,
+                          onSearchTap: () => _openSearchSheet(theme),
+                          onAtmosphereTap: () =>
+                              _openThemePaletteSheet(theme),
+                          onSettingsTap: () => _openSettingsSheet(theme),
+                          onVaultSecretTrigger: () =>
+                              _openVaultEntry(theme),
+                          statusBanner: _buildSystemStatusBanners(theme),
+                          onCoupleProfileTap: () =>
+                              showCoupleAnniversarySheet(
+                            context,
+                            libraryStore: store,
                             theme: theme,
-                            atmosphere: store.themeAtmosphere,
-                            coupleLabel: store.coupleLabel,
-                            togetherDays: store.togetherDays,
-                            albumCount: store.albums.length,
-                            totalPhotoCount: allEntries.length,
-                            onSearchTap: () => _openSearchSheet(theme),
-                            onAtmosphereTap: () =>
-                                _openThemePaletteSheet(theme),
-                            onSettingsTap: () => _openSettingsSheet(theme),
-                            onVaultSecretTrigger: () =>
-                                _openVaultEntry(theme),
-                            statusBanner: _buildSystemStatusBanners(theme),
-                            onCoupleProfileTap: () =>
-                                showCoupleAnniversarySheet(
+                            initialTab: CoupleHubTab.profile,
+                            ritualsStore: _effectiveRitualsStore,
+                          ),
+                          onSelectCategory: (cat) => _selectCategoryTab(cat),
+                          onLongPressCategory: (cat) =>
+                              _showCategoryContextMenu(cat, theme),
+                          onAddCategoryTap: () {
+                            showCategoryManagerSheet(
                               context,
                               libraryStore: store,
                               theme: theme,
-                              initialTab: CoupleHubTab.profile,
-                              ritualsStore: _effectiveRitualsStore,
-                            ),
-                            onSelectCategory: (cat) => _selectCategoryTab(cat),
-                            onLongPressCategory: (cat) =>
-                                _showCategoryContextMenu(cat, theme),
-                            onAddCategoryTap: () {
-                              showCategoryManagerSheet(
-                                context,
-                                libraryStore: store,
-                                theme: theme,
-                                onCategoryRenamed: (oldName, newName) {
-                                  if ((_selectedCategory == oldName ||
-                                          _selectedCategory == newName) &&
-                                      mounted) {
-                                    setState(() => _selectedCategory = newName);
-                                  }
-                                },
-                              );
-                            },
-                            onPageCategoryChanged: (cat) {
-                              if (_selectedCategory != cat) {
-                                setState(() => _selectedCategory = cat);
-                              }
-                            },
-                            pageBuilder: (ctx, category) =>
-                                _buildCategoryGalleryPage(
-                              ctx,
-                              category: category,
-                              theme: theme,
-                              tilt: tilt,
-                              safeBottom: safeBottom,
-                            ),
-                          )
-                        : _activeTab == HomeTab.moments
-                            ? HomeMomentsTab(
-                                theme: theme,
-                                libraryStore: store,
-                                interactionStore: widget.interactionStore,
-                                ritualsStore: _effectiveRitualsStore,
-                                safeBottom: safeBottom,
-                                onOpenPhotoEntries: (entries, index) =>
-                                    _openPhotoEntriesViewer(
-                                  entries,
-                                  index,
-                                  resolveRect: null,
-                                ),
-                                onPlayDayEntries: _playDayMemories,
-                                onOpenTheaterHub: _openMomentsTheaterHub,
-                                onOpenWidgetStudio: () =>
-                                    _openWidgetStudio(theme),
-                                onOpenBucketList: () => openLoveBucketListPage(
-                                  context,
-                                  theme: theme,
-                                  libraryStore: store,
-                                  interactionStore: widget.interactionStore,
-                                  ritualsStore: _effectiveRitualsStore,
-                                ),
-                                onOpenFootprintAndAnnual: () =>
-                                    openFootprintAndAnnualPage(
-                                  context,
-                                  theme: theme,
-                                  libraryStore: store,
-                                  interactionStore: widget.interactionStore,
-                                  ritualsStore: _effectiveRitualsStore,
-                                ),
-                                onOpenTimeCapsules: () =>
-                                    _openTimeCapsules(theme),
-                                onTapDayCapsule: (capsule) =>
-                                    _handleTapMomentsDayCapsule(theme, capsule),
-                                onOpenAnniversaries: () =>
-                                    showCoupleAnniversarySheet(
-                                  context,
-                                  libraryStore: store,
-                                  theme: theme,
-                                  initialTab: CoupleHubTab.anniversaries,
-                                  ritualsStore: _effectiveRitualsStore,
-                                ),
-                                onScrollDelta: _handleScrollDelta,
-                              )
-                            : HomeTimelineView(
-                            theme: theme,
-                            interactionStore: widget.interactionStore,
-                            filteredEntries: filteredTimeline,
-                            gridColumns: _gridColumns,
-                            timelineFilter: _timelineFilter,
-                            isSelecting: effectiveTimelineSelecting,
-                            selectedCompositeKeys: _selectedCompositeKeys,
-                            hiddenSourcePhotoId: _hiddenSourcePhotoId,
-                            safeBottom: safeBottom,
-                            compositeKeyFor: _compositeKey,
-                            onScrollMetricsChanged: _handleScrollDelta,
-                            onGridColumnsChanged: (cols) =>
-                                setState(() => _gridColumns = cols),
-                            onToggleSelecting: () => setState(() {
-                              if (!_isTimelineSelecting &&
-                                  filteredTimeline.isEmpty) {
-                                return;
-                              }
-                              _isTimelineSelecting = !_isTimelineSelecting;
-                              if (!_isTimelineSelecting) {
-                                _selectedCompositeKeys.clear();
-                              }
-                            }),
-                            onFilterChanged: (filter) => setState(() {
-                              _timelineFilter = filter;
-                              _selectedCompositeKeys.clear();
-                              if (_filteredTimelineEntries(allEntries).isEmpty) {
-                                _isTimelineSelecting = false;
-                              }
-                            }),
-                            onEmptyActionTap: () {
-                              if (_timelineFilter == TimelineFilter.all) {
-                                if (_isTimelineSelecting) {
-                                  setState(() {
-                                    _isTimelineSelecting = false;
-                                    _selectedCompositeKeys.clear();
-                                  });
+                              onCategoryRenamed: (oldName, newName) {
+                                if ((_selectedCategory == oldName ||
+                                        _selectedCategory == newName) &&
+                                    mounted) {
+                                  setState(() => _selectedCategory = newName);
                                 }
-                                _handleQuickImportFromTimeline(theme);
-                              } else {
-                                setState(() {
-                                  _timelineFilter = TimelineFilter.all;
-                                  _isTimelineSelecting = false;
-                                  _selectedCompositeKeys.clear();
-                                });
-                              }
-                            },
-                            onToggleSelectEntry: (cKey, selected) => setState(() {
-                              if (selected) {
-                                _selectedCompositeKeys.remove(cKey);
-                              } else {
-                                _selectedCompositeKeys.add(cKey);
-                              }
-                            }),
-                            onStartSelectEntry: (cKey) => setState(() {
-                              _isTimelineSelecting = true;
-                              _selectedCompositeKeys.add(cKey);
-                            }),
-                            onOpenPhotoWithRect:
-                                (entries, index, resolveRect) =>
-                                    _openPhotoEntriesViewer(
-                              entries,
-                              index,
-                              resolveRect: resolveRect,
-                            ),
+                              },
+                            );
+                          },
+                          onPageCategoryChanged: (cat) {
+                            if (_selectedCategory != cat) {
+                              setState(() => _selectedCategory = cat);
+                            }
+                          },
+                          pageBuilder: (ctx, category) =>
+                              _buildCategoryGalleryPage(
+                            ctx,
+                            category: category,
+                            theme: theme,
+                            tilt: tilt,
+                            safeBottom: safeBottom,
                           ),
-                  ),
+                        ),
+                      HomeTab.moments => HomeMomentsTab(
+                          theme: theme,
+                          libraryStore: store,
+                          interactionStore: widget.interactionStore,
+                          ritualsStore: _effectiveRitualsStore,
+                          safeBottom: safeBottom,
+                          onOpenPhotoEntries: (entries, index) =>
+                              _openPhotoEntriesViewer(
+                            entries,
+                            index,
+                            resolveRect: null,
+                          ),
+                          onPlayDayEntries: _playDayMemories,
+                          onOpenTheaterHub: _openMomentsTheaterHub,
+                          onOpenWidgetStudio: () =>
+                              _openWidgetStudio(theme),
+                          onOpenBucketList: () => openLoveBucketListPage(
+                            context,
+                            theme: theme,
+                            libraryStore: store,
+                            interactionStore: widget.interactionStore,
+                            ritualsStore: _effectiveRitualsStore,
+                          ),
+                          onOpenFootprintAndAnnual: () =>
+                              openFootprintAndAnnualPage(
+                            context,
+                            theme: theme,
+                            libraryStore: store,
+                            interactionStore: widget.interactionStore,
+                            ritualsStore: _effectiveRitualsStore,
+                          ),
+                          onOpenTimeCapsules: () =>
+                              _openTimeCapsules(theme),
+                          onTapDayCapsule: (capsule) =>
+                              _handleTapMomentsDayCapsule(theme, capsule),
+                          onOpenAnniversaries: () =>
+                              showCoupleAnniversarySheet(
+                            context,
+                            libraryStore: store,
+                            theme: theme,
+                            initialTab: CoupleHubTab.anniversaries,
+                            ritualsStore: _effectiveRitualsStore,
+                          ),
+                          onScrollDelta: _handleScrollDelta,
+                        ),
+                      HomeTab.timeline => _buildTimelineTabBody(
+                          theme: theme,
+                          allEntries: allEntries,
+                          safeBottom: safeBottom,
+                          isActive: isActive,
+                        ),
+                    };
+                  },
                 ),
                 Positioned(
                   left: 18,
@@ -2671,7 +2612,6 @@ class _HomeShellPageState extends State<HomeShellPage>
                                   _dockDimmed.value = false;
                                   setState(() {
                                     _activeTab = tab;
-                                    _tabSwitchEpoch += 1;
                                     if (tab != HomeTab.timeline) {
                                       _isTimelineSelecting = false;
                                       _selectedCompositeKeys.clear();
@@ -2691,6 +2631,7 @@ class _HomeShellPageState extends State<HomeShellPage>
               ],
             ),
           ),
+        ),
         ),
         );
       },
@@ -2969,6 +2910,96 @@ class _HomeShellPageState extends State<HomeShellPage>
               ),
             );
           },
+        );
+      },
+    );
+  }
+
+  static final ValueNotifier<int> _inertListenable = ValueNotifier<int>(0);
+
+  /// 「照片」Tab 局部作用域构建：始终保持固定 Widget 树深度避免切换筛选时重挂载 `HomeTimelineView`，
+  /// 仅在激活且处于「心动 / 悄悄话」筛选时才订阅 `interactionStore`，其余状态绑定静态空 Listenable 零重建。
+  Widget _buildTimelineTabBody({
+    required AdaptivePhotoTheme theme,
+    required List<LibraryPhotoEntry> allEntries,
+    required double safeBottom,
+    required bool isActive,
+  }) {
+    final bool needsInteractionScope =
+        isActive &&
+        (_timelineFilter == TimelineFilter.hearts ||
+            _timelineFilter == TimelineFilter.whispers);
+    return AnimatedBuilder(
+      animation: needsInteractionScope
+          ? widget.interactionStore
+          : _inertListenable,
+      builder: (context, _) {
+        final filteredTimeline = _filteredTimelineEntries(allEntries);
+        final bool effectiveSelecting =
+            isActive && _isTimelineSelecting && filteredTimeline.isNotEmpty;
+        return HomeTimelineView(
+          theme: theme,
+          interactionStore: widget.interactionStore,
+          filteredEntries: filteredTimeline,
+          gridColumns: _gridColumns,
+          timelineFilter: _timelineFilter,
+          isSelecting: effectiveSelecting,
+          selectedCompositeKeys: _selectedCompositeKeys,
+          hiddenSourcePhotoId: _hiddenSourcePhotoId,
+          safeBottom: safeBottom,
+          compositeKeyFor: _compositeKey,
+          onScrollMetricsChanged: _handleScrollDelta,
+          onGridColumnsChanged: (cols) => setState(() => _gridColumns = cols),
+          onToggleSelecting: () => setState(() {
+            if (!_isTimelineSelecting && filteredTimeline.isEmpty) {
+              return;
+            }
+            _isTimelineSelecting = !_isTimelineSelecting;
+            if (!_isTimelineSelecting) {
+              _selectedCompositeKeys.clear();
+            }
+          }),
+          onFilterChanged: (filter) => setState(() {
+            _timelineFilter = filter;
+            _selectedCompositeKeys.clear();
+            if (_filteredTimelineEntries(allEntries).isEmpty) {
+              _isTimelineSelecting = false;
+            }
+          }),
+          onEmptyActionTap: () {
+            if (_timelineFilter == TimelineFilter.all) {
+              if (_isTimelineSelecting) {
+                setState(() {
+                  _isTimelineSelecting = false;
+                  _selectedCompositeKeys.clear();
+                });
+              }
+              _handleQuickImportFromTimeline(theme);
+            } else {
+              setState(() {
+                _timelineFilter = TimelineFilter.all;
+                _isTimelineSelecting = false;
+                _selectedCompositeKeys.clear();
+              });
+            }
+          },
+          onToggleSelectEntry: (cKey, selected) => setState(() {
+            if (selected) {
+              _selectedCompositeKeys.remove(cKey);
+            } else {
+              _selectedCompositeKeys.add(cKey);
+            }
+          }),
+          onStartSelectEntry: (cKey) => setState(() {
+            _isTimelineSelecting = true;
+            _selectedCompositeKeys.add(cKey);
+          }),
+          onOpenPhotoWithRect: (entries, index, resolveRect) =>
+              _openPhotoEntriesViewer(
+            entries,
+            index,
+            resolveRect: resolveRect,
+          ),
         );
       },
     );

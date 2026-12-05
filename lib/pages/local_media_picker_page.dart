@@ -12,6 +12,7 @@ import '../theme/theme_typography.dart';
 import '../widgets/album_action_sheets.dart';
 import '../widgets/create_album_sheet.dart';
 import '../widgets/glass_toast.dart';
+import '../widgets/lazy_layout_helpers.dart';
 import '../widgets/spring_pressable.dart';
 
 /// 内置全分类相册选图器的返回结果：已安全拷贝至私有目录的照片记录与目标相册 ID。
@@ -1111,6 +1112,7 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
     return GridView.builder(
       key: const Key('local_picker_media_grid'),
       controller: _scrollController,
+      scrollCacheExtent: const ScrollCacheExtent.viewport(1.0),
       padding: const EdgeInsets.fromLTRB(4, 2, 4, 16),
       gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
         crossAxisCount: crossAxisCount,
@@ -1803,16 +1805,19 @@ class _BucketPickerSheetState extends State<_BucketPickerSheet> {
                           ),
                         ),
                       )
-                    : ListView.separated(
-                        shrinkWrap: true,
-                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 18),
+                    : BoundedLazyList(
                         itemCount: filtered.length,
-                        separatorBuilder: (_, _) => Divider(
-                          height: 0.6,
-                          thickness: 0.6,
-                          color: theme.dividerColor,
-                        ),
-                        itemBuilder: (context, index) {
+                        estimatedItemExtent: 65,
+                        verticalPadding: 18,
+                        child: ListView.separated(
+                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 18),
+                          itemCount: filtered.length,
+                          separatorBuilder: (_, _) => Divider(
+                            height: 0.6,
+                            thickness: 0.6,
+                            color: theme.dividerColor,
+                          ),
+                          itemBuilder: (context, index) {
                           final bucket = filtered[index];
                           final selected =
                               bucket.id == widget.selectedBucketId;
@@ -1886,6 +1891,7 @@ class _BucketPickerSheetState extends State<_BucketPickerSheet> {
                             ),
                           );
                         },
+                      ),
                       ),
               ),
             ],
@@ -1994,16 +2000,19 @@ class _TargetAlbumPickerSheet extends StatelessWidget {
                         ),
                       ),
                     )
-                  : ListView.separated(
-                      shrinkWrap: true,
-                      padding: const EdgeInsets.fromLTRB(18, 4, 18, 18),
+                  : BoundedLazyList(
                       itemCount: albums.length,
-                      separatorBuilder: (_, _) => Divider(
-                        height: 0.6,
-                        thickness: 0.6,
-                        color: theme.dividerColor,
-                      ),
-                      itemBuilder: (context, index) {
+                      estimatedItemExtent: 48,
+                      verticalPadding: 22,
+                      child: ListView.separated(
+                        padding: const EdgeInsets.fromLTRB(18, 4, 18, 18),
+                        itemCount: albums.length,
+                        separatorBuilder: (_, _) => Divider(
+                          height: 0.6,
+                          thickness: 0.6,
+                          color: theme.dividerColor,
+                        ),
+                        itemBuilder: (context, index) {
                         final album = albums[index];
                         final selected = album.albumId == selectedAlbumId;
                         return InkWell(
@@ -2058,6 +2067,7 @@ class _TargetAlbumPickerSheet extends StatelessWidget {
                           ),
                         );
                       },
+                    ),
                     ),
             ),
           ],

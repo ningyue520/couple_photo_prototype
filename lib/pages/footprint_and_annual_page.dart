@@ -17,6 +17,7 @@ import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
 import '../widgets/glass_toast.dart';
+import '../widgets/lazy_layout_helpers.dart';
 import '../widgets/spring_pressable.dart';
 import 'photo_viewer_page.dart';
 
@@ -945,17 +946,12 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
               ),
             ),
           ),
-        GridView.builder(
-          shrinkWrap: true,
-          physics: const NeverScrollableScrollPhysics(),
-          itemCount: displayEntries.length,
-          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-            crossAxisCount: 3,
-            mainAxisSpacing: 8,
-            crossAxisSpacing: 8,
-            childAspectRatio: 0.86,
-          ),
-          itemBuilder: (context, index) {
+        StaticMatrixGrid(
+          crossAxisCount: 3,
+          mainAxisSpacing: 8,
+          crossAxisSpacing: 8,
+          childAspectRatio: 0.86,
+          children: List<Widget>.generate(displayEntries.length, (index) {
             final entry = displayEntries[index];
             return GestureDetector(
               onTap: () => isSecretMode
@@ -1022,7 +1018,7 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
                 ),
               ),
             );
-          },
+          }),
         ),
       ],
     );
@@ -1755,13 +1751,16 @@ class _CityPickerBottomSheetState extends State<_CityPickerBottomSheet> {
                 ),
               ),
               Flexible(
-                child: ListView.separated(
-                  shrinkWrap: true,
-                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                child: BoundedLazyList(
                   itemCount: matches.length,
-                  separatorBuilder: (_, _) =>
-                      Container(height: 0.6, color: pack.cardBorder),
-                  itemBuilder: (context, index) {
+                  estimatedItemExtent: 46,
+                  verticalPadding: 16,
+                  child: ListView.separated(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                    itemCount: matches.length,
+                    separatorBuilder: (_, _) =>
+                        Container(height: 0.6, color: pack.cardBorder),
+                    itemBuilder: (context, index) {
                     final city = matches[index];
                     return InkWell(
                       key: Key('footprint_city_option_${city.name}'),
@@ -1799,6 +1798,7 @@ class _CityPickerBottomSheetState extends State<_CityPickerBottomSheet> {
                       ),
                     );
                   },
+                ),
                 ),
               ),
             ],

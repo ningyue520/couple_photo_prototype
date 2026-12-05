@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -8,6 +7,7 @@ import '../data/love_bucket_list_catalog.dart';
 import '../models/bucket_list_model.dart';
 import '../models/rituals_model.dart';
 import '../models/time_capsule_model.dart';
+import '../utils/background_json_codec.dart';
 import 'album_library_store.dart';
 import 'diagnostic_log_service.dart';
 
@@ -795,7 +795,7 @@ class RitualsStore extends ChangeNotifier {
 
     if (raw != null && raw.trim().isNotEmpty) {
       try {
-        final decoded = jsonDecode(raw);
+        final decoded = await BackgroundJsonCodec.decode(raw);
         _state = RitualsState.fromJson(decoded);
       } catch (_) {
         // 损坏或旧残片时安全回落默认态，不阻断启动
@@ -877,9 +877,22 @@ class RitualsStore extends ChangeNotifier {
       final targetVersion = _version;
       final String payload;
       try {
-        payload = jsonEncode(_state.toJson());
+        final snapshotJson = _state.toJson();
+        final complexity =
+            _state.timeCapsules.length * 4 +
+            ((_state.bucketList?['completions'] is Map)
+                ? (_state.bucketList!['completions'] as Map).length * 2
+                : 0);
+        payload = await BackgroundJsonCodec.encode(
+          snapshotJson,
+          complexityHint: complexity,
+        );
       } catch (_) {
         break;
+      }
+      if (_disposed) break;
+      if (_version != targetVersion) {
+        continue;
       }
       final writeTask = _writeRaw(payload, targetVersion);
       _writeFuture = writeTask;

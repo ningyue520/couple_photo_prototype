@@ -1,0 +1,464 @@
+import 'package:couple_photo_prototype/models/album_model.dart';
+import 'package:couple_photo_prototype/pages/home_shell_page.dart';
+import 'package:couple_photo_prototype/services/album_library_store.dart';
+import 'package:couple_photo_prototype/services/memory_interaction_store.dart';
+import 'package:couple_photo_prototype/services/rituals_store.dart';
+import 'package:couple_photo_prototype/theme/app_theme.dart';
+import 'package:couple_photo_prototype/theme/gallery_theme_pack.dart';
+import 'package:couple_photo_prototype/utils/background_json_codec.dart';
+import 'package:couple_photo_prototype/widgets/keep_alive_tab_stage.dart';
+import 'package:couple_photo_prototype/widgets/lazy_layout_helpers.dart';
+import 'package:couple_photo_prototype/widgets/photo_zoom_route.dart';
+import 'package:couple_photo_prototype/widgets/theme_transition_scope.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+
+enum _DemoTab { albums, moments, timeline }
+
+class _StatefulProbeTab extends StatefulWidget {
+  const _StatefulProbeTab({
+    required this.label,
+    required this.onInit,
+    required this.onBuild,
+    super.key,
+  });
+
+  final String label;
+  final VoidCallback onInit;
+  final VoidCallback onBuild;
+
+  @override
+  State<_StatefulProbeTab> createState() => _StatefulProbeTabState();
+}
+
+class _StatefulProbeTabState extends State<_StatefulProbeTab> {
+  int _counter = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.onInit();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    widget.onBuild();
+    final tickerEnabled = TickerMode.valuesOf(context).enabled;
+    return Column(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: <Widget>[
+        Text('${widget.label}:$_counter:ticker=$tickerEnabled'),
+        TextButton(
+          key: ValueKey<String>('inc_${widget.label}'),
+          onPressed: () => setState(() => _counter += 1),
+          child: Text('inc_${widget.label}'),
+        ),
+      ],
+    );
+  }
+}
+
+void main() {
+  group('V9.0-M1 BackgroundJsonCodec', () {
+    test('round-trips JSON payload in real async isolate mode', () async {
+      final payload = <String, dynamic>{
+        'schemaVersion': 3,
+        'hearts': <String, int>{
+          for (var i = 0; i < 64; i++) 'photo_$i': i + 1,
+        },
+        'nested': <String, Object>{'title': '与你同框 V9.0', 'count': 64},
+      };
+      final encoded = await BackgroundJsonCodec.encode(
+        payload,
+        forceBackground: true,
+      );
+      final decoded = await BackgroundJsonCodec.decode(
+        encoded,
+        forceBackground: true,
+      );
+      expect(decoded, isA<Map<String, dynamic>>());
+      final map = decoded! as Map<String, dynamic>;
+      expect(map['schemaVersion'], 3);
+      expect((map['hearts'] as Map)['photo_63'], 64);
+      expect((map['nested'] as Map)['title'], '与你同框 V9.0');
+    });
+
+    testWidgets('degrades safely to sync codec inside FakeAsync testWidgets', (
+      tester,
+    ) async {
+      expect(BackgroundJsonCodec.canUseBackgroundIsolate(), isFalse);
+      final encoded = await BackgroundJsonCodec.encode(
+        <String, Object>{'hello': 'world'},
+        forceBackground: true,
+      );
+      final decoded = await BackgroundJsonCodec.decode(
+        encoded,
+        forceBackground: true,
+      );
+      expect((decoded as Map)['hello'], 'world');
+    });
+  });
+
+  group('V9.0-M1 KeepAliveTabStage 懒挂载保活与离屏休眠', () {
+    testWidgets('lazily mounts tabs, preserves state, and disables offstage tickers', (
+      tester,
+    ) async {
+      final initCounts = <_DemoTab, int>{
+        _DemoTab.albums: 0,
+        _DemoTab.moments: 0,
+        _DemoTab.timeline: 0,
+      };
+      var active = _DemoTab.albums;
+      late StateSetter outerSetState;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (context, setState) {
+                outerSetState = setState;
+                return KeepAliveTabStage<_DemoTab>(
+                  values: _DemoTab.values,
+                  activeTab: active,
+                  tabBuilder: (context, tab, isActive) {
+                    return _StatefulProbeTab(
+                      key: ValueKey<String>('probe_${tab.name}'),
+                      label: tab.name,
+                      onInit: () => initCounts[tab] = initCounts[tab]! + 1,
+                      onBuild: () {},
+                    );
+                  },
+                );
+              },
+            ),
+          ),
+        ),
+      );
+
+      // 首次仅挂载 albums，其余两 Tab 懒挂载为 0
+      expect(initCounts[_DemoTab.albums], 1);
+      expect(initCounts[_DemoTab.moments], 0);
+      expect(initCounts[_DemoTab.timeline], 0);
+      expect(find.text('albums:0:ticker=true'), findsOneWidget);
+
+      // 修改 albums 内部计数
+      await tester.tap(find.byKey(const ValueKey<String>('inc_albums')));
+      await tester.pump();
+      expect(find.text('albums:1:ticker=true'), findsOneWidget);
+
+      // 切换至 moments
+      outerSetState(() => active = _DemoTab.moments);
+      await tester.pumpAndSettle();
+
+      expect(initCounts[_DemoTab.moments], 1);
+      expect(initCounts[_DemoTab.timeline], 0);
+      // albums 离屏进入 Offstage，skipOffstage 默认不匹配，但带 skipOffstage=false 可验证保活与 TickerMode 冻结
+      expect(find.text('albums:1:ticker=true'), findsNothing);
+      expect(
+        find.text('albums:1:ticker=false', skipOffstage: false),
+        findsOneWidget,
+      );
+      expect(find.text('moments:0:ticker=true'), findsOneWidget);
+
+      // 切回 albums：State 完好保留且没有再次 initState
+      outerSetState(() => active = _DemoTab.albums);
+      await tester.pumpAndSettle();
+
+      expect(initCounts[_DemoTab.albums], 1);
+      expect(find.text('albums:1:ticker=true'), findsOneWidget);
+      expect(
+        find.text('moments:0:ticker=false', skipOffstage: false),
+        findsOneWidget,
+      );
+    });
+  });
+
+  group('V9.0-M1 LazyLayoutHelpers (zero shrinkWrap)', () {
+    testWidgets('StaticMatrixGrid renders all cells without overflow', (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 320,
+              child: StaticMatrixGrid(
+                crossAxisCount: 3,
+                mainAxisSpacing: 8,
+                crossAxisSpacing: 8,
+                children: List<Widget>.generate(
+                  7,
+                  (i) => Center(child: Text('cell_$i')),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      for (var i = 0; i < 7; i++) {
+        expect(find.text('cell_$i'), findsOneWidget);
+      }
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('BoundedLazyList shrinks for few items and caps for huge lists', (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                BoundedLazyList(
+                  key: const Key('small_bounded'),
+                  itemCount: 2,
+                  estimatedItemExtent: 48,
+                  fallbackMaxHeight: 300,
+                  child: ListView.builder(
+                    itemCount: 2,
+                    itemBuilder: (_, i) => SizedBox(
+                      height: 48,
+                      child: Text('small_$i'),
+                    ),
+                  ),
+                ),
+                BoundedLazyList(
+                  key: const Key('large_bounded'),
+                  itemCount: 500,
+                  estimatedItemExtent: 48,
+                  fallbackMaxHeight: 240,
+                  child: ListView.builder(
+                    itemCount: 500,
+                    itemBuilder: (_, i) => SizedBox(
+                      height: 48,
+                      child: Text('large_$i'),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+
+      final smallSize = tester.getSize(find.byKey(const Key('small_bounded')));
+      final largeSize = tester.getSize(find.byKey(const Key('large_bounded')));
+      expect(smallSize.height, closeTo(96.0, 0.5));
+      expect(largeSize.height, closeTo(240.0, 0.5));
+      // 验证懒加载：第 499 项未被急切构建
+      expect(find.text('large_499'), findsNothing);
+    });
+  });
+
+  group('V9.0-M1 GalleryThemePack.lerp & AdaptiveThemeTransition', () {
+    test('lerp smoothly interpolates colors without midpoint jump', () {
+      const a = GalleryThemePack.warmPaper;
+      const b = GalleryThemePack.eveningCinema;
+      final mid25 = GalleryThemePack.lerp(a, b, 0.25);
+      final mid75 = GalleryThemePack.lerp(a, b, 0.75);
+      expect(mid25.canvasBase, Color.lerp(a.canvasBase, b.canvasBase, 0.25));
+      expect(mid75.canvasBase, Color.lerp(a.canvasBase, b.canvasBase, 0.75));
+      expect(mid25.canvasBase, isNot(equals(a.canvasBase)));
+      expect(mid75.canvasBase, isNot(equals(b.canvasBase)));
+    });
+
+    testWidgets('AdaptiveThemeTransition interpolates smoothly between themes', (
+      tester,
+    ) async {
+      var currentTheme = AdaptivePhotoTheme.fromGalleryTheme(
+        themeId: GalleryThemeId.warmPaper,
+        ambientTintEnabled: false,
+      );
+      late StateSetter update;
+      Color? observedBg;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: StatefulBuilder(
+            builder: (context, setState) {
+              update = setState;
+              return AdaptiveThemeTransition(
+                theme: currentTheme,
+                builder: (context, resolved) {
+                  observedBg = resolved.canvasBase;
+                  return ColoredBox(color: resolved.canvasBase);
+                },
+              );
+            },
+          ),
+        ),
+      );
+
+      expect(observedBg, GalleryThemePack.warmPaper.canvasBase);
+
+      update(() {
+        currentTheme = AdaptivePhotoTheme.fromGalleryTheme(
+          themeId: GalleryThemeId.eveningCinema,
+          ambientTintEnabled: false,
+        );
+      });
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 140));
+      // 过渡中段应为中间插值色，既不等于起点也不等于终点
+      expect(observedBg, isNot(equals(GalleryThemePack.warmPaper.canvasBase)));
+      expect(
+        observedBg,
+        isNot(equals(GalleryThemePack.eveningCinema.canvasBase)),
+      );
+
+      await tester.pumpAndSettle();
+      expect(observedBg, GalleryThemePack.eveningCinema.canvasBase);
+    });
+  });
+
+  group('V9.0-M1 HomeShellPage 重建隔离 & PhotoZoomRoute 惯性退场', () {
+    testWidgets('HomeShellPage isolates heart updates and keeps tabs alive across switches', (
+      tester,
+    ) async {
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      const storageCh = MethodChannel('couple_photo_prototype/storage');
+      const hapticsCh = MethodChannel('couple_photo_prototype/haptics');
+      const ritualsCh = MethodChannel('couple_photo_prototype/rituals_widget');
+      messenger.setMockMethodCallHandler(storageCh, (call) async {
+        if (call.method == 'readDetailed') {
+          return <String, Object?>{'ok': true, 'exists': false};
+        }
+        if (call.method == 'writeDetailed') {
+          return <String, Object?>{'ok': true};
+        }
+        return null;
+      });
+      messenger.setMockMethodCallHandler(hapticsCh, (_) async => null);
+      messenger.setMockMethodCallHandler(ritualsCh, (_) async => <String, Object?>{'ok': true});
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(storageCh, null);
+        messenger.setMockMethodCallHandler(hapticsCh, null);
+        messenger.setMockMethodCallHandler(ritualsCh, null);
+      });
+
+      final libraryStore = AlbumLibraryStore();
+      final interactionStore = MemoryInteractionStore(useDetailedStorage: false);
+      final ritualsStore = RitualsStore();
+      await libraryStore.load();
+      await interactionStore.load();
+      await ritualsStore.load();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: HomeShellPage(
+            libraryStore: libraryStore,
+            interactionStore: interactionStore,
+            ritualsStore: ritualsStore,
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 350));
+
+      // 连续点心不应导致首页壳体异常或崩溃
+      final sampleId = libraryStore.allPhotoEntries().firstOrNull?.photo.id ?? 'p_demo';
+      for (var i = 0; i < 5; i++) {
+        interactionStore.addHearts(sampleId);
+      }
+      await tester.pump(const Duration(milliseconds: 80));
+      expect(tester.takeException(), isNull);
+
+      // 切换到「照片」与「拾光」再切回「相册」，验证懒挂载保活无报错
+      await tester.tap(find.bySemanticsLabel('照片'));
+      await tester.pump(const Duration(milliseconds: 320));
+      expect(find.byKey(const Key('timeline_filter_all')), findsOneWidget);
+      await tester.tap(find.bySemanticsLabel('拾光'));
+      await tester.pump(const Duration(milliseconds: 320));
+      await tester.tap(find.bySemanticsLabel('相册'));
+      await tester.pump(const Duration(milliseconds: 320));
+      expect(tester.takeException(), isNull);
+
+      libraryStore.dispose();
+      interactionStore.dispose();
+      ritualsStore.dispose();
+    });
+
+    testWidgets('PhotoZoomRoute clears stale cached rect and accepts departureVelocity on pop', (
+      tester,
+    ) async {
+      const p1 = PhotoItem(
+        id: 'zoom_p1',
+        assetPath: 'assets/fake_1.jpg',
+        timeLabel: '10:00',
+        caption: 'first',
+        aspectHint: '1.0',
+      );
+      const p2 = PhotoItem(
+        id: 'zoom_p2',
+        assetPath: 'assets/fake_2.jpg',
+        timeLabel: '11:00',
+        caption: 'second',
+        aspectHint: '1.5',
+      );
+      final hidden = ValueNotifier<String?>(null);
+      final handle = PhotoZoomHandle(
+        initialPhoto: p1,
+        initialProvider: MemoryImage(_tinyPngBytes),
+        sourceRadius: 12,
+      );
+      final rectMap = <String, Rect>{
+        'zoom_p1': const Rect.fromLTWH(20, 80, 120, 120),
+        'zoom_p2': const Rect.fromLTWH(160, 220, 120, 120),
+      };
+
+      late BuildContext hostContext;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (context) {
+              hostContext = context;
+              return const Scaffold(body: Center(child: Text('host')));
+            },
+          ),
+        ),
+      );
+
+      final route = PhotoZoomRoute(
+        handle: handle,
+        resolveSourceRect: (id) => rectMap[id],
+        hiddenPhotoIdNotifier: hidden,
+        pageBuilder: (context, animation, hideNotifier) =>
+            const Scaffold(body: Center(child: Text('viewer_body'))),
+      );
+
+      Navigator.of(hostContext).push(route);
+      await tester.pumpAndSettle();
+      expect(find.text('viewer_body'), findsOneWidget);
+
+      // 模拟看图页左右切到 p2，并携带下拉松手速度退出
+      handle.activePhoto = p2;
+      handle.activeProvider = MemoryImage(_tinyPngBytes);
+      handle.departureVisualRect = const Rect.fromLTWH(40, 200, 280, 200);
+      handle.departureVelocity = const Offset(120, 920);
+
+      Navigator.of(hostContext).pop();
+      await tester.pump(const Duration(milliseconds: 90));
+      expect(hidden.value, 'zoom_p2');
+      await tester.pumpAndSettle();
+      expect(hidden.value, isNull);
+      expect(find.text('host'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      hidden.dispose();
+    });
+  });
+}
+
+// 1x1 合法透明 PNG 字节，供离线内存图单测零文件 IO 渲染。
+final _tinyPngBytes = Uint8List.fromList(<int>[
+  0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+  0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+  0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+  0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+  0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41,
+  0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+  0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+  0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+  0x42, 0x60, 0x82,
+]);

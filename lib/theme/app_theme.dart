@@ -147,6 +147,12 @@ class AppTheme {
         elevation: 0,
         scrolledUnderElevation: 0,
       ),
+      bottomSheetTheme: BottomSheetThemeData(
+        backgroundColor: Colors.transparent,
+        surfaceTintColor: Colors.transparent,
+        modalBarrierColor: Colors.black.withValues(alpha: 0.42),
+        clipBehavior: Clip.antiAlias,
+      ),
     );
   }
 }
@@ -527,7 +533,9 @@ class AdaptivePhotoTheme {
       accent: Color.lerp(a.accent, b.accent, v)!,
       isLight: lf >= 0.5,
       lightFactor: lf,
-      themePack: v < 0.5 ? a.themePack : b.themePack,
+      themePack: (a.themePack == null && b.themePack == null)
+          ? null
+          : GalleryThemePack.lerp(a.pack, b.pack, v),
     );
   }
 

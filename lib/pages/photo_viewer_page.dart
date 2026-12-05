@@ -1293,8 +1293,9 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       return;
     }
     _trackingPointer = null;
-    final double releaseVelocityY =
-        _velocityTracker?.getVelocity().pixelsPerSecond.dy ?? 0.0;
+    final Offset releaseVelocity =
+        _velocityTracker?.getVelocity().pixelsPerSecond ?? Offset.zero;
+    final double releaseVelocityY = releaseVelocity.dy;
     _velocityTracker = null;
 
     if (_isDraggingFlipDown) {
@@ -1310,7 +1311,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       final bool shouldDismiss =
           pull.offset.dy > 84.0 || releaseVelocityY > 460.0;
       if (shouldDismiss) {
-        _exitViewerWithCurrentRect();
+        _exitViewerWithCurrentRect(departureVelocity: releaseVelocity);
       } else {
         _springBackPull(velocityY: releaseVelocityY);
       }
@@ -1394,7 +1395,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     }
   }
 
-  void _exitViewerWithCurrentRect() {
+  void _exitViewerWithCurrentRect({Offset? departureVelocity}) {
     if (_isFlipped) {
       _snapFlipTo(false);
       return;
@@ -1410,6 +1411,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       if (widget.zoomHandle != null) {
         widget.zoomHandle!.departureVisualRect =
             _currentDisplayImageRect(activePhoto);
+        widget.zoomHandle!.departureVelocity = departureVelocity;
       }
       if (!AppMotion.reduceMotionOf(context)) {
         widget.zoomHandle?.touchedPhotoIds.add(activePhoto.id);
@@ -2249,7 +2251,10 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                           ? 1.0
                           : (1.0 - pull.offset.dy / (screenSize.height * 0.45))
                               .clamp(0.0, 1.0);
-                      return Opacity(opacity: pullFade, child: bgChild);
+                      return FadeTransition(
+                        opacity: AlwaysStoppedAnimation<double>(pullFade),
+                        child: bgChild,
+                      );
                     },
                     child: AnimatedBuilder(
                       animation: _pageController,

@@ -15,6 +15,7 @@ import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
 import 'glass_toast.dart';
+import 'lazy_layout_helpers.dart';
 import 'spring_pressable.dart';
 
 /// 恋爱小事点亮选图与见证卡结果。
@@ -711,36 +712,40 @@ class _BucketPhotoPickerSheetBodyState
                     ),
                   )
                 else
-                  GridView.builder(
-                    key: const Key('bucket_picker_all_grid'),
-                    shrinkWrap: true,
-                    physics: const NeverScrollableScrollPhysics(),
-                    itemCount: publicEntries.length,
-                    gridDelegate:
-                        const SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: 4,
-                      crossAxisSpacing: 6,
-                      mainAxisSpacing: 6,
+                  BoundedLazyList(
+                    itemCount: (publicEntries.length + 3) ~/ 4,
+                    estimatedItemExtent: (screenWidth - 40 - 18) / 4 + 6,
+                    fallbackMaxHeight: 280,
+                    child: GridView.builder(
+                      key: const Key('bucket_picker_all_grid'),
+                      physics: const BouncingScrollPhysics(),
+                      itemCount: publicEntries.length,
+                      gridDelegate:
+                          const SliverGridDelegateWithFixedCrossAxisCount(
+                        crossAxisCount: 4,
+                        crossAxisSpacing: 6,
+                        mainAxisSpacing: 6,
+                      ),
+                      itemBuilder: (context, idx) {
+                        final entry = publicEntries[idx];
+                        final selected = !_textOnly &&
+                            _selectedEntry?.photo.id == entry.photo.id;
+                        final boundTitle = _boundItemTitleFor(entry.photo.id);
+                        return _PickerThumbTile(
+                          key: ValueKey<String>(
+                            'bucket_all_photo_${entry.photo.id}',
+                          ),
+                          entry: entry,
+                          selected: selected,
+                          alreadyBound: boundTitle != null,
+                          size: null,
+                          theme: theme,
+                          screenWidth: screenWidth,
+                          dpr: dpr,
+                          onTap: () => _selectPhoto(entry),
+                        );
+                      },
                     ),
-                    itemBuilder: (context, idx) {
-                      final entry = publicEntries[idx];
-                      final selected = !_textOnly &&
-                          _selectedEntry?.photo.id == entry.photo.id;
-                      final boundTitle = _boundItemTitleFor(entry.photo.id);
-                      return _PickerThumbTile(
-                        key: ValueKey<String>(
-                          'bucket_all_photo_${entry.photo.id}',
-                        ),
-                        entry: entry,
-                        selected: selected,
-                        alreadyBound: boundTitle != null,
-                        size: null,
-                        theme: theme,
-                        screenWidth: screenWidth,
-                        dpr: dpr,
-                        onTap: () => _selectPhoto(entry),
-                      );
-                    },
                   ),
                 const SizedBox(height: 12),
 

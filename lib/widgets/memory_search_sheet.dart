@@ -13,6 +13,7 @@ import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
 import 'gallery_page_route.dart';
+import 'lazy_layout_helpers.dart';
 import 'liquid_glass.dart';
 import 'spring_pressable.dart';
 
@@ -748,43 +749,48 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
       ),
     );
 
-    return ListView.builder(
-      shrinkWrap: true,
-      itemCount: albumRows + (photos.isEmpty ? 0 : photos.length + 1),
-      itemBuilder: (context, index) {
-        if (index < albumRows) {
-          if (index == 0) return heading('匹配的影集（${albums.length}）');
-          if (index == albumRows - 1) return const SizedBox(height: 12);
-          final album = albums[index - 1];
-          return _SearchAlbumRow(
-            album: album,
+    final totalItems = albumRows + (photos.isEmpty ? 0 : photos.length + 1);
+    return BoundedLazyList(
+      itemCount: totalItems,
+      estimatedItemExtent: 68,
+      fallbackMaxHeight: 420,
+      child: ListView.builder(
+        itemCount: totalItems,
+        itemBuilder: (context, index) {
+          if (index < albumRows) {
+            if (index == 0) return heading('匹配的影集（${albums.length}）');
+            if (index == albumRows - 1) return const SizedBox(height: 12);
+            final album = albums[index - 1];
+            return _SearchAlbumRow(
+              album: album,
+              query: query,
+              theme: theme,
+              dpr: dpr,
+              onTap: () {
+                Navigator.of(context).pop();
+                widget.onOpenAlbum(album);
+              },
+            );
+          }
+          if (index == albumRows) {
+            return heading('匹配的瞬间与悄悄话（${photos.length}）');
+          }
+          final photoIndex = index - albumRows - 1;
+          return _SearchPhotoRow(
+            item: photos[photoIndex],
             query: query,
             theme: theme,
             dpr: dpr,
             onTap: () {
+              final entries = photos
+                  .map((photo) => photo.entry)
+                  .toList(growable: false);
               Navigator.of(context).pop();
-              widget.onOpenAlbum(album);
+              widget.onOpenPhoto(entries, photoIndex);
             },
           );
-        }
-        if (index == albumRows) {
-          return heading('匹配的瞬间与悄悄话（${photos.length}）');
-        }
-        final photoIndex = index - albumRows - 1;
-        return _SearchPhotoRow(
-          item: photos[photoIndex],
-          query: query,
-          theme: theme,
-          dpr: dpr,
-          onTap: () {
-            final entries = photos
-                .map((photo) => photo.entry)
-                .toList(growable: false);
-            Navigator.of(context).pop();
-            widget.onOpenPhoto(entries, photoIndex);
-          },
-        );
-      },
+        },
+      ),
     );
   }
 }

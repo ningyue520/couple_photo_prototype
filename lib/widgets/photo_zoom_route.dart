@@ -29,6 +29,7 @@ class PhotoZoomHandle {
   PhotoItem activePhoto;
   ImageProvider activeProvider;
   Rect? departureVisualRect;
+  Offset? departureVelocity;
   double? activeAspectRatio;
 }
 
@@ -56,6 +57,7 @@ class PhotoZoomRoute extends PageRoute<void> {
   final ValueNotifier<bool> _hideViewerPhoto = ValueNotifier<bool>(true);
   Rect? _cachedSourceRect;
   Rect? _frozenDepartureRect;
+  Offset? _frozenDepartureVelocity;
 
   String? _cachedThemePhotoId;
   AdaptivePhotoTheme? _cachedPhotoTheme;
@@ -114,6 +116,9 @@ class PhotoZoomRoute extends PageRoute<void> {
   @override
   bool didPop(void result) {
     _frozenDepartureRect = handle.departureVisualRect;
+    _frozenDepartureVelocity = handle.departureVelocity;
+    // 清理展开态缓存的旧源位矩形，确保跨图翻页退场时只认当前停留照片的真实坐标，绝不误飞回旧卡。
+    _cachedSourceRect = null;
     if (_isReduceMotion) {
       hiddenPhotoIdNotifier.value = null;
       _hideViewerPhoto.value = false;
@@ -213,6 +218,7 @@ class PhotoZoomRoute extends PageRoute<void> {
         } else if (status == AnimationStatus.dismissed) {
           hiddenPhotoIdNotifier.value = null;
           _frozenDepartureRect = null;
+          _frozenDepartureVelocity = null;
         } else {
           handle.touchedPhotoIds.add(handle.activePhoto.id);
           hiddenPhotoIdNotifier.value = handle.activePhoto.id;
@@ -310,15 +316,24 @@ class PhotoZoomRoute extends PageRoute<void> {
         animOpacity = ease;
       }
     } else {
+      // V9.0-M1 S3 物理惯性归位：承接下拉松手瞬间的二维速度矢量，在退场前段叠加极柔和弧线冲量，
+      // 让图片如同随指尖自然抛回原网格卡位，彻底消除“松手停顿再归位”的割裂感。
+      final double progress = (1.0 - ease).clamp(0.0, 1.0);
+      final double inertiaBell = math.sin(progress * math.pi) * (1.0 - progress);
+      final Offset rawVel = _frozenDepartureVelocity ?? Offset.zero;
+      final Offset inertiaShift = Offset(
+        (rawVel.dx * 0.042).clamp(-34.0, 34.0) * inertiaBell,
+        (rawVel.dy * 0.048).clamp(-22.0, 44.0) * inertiaBell,
+      );
       if (resolved != null) {
         final coveredSource = computeCoveredRectForSource(resolved, photoAspect);
-        clipRect = Rect.lerp(resolved, fromRect, ease)!;
-        imageRect = Rect.lerp(coveredSource, fromRect, ease)!;
+        clipRect = Rect.lerp(resolved, fromRect, ease)!.shift(inertiaShift);
+        imageRect = Rect.lerp(coveredSource, fromRect, ease)!.shift(inertiaShift);
         animRadius = handle.sourceRadius * (1.0 - ease);
         animOpacity = 1.0;
       } else {
         final Rect outRect = Rect.fromCenter(
-          center: fromRect.center,
+          center: fromRect.center + Offset(inertiaShift.dx * 0.6, 26.0),
           width: fromRect.width * 0.84,
           height: fromRect.height * 0.84,
         );
@@ -346,54 +361,57 @@ class PhotoZoomRoute extends PageRoute<void> {
     return Stack(
       fit: StackFit.expand,
       children: <Widget>[
-        // 看图页自身的自适应流光背景与 UI 渐隐（内部主图已通过 _hideViewerPhoto 隐藏）
-        Opacity(
-          opacity: ease,
-          child: child,
+        // V9.0-M1 GPU 合成层精修：用 FadeTransition + RepaintBoundary 替代 Opacity，
+        // 避免展开/退场每一帧对整棵看图页子树重建离屏 saveLayer。
+        FadeTransition(
+          opacity: AlwaysStoppedAnimation<double>(ease),
+          child: RepaintBoundary(child: child),
         ),
         // 唯一的一张动态视口裁切飞行照片图层，确保零重影且零结尾比例跳变
         if (animOpacity > 0.005)
           Positioned.fromRect(
             rect: clipRect,
             child: IgnorePointer(
-              child: Opacity(
-                opacity: animOpacity,
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(animRadius),
-                    boxShadow: <BoxShadow>[
-                      BoxShadow(
-                        color: photoTheme.photoAmbientGlowColor,
-                        blurRadius: 24 * (1.0 - ease) + 8,
-                        offset: const Offset(0, 8),
-                      ),
-                    ],
-                  ),
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(animRadius),
-                    child: Stack(
-                      clipBehavior: Clip.none,
-                      children: <Widget>[
-                        Positioned(
-                          left: imageRect.left - clipRect.left,
-                          top: imageRect.top - clipRect.top,
-                          width: imageRect.width,
-                          height: imageRect.height,
-                          child: Image(
-                            image: activeImg,
-                            fit: BoxFit.fill,
-                            gaplessPlayback: true,
-                            frameBuilder: (context, imgChild, frame, wasSync) {
-                              if (frame != null || wasSync) return imgChild;
-                              return Image(
-                                image: fallbackThumb,
-                                fit: BoxFit.fill,
-                                gaplessPlayback: true,
-                              );
-                            },
-                          ),
+              child: FadeTransition(
+                opacity: AlwaysStoppedAnimation<double>(animOpacity),
+                child: RepaintBoundary(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(animRadius),
+                      boxShadow: <BoxShadow>[
+                        BoxShadow(
+                          color: photoTheme.photoAmbientGlowColor,
+                          blurRadius: 24 * (1.0 - ease) + 8,
+                          offset: const Offset(0, 8),
                         ),
                       ],
+                    ),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(animRadius),
+                      child: Stack(
+                        clipBehavior: Clip.none,
+                        children: <Widget>[
+                          Positioned(
+                            left: imageRect.left - clipRect.left,
+                            top: imageRect.top - clipRect.top,
+                            width: imageRect.width,
+                            height: imageRect.height,
+                            child: Image(
+                              image: activeImg,
+                              fit: BoxFit.fill,
+                              gaplessPlayback: true,
+                              frameBuilder: (context, imgChild, frame, wasSync) {
+                                if (frame != null || wasSync) return imgChild;
+                                return Image(
+                                  image: fallbackThumb,
+                                  fit: BoxFit.fill,
+                                  gaplessPlayback: true,
+                                );
+                              },
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ),

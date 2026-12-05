@@ -15,7 +15,8 @@ The desktop `couple_photo_v3_backend_for_gpt.md` is the API contract. It is the 
 4. Keep native commands compatible. Verify Android compilation for atomic background storage, asynchronous audio, display selection, tilt lifecycle, and haptic fallback.
 5. Run the existing widget suite alongside the new backend suite. Keep frontend edits out of the backend change.
 
-## V8 Release 防闪退对抗门禁与 APK 归档规范
+## V8 / V9 Release 防闪退对抗门禁与 APK 归档规范
 
 - 交付 Release APK 前严禁只测 Debug：必须对最终 APK 内 `classes*.dex` 做 `dexdump` 实检，确认 `RoomDatabase`/`WorkDatabase_Impl.<init>()`/`ListenableWorker`/`InputMerger`/`Initializer` 与全部 Manifest 声明类未被 AGP R8 Full Mode 裁删；同步通过 `flutter analyze`、全量 `flutter test`、Debug+Release Merged Manifest 离线合规门禁与全栈红队对抗审查（有 `adb` 在线设备时须实装验冷启动零崩溃）。
 - 整个 V8 迭代周期内，每次构建通过门禁的 APK 必须复制到 `C:\Users\momo\Desktop\8.0\`（不覆盖旧包），命名必须清晰体现构建时间与本次修改内容：`与你同框_V8.0_<阶段与核心修改摘要>_<YYYYMMDD_HHmm>.apk`。
+- 整个 V9 迭代周期内，每次构建通过门禁的 APK 必须复制到 `C:\Users\momo\Desktop\9.0\`（不覆盖旧包），命名：`与你同框_V9.0_<阶段与核心修改摘要>_<YYYYMMDD_HHmm>.apk`；实机交付统一采用单架构 `arm64-v8a` Release 构建以严控包体。

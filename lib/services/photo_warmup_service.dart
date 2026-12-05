@@ -44,6 +44,56 @@ class PhotoWarmupService {
     stillForAnimated: true,
   );
 
+  /// 针对任意照片切片在帧空闲期低优预热（用于时间线、看图邻近窗口，消除快速猛滑闪烁）。
+  static Future<void> warmupPhotoSlice(
+    BuildContext context,
+    List<PhotoItem> photos, {
+    required PhotoDecodeTier tier,
+    double? itemLogicalWidth,
+    bool stillForAnimated = true,
+    bool Function()? isCurrent,
+  }) async {
+    if (!context.mounted || photos.isEmpty) return;
+    final media = MediaQuery.maybeOf(context);
+    final width = itemLogicalWidth ?? (media?.size.width ?? 0);
+    final ratio = media?.devicePixelRatio ?? 1;
+    final scheduler = SchedulerBinding.instance;
+    for (var i = 0; i < photos.length; i++) {
+      if (!context.mounted || !(isCurrent?.call() ?? true)) return;
+      final photo = photos[i];
+      final provider = stillForAnimated
+          ? PhotoImageProviders.stillForTier(
+              photo.assetPath,
+              tier: tier,
+              logicalScreenWidth: width,
+              devicePixelRatio: ratio,
+              isAnimated: photo.isAnimatedImage,
+              sha256: photo.sha256,
+            )
+          : PhotoImageProviders.forTier(
+              photo.assetPath,
+              tier: tier,
+              logicalScreenWidth: width,
+              devicePixelRatio: ratio,
+            );
+      await Future<void>.delayed(Duration.zero);
+      if (!context.mounted || !(isCurrent?.call() ?? true)) return;
+      if (scheduler.transientCallbackCount != 0 ||
+          scheduler.schedulerPhase != SchedulerPhase.idle) {
+        await scheduler.endOfFrame;
+        if (!context.mounted || !(isCurrent?.call() ?? true)) return;
+      }
+      await precacheImage(
+        provider,
+        context,
+        onError: (exception, stackTrace) {},
+      );
+      if (i + 1 < photos.length) {
+        await scheduler.endOfFrame;
+      }
+    }
+  }
+
   static Future<void> warmupPolaroidTheater(
     BuildContext context,
     AlbumModel album, {

@@ -14,6 +14,7 @@ import '../theme/theme_typography.dart';
 import '../widgets/album_action_sheets.dart';
 import '../widgets/create_album_sheet.dart';
 import '../widgets/glass_toast.dart';
+import '../widgets/lazy_layout_helpers.dart';
 import '../widgets/spring_pressable.dart';
 
 /// 「扫描今日拍摄」智能分类选图导入返回结果（携带端侧预计算 AI 标签，入库零重复推理）。
@@ -554,16 +555,19 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
                 ),
                 Divider(height: 0.6, thickness: 0.6, color: pack.cardBorder),
                 Flexible(
-                  child: ListView.separated(
-                    shrinkWrap: true,
-                    padding: const EdgeInsets.fromLTRB(18, 4, 18, 18),
+                  child: BoundedLazyList(
                     itemCount: albums.length,
-                    separatorBuilder: (_, _) => Divider(
-                      height: 0.6,
-                      thickness: 0.6,
-                      color: pack.cardBorder,
-                    ),
-                    itemBuilder: (context, index) {
+                    estimatedItemExtent: 48,
+                    verticalPadding: 22,
+                    child: ListView.separated(
+                      padding: const EdgeInsets.fromLTRB(18, 4, 18, 18),
+                      itemCount: albums.length,
+                      separatorBuilder: (_, _) => Divider(
+                        height: 0.6,
+                        thickness: 0.6,
+                        color: pack.cardBorder,
+                      ),
+                      itemBuilder: (context, index) {
                       final album = albums[index];
                       final selected =
                           album.albumId == _resolvedTargetAlbum?.albumId;
@@ -608,6 +612,7 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
                         ),
                       );
                     },
+                  ),
                   ),
                 ),
               ],

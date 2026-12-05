@@ -172,6 +172,7 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
     return CustomScrollView(
       key: const PageStorageKey<String>('home_timeline_tab'),
       controller: _effectiveScrollCtrl,
+      scrollCacheExtent: const ScrollCacheExtent.viewport(1.0),
       physics: const BouncingScrollPhysics(
         parent: AlwaysScrollableScrollPhysics(),
       ),
@@ -509,8 +510,6 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
                       devicePixelRatio: dpr,
                       isAnimated: entry.photo.isAnimatedImage,
                     );
-                    final totalHearts =
-                        widget.interactionStore.heartCountFor(entry.photo);
                     final hasWhisper = widget.interactionStore
                         .whispersFor(entry.photo)
                         .isNotEmpty;
@@ -553,42 +552,52 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
                             widget.onStartSelectEntry(cKey);
                           },
                         ),
-                        if (gridColumns <= 3 &&
-                            !isSelecting &&
-                            (hasWhisper || totalHearts >= 2))
+                        if (gridColumns <= 3 && !isSelecting)
                           Positioned(
                             right: 6,
                             bottom: 6,
-                            child: IgnorePointer(
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 5,
-                                  vertical: 3,
-                                ),
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(999),
-                                  color: AppTheme.warmScrimDark.withValues(alpha: 0.56),
-                                ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: <Widget>[
-                                    if (hasWhisper)
-                                      const Icon(
-                                        Icons.chat_bubble_outline_rounded,
-                                        size: 9.5,
-                                        color: Colors.white,
-                                      ),
-                                    if (hasWhisper && totalHearts >= 2)
-                                      const SizedBox(width: 3),
-                                    if (totalHearts >= 2)
-                                      Icon(
-                                        Icons.favorite_rounded,
-                                        size: 9.5,
-                                        color: theme.accent,
-                                      ),
-                                  ],
-                                ),
-                              ),
+                            child: ValueListenableBuilder<int>(
+                              valueListenable: widget.interactionStore
+                                  .extraHeartListenableFor(entry.photo.id),
+                              builder: (context, extraHearts, _) {
+                                final totalHearts =
+                                    entry.photo.initialHearts + extraHearts;
+                                if (!hasWhisper && totalHearts < 2) {
+                                  return const SizedBox.shrink();
+                                }
+                                return IgnorePointer(
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 5,
+                                      vertical: 3,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      borderRadius: BorderRadius.circular(999),
+                                      color: AppTheme.warmScrimDark
+                                          .withValues(alpha: 0.56),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: <Widget>[
+                                        if (hasWhisper)
+                                          const Icon(
+                                            Icons.chat_bubble_outline_rounded,
+                                            size: 9.5,
+                                            color: Colors.white,
+                                          ),
+                                        if (hasWhisper && totalHearts >= 2)
+                                          const SizedBox(width: 3),
+                                        if (totalHearts >= 2)
+                                          Icon(
+                                            Icons.favorite_rounded,
+                                            size: 9.5,
+                                            color: theme.accent,
+                                          ),
+                                      ],
+                                    ),
+                                  ),
+                                );
+                              },
                             ),
                           ),
                       ],

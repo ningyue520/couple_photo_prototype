@@ -1407,6 +1407,7 @@ class _AlbumPageState extends State<AlbumPage> {
                   },
                   child: CustomScrollView(
                   controller: _scrollController,
+                  scrollCacheExtent: const ScrollCacheExtent.viewport(1.0),
                   physics: const BouncingScrollPhysics(
                     parent: AlwaysScrollableScrollPhysics(),
                   ),

@@ -16,10 +16,12 @@ class AppMotion {
     damping: 28.0,
   );
 
-  // 2. 高频切换（分类、叠牌、弹窗）
+  // 2. 高频切换（分类、叠牌、弹窗、主题昼夜过渡）
   static const Duration quickSwitch = Duration(milliseconds: 260);
+  static const Duration themeTransition = Duration(milliseconds: 280);
   static const Duration cardSwap = Duration(milliseconds: 380);
   static const Curve switchCurve = Curves.easeOutCubic;
+  static const Curve themeTransitionCurve = Curves.easeInOutCubic;
   static const Curve swapCurve = Cubic(0.22, 1.0, 0.36, 1.0);
 
   // 3. 空间转场（大图开合、3D 翻面、手势弹簧）

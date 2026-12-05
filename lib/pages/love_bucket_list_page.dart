@@ -23,6 +23,7 @@ import '../utils/image_providers.dart';
 import '../widgets/bucket_photo_picker_sheet.dart';
 import '../widgets/bucket_poster_export_sheet.dart';
 import '../widgets/gallery_page_route.dart';
+import '../widgets/lazy_layout_helpers.dart';
 import '../widgets/glass_toast.dart';
 import '../widgets/spring_pressable.dart';
 import '../widgets/wax_envelope_reveal_dialog.dart';
@@ -3470,12 +3471,14 @@ class _BucketQuickLightSheetBodyState
                 ),
                 const SizedBox(height: 10),
                 Flexible(
-                  child: ListView.separated(
-                    shrinkWrap: true,
+                  child: BoundedLazyList(
                     itemCount: candidates.length,
-                    separatorBuilder: (_, _) =>
-                        Divider(height: 1, color: theme.dividerColor),
-                    itemBuilder: (context, idx) {
+                    estimatedItemExtent: 54,
+                    child: ListView.separated(
+                      itemCount: candidates.length,
+                      separatorBuilder: (_, _) =>
+                          Divider(height: 1, color: theme.dividerColor),
+                      itemBuilder: (context, idx) {
                       final item = candidates[idx];
                       final done = state.isCompleted(item.id);
                       return ListTile(
@@ -3574,6 +3577,7 @@ class _BucketQuickLightSheetBodyState
                         },
                       );
                     },
+                  ),
                   ),
                 ),
               ],

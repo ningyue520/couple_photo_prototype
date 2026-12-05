@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../theme/app_theme.dart';
+import 'lazy_layout_helpers.dart';
 
 enum _PickerMode { days, ym }
 
@@ -910,10 +911,8 @@ class _AnniversaryDatePickerState extends State<AnniversaryDatePicker> {
             ),
           ),
           const SizedBox(height: 12),
-          GridView.count(
+          StaticMatrixGrid(
             crossAxisCount: 4,
-            shrinkWrap: true,
-            physics: const NeverScrollableScrollPhysics(),
             mainAxisSpacing: 8,
             crossAxisSpacing: 8,
             childAspectRatio: 2.05,
