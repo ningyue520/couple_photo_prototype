@@ -449,7 +449,7 @@ void main() {
 
   group('Widget 端到端交互与 320×568 @1.5x 零溢出门禁', () {
     testWidgets(
-      '恋爱百事志 2.0：见证卡长按 0.8s 盖章点亮、同日再点弹温润倒计时卡设明日约定、一图限绑校验与满 100/100 启封第二卷',
+      '恋爱百事志 2.0（档位 A 零剧透）：未解锁 2 段顶栏+页尾伏笔、长按 0.8s 盖章、同日倒计时卡与满 100/100 火漆启封首次揭晓第二卷',
       (tester) async {
         tester.view.physicalSize = const Size(390, 844);
         tester.view.devicePixelRatio = 1.0;
@@ -480,6 +480,26 @@ void main() {
             ),
           );
           await _pumpFrames(tester, 300);
+
+          // 0) 未解锁第二卷前严格零剧透：顶栏仅 2 段「恋爱百事 / 我们的续篇」，0 处「深海共鸣」与锁头图标
+          expect(
+            find.byKey(const ValueKey<String>('bucket_volume_tab_1')),
+            findsOneWidget,
+          );
+          expect(
+            find.byKey(const ValueKey<String>('bucket_volume_tab_2')),
+            findsNothing,
+          );
+          expect(
+            find.byKey(const ValueKey<String>('bucket_volume_tab_3')),
+            findsOneWidget,
+          );
+          expect(find.text('恋爱百事'), findsOneWidget);
+          expect(find.text('我们的续篇'), findsOneWidget);
+          expect(find.textContaining('深海共鸣'), findsNothing);
+          expect(find.textContaining('深海与共鸣'), findsNothing);
+          expect(find.textContaining('第二卷'), findsNothing);
+          expect(find.byIcon(Icons.lock_outline_rounded), findsNothing);
 
           // 1) 点开 NO.001 -> 选图 p_photo_1 -> 进入点亮见证卡 -> 填见证语 -> 长按 0.8s 盖章点亮
           await tester.tap(
@@ -527,15 +547,32 @@ void main() {
           await _pumpFrames(tester, 300);
           expect(stores.rit.bucketList.tomorrowPromiseItemId, 'bucket_002');
 
-          // 3) 切到第二卷：未满 100/100 显示封印预览与进度 1 / 100
+          // 3) 切换「已完成」筛选，快速露出页尾隐秘诗句伏笔（不剧透卷名），轻点弹温润 Toast
           await tester.tap(
-            find.byKey(const ValueKey<String>('bucket_volume_tab_2')),
+            find.byKey(const ValueKey<String>('bucket_status_completed')),
           );
-          await _pumpFrames(tester, 250);
-          expect(find.byKey(const Key('bucket_volume2_seal_card')), findsOneWidget);
-          expect(find.text('1 / 100'), findsOneWidget);
+          await _pumpFrames(tester, 200);
+          final footerFinder = find.byKey(
+            const Key('bucket_hidden_chapter_foreshadow'),
+          );
+          await tester.ensureVisible(footerFinder);
+          await _pumpFrames(tester, 150);
+          expect(footerFinder, findsOneWidget);
+          expect(
+            find.text('当第 100 帧光影落定，下一页故事将为你拆封'),
+            findsOneWidget,
+          );
+          await tester.tap(footerFinder);
+          await _pumpFrames(tester, 200);
+          expect(find.textContaining('深海'), findsNothing);
+          expect(find.textContaining('第二卷'), findsNothing);
+          GlassToast.dismiss();
+          await tester.tap(
+            find.byKey(const ValueKey<String>('bucket_status_all')),
+          );
+          await _pumpFrames(tester, 200);
 
-          // 4) 补满第一卷剩余 99 件（使用历史日期）-> 出现启封按钮 -> 完成启封仪式解锁第二卷
+          // 4) 补满第一卷剩余 99 件（历史日期）-> 自动弹出电影级火漆启封全屏仪式弹层
           for (var i = 1; i < 100; i++) {
             await stores.rit.completeBucketItem(
               itemId: LoveBucketCatalog.volume1[i].id,
@@ -543,21 +580,37 @@ void main() {
               completedDayKey: '2025-05-01',
             );
           }
-          await _pumpFrames(tester, 250);
-          expect(find.byKey(const Key('bucket_unlock_volume2_btn')), findsOneWidget);
-
-          await tester.tap(find.byKey(const Key('bucket_unlock_volume2_btn')));
-          await _pumpFrames(tester, 350);
+          await _pumpFrames(tester, 360);
           expect(
             find.byKey(const Key('bucket_volume2_ceremony_dialog')),
             findsOneWidget,
           );
+          // 破蜡前绝不剧透卷名
+          expect(find.textContaining('深海与共鸣'), findsNothing);
+          expect(find.textContaining('第一卷 · 初见与烟火 · 100/100 圆满'), findsOneWidget);
+
+          // 点击火漆印章破蜡 -> 120Hz 裂纹与星尘迸散 -> 首次揭晓《第二卷 · 深海与共鸣》
           await tester.tap(
-            find.byKey(const Key('bucket_ceremony_confirm_unlock_btn')),
+            find.byKey(const Key('bucket_ceremony_seal_tap_target')),
+          );
+          await _pumpFrames(tester, 950);
+          expect(stores.rit.isVolume2Unlocked, isTrue);
+          expect(find.text('第二卷 · 深海与共鸣'), findsOneWidget);
+          expect(find.textContaining('NO.101–NO.200'), findsOneWidget);
+
+          // 点「翻开第二卷」-> 顶栏舒展为完整 3 段（无锁头）并直接进入第二卷 NO.101
+          await tester.tap(
+            find.byKey(const Key('bucket_ceremony_open_vol2_btn')),
           );
           await _pumpFrames(tester, 350);
-
-          expect(stores.rit.isVolume2Unlocked, isTrue);
+          expect(
+            find.byKey(const ValueKey<String>('bucket_volume_tab_2')),
+            findsOneWidget,
+          );
+          expect(find.text('一·初见烟火'), findsOneWidget);
+          expect(find.text('二·深海共鸣'), findsOneWidget);
+          expect(find.text('我们的续篇'), findsOneWidget);
+          expect(find.byIcon(Icons.lock_outline_rounded), findsNothing);
           expect(
             find.byKey(const ValueKey<String>('bucket_card_bucket_101')),
             findsOneWidget,
@@ -737,7 +790,7 @@ void main() {
             themeId: GalleryThemeId.eveningCinema,
           );
 
-          // 1) 恋爱百事志窄屏（含第二卷封印卡）
+          // 1) 恋爱百事志窄屏：未解锁 2 段顶栏零剧透 -> 满 100/100 自动弹出启封仪式 -> 破蜡解锁后 3 段顶栏零溢出
           await tester.pumpWidget(
             _wrapViewport(
               size: const Size(320, 568),
@@ -752,11 +805,38 @@ void main() {
             ),
           );
           await _pumpFrames(tester, 250);
-          await tester.tap(
+          expect(
             find.byKey(const ValueKey<String>('bucket_volume_tab_2')),
+            findsNothing,
           );
-          await _pumpFrames(tester, 200);
-          expect(find.byKey(const Key('bucket_volume2_seal_card')), findsOneWidget);
+          for (var i = 0; i < 100; i++) {
+            await stores.rit.completeBucketItem(
+              itemId: LoveBucketCatalog.volume1[i].id,
+              note: '窄屏见证 #$i',
+              completedDayKey: '2025-05-01',
+            );
+          }
+          await _pumpFrames(tester, 300);
+          expect(
+            find.byKey(const Key('bucket_volume2_ceremony_dialog')),
+            findsOneWidget,
+          );
+          await tester.tap(
+            find.byKey(const Key('bucket_ceremony_seal_tap_target')),
+          );
+          await _pumpFrames(tester, 300);
+          expect(find.text('第二卷 · 深海与共鸣'), findsOneWidget);
+          final openVol2Btn = find.byKey(
+            const Key('bucket_ceremony_open_vol2_btn'),
+          );
+          await tester.ensureVisible(openVol2Btn);
+          await _pumpFrames(tester, 120);
+          await tester.tap(openVol2Btn);
+          await _pumpFrames(tester, 250);
+          expect(
+            find.byKey(const ValueKey<String>('bucket_volume_tab_2')),
+            findsOneWidget,
+          );
 
           // 2) 时光胶囊珍藏馆 + 写信面板 + reduceMotion 破蜡淡入
           await tester.pumpWidget(

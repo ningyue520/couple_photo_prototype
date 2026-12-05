@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:material_ui/material_ui.dart';
 
 import '../data/love_bucket_list_catalog.dart';
 import '../models/bucket_list_model.dart';
+import '../models/time_capsule_model.dart';
 import '../models/vision_cluster_model.dart';
 import '../services/album_library_store.dart';
 import '../services/haptics_service.dart';
@@ -22,10 +24,11 @@ import '../widgets/bucket_poster_export_sheet.dart';
 import '../widgets/gallery_page_route.dart';
 import '../widgets/glass_toast.dart';
 import '../widgets/spring_pressable.dart';
+import '../widgets/wax_envelope_reveal_dialog.dart';
 import 'photo_viewer_page.dart';
 import 'time_frame_camera_page.dart';
 
-/// 打开《恋爱百事志》照片点亮成就墙独立二级页（三卷体系 + 每日限 1 件 + 见证票根）。
+/// 打开《恋爱百事志》照片点亮成就墙独立二级页（档位 A 零剧透彩蛋体系 + 每日限 1 件 + 见证票根）。
 Future<void> openLoveBucketListPage(
   BuildContext context, {
   required AdaptivePhotoTheme theme,
@@ -121,6 +124,8 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
   BucketChapter? _selectedChapter;
   _BucketStatusFilter _statusFilter = _BucketStatusFilter.all;
   bool _showHiddenItems = false;
+  bool _didAutoPromptCeremony = false;
+  bool _ceremonyOpen = false;
   final math.Random _random = math.Random();
 
   OfflineVisionService get _vision =>
@@ -131,8 +136,40 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
   @override
   void initState() {
     super.initState();
+    widget.ritualsStore.addListener(_onRitualsChanged);
     if (!widget.ritualsStore.isLoaded) {
       unawaited(widget.ritualsStore.load().catchError((Object _) {}));
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _maybeAutoPromptHiddenChapterCeremony();
+    });
+  }
+
+  @override
+  void dispose() {
+    widget.ritualsStore.removeListener(_onRitualsChanged);
+    super.dispose();
+  }
+
+  void _onRitualsChanged() {
+    if (!mounted) return;
+    if (widget.ritualsStore.isVolume1Completed &&
+        !widget.ritualsStore.isVolume2Unlocked &&
+        !_didAutoPromptCeremony &&
+        !_ceremonyOpen) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _maybeAutoPromptHiddenChapterCeremony();
+      });
+    }
+  }
+
+  void _maybeAutoPromptHiddenChapterCeremony() {
+    if (!mounted || _didAutoPromptCeremony || _ceremonyOpen) return;
+    if (!widget.ritualsStore.isLoaded) return;
+    if (widget.ritualsStore.isVolume1Completed &&
+        !widget.ritualsStore.isVolume2Unlocked) {
+      _didAutoPromptCeremony = true;
+      unawaited(_showVolume2UnlockCeremonyOverlay());
     }
   }
 
@@ -227,7 +264,11 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
           ),
           title: Row(
             children: <Widget>[
-              Icon(Icons.hourglass_bottom_rounded, size: 18, color: theme.accent),
+              Icon(
+                Icons.hourglass_bottom_rounded,
+                size: 18,
+                color: theme.accent,
+              ),
               const SizedBox(width: 6),
               Expanded(
                 child: Text(
@@ -338,7 +379,6 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
     bool isLiveCaptured = false,
   }) async {
     final now = _now;
-    // 新点亮时严格执行按本地自然日每日最多 1 件校验；修改当日或已有条目放行
     if (existing == null && !widget.ritualsStore.canCompleteToday(item.id, now)) {
       await _showDailyLimitNoticeCard(item);
       return;
@@ -427,136 +467,58 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
     if (!beforeVol1Done &&
         widget.ritualsStore.isVolume1Completed &&
         !widget.ritualsStore.isVolume2Unlocked) {
-      await _showVolume2UnlockCeremonyDialog();
+      _didAutoPromptCeremony = true;
+      await _showVolume2UnlockCeremonyOverlay();
     }
   }
 
-  Future<void> _showVolume2UnlockCeremonyDialog() async {
-    if (!widget.ritualsStore.isVolume1Completed) return;
-    final theme = widget.theme;
+  /// 满 100/100 电影级「隐藏卷启封」全屏火漆仪式弹层：
+  /// - 启封前零剧透卷名，仅呈「第一卷 · 初见与烟火 · 100/100 圆满」与神秘火漆新卷册；
+  /// - 点击或长按火漆破蜡 → 裂纹蔓延与星尘迸散 → 首次揭晓《第二卷 · 深海与共鸣（NO.101–NO.200）》并解锁；
+  /// - 点「翻开第二卷」丝滑跳入第二卷，点「稍后再看」绝不死锁。
+  Future<void> _showVolume2UnlockCeremonyOverlay() async {
+    if (!widget.ritualsStore.isVolume1Completed || _ceremonyOpen) return;
+    _ceremonyOpen = true;
     final reduceMotion = AppMotion.reduceMotionOf(context);
-    unawaited(HapticsService.instance.trigger(HapticCue.magneticSnap));
-    unawaited(SoundService.instance.playSfx(AppSoundEffect.sparkle));
-
-    final confirm = await showDialog<bool>(
-      context: context,
-      builder: (dCtx) {
-        return AlertDialog(
-          key: const Key('bucket_volume2_ceremony_dialog'),
-          backgroundColor: theme.paperFrameBg,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(26),
-            side: BorderSide(
-              color: theme.accent.withValues(alpha: 0.48),
-              width: 1.0,
+    try {
+      final openVol2Now = await showGeneralDialog<bool>(
+        context: context,
+        barrierDismissible: true,
+        barrierLabel: '隐藏篇章启封仪式',
+        barrierColor: const Color(0xA6161412),
+        transitionDuration: Duration(milliseconds: reduceMotion ? 150 : 300),
+        pageBuilder: (dialogCtx, _, _) {
+          return _Volume2HiddenCeremonyOverlay(
+            theme: widget.theme,
+            onCommitUnlock: () => widget.ritualsStore.unlockVolume2(),
+          );
+        },
+        transitionBuilder: (ctx, animation, _, child) {
+          return FadeTransition(
+            opacity: CurvedAnimation(
+              parent: animation,
+              curve: Curves.easeOutCubic,
             ),
-          ),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              TweenAnimationBuilder<double>(
-                tween: Tween<double>(begin: reduceMotion ? 1.0 : 0.72, end: 1.0),
-                duration: reduceMotion
-                    ? Duration.zero
-                    : const Duration(milliseconds: 520),
-                curve: Curves.easeOutBack,
-                builder: (_, scale, child) =>
-                    Transform.scale(scale: scale, child: child),
-                child: Container(
-                  width: 64,
-                  height: 64,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: theme.accent.withValues(
-                      alpha: theme.isLight ? 0.14 : 0.24,
-                    ),
-                    border: Border.all(
-                      color: theme.accent.withValues(alpha: 0.55),
-                      width: 1.0,
-                    ),
-                  ),
-                  child: Icon(
-                    Icons.auto_awesome_rounded,
-                    size: 30,
-                    color: theme.accent,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 14),
-              Text(
-                '第一卷 100 / 100 圆满点亮',
-                textAlign: TextAlign.center,
-                style: ThemeTypography.metaStyle(
-                  color: theme.accent,
-                  fontSize: 11.8,
-                  fontWeight: FontWeight.w600,
-                ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                '启封第二卷《深海与共鸣》',
-                textAlign: TextAlign.center,
-                style: AppTheme.albumTitleStyle.copyWith(
-                  fontSize: 20,
-                  color: theme.textPrimary,
-                ),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                '你们已携手走过初见与烟火的全部 100 件小事。全新 5 大进阶篇章（NO.101–NO.200）火漆封印已松动，准备好一起探索更深处的共鸣了吗？',
-                textAlign: TextAlign.center,
-                style: AppTheme.bodyStyle.copyWith(
-                  color: theme.textSecondary,
-                  fontSize: 13.2,
-                  height: 1.5,
-                ),
-              ),
-            ],
-          ),
-          actionsAlignment: MainAxisAlignment.center,
-          actions: <Widget>[
-            SpringPressable(
-              key: const Key('bucket_ceremony_confirm_unlock_btn'),
-              onTap: () => Navigator.of(dCtx).pop(true),
-              borderRadius: 999,
-              rippleColor: theme.accent,
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 22,
-                  vertical: 10,
-                ),
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(999),
-                  color: theme.controlActiveBg,
-                ),
-                child: Text(
-                  '破蜡启封第二卷',
-                  style: ThemeTypography.bodyStyle(
-                    color: theme.controlActiveFg,
-                    fontSize: 13.5,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-            ),
-          ],
+            child: child,
+          );
+        },
+      );
+      if (!mounted) return;
+      if (openVol2Now == true && widget.ritualsStore.isVolume2Unlocked) {
+        setState(() {
+          _selectedVolume = BucketVolume.volume2;
+          _selectedChapter = null;
+        });
+        GlassToast.show(
+          context,
+          '第二卷《深海与共鸣》已为你翻开',
+          theme: widget.theme,
+          icon: Icons.auto_awesome_rounded,
         );
-      },
-    );
-
-    if (!mounted || confirm != true) return;
-    final unlocked = await widget.ritualsStore.unlockVolume2();
-    if (!mounted || !unlocked) return;
-    setState(() {
-      _selectedVolume = BucketVolume.volume2;
-      _selectedChapter = null;
-    });
-    GlassToast.show(
-      context,
-      '第二卷《深海与共鸣》已正式启封！',
-      theme: widget.theme,
-      icon: Icons.auto_awesome_rounded,
-    );
+      }
+    } finally {
+      _ceremonyOpen = false;
+    }
   }
 
   Future<void> _openCompletedDetailSheet(
@@ -818,7 +780,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
     if (pending.isEmpty) {
       GlassToast.show(
         context,
-        '当前卷别已全部点亮！可以前往第三卷续写专属小事',
+        '当前清单已全部点亮！可以前往「我们的续篇」续写专属小事',
         theme: widget.theme,
         icon: Icons.auto_awesome_rounded,
       );
@@ -1009,7 +971,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
       if (mounted) {
         GlassToast.show(
           context,
-          '已新增至第三卷《我们的续篇》',
+          '已新增至「我们的续篇」',
           theme: widget.theme,
           icon: Icons.check_circle_outline_rounded,
         );
@@ -1190,8 +1152,22 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
         final vol1DoneCount = widget.ritualsStore.volume1CompletedCount;
         final vol1Full = widget.ritualsStore.isVolume1Completed;
         final vol2Unlocked = widget.ritualsStore.isVolume2Unlocked;
-        final isViewingLockedVol2 =
-            _selectedVolume == BucketVolume.volume2 && !vol2Unlocked;
+
+        // 零剧透档位 A：未解锁前顶栏严格仅渲染 2 段（恋爱百事 / 我们的续篇）；解锁后自然舒展为 3 段（无锁头）
+        final visibleVolumes = vol2Unlocked
+            ? const <BucketVolume>[
+                BucketVolume.volume1,
+                BucketVolume.volume2,
+                BucketVolume.volume3,
+              ]
+            : const <BucketVolume>[
+                BucketVolume.volume1,
+                BucketVolume.volume3,
+              ];
+        final effectiveVolume =
+            (!vol2Unlocked && _selectedVolume == BucketVolume.volume2)
+            ? BucketVolume.volume1
+            : _selectedVolume;
 
         final publicById = <String, LibraryPhotoEntry>{
           for (final entry in widget.libraryStore.allPhotoEntries())
@@ -1199,7 +1175,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
         };
 
         final volumeVisibleItems = LoveBucketCatalog.byVolume(
-          _selectedVolume,
+          effectiveVolume,
           state,
         );
         final totalCount = volumeVisibleItems.length;
@@ -1210,14 +1186,14 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
             ? 0.0
             : (completedTotal / totalCount).clamp(0.0, 1.0);
 
-        final volumeChapters = BucketChapter.chaptersFor(_selectedVolume);
+        final volumeChapters = BucketChapter.chaptersFor(effectiveVolume);
         final activeChapter =
             _selectedChapter != null && volumeChapters.contains(_selectedChapter)
             ? _selectedChapter
             : null;
 
         final chapterItems = LoveBucketCatalog.byVolume(
-          _selectedVolume,
+          effectiveVolume,
           state,
           chapter: activeChapter,
           includeHidden: _showHiddenItems,
@@ -1237,6 +1213,14 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
         final weeklyItem = state.weeklyPromiseItemId == null
             ? null
             : LoveBucketCatalog.findItem(state, state.weeklyPromiseItemId!);
+
+        final String volumeHeaderBadge = switch (effectiveVolume) {
+          BucketVolume.volume1 =>
+            vol2Unlocked ? effectiveVolume.fullTitle : '恋爱百事 · NO.001–NO.100',
+          BucketVolume.volume2 => effectiveVolume.fullTitle,
+          BucketVolume.volume3 =>
+            vol2Unlocked ? effectiveVolume.fullTitle : '我们的续篇 · 专属心愿',
+        };
 
         return Scaffold(
           key: const Key('love_bucket_list_page'),
@@ -1330,10 +1314,11 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
                   ),
                 ),
 
-                // 三卷切换胶囊条
+                // 顶部卷别切换胶囊（未解锁时严格 2 段零剧透，解锁后自然舒展为 3 段无锁头）
                 Padding(
                   padding: EdgeInsets.fromLTRB(hPad, 2, hPad, 8),
                   child: Container(
+                    key: const Key('bucket_volume_segment_bar'),
                     padding: const EdgeInsets.all(3),
                     decoration: BoxDecoration(
                       borderRadius: BorderRadius.circular(999),
@@ -1344,21 +1329,19 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
                       ),
                     ),
                     child: Row(
-                      children: BucketVolume.values.map((vol) {
-                        final active = _selectedVolume == vol;
-                        final showLock =
-                            vol == BucketVolume.volume2 && !vol2Unlocked;
-                        final showReadyDot = vol == BucketVolume.volume2 &&
-                            vol1Full &&
-                            !vol2Unlocked;
-                        final label = switch (vol) {
-                          BucketVolume.volume1 =>
-                            compact ? '第一卷' : '一 · 初见烟火',
-                          BucketVolume.volume2 =>
-                            compact ? '第二卷' : '二 · 深海共鸣',
-                          BucketVolume.volume3 =>
-                            compact ? '续篇' : '三 · 续篇',
-                        };
+                      children: visibleVolumes.map((vol) {
+                        final active = effectiveVolume == vol;
+                        final label = vol2Unlocked
+                            ? switch (vol) {
+                                BucketVolume.volume1 => '一·初见烟火',
+                                BucketVolume.volume2 => '二·深海共鸣',
+                                BucketVolume.volume3 => '我们的续篇',
+                              }
+                            : switch (vol) {
+                                BucketVolume.volume1 => '恋爱百事',
+                                BucketVolume.volume2 => '恋爱百事',
+                                BucketVolume.volume3 => '我们的续篇',
+                              };
                         return Expanded(
                           child: GestureDetector(
                             key: ValueKey<String>(
@@ -1377,45 +1360,26 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
                                 horizontal: 6,
                                 vertical: 6.5,
                               ),
+                              alignment: Alignment.center,
                               decoration: BoxDecoration(
                                 borderRadius: BorderRadius.circular(999),
                                 color: active
                                     ? theme.paperFrameBg
                                     : Colors.transparent,
                               ),
-                              child: Row(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                mainAxisSize: MainAxisSize.min,
-                                children: <Widget>[
-                                  if (showLock) ...<Widget>[
-                                    Icon(
-                                      showReadyDot
-                                          ? Icons.auto_awesome_rounded
-                                          : Icons.lock_outline_rounded,
-                                      size: 12,
-                                      color: showReadyDot
-                                          ? theme.accent
-                                          : theme.textSecondary,
-                                    ),
-                                    const SizedBox(width: 3),
-                                  ],
-                                  Flexible(
-                                    child: Text(
-                                      label,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: ThemeTypography.metaStyle(
-                                        color: active
-                                            ? theme.textPrimary
-                                            : theme.textSecondary,
-                                        fontSize: compact ? 11.2 : 11.8,
-                                        fontWeight: active
-                                            ? FontWeight.w600
-                                            : FontWeight.w500,
-                                      ),
-                                    ),
-                                  ),
-                                ],
+                              child: Text(
+                                label,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ThemeTypography.metaStyle(
+                                  color: active
+                                      ? theme.textPrimary
+                                      : theme.textSecondary,
+                                  fontSize: compact ? 11.2 : 11.8,
+                                  fontWeight: active
+                                      ? FontWeight.w600
+                                      : FontWeight.w500,
+                                ),
                               ),
                             ),
                           ),
@@ -1431,477 +1395,477 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
                       parent: AlwaysScrollableScrollPhysics(),
                     ),
                     slivers: <Widget>[
-                      if (isViewingLockedVol2)
-                        SliverToBoxAdapter(
-                          child: _buildVolume2SealedPreview(
-                            theme: theme,
-                            hPad: hPad,
-                            compact: compact,
-                            vol1DoneCount: vol1DoneCount,
-                            vol1Full: vol1Full,
-                          ),
-                        )
-                      else ...<Widget>[
-                        // 顶部进度与灵感抽签/战报/约定卡
-                        SliverToBoxAdapter(
-                          child: Padding(
-                            padding: EdgeInsets.fromLTRB(hPad, 2, hPad, 12),
-                            child: Container(
-                              key: const Key('bucket_progress_card'),
-                              padding: const EdgeInsets.fromLTRB(
-                                16,
-                                15,
-                                16,
-                                14,
+                      // 顶部进度与灵感抽签/战报/约定卡
+                      SliverToBoxAdapter(
+                        child: Padding(
+                          padding: EdgeInsets.fromLTRB(hPad, 2, hPad, 12),
+                          child: Container(
+                            key: const Key('bucket_progress_card'),
+                            padding: const EdgeInsets.fromLTRB(
+                              16,
+                              15,
+                              16,
+                              14,
+                            ),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(
+                                theme.cardRadius,
                               ),
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(
-                                  theme.cardRadius,
-                                ),
-                                color: theme.paperFrameBg,
-                                border: Border.all(
-                                  color: theme.cardBorderColor,
-                                  width: theme.cardBorderWidth,
-                                ),
+                              color: theme.paperFrameBg,
+                              border: Border.all(
+                                color: theme.cardBorderColor,
+                                width: theme.cardBorderWidth,
                               ),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: <Widget>[
-                                  Row(
-                                    crossAxisAlignment: CrossAxisAlignment.end,
-                                    children: <Widget>[
-                                      Expanded(
-                                        child: Column(
-                                          crossAxisAlignment:
-                                              CrossAxisAlignment.start,
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: <Widget>[
+                                Row(
+                                  crossAxisAlignment: CrossAxisAlignment.end,
+                                  children: <Widget>[
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: <Widget>[
+                                          Text(
+                                            volumeHeaderBadge,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: ThemeTypography.metaStyle(
+                                              color: theme.accent,
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 2),
+                                          Text(
+                                            '已点亮 $completedTotal / $totalCount',
+                                            key: const Key(
+                                              'bucket_progress_count_label',
+                                            ),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: ThemeTypography.titleStyle(
+                                              color: theme.textPrimary,
+                                              fontSize: compact ? 20 : 22,
+                                            ).copyWith(
+                                              fontFeatures:
+                                                  ThemeTypography.tabularFigures,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 2),
+                                          Text(
+                                            todayDoneId != null
+                                                ? '今日已点亮 1 件 · 把下一份心动留给明天'
+                                                : '每日限点亮 1 件 · 慢慢走过每一份仪式感',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: ThemeTypography.metaStyle(
+                                              color: theme.textSecondary,
+                                              fontSize: 11.4,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    SpringPressable(
+                                      key: const Key(
+                                        'bucket_export_poster_btn',
+                                      ),
+                                      onTap: () => showBucketPosterExportSheet(
+                                        context,
+                                        theme: theme,
+                                        libraryStore: widget.libraryStore,
+                                        ritualsStore: widget.ritualsStore,
+                                      ),
+                                      borderRadius: 999,
+                                      rippleColor: theme.accent,
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 10,
+                                          vertical: 6.5,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          borderRadius:
+                                              BorderRadius.circular(999),
+                                          color: theme.surfaceSecondary,
+                                          border: Border.all(
+                                            color: theme.cardBorderColor,
+                                            width: theme.cardBorderWidth,
+                                          ),
+                                        ),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
                                           children: <Widget>[
-                                            Text(
-                                              _selectedVolume.fullTitle,
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: ThemeTypography.metaStyle(
-                                                color: theme.accent,
-                                                fontSize: 11,
-                                                fontWeight: FontWeight.w600,
-                                              ),
+                                            Icon(
+                                              Icons.ios_share_rounded,
+                                              size: 13.5,
+                                              color: theme.accent,
                                             ),
-                                            const SizedBox(height: 2),
+                                            const SizedBox(width: 4),
                                             Text(
-                                              '已点亮 $completedTotal / $totalCount',
-                                              key: const Key(
-                                                'bucket_progress_count_label',
-                                              ),
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: ThemeTypography.titleStyle(
+                                              '战报',
+                                              style: ThemeTypography.metaStyle(
                                                 color: theme.textPrimary,
-                                                fontSize: compact ? 20 : 22,
-                                              ).copyWith(
-                                                fontFeatures: ThemeTypography
-                                                    .tabularFigures,
-                                              ),
-                                            ),
-                                            const SizedBox(height: 2),
-                                            Text(
-                                              todayDoneId != null
-                                                  ? '今日已点亮 1 件 · 把下一份心动留给明天'
-                                                  : '每日限点亮 1 件 · 慢慢走过每一份仪式感',
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: ThemeTypography.metaStyle(
-                                                color: theme.textSecondary,
                                                 fontSize: 11.4,
+                                                fontWeight: FontWeight.w500,
                                               ),
                                             ),
                                           ],
                                         ),
                                       ),
-                                      const SizedBox(width: 8),
-                                      SpringPressable(
-                                        key: const Key(
-                                          'bucket_export_poster_btn',
-                                        ),
-                                        onTap: () =>
-                                            showBucketPosterExportSheet(
-                                          context,
-                                          theme: theme,
-                                          libraryStore: widget.libraryStore,
-                                          ritualsStore: widget.ritualsStore,
-                                        ),
-                                        borderRadius: 999,
-                                        rippleColor: theme.accent,
-                                        child: Container(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 10,
-                                            vertical: 6.5,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            borderRadius:
-                                                BorderRadius.circular(999),
-                                            color: theme.surfaceSecondary,
-                                            border: Border.all(
-                                              color: theme.cardBorderColor,
-                                              width: theme.cardBorderWidth,
-                                            ),
-                                          ),
-                                          child: Row(
-                                            mainAxisSize: MainAxisSize.min,
-                                            children: <Widget>[
-                                              Icon(
-                                                Icons.ios_share_rounded,
-                                                size: 13.5,
-                                                color: theme.accent,
-                                              ),
-                                              const SizedBox(width: 4),
-                                              Text(
-                                                '战报',
-                                                style: ThemeTypography.metaStyle(
-                                                  color: theme.textPrimary,
-                                                  fontSize: 11.4,
-                                                  fontWeight: FontWeight.w500,
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                  const SizedBox(height: 11),
-                                  ClipRRect(
-                                    borderRadius: BorderRadius.circular(99),
-                                    child: Container(
-                                      height: 6,
-                                      color: theme.surfaceSecondary,
-                                      alignment: Alignment.centerLeft,
-                                      child: AnimatedFractionallySizedBox(
-                                        duration:
-                                            AppMotion.reduceMotionOf(context)
-                                                ? Duration.zero
-                                                : const Duration(
-                                                    milliseconds: 280,
-                                                  ),
-                                        curve: Curves.easeOutCubic,
-                                        widthFactor: progressRatio,
-                                        child: Container(color: theme.accent),
-                                      ),
-                                    ),
-                                  ),
-                                  if (tomorrowItem != null ||
-                                      weeklyItem != null) ...<Widget>[
-                                    const SizedBox(height: 10),
-                                    Wrap(
-                                      spacing: 6,
-                                      runSpacing: 6,
-                                      children: <Widget>[
-                                        if (weeklyItem != null)
-                                          _buildPromiseChip(
-                                            key: const Key(
-                                              'bucket_weekly_promise_chip',
-                                            ),
-                                            prefix: '本周约定',
-                                            item: weeklyItem,
-                                            theme: theme,
-                                            onTap: () =>
-                                                _openLightUpFlow(weeklyItem),
-                                          ),
-                                        if (tomorrowItem != null)
-                                          _buildPromiseChip(
-                                            key: const Key(
-                                              'bucket_tomorrow_promise_chip',
-                                            ),
-                                            prefix: '明日约定',
-                                            item: tomorrowItem,
-                                            theme: theme,
-                                            onTap: () =>
-                                                _openLightUpFlow(tomorrowItem),
-                                          ),
-                                      ],
                                     ),
                                   ],
-                                  if (_selectedVolume == BucketVolume.volume1 &&
-                                      vol1Full &&
-                                      !vol2Unlocked) ...<Widget>[
-                                    const SizedBox(height: 10),
+                                ),
+                                const SizedBox(height: 11),
+                                ClipRRect(
+                                  borderRadius: BorderRadius.circular(99),
+                                  child: Container(
+                                    height: 6,
+                                    color: theme.surfaceSecondary,
+                                    alignment: Alignment.centerLeft,
+                                    child: AnimatedFractionallySizedBox(
+                                      duration:
+                                          AppMotion.reduceMotionOf(context)
+                                              ? Duration.zero
+                                              : const Duration(
+                                                  milliseconds: 280,
+                                                ),
+                                      curve: Curves.easeOutCubic,
+                                      widthFactor: progressRatio,
+                                      child: Container(color: theme.accent),
+                                    ),
+                                  ),
+                                ),
+                                if (tomorrowItem != null ||
+                                    weeklyItem != null) ...<Widget>[
+                                  const SizedBox(height: 10),
+                                  Wrap(
+                                    spacing: 6,
+                                    runSpacing: 6,
+                                    children: <Widget>[
+                                      if (weeklyItem != null)
+                                        _buildPromiseChip(
+                                          key: const Key(
+                                            'bucket_weekly_promise_chip',
+                                          ),
+                                          prefix: '本周约定',
+                                          item: weeklyItem,
+                                          theme: theme,
+                                          onTap: () =>
+                                              _openLightUpFlow(weeklyItem),
+                                        ),
+                                      if (tomorrowItem != null)
+                                        _buildPromiseChip(
+                                          key: const Key(
+                                            'bucket_tomorrow_promise_chip',
+                                          ),
+                                          prefix: '明日约定',
+                                          item: tomorrowItem,
+                                          theme: theme,
+                                          onTap: () =>
+                                              _openLightUpFlow(tomorrowItem),
+                                        ),
+                                    ],
+                                  ),
+                                ],
+                                // 满 100/100 且暂未拆封时：零剧透卷名，温和提示可轻触火漆拆封新章
+                                if (effectiveVolume == BucketVolume.volume1 &&
+                                    vol1Full &&
+                                    !vol2Unlocked) ...<Widget>[
+                                  const SizedBox(height: 10),
+                                  SpringPressable(
+                                    key: const Key(
+                                      'bucket_banner_unseal_hidden_btn',
+                                    ),
+                                    onTap: _showVolume2UnlockCeremonyOverlay,
+                                    borderRadius: 14,
+                                    rippleColor: theme.accent,
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 12,
+                                        vertical: 9,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        borderRadius: BorderRadius.circular(14),
+                                        color: theme.accent.withValues(
+                                          alpha: theme.isLight ? 0.12 : 0.22,
+                                        ),
+                                        border: Border.all(
+                                          color: theme.accent.withValues(
+                                            alpha: 0.4,
+                                          ),
+                                          width: theme.cardBorderWidth,
+                                        ),
+                                      ),
+                                      child: Row(
+                                        children: <Widget>[
+                                          const WaxSealMedallionWidget(
+                                            style: WaxSealStyle.amberHearts,
+                                            size: 20,
+                                          ),
+                                          const SizedBox(width: 8),
+                                          Expanded(
+                                            child: Text(
+                                              '100 帧光影已落定 · 轻触火漆拆封未知新章',
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: ThemeTypography.metaStyle(
+                                                color: theme.textPrimary,
+                                                fontSize: 11.6,
+                                                fontWeight: FontWeight.w600,
+                                              ),
+                                            ),
+                                          ),
+                                          Icon(
+                                            Icons.chevron_right_rounded,
+                                            size: 16,
+                                            color: theme.accent,
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                                const SizedBox(height: 11),
+                                Wrap(
+                                  spacing: 8,
+                                  runSpacing: 8,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  children: <Widget>[
                                     SpringPressable(
                                       key: const Key(
-                                        'bucket_banner_unlock_vol2_btn',
+                                        'bucket_inspiration_draw_btn',
                                       ),
-                                      onTap: _showVolume2UnlockCeremonyDialog,
-                                      borderRadius: 14,
+                                      onTap: _openInspirationDrawDialog,
+                                      borderRadius: 999,
                                       rippleColor: theme.accent,
                                       child: Container(
                                         padding: const EdgeInsets.symmetric(
-                                          horizontal: 12,
-                                          vertical: 9,
+                                          horizontal: 11,
+                                          vertical: 6,
                                         ),
                                         decoration: BoxDecoration(
                                           borderRadius:
-                                              BorderRadius.circular(14),
+                                              BorderRadius.circular(999),
                                           color: theme.accent.withValues(
                                             alpha: theme.isLight ? 0.12 : 0.22,
                                           ),
                                           border: Border.all(
                                             color: theme.accent.withValues(
-                                              alpha: 0.4,
+                                              alpha: 0.35,
                                             ),
                                             width: theme.cardBorderWidth,
                                           ),
                                         ),
                                         child: Row(
+                                          mainAxisSize: MainAxisSize.min,
                                           children: <Widget>[
                                             Icon(
-                                              Icons.auto_awesome_rounded,
-                                              size: 15,
+                                              Icons.auto_awesome_outlined,
+                                              size: 14,
                                               color: theme.accent,
                                             ),
-                                            const SizedBox(width: 6),
-                                            Expanded(
-                                              child: Text(
-                                                '第一卷 100/100 达成！点击启封第二卷《深海与共鸣》',
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
-                                                style: ThemeTypography.metaStyle(
-                                                  color: theme.textPrimary,
-                                                  fontSize: 11.6,
-                                                  fontWeight: FontWeight.w600,
-                                                ),
+                                            const SizedBox(width: 4),
+                                            Text(
+                                              '今日灵感抽签',
+                                              style: ThemeTypography.metaStyle(
+                                                color: theme.accent,
+                                                fontSize: 11.6,
+                                                fontWeight: FontWeight.w600,
                                               ),
-                                            ),
-                                            Icon(
-                                              Icons.chevron_right_rounded,
-                                              size: 16,
-                                              color: theme.accent,
                                             ),
                                           ],
                                         ),
                                       ),
                                     ),
-                                  ],
-                                  const SizedBox(height: 11),
-                                  Wrap(
-                                    spacing: 8,
-                                    runSpacing: 8,
-                                    crossAxisAlignment:
-                                        WrapCrossAlignment.center,
-                                    children: <Widget>[
-                                      SpringPressable(
+                                    for (final f in _BucketStatusFilter.values)
+                                      _buildStatusPill(f, theme),
+                                    if (state.hiddenIds.isNotEmpty)
+                                      GestureDetector(
                                         key: const Key(
-                                          'bucket_inspiration_draw_btn',
+                                          'bucket_toggle_hidden_btn',
                                         ),
-                                        onTap: _openInspirationDrawDialog,
-                                        borderRadius: 999,
-                                        rippleColor: theme.accent,
-                                        child: Container(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 11,
-                                            vertical: 6,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            borderRadius:
-                                                BorderRadius.circular(999),
-                                            color: theme.accent.withValues(
-                                              alpha: theme.isLight ? 0.12 : 0.22,
-                                            ),
-                                            border: Border.all(
-                                              color: theme.accent.withValues(
-                                                alpha: 0.35,
-                                              ),
-                                              width: theme.cardBorderWidth,
-                                            ),
-                                          ),
-                                          child: Row(
-                                            mainAxisSize: MainAxisSize.min,
-                                            children: <Widget>[
-                                              Icon(
-                                                Icons.auto_awesome_outlined,
-                                                size: 14,
-                                                color: theme.accent,
-                                              ),
-                                              const SizedBox(width: 4),
-                                              Text(
-                                                '今日灵感抽签',
-                                                style: ThemeTypography.metaStyle(
-                                                  color: theme.accent,
-                                                  fontSize: 11.6,
-                                                  fontWeight: FontWeight.w600,
-                                                ),
-                                              ),
-                                            ],
+                                        onTap: () => setState(
+                                          () => _showHiddenItems =
+                                              !_showHiddenItems,
+                                        ),
+                                        child: Text(
+                                          _showHiddenItems
+                                              ? '收起已隐藏'
+                                              : '已隐藏(${state.hiddenIds.length})',
+                                          style: ThemeTypography.metaStyle(
+                                            color: theme.textSecondary,
+                                            fontSize: 11.2,
                                           ),
                                         ),
                                       ),
-                                      for (final f
-                                          in _BucketStatusFilter.values)
-                                        _buildStatusPill(f, theme),
-                                      if (state.hiddenIds.isNotEmpty)
-                                        GestureDetector(
-                                          key: const Key(
-                                            'bucket_toggle_hidden_btn',
-                                          ),
-                                          onTap: () => setState(
-                                            () => _showHiddenItems =
-                                                !_showHiddenItems,
-                                          ),
-                                          child: Text(
-                                            _showHiddenItems
-                                                ? '收起已隐藏'
-                                                : '已隐藏(${state.hiddenIds.length})',
-                                            style: ThemeTypography.metaStyle(
-                                              color: theme.textSecondary,
-                                              fontSize: 11.2,
-                                            ),
-                                          ),
-                                        ),
-                                    ],
-                                  ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+
+                      // 篇章横滑切换胶囊（续篇页隐藏）
+                      if (effectiveVolume != BucketVolume.volume3)
+                        SliverToBoxAdapter(
+                          child: Padding(
+                            padding: const EdgeInsets.only(bottom: 12),
+                            child: SizedBox(
+                              height: 34,
+                              child: ListView(
+                                scrollDirection: Axis.horizontal,
+                                physics: const BouncingScrollPhysics(),
+                                padding: EdgeInsets.symmetric(horizontal: hPad),
+                                children: <Widget>[
+                                  _buildChapterChip(null, '全部篇章', theme),
+                                  for (final ch in volumeChapters) ...<Widget>[
+                                    const SizedBox(width: 8),
+                                    _buildChapterChip(ch, ch.label, theme),
+                                  ],
                                 ],
                               ),
                             ),
                           ),
                         ),
 
-                        // 篇章横滑切换胶囊（第三卷隐藏）
-                        if (_selectedVolume != BucketVolume.volume3)
-                          SliverToBoxAdapter(
+                      // 卡片成就墙
+                      if (filteredItems.isEmpty)
+                        SliverFillRemaining(
+                          hasScrollBody: false,
+                          child: Center(
                             child: Padding(
-                              padding: const EdgeInsets.only(bottom: 12),
-                              child: SizedBox(
-                                height: 34,
-                                child: ListView(
-                                  scrollDirection: Axis.horizontal,
-                                  physics: const BouncingScrollPhysics(),
-                                  padding: EdgeInsets.symmetric(
-                                    horizontal: hPad,
-                                  ),
-                                  children: <Widget>[
-                                    _buildChapterChip(null, '全部篇章', theme),
-                                    for (final ch
-                                        in volumeChapters) ...<Widget>[
-                                      const SizedBox(width: 8),
-                                      _buildChapterChip(ch, ch.label, theme),
-                                    ],
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ),
-
-                        // 卡片成就墙
-                        if (filteredItems.isEmpty)
-                          SliverFillRemaining(
-                            hasScrollBody: false,
-                            child: Center(
-                              child: Padding(
-                                padding: const EdgeInsets.all(24),
-                                child: Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: <Widget>[
-                                    Text(
-                                      _selectedVolume == BucketVolume.volume3
-                                          ? '第三卷《我们的续篇》还空着，写下属于你们的专属小事吧'
-                                          : '当前筛选下暂无条目',
-                                      textAlign: TextAlign.center,
-                                      style: ThemeTypography.metaStyle(
-                                        color: theme.textSecondary,
-                                        fontSize: 13,
-                                      ),
+                              padding: const EdgeInsets.all(24),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  Text(
+                                    effectiveVolume == BucketVolume.volume3
+                                        ? '「我们的续篇」还空着，写下属于你们的专属小事吧'
+                                        : '当前筛选下暂无条目',
+                                    textAlign: TextAlign.center,
+                                    style: ThemeTypography.metaStyle(
+                                      color: theme.textSecondary,
+                                      fontSize: 13,
                                     ),
-                                    if (_selectedVolume ==
-                                        BucketVolume.volume3) ...<Widget>[
-                                      const SizedBox(height: 12),
-                                      SpringPressable(
-                                        onTap: () => _openCustomItemEditor(),
-                                        borderRadius: 999,
-                                        rippleColor: theme.accent,
-                                        child: Container(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 16,
-                                            vertical: 8,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            borderRadius:
-                                                BorderRadius.circular(999),
-                                            color: theme.controlActiveBg,
-                                          ),
-                                          child: Text(
-                                            '+ 写下第一条续篇心愿',
-                                            style: ThemeTypography.metaStyle(
-                                              color: theme.controlActiveFg,
-                                              fontSize: 12,
-                                              fontWeight: FontWeight.w600,
-                                            ),
+                                  ),
+                                  if (effectiveVolume ==
+                                      BucketVolume.volume3) ...<Widget>[
+                                    const SizedBox(height: 12),
+                                    SpringPressable(
+                                      onTap: () => _openCustomItemEditor(),
+                                      borderRadius: 999,
+                                      rippleColor: theme.accent,
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 16,
+                                          vertical: 8,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          borderRadius:
+                                              BorderRadius.circular(999),
+                                          color: theme.controlActiveBg,
+                                        ),
+                                        child: Text(
+                                          '+ 写下第一条续篇心愿',
+                                          style: ThemeTypography.metaStyle(
+                                            color: theme.controlActiveFg,
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w600,
                                           ),
                                         ),
                                       ),
-                                    ],
+                                    ),
                                   ],
-                                ),
+                                ],
                               ),
-                            ),
-                          )
-                        else
-                          SliverPadding(
-                            padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 24),
-                            sliver: SliverGrid.builder(
-                              itemCount: filteredItems.length,
-                              gridDelegate:
-                                  SliverGridDelegateWithFixedCrossAxisCount(
-                                crossAxisCount: 2,
-                                crossAxisSpacing: 10,
-                                mainAxisSpacing: 10,
-                                childAspectRatio: compact ? 0.70 : 0.76,
-                              ),
-                              itemBuilder: (context, index) {
-                                final item = filteredItems[index];
-                                final rec = state.completionOf(item.id);
-                                final isHidden = state.isHidden(item.id);
-                                final resolved = rec == null
-                                    ? (
-                                        state: _BucketPhotoVisualState.none,
-                                        entry: null,
-                                      )
-                                    : _resolvePhotoState(
-                                        rec,
-                                        publicById,
-                                        vaultStore,
-                                      );
-                                return _BucketAchievementCard(
-                                  key: ValueKey<String>(
-                                    'bucket_card_${item.id}',
-                                  ),
-                                  item: item,
-                                  record: rec,
-                                  isHidden: isHidden,
-                                  isTodayCompleted: todayDoneId == item.id,
-                                  isTomorrowPromise:
-                                      state.tomorrowPromiseItemId == item.id,
-                                  isWeeklyPromise:
-                                      state.weeklyPromiseItemId == item.id,
-                                  photoState: resolved.state,
-                                  photoEntry: resolved.entry,
-                                  theme: theme,
-                                  screenWidth: screenWidth,
-                                  dpr: dpr,
-                                  onTap: () {
-                                    if (rec == null) {
-                                      _openLightUpFlow(item);
-                                    } else {
-                                      _openCompletedDetailSheet(
-                                        item,
-                                        rec,
-                                        resolved.state,
-                                        resolved.entry,
-                                      );
-                                    }
-                                  },
-                                  onLongPress: () =>
-                                      _openItemOptionsSheet(item),
-                                );
-                              },
                             ),
                           ),
-                      ],
+                        )
+                      else
+                        SliverPadding(
+                          padding: EdgeInsets.fromLTRB(
+                            hPad,
+                            0,
+                            hPad,
+                            effectiveVolume == BucketVolume.volume1 &&
+                                    !vol2Unlocked
+                                ? 12
+                                : 24,
+                          ),
+                          sliver: SliverGrid.builder(
+                            itemCount: filteredItems.length,
+                            gridDelegate:
+                                SliverGridDelegateWithFixedCrossAxisCount(
+                              crossAxisCount: 2,
+                              crossAxisSpacing: 10,
+                              mainAxisSpacing: 10,
+                              childAspectRatio: compact ? 0.70 : 0.76,
+                            ),
+                            itemBuilder: (context, index) {
+                              final item = filteredItems[index];
+                              final rec = state.completionOf(item.id);
+                              final isHidden = state.isHidden(item.id);
+                              final resolved = rec == null
+                                  ? (
+                                      state: _BucketPhotoVisualState.none,
+                                      entry: null,
+                                    )
+                                  : _resolvePhotoState(
+                                      rec,
+                                      publicById,
+                                      vaultStore,
+                                    );
+                              return _BucketAchievementCard(
+                                key: ValueKey<String>(
+                                  'bucket_card_${item.id}',
+                                ),
+                                item: item,
+                                record: rec,
+                                isHidden: isHidden,
+                                isTodayCompleted: todayDoneId == item.id,
+                                isTomorrowPromise:
+                                    state.tomorrowPromiseItemId == item.id,
+                                isWeeklyPromise:
+                                    state.weeklyPromiseItemId == item.id,
+                                photoState: resolved.state,
+                                photoEntry: resolved.entry,
+                                theme: theme,
+                                screenWidth: screenWidth,
+                                dpr: dpr,
+                                onTap: () {
+                                  if (rec == null) {
+                                    _openLightUpFlow(item);
+                                  } else {
+                                    _openCompletedDetailSheet(
+                                      item,
+                                      rec,
+                                      resolved.state,
+                                      resolved.entry,
+                                    );
+                                  }
+                                },
+                                onLongPress: () => _openItemOptionsSheet(item),
+                              );
+                            },
+                          ),
+                        ),
+
+                      // 档位 A 尾页隐秘诗句伏笔（仅未解锁第二卷时安静出现在第 100 件页尾，严禁剧透卷名）
+                      if (effectiveVolume == BucketVolume.volume1 &&
+                          !vol2Unlocked)
+                        SliverToBoxAdapter(
+                          child: _buildHiddenChapterFooterForeshadow(
+                            theme: theme,
+                            hPad: hPad,
+                            vol1DoneCount: vol1DoneCount,
+                            vol1Full: vol1Full,
+                          ),
+                        ),
                     ],
                   ),
                 ),
@@ -1910,6 +1874,69 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
           ),
         );
       },
+    );
+  }
+
+  /// 档位 A 页尾隐秘诗句伏笔：极淡迷你火漆印记 + 一行轻诗（绝不剧透“第二卷”或“深海与共鸣”）。
+  Widget _buildHiddenChapterFooterForeshadow({
+    required AdaptivePhotoTheme theme,
+    required double hPad,
+    required int vol1DoneCount,
+    required bool vol1Full,
+  }) {
+    final remaining = math.max(0, LoveBucketCatalog.volume1.length - vol1DoneCount);
+    return Padding(
+      padding: EdgeInsets.fromLTRB(hPad, 14, hPad, 34),
+      child: GestureDetector(
+        key: const Key('bucket_hidden_chapter_foreshadow'),
+        behavior: HitTestBehavior.opaque,
+        onTap: () {
+          V3HapticsBridge.trigger('light_tap');
+          if (vol1Full) {
+            unawaited(_showVolume2UnlockCeremonyOverlay());
+          } else {
+            GlassToast.show(
+              context,
+              '还有 $remaining 帧温柔待收集 · 满 100 件后自动开启未知新章',
+              theme: theme,
+              icon: Icons.auto_awesome_outlined,
+            );
+          }
+        },
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(18),
+            color: theme.cardSurfaceBg.withValues(alpha: 0.72),
+            border: Border.all(
+              color: theme.cardBorderColor,
+              width: theme.cardBorderWidth,
+            ),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Opacity(
+                opacity: vol1Full ? 0.92 : 0.44,
+                child: const WaxSealMedallionWidget(
+                  style: WaxSealStyle.amberHearts,
+                  size: 30,
+                ),
+              ),
+              const SizedBox(height: 10),
+              Text(
+                '当第 100 帧光影落定，下一页故事将为你拆封',
+                textAlign: TextAlign.center,
+                style: ThemeTypography.metaStyle(
+                  color: theme.textSecondary.withValues(alpha: 0.88),
+                  fontSize: 11.8,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 
@@ -1958,250 +1985,6 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
             ),
           ],
         ),
-      ),
-    );
-  }
-
-  Widget _buildVolume2SealedPreview({
-    required AdaptivePhotoTheme theme,
-    required double hPad,
-    required bool compact,
-    required int vol1DoneCount,
-    required bool vol1Full,
-  }) {
-    final ratio = (vol1DoneCount / LoveBucketCatalog.volume1.length).clamp(
-      0.0,
-      1.0,
-    );
-    return Padding(
-      padding: EdgeInsets.fromLTRB(hPad, 4, hPad, 28),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          Container(
-            key: const Key('bucket_volume2_seal_card'),
-            padding: const EdgeInsets.all(18),
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(theme.cardRadius),
-              color: theme.paperFrameBg,
-              border: Border.all(
-                color: vol1Full
-                    ? theme.accent.withValues(alpha: 0.5)
-                    : theme.cardBorderColor,
-                width: vol1Full ? 1.0 : theme.cardBorderWidth,
-              ),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: <Widget>[
-                Container(
-                  width: 56,
-                  height: 56,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: theme.accent.withValues(
-                      alpha: theme.isLight ? 0.12 : 0.22,
-                    ),
-                    border: Border.all(
-                      color: theme.accent.withValues(alpha: 0.42),
-                      width: 0.8,
-                    ),
-                  ),
-                  child: Icon(
-                    vol1Full
-                        ? Icons.auto_awesome_rounded
-                        : Icons.lock_outline_rounded,
-                    size: 26,
-                    color: theme.accent,
-                  ),
-                ),
-                const SizedBox(height: 12),
-                Text(
-                  '第二卷《深海与共鸣》',
-                  textAlign: TextAlign.center,
-                  style: AppTheme.albumTitleStyle.copyWith(
-                    fontSize: compact ? 19 : 21,
-                    color: theme.textPrimary,
-                  ),
-                ),
-                const SizedBox(height: 5),
-                Text(
-                  vol1Full
-                      ? '第一卷 100 / 100 已圆满达成 · 可随时启封进阶 100 件'
-                      : '第一卷完成 100 / 100 后启封解锁（NO.101–NO.200）',
-                  textAlign: TextAlign.center,
-                  style: ThemeTypography.metaStyle(
-                    color: theme.textSecondary,
-                    fontSize: 12,
-                  ),
-                ),
-                const SizedBox(height: 14),
-                Row(
-                  children: <Widget>[
-                    Text(
-                      '第一卷解锁进度',
-                      style: ThemeTypography.metaStyle(
-                        color: theme.textSecondary,
-                        fontSize: 11.4,
-                      ),
-                    ),
-                    const Spacer(),
-                    Text(
-                      '$vol1DoneCount / 100',
-                      key: const Key('bucket_volume2_progress_label'),
-                      style: ThemeTypography.metaStyle(
-                        color: theme.accent,
-                        fontSize: 12.2,
-                        fontWeight: FontWeight.w600,
-                      ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 6),
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(99),
-                  child: Container(
-                    height: 6,
-                    color: theme.surfaceSecondary,
-                    alignment: Alignment.centerLeft,
-                    child: FractionallySizedBox(
-                      widthFactor: ratio,
-                      child: Container(color: theme.accent),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 16),
-                if (vol1Full)
-                  SpringPressable(
-                    key: const Key('bucket_unlock_volume2_btn'),
-                    onTap: _showVolume2UnlockCeremonyDialog,
-                    borderRadius: 999,
-                    rippleColor: theme.accent,
-                    child: Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.symmetric(vertical: 11),
-                      alignment: Alignment.center,
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(999),
-                        color: theme.controlActiveBg,
-                      ),
-                      child: Text(
-                        '启封第二卷 · 进阶 100 件',
-                        style: ThemeTypography.bodyStyle(
-                          color: theme.controlActiveFg,
-                          fontSize: 13.8,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                  )
-                else
-                  SpringPressable(
-                    onTap: () {
-                      V3HapticsBridge.trigger('light_tap');
-                      setState(() {
-                        _selectedVolume = BucketVolume.volume1;
-                        _selectedChapter = null;
-                      });
-                    },
-                    borderRadius: 999,
-                    rippleColor: theme.accent,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 18,
-                        vertical: 9,
-                      ),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(999),
-                        color: theme.surfaceSecondary,
-                        border: Border.all(
-                          color: theme.cardBorderColor,
-                          width: theme.cardBorderWidth,
-                        ),
-                      ),
-                      child: Text(
-                        '回到第一卷继续点亮',
-                        style: ThemeTypography.metaStyle(
-                          color: theme.textPrimary,
-                          fontSize: 12.2,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 14),
-          Text(
-            '五大进阶篇章预览（共 100 件高深度挑战）',
-            style: ThemeTypography.metaStyle(
-              color: theme.textSecondary,
-              fontSize: 11.8,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-          const SizedBox(height: 8),
-          for (final chapter in BucketChapter.volume2Chapters) ...<Widget>[
-            Container(
-              margin: const EdgeInsets.only(bottom: 8),
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(16),
-                color: theme.cardSurfaceBg,
-                border: Border.all(
-                  color: theme.cardBorderColor,
-                  width: theme.cardBorderWidth,
-                ),
-              ),
-              child: Row(
-                children: <Widget>[
-                  Icon(
-                    Icons.lock_outline_rounded,
-                    size: 16,
-                    color: theme.textSecondary.withValues(alpha: 0.65),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: <Widget>[
-                        Text(
-                          chapter.label,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: ThemeTypography.bodyStyle(
-                            color: theme.textPrimary,
-                            fontSize: 13.4,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          chapter.subtitle,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: ThemeTypography.metaStyle(
-                            color: theme.textSecondary,
-                            fontSize: 11.2,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Text(
-                    '20 件',
-                    style: ThemeTypography.metaStyle(
-                      color: theme.textSecondary,
-                      fontSize: 11,
-                    ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ],
       ),
     );
   }
@@ -2277,6 +2060,525 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
         ),
       ),
     );
+  }
+}
+
+/// 满 100/100 电影级「隐藏卷火漆启封」全屏仪式弹层：
+/// - 破蜡前绝不剧透卷名；
+/// - 点击或长按中央琥珀火漆触发 120Hz 裂纹蔓延 + 星尘蜡屑迸散（`reduceMotion` 下优雅淡入）；
+/// - 破蜡后首次揭晓《第二卷 · 深海与共鸣（NO.101–NO.200）》并落盘解锁。
+class _Volume2HiddenCeremonyOverlay extends StatefulWidget {
+  const _Volume2HiddenCeremonyOverlay({
+    required this.theme,
+    required this.onCommitUnlock,
+  });
+
+  final AdaptivePhotoTheme theme;
+  final Future<bool> Function() onCommitUnlock;
+
+  @override
+  State<_Volume2HiddenCeremonyOverlay> createState() =>
+      _Volume2HiddenCeremonyOverlayState();
+}
+
+class _Volume2HiddenCeremonyOverlayState
+    extends State<_Volume2HiddenCeremonyOverlay>
+    with TickerProviderStateMixin {
+  late final AnimationController _crackCtrl;
+  late final AnimationController _pulseCtrl;
+  late final List<_CeremonySpark> _sparks;
+  bool _crackingStarted = false;
+  bool _revealed = false;
+  Timer? _secondHapticTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    _crackCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 680),
+    )..addStatusListener(_onCrackStatus);
+    _pulseCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1800),
+    );
+    final rng = math.Random(20260520);
+    _sparks = List<_CeremonySpark>.generate(24, (i) {
+      final angle = (i / 24) * math.pi * 2 + (rng.nextDouble() - 0.5) * 0.28;
+      final distance = 58.0 + rng.nextDouble() * 88.0;
+      return _CeremonySpark(
+        angle: angle,
+        distance: distance,
+        size: i % 3 == 0 ? 2.4 + rng.nextDouble() * 2.0 : 3.6 + rng.nextDouble() * 3.4,
+        isStar: i % 3 == 0,
+      );
+    }, growable: false);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final reduceMotion = AppMotion.reduceMotionOf(context);
+    if (!reduceMotion && !_crackingStarted && !_pulseCtrl.isAnimating) {
+      _pulseCtrl.repeat(reverse: true);
+    } else if (reduceMotion && _pulseCtrl.isAnimating) {
+      _pulseCtrl.stop();
+    }
+  }
+
+  @override
+  void dispose() {
+    _secondHapticTimer?.cancel();
+    _crackCtrl.removeStatusListener(_onCrackStatus);
+    _crackCtrl.dispose();
+    _pulseCtrl.dispose();
+    super.dispose();
+  }
+
+  void _onCrackStatus(AnimationStatus status) {
+    if (status == AnimationStatus.completed && mounted) {
+      setState(() => _revealed = true);
+    }
+  }
+
+  void _triggerBreakWax() {
+    if (_crackingStarted) return;
+    final reduceMotion = AppMotion.reduceMotionOf(context);
+    setState(() => _crackingStarted = true);
+    _pulseCtrl.stop();
+
+    unawaited(HapticsService.instance.trigger(HapticCue.magneticSnap));
+    unawaited(SoundService.instance.playSfx(AppSoundEffect.glassTap));
+    _secondHapticTimer?.cancel();
+    _secondHapticTimer = Timer(const Duration(milliseconds: 150), () {
+      unawaited(HapticsService.instance.trigger(HapticCue.polaroidDrop));
+      unawaited(SoundService.instance.playSfx(AppSoundEffect.sparkle));
+    });
+
+    unawaited(widget.onCommitUnlock());
+
+    if (reduceMotion) {
+      _crackCtrl.value = 1.0;
+      setState(() => _revealed = true);
+      return;
+    }
+    _crackCtrl.forward(from: 0.0);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = widget.theme;
+    final reduceMotion = AppMotion.reduceMotionOf(context);
+    final compact = MediaQuery.sizeOf(context).width <= 345;
+    const style = WaxSealStyle.amberHearts;
+
+    return Scaffold(
+      key: const Key('bucket_volume2_ceremony_dialog'),
+      backgroundColor: Colors.transparent,
+      body: Stack(
+        fit: StackFit.expand,
+        children: <Widget>[
+          if (!reduceMotion)
+            BackdropFilter(
+              filter: ui.ImageFilter.blur(sigmaX: 8, sigmaY: 8),
+              child: const SizedBox.expand(),
+            ),
+          SafeArea(
+            child: Center(
+              child: SingleChildScrollView(
+                padding: EdgeInsets.symmetric(
+                  horizontal: compact ? 16 : 24,
+                  vertical: 20,
+                ),
+                child: AnimatedSwitcher(
+                  duration: Duration(milliseconds: reduceMotion ? 160 : 360),
+                  switchInCurve: Curves.easeOutCubic,
+                  switchOutCurve: Curves.easeInCubic,
+                  child: _revealed
+                      ? _buildRevealedCard(theme, compact, style)
+                      : _buildSealedMysteryCard(theme, compact, style),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 启封前神秘卷册态（严禁剧透“第二卷”或“深海与共鸣”）
+  Widget _buildSealedMysteryCard(
+    AdaptivePhotoTheme theme,
+    bool compact,
+    WaxSealStyle style,
+  ) {
+    return Container(
+      key: const ValueKey<String>('bucket_ceremony_sealed_stage'),
+      padding: EdgeInsets.fromLTRB(
+        compact ? 18 : 24,
+        22,
+        compact ? 18 : 24,
+        20,
+      ),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(26),
+        color: theme.paperFrameBg,
+        border: Border.all(
+          color: style.waxHighlight.withValues(alpha: 0.55),
+          width: 1.0,
+        ),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 4.5),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(999),
+              color: style.waxColor.withValues(alpha: theme.isLight ? 0.12 : 0.24),
+              border: Border.all(
+                color: style.waxHighlight.withValues(alpha: 0.45),
+                width: 0.6,
+              ),
+            ),
+            child: Text(
+              '第一卷 · 初见与烟火 · 100/100 圆满',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: ThemeTypography.metaStyle(
+                color: theme.isLight ? style.waxShadow : style.emblemColor,
+                fontSize: 11.2,
+                fontWeight: FontWeight.w600,
+              ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+            ),
+          ),
+          const SizedBox(height: 18),
+
+          // 中央神秘封缄新卷册 + 可破蜡火漆印章
+          AnimatedBuilder(
+            animation: Listenable.merge(<Listenable>[_crackCtrl, _pulseCtrl]),
+            builder: (context, _) {
+              final crackT = _crackCtrl.value;
+              final pulse = _crackingStarted ? 0.0 : _pulseCtrl.value;
+              final shake = crackT > 0 && crackT < 0.7
+                  ? math.sin(crackT * math.pi * 10) * (1.0 - crackT) * 2.5
+                  : 0.0;
+              return SizedBox(
+                width: 220,
+                height: 158,
+                child: Stack(
+                  alignment: Alignment.center,
+                  clipBehavior: Clip.none,
+                  children: <Widget>[
+                    // 神秘纸感封缄卷册外框
+                    Container(
+                      width: 196,
+                      height: 132,
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(18),
+                        color: theme.isLight
+                            ? style.envelopeTint
+                            : theme.cardSurfaceBg,
+                        border: Border.all(
+                          color: style.waxColor.withValues(alpha: 0.35),
+                          width: 0.8,
+                        ),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.all(8),
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(
+                              color: style.waxColor.withValues(alpha: 0.2),
+                              width: 0.6,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    // 呼吸微光环
+                    if (!_crackingStarted)
+                      Container(
+                        width: 82 + pulse * 16,
+                        height: 82 + pulse * 16,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: style.waxHighlight.withValues(
+                            alpha: 0.14 + pulse * 0.16,
+                          ),
+                        ),
+                      ),
+                    // 火漆印章点击/长按破蜡触发区
+                    Transform.translate(
+                      offset: Offset(shake, 0),
+                      child: GestureDetector(
+                        key: const Key('bucket_ceremony_seal_tap_target'),
+                        onTap: _triggerBreakWax,
+                        onLongPress: _triggerBreakWax,
+                        child: WaxSealMedallionWidget(
+                          style: style,
+                          size: 76,
+                          crackProgress: (crackT * 1.4).clamp(0.0, 1.0),
+                        ),
+                      ),
+                    ),
+                    if (crackT > 0.05)
+                      Positioned.fill(
+                        child: IgnorePointer(
+                          child: CustomPaint(
+                            painter: _CeremonyStardustPainter(
+                              sparks: _sparks,
+                              progress: crackT,
+                              waxColor: style.waxColor,
+                              starColor: style.waxHighlight,
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              );
+            },
+          ),
+          const SizedBox(height: 16),
+          Text(
+            '你们已共同收藏 100 个温柔瞬间 · 隐藏篇章已悄然苏醒，轻触火漆拆封新章',
+            textAlign: TextAlign.center,
+            style: AppTheme.bodyStyle.copyWith(
+              color: theme.textPrimary,
+              fontSize: compact ? 13.4 : 14.2,
+              height: 1.55,
+            ),
+          ),
+          const SizedBox(height: 18),
+          SpringPressable(
+            key: const Key('bucket_ceremony_confirm_unlock_btn'),
+            onTap: _crackingStarted ? null : _triggerBreakWax,
+            borderRadius: 999,
+            rippleColor: style.waxHighlight,
+            child: Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 11),
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(999),
+                color: style.waxColor,
+              ),
+              child: Text(
+                _crackingStarted ? '正在破蜡启封…' : '轻触火漆 · 拆封新章',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: ThemeTypography.bodyStyle(
+                  color: style.emblemColor,
+                  fontSize: 13.8,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          TextButton(
+            key: const Key('bucket_ceremony_later_btn'),
+            onPressed: _crackingStarted
+                ? null
+                : () => Navigator.of(context).pop(false),
+            child: Text(
+              '稍后再看',
+              style: ThemeTypography.metaStyle(
+                color: theme.textSecondary,
+                fontSize: 12.2,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 破蜡后首次揭晓隐藏卷名《第二卷 · 深海与共鸣（NO.101–NO.200）》
+  Widget _buildRevealedCard(
+    AdaptivePhotoTheme theme,
+    bool compact,
+    WaxSealStyle style,
+  ) {
+    return Container(
+      key: const ValueKey<String>('bucket_ceremony_revealed_stage'),
+      padding: EdgeInsets.fromLTRB(
+        compact ? 16 : 24,
+        compact ? 16 : 22,
+        compact ? 16 : 24,
+        compact ? 14 : 20,
+      ),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(26),
+        color: theme.paperFrameBg,
+        border: Border.all(
+          color: theme.accent.withValues(alpha: 0.48),
+          width: 1.0,
+        ),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Opacity(
+            opacity: 0.85,
+            child: WaxSealMedallionWidget(
+              style: style,
+              size: compact ? 44 : 56,
+              brokenRemnant: true,
+            ),
+          ),
+          SizedBox(height: compact ? 8 : 12),
+          Text(
+            '隐藏篇章已拆封 · NO.101–NO.200',
+            textAlign: TextAlign.center,
+            style: ThemeTypography.metaStyle(
+              color: theme.accent,
+              fontSize: 11.2,
+              fontWeight: FontWeight.w600,
+            ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+          ),
+          SizedBox(height: compact ? 4 : 6),
+          Text(
+            '第二卷 · 深海与共鸣',
+            textAlign: TextAlign.center,
+            style: AppTheme.albumTitleStyle.copyWith(
+              fontSize: compact ? 18.5 : 23,
+              color: theme.textPrimary,
+            ),
+          ),
+          SizedBox(height: compact ? 6 : 8),
+          Text(
+            '全新 100 件高深度双人进阶挑战已为你们展开，愿每一份共鸣都被时光温柔珍藏。',
+            textAlign: TextAlign.center,
+            style: AppTheme.bodyStyle.copyWith(
+              color: theme.textSecondary,
+              fontSize: compact ? 12.2 : 13.2,
+              height: 1.45,
+            ),
+          ),
+          SizedBox(height: compact ? 10 : 14),
+          Wrap(
+            spacing: 5,
+            runSpacing: 5,
+            alignment: WrapAlignment.center,
+            children: BucketChapter.volume2Chapters.map((ch) {
+              return Container(
+                padding: EdgeInsets.symmetric(
+                  horizontal: compact ? 7 : 9,
+                  vertical: compact ? 3 : 4.5,
+                ),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(999),
+                  color: theme.surfaceSecondary,
+                  border: Border.all(
+                    color: theme.cardBorderColor,
+                    width: theme.cardBorderWidth,
+                  ),
+                ),
+                child: Text(
+                  ch.label,
+                  style: ThemeTypography.metaStyle(
+                    color: theme.textPrimary,
+                    fontSize: compact ? 10.0 : 10.8,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              );
+            }).toList(growable: false),
+          ),
+          SizedBox(height: compact ? 12 : 18),
+          SpringPressable(
+            key: const Key('bucket_ceremony_open_vol2_btn'),
+            onTap: () => Navigator.of(context).pop(true),
+            borderRadius: 999,
+            rippleColor: theme.accent,
+            child: Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(999),
+                color: theme.controlActiveBg,
+              ),
+              child: Text(
+                '翻开第二卷',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: ThemeTypography.bodyStyle(
+                  color: theme.controlActiveFg,
+                  fontSize: 13.6,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ),
+          SizedBox(height: compact ? 2 : 6),
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: Text(
+              '稍后再看',
+              style: ThemeTypography.metaStyle(
+                color: theme.textSecondary,
+                fontSize: 12,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _CeremonySpark {
+  const _CeremonySpark({
+    required this.angle,
+    required this.distance,
+    required this.size,
+    required this.isStar,
+  });
+
+  final double angle;
+  final double distance;
+  final double size;
+  final bool isStar;
+}
+
+class _CeremonyStardustPainter extends CustomPainter {
+  const _CeremonyStardustPainter({
+    required this.sparks,
+    required this.progress,
+    required this.waxColor,
+    required this.starColor,
+  });
+
+  final List<_CeremonySpark> sparks;
+  final double progress;
+  final Color waxColor;
+  final Color starColor;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = Offset(size.width / 2, size.height / 2);
+    final t = Curves.easeOutCubic.transform(progress.clamp(0.0, 1.0));
+    final alpha = (1.0 - Curves.easeIn.transform(progress.clamp(0.0, 1.0)))
+        .clamp(0.0, 1.0);
+    for (final s in sparks) {
+      final pos = center +
+          Offset(
+            math.cos(s.angle) * s.distance * t,
+            math.sin(s.angle) * s.distance * t + 26 * t * t,
+          );
+      final paint = Paint()
+        ..color = (s.isStar ? starColor : waxColor).withValues(alpha: alpha);
+      canvas.drawCircle(pos, s.size * (1.0 - 0.35 * t), paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _CeremonyStardustPainter oldDelegate) {
+    return oldDelegate.progress != progress;
   }
 }
 
