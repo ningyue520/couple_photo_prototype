@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
+import 'dart:io' show Platform;
 import 'dart:isolate';
 
 import 'package:flutter/foundation.dart' show kIsWeb;
@@ -9,10 +10,13 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
 import '../models/anniversary_item.dart';
+import '../models/trash_item_model.dart';
 import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../utils/image_providers.dart';
+import 'diagnostic_log_service.dart';
 import 'media_import_service.dart';
+import 'memory_interaction_store.dart';
 import 'photo_palette_extractor.dart';
 
 export '../models/anniversary_item.dart';
@@ -55,30 +59,119 @@ class MemoriesCapsulePayload {
   final String dateKey;
 }
 
+/// 暗室批量原子移出至公开图库的单条恢复描述（含目标相册与可选专属 BGM）。
+class VaultRestorePhotoEntry {
+  const VaultRestorePhotoEntry({
+    required this.photo,
+    this.targetAlbumId,
+    this.fallbackAlbumTitle = '从暗室移出',
+    this.fallbackCategory,
+    this.bgmPath,
+    this.bgmTitle,
+  });
+
+  final PhotoItem photo;
+  final String? targetAlbumId;
+  final String fallbackAlbumTitle;
+  final String? fallbackCategory;
+  final String? bgmPath;
+  final String? bgmTitle;
+}
+
+/// 原生存储排他冻结未能成功建立时抛出的结构化异常（如原生返回 false/null 或通道异常）。
+class StorageFreezeException implements Exception {
+  const StorageFreezeException(
+    this.message, {
+    this.errorCode,
+    this.cause,
+  });
+
+  final String message;
+  final String? errorCode;
+  final Object? cause;
+
+  @override
+  String toString() => errorCode == null
+      ? 'StorageFreezeException($message)'
+      : 'StorageFreezeException($errorCode: $message)';
+}
+
 /// 多相册、自定义分类、导入照片元数据及应用设置的本地离线仓库。
 class AlbumDeletionException implements Exception {
-  const AlbumDeletionException({required this.committed, required this.cause});
+  const AlbumDeletionException({
+    required this.committed,
+    this.cause = 'persistence_failed',
+    this.message,
+  });
 
   final bool committed;
   final Object cause;
+  final String? message;
+
+  String get displayMessage =>
+      (message != null && message!.trim().isNotEmpty)
+      ? message!.trim()
+      : (committed
+            ? '记录已移除，残留文件或互动清理将在稍后或重启后自动继续'
+            : '操作未能保存，原内容已保留，请稍后重试');
 
   @override
-  String toString() =>
-      'AlbumDeletionException(committed: $committed, cause: $cause)';
+  String toString() => message != null
+      ? 'AlbumDeletionException(committed: $committed, message: $message, cause: $cause)'
+      : 'AlbumDeletionException(committed: $committed, cause: $cause)';
 }
 
 class AlbumLibraryStore extends ChangeNotifier {
   AlbumLibraryStore({
     Future<ExtractedPhotoPalette> Function(String)? extractPalette,
     this.onPhotosDeletedCommitted,
+    bool? useDetailedStorage,
   }) : _extractPalette =
-           extractPalette ?? PhotoPaletteExtractor.extractFromPath;
+           extractPalette ?? PhotoPaletteExtractor.extractFromPath,
+       _useDetailedStorage =
+           useDetailedStorage ?? _resolveDefaultDetailedStorage();
 
-  static const int currentSchemaVersion = 2;
+  static const int currentSchemaVersion = 3;
+  static const int isolateDecodeByteThreshold = 200 * 1024;
   static const int isolateEncodePhotoThreshold = 150;
+  static const int _maxTrackedVaultTransferOpIds = 64;
+
+  /// 回收站恢复单张/多张照片时，若原相册已缺失则统一归入此稳定 ID 的「恢复的回忆」相册。
+  static const String recoveredMemoriesAlbumId = 'recovered_memories_album';
+  static const String recoveredMemoriesAlbumTitle = '恢复的回忆';
+
+  static final bool _isFlutterTestEnvironment = () {
+    if (kIsWeb) return false;
+    try {
+      return Platform.environment.containsKey('FLUTTER_TEST');
+    } catch (_) {
+      return false;
+    }
+  }();
+
+  static bool _resolveDefaultDetailedStorage() {
+    if (kIsWeb) return false;
+    return !_isFlutterTestEnvironment;
+  }
+
+  /// 在生产环境与真实异步测试中启用 Isolate 编解码；
+  /// 仅在 `testWidgets` 的 FakeAsync Zone 下退化为同步编解码，避免 `Isolate.run` 无法被 FakeAsync 唤醒而死锁。
+  static bool _canUseBackgroundIsolate() {
+    if (kIsWeb) return false;
+    if (!_isFlutterTestEnvironment) return true;
+    final probe = Timer(Duration.zero, () {});
+    final isFakeTimer = probe.runtimeType.toString().contains('Fake');
+    probe.cancel();
+    return !isFakeTimer;
+  }
 
   final Future<ExtractedPhotoPalette> Function(String) _extractPalette;
+  final bool _useDetailedStorage;
   void Function(Set<String> removedPhotoIds)? onPhotosDeletedCommitted;
+  final ValueNotifier<String?> lastPersistenceErrorNotifier =
+      ValueNotifier<String?>(null);
+  final ValueNotifier<List<String>> pendingImportFilesNotifier =
+      ValueNotifier<List<String>>(const <String>[]);
   final Map<String, int> _pendingFileDeletions = <String, int>{};
   final Map<String, ({String path, bool isLocal, int version})>
   _pendingInteractionCleanups =
@@ -122,37 +215,63 @@ class AlbumLibraryStore extends ChangeNotifier {
   ({String oldName, String newName})? get lastRenamedCategory =>
       _lastRenamedCategory;
   final List<AlbumModel> _albums = <AlbumModel>[];
+  final List<TrashItemModel> _trashItems = <TrashItemModel>[];
+  final List<String> _committedVaultTransferOpIds = <String>[];
+  final Map<String, List<String>> _heldVaultDeletions =
+      <String, List<String>>{};
   List<LibraryPhotoEntry>? _orderedPhotoEntries;
   List<LibraryPhotoEntry>? _motionPhotoEntriesCache;
   List<AlbumModel>? _sortedAlbumsCache;
+  List<TrashItemModel>? _sortedTrashCache;
   final Map<String, List<AlbumModel>> _categoryAlbumsCache =
       <String, List<AlbumModel>>{};
   Map<String, AlbumModel>? _albumByIdCache;
   Set<String>? _photoPathCache;
   Set<String>? _mediaPathCache;
   String? _capsuleCacheDateKey;
+  int _capsuleCacheLibraryRevision = -1;
+  String _capsuleCacheAnniversaryDate = '';
   bool _hasCapsuleCache = false;
   MemoriesCapsulePayload? _capsuleCache;
+  String? _capsuleInteractiveDateKey;
+  int _capsuleInteractiveLibRev = -1;
+  int _capsuleInteractiveIntRev = -1;
+  String _capsuleInteractiveAnniversaryDate = '';
+  bool _hasCapsuleInteractiveCache = false;
+  MemoriesCapsulePayload? _capsuleInteractiveCache;
   String? _nearestAnniversaryCacheDateKey;
   bool _hasNearestAnniversaryCache = false;
   ResolvedAnniversary? _nearestAnniversaryCache;
   final Set<String> _recentlyAddedPhotoIds = <String>{};
   String? _recentlyAddedAlbumId;
 
+  void _invalidateCapsuleCache() {
+    _capsuleCacheDateKey = null;
+    _capsuleCacheLibraryRevision = -1;
+    _capsuleCacheAnniversaryDate = '';
+    _hasCapsuleCache = false;
+    _capsuleCache = null;
+    _capsuleInteractiveDateKey = null;
+    _capsuleInteractiveLibRev = -1;
+    _capsuleInteractiveIntRev = -1;
+    _capsuleInteractiveAnniversaryDate = '';
+    _hasCapsuleInteractiveCache = false;
+    _capsuleInteractiveCache = null;
+    _nearestAnniversaryCacheDateKey = null;
+    _hasNearestAnniversaryCache = false;
+    _nearestAnniversaryCache = null;
+  }
+
   void _invalidateQueryCaches() {
     _orderedPhotoEntries = null;
     _motionPhotoEntriesCache = null;
     _sortedAlbumsCache = null;
+    _sortedTrashCache = null;
     _categoryAlbumsCache.clear();
     _albumByIdCache = null;
     _photoPathCache = null;
     _mediaPathCache = null;
-    _capsuleCacheDateKey = null;
-    _hasCapsuleCache = false;
-    _capsuleCache = null;
-    _nearestAnniversaryCacheDateKey = null;
-    _hasNearestAnniversaryCache = false;
-    _nearestAnniversaryCache = null;
+    _invalidateCapsuleCache();
   }
 
   void _invalidateDerivedCaches() => _invalidateQueryCaches();
@@ -171,20 +290,78 @@ class AlbumLibraryStore extends ChangeNotifier {
   String? _dismissedCapsuleDate;
   bool _loaded = false;
   bool _loadFailed = false;
+  bool _storageFrozen = false;
+  bool _nativeFreezeHeld = false;
+  bool _pendingWriteWhileFrozen = false;
   bool _disposed = false;
 
   Future<void>? _loadFuture;
   Future<bool>? _writeFuture;
+  Future<void>? _enterFreezeFuture;
+  Future<void> _trashMutationQueue = Future<void>.value();
   Timer? _debounce;
   int _version = 0;
   int _persistedVersion = 0;
   int _reloadEpoch = 0;
+  int _freezeEpoch = 0;
+  int _preferencesRevision = 0;
+  int _libraryRevision = 0;
   int _idSeq = 0;
   bool _hydratingPalettes = false;
   bool _pendingHydration = false;
   String? _priorityAlbumId;
 
   bool get isLoaded => _loaded;
+  bool get isStorageFrozen => _storageFrozen;
+  bool get hasPendingFileDeletions => _pendingFileDeletions.isNotEmpty;
+  int get pendingFileDeletionCount => _pendingFileDeletions.length;
+  bool get hasUnheldPendingFileDeletions => _hasUnheldPendingFileDeletions;
+  int get preferencesRevision => _preferencesRevision;
+  int get libraryRevision => _libraryRevision;
+
+  Set<String> _collectHeldVaultDeletionPaths() {
+    if (_heldVaultDeletions.isEmpty) return const <String>{};
+    final held = <String>{};
+    for (final paths in _heldVaultDeletions.values) {
+      held.addAll(paths);
+    }
+    return held;
+  }
+
+  bool get _hasUnheldPendingFileDeletions {
+    if (_pendingFileDeletions.isEmpty) return false;
+    final held = _collectHeldVaultDeletionPaths();
+    if (held.isEmpty) return true;
+    return _pendingFileDeletions.keys.any((path) => !held.contains(path));
+  }
+
+  bool hasCommittedVaultTransferOp(String opId) {
+    final trimmed = opId.trim();
+    if (trimmed.isEmpty) return false;
+    return _committedVaultTransferOpIds.contains(trimmed);
+  }
+
+  void _recordCommittedVaultTransferOpId(String opId) {
+    final trimmed = opId.trim();
+    if (trimmed.isEmpty) return;
+    _committedVaultTransferOpIds.remove(trimmed);
+    _committedVaultTransferOpIds.add(trimmed);
+    while (_committedVaultTransferOpIds.length > _maxTrackedVaultTransferOpIds) {
+      _committedVaultTransferOpIds.removeAt(0);
+    }
+  }
+
+  Future<void> clearCommittedVaultTransferOp(String opId) async {
+    final trimmed = opId.trim();
+    if (trimmed.isEmpty || !_committedVaultTransferOpIds.remove(trimmed)) {
+      return;
+    }
+    _scheduleWrite();
+    if (!_storageFrozen) {
+      await flushChanges();
+    }
+  }
+  String? get lastPersistenceError => lastPersistenceErrorNotifier.value;
   String get coupleLabel => _coupleLabel;
   String get anniversaryDate => _anniversaryDate;
   List<AnniversaryItem> get anniversaries =>
@@ -212,6 +389,41 @@ class AlbumLibraryStore extends ChangeNotifier {
   bool get spaceSaverEnabled => _spaceSaverEnabled;
   String? get dismissedCapsuleDate => _dismissedCapsuleDate;
   String? get recentlyAddedAlbumId => _recentlyAddedAlbumId;
+
+  void clearPersistenceError() {
+    if (!_disposed) {
+      lastPersistenceErrorNotifier.value = null;
+    }
+  }
+
+  void setPendingImportFiles(List<String> files) {
+    if (!_disposed) {
+      pendingImportFilesNotifier.value = List<String>.unmodifiable(files);
+    }
+  }
+
+  void clearPendingImportFiles() {
+    if (!_disposed) {
+      pendingImportFilesNotifier.value = const <String>[];
+    }
+  }
+
+  /// 仅通知外观/偏好类监听者更新，不使全库排序、媒体路径与检索缓存失效。
+  void _notifyPreferencesChanged() {
+    _preferencesRevision++;
+    if (!_disposed) {
+      super.notifyListeners();
+    }
+  }
+
+  /// 通知图库内容（相册、照片、回收站、分类等）发生变更，使查询缓存失效并递增版本号。
+  void _notifyLibraryDataChanged() {
+    _libraryRevision++;
+    _invalidateQueryCaches();
+    if (!_disposed) {
+      super.notifyListeners();
+    }
+  }
 
   /// 计算从纪念日起至今的相伴天数（含当天，至少 1 天）；若未设置或格式无效则返回 null。
   int? get togetherDays {
@@ -472,11 +684,160 @@ class AlbumLibraryStore extends ChangeNotifier {
     );
   }
 
-  /// 离线整库备份恢复后从磁盘重新加载完整图库状态，并清理图像与取色缓存。
+  Future<void> _releaseNativeFreezeIfHeld() async {
+    if (!_nativeFreezeHeld) return;
+    _nativeFreezeHeld = false;
+    try {
+      await _channel.invokeMethod<Object?>('exitStorageFreeze');
+    } on MissingPluginException {
+      // Safe no-op in pure Dart / test environments.
+    } on PlatformException {
+      // Continue unlocking Dart store even if native channel reports error.
+    }
+  }
+
+  /// 同步恢复本地冻结标记、后台取色及待写快照调度（严禁在进入冻结 Future 内 await 自身造成死锁）。
+  void _restoreLocalFreezeStateSync() {
+    _nativeFreezeHeld = false;
+    if (!_storageFrozen) return;
+    _storageFrozen = false;
+    PhotoPaletteExtractor.setPaused(false);
+    if (_disposed) return;
+    if (_pendingWriteWhileFrozen || _persistedVersion < _version) {
+      _pendingWriteWhileFrozen = false;
+      _scheduleWrite(bumpVersion: false);
+    }
+    if (_loaded) {
+      unawaited(_hydratePalettes());
+    }
+  }
+
+  /// 备份导出/恢复前进入排他存储冻结：取消防抖、等待在途写盘与清理、暂停后台取色并严格校验原生存储闸门返回 `true`。
+  /// 并发重入复用同一个在途 Future，杜绝未等原生冻结完成即抢跑返回；
+  /// 若原生返回 `false`/`null` 或抛异常，则立即同步恢复本地态并抛出 [StorageFreezeException]。
+  Future<void> beginExclusiveStorageFreeze() {
+    final inFlight = _enterFreezeFuture;
+    if (inFlight != null) return inFlight;
+    final future = _beginExclusiveStorageFreezeImpl();
+    _enterFreezeFuture = future;
+    return future.whenComplete(() {
+      if (identical(_enterFreezeFuture, future)) {
+        _enterFreezeFuture = null;
+      }
+    });
+  }
+
+  Future<void> _beginExclusiveStorageFreezeImpl() async {
+    ++_freezeEpoch;
+    _storageFrozen = true;
+    PhotoPaletteExtractor.setPaused(true);
+    _debounce?.cancel();
+    _debounce = null;
+    final inFlightWrite = _writeFuture;
+    if (inFlightWrite != null) {
+      try {
+        await inFlightWrite;
+      } catch (_) {
+        // Ignore stale write failure while entering freeze.
+      }
+    }
+    final inFlightCleanup = _cleanupFuture;
+    if (inFlightCleanup != null) {
+      try {
+        await inFlightCleanup;
+      } catch (_) {}
+    }
+    final inFlightInteraction = _interactionCleanupFuture;
+    if (inFlightInteraction != null) {
+      try {
+        await inFlightInteraction;
+      } catch (_) {}
+    }
+    if (_nativeFreezeHeld) return;
+    try {
+      final result = await _channel.invokeMethod<Object?>('enterStorageFreeze');
+      if (result == true) {
+        _nativeFreezeHeld = true;
+        return;
+      }
+      _restoreLocalFreezeStateSync();
+      DiagnosticLogService.instance.record(
+        module: 'library_store',
+        action: 'freeze',
+        code: 'storage_busy',
+      );
+      throw const StorageFreezeException(
+        '存储正忙，稍后重试',
+        errorCode: 'storage_busy',
+      );
+    } on StorageFreezeException {
+      rethrow;
+    } on MissingPluginException catch (error) {
+      _restoreLocalFreezeStateSync();
+      DiagnosticLogService.instance.record(
+        module: 'library_store',
+        action: 'freeze',
+        code: 'unsupported',
+      );
+      throw StorageFreezeException(
+        DiagnosticLogService.describeStructuredError('unsupported'),
+        errorCode: 'unsupported',
+        cause: error,
+      );
+    } on PlatformException catch (error) {
+      _restoreLocalFreezeStateSync();
+      final rawCode = error.code.trim();
+      final safeCode = rawCode.isNotEmpty
+          ? DiagnosticLogService.sanitizeToken(rawCode, fallback: 'io_error')
+          : 'io_error';
+      DiagnosticLogService.instance.record(
+        module: 'library_store',
+        action: 'freeze',
+        code: safeCode,
+      );
+      throw StorageFreezeException(
+        DiagnosticLogService.describeStructuredError(safeCode),
+        errorCode: safeCode,
+        cause: error,
+      );
+    } catch (error) {
+      _restoreLocalFreezeStateSync();
+      DiagnosticLogService.instance.record(
+        module: 'library_store',
+        action: 'freeze',
+        code: 'io_error',
+      );
+      throw StorageFreezeException(
+        DiagnosticLogService.describeStructuredError('io_error'),
+        errorCode: 'io_error',
+        cause: error,
+      );
+    }
+  }
+
+  /// 解除排他存储冻结，幂等成对释放原生存储闸门与恢复后台取色，若冻结期间有挂起修改则重新调度写盘。
+  Future<void> endExclusiveStorageFreeze() async {
+    final inFlightEnter = _enterFreezeFuture;
+    if (inFlightEnter != null) {
+      try {
+        await inFlightEnter;
+      } catch (_) {}
+    }
+    await _releaseNativeFreezeIfHeld();
+    _restoreLocalFreezeStateSync();
+  }
+
+  /// 离线整库备份恢复后从磁盘重新加载完整图库状态，并彻底清理图像与取色缓存。
   Future<void> reloadFromDisk() async {
     final reloadEpoch = ++_reloadEpoch;
     _debounce?.cancel();
     _debounce = null;
+    final inFlightEnter = _enterFreezeFuture;
+    if (inFlightEnter != null) {
+      try {
+        await inFlightEnter;
+      } catch (_) {}
+    }
     final inFlightWrite = _writeFuture;
     if (inFlightWrite != null) {
       try {
@@ -485,8 +846,29 @@ class AlbumLibraryStore extends ChangeNotifier {
         // Ignore stale write failure before replacing state from restored disk.
       }
     }
+    final inFlightCleanup = _cleanupFuture;
+    if (inFlightCleanup != null) {
+      try {
+        await inFlightCleanup;
+      } catch (_) {}
+    }
+    final inFlightInteraction = _interactionCleanupFuture;
+    if (inFlightInteraction != null) {
+      try {
+        await inFlightInteraction;
+      } catch (_) {}
+    }
     if (reloadEpoch != _reloadEpoch) return;
+    // 在重新读取新库前必先释放原生排他冻结闸门，防止 readDetailed 被 restore_in_progress 永久拒杀。
+    await _releaseNativeFreezeIfHeld();
+    if (reloadEpoch != _reloadEpoch) return;
+    _storageFrozen = false;
+    _pendingWriteWhileFrozen = false;
+    PhotoPaletteExtractor.setPaused(false);
     _albums.clear();
+    _trashItems.clear();
+    _committedVaultTransferOpIds.clear();
+    _heldVaultDeletions.clear();
     _categories
       ..clear()
       ..addAll(defaultCategories);
@@ -515,33 +897,117 @@ class AlbumLibraryStore extends ChangeNotifier {
     _loaded = false;
     _loadFailed = false;
     _loadFuture = null;
+    if (!_disposed) {
+      lastPersistenceErrorNotifier.value = null;
+    }
+    _libraryRevision++;
     _invalidateQueryCaches();
-    PhotoImageProviders.clearProviderCache();
+    PhotoImageProviders.clearProviderCache(clearImageCache: true);
     PhotoPaletteExtractor.clearCache();
     await load();
+  }
+
+  static Future<Object?> _decodeJsonInIsolate(String raw) =>
+      Isolate.run(() => jsonDecode(raw));
+
+  void _recordPersistenceError({required String action, required String code}) {
+    final safeCode = DiagnosticLogService.sanitizeToken(
+      code,
+      fallback: 'io_error',
+    );
+    DiagnosticLogService.instance.record(
+      module: 'library_store',
+      action: action,
+      code: safeCode,
+    );
+    if (!_disposed) {
+      lastPersistenceErrorNotifier.value = safeCode;
+    }
+  }
+
+  Future<String?> _invokeReadRaw() async {
+    const args = <String, dynamic>{'fileName': _storageFileName};
+    if (_useDetailedStorage) {
+      try {
+        final detailed = await _channel.invokeMethod<Object?>(
+          'readDetailed',
+          args,
+        );
+        if (detailed is Map) {
+          final ok = detailed['ok'];
+          final rawErrorCode = detailed['errorCode'];
+          final errorCode = rawErrorCode?.toString().trim();
+          final exists = detailed['exists'];
+          if (ok == false && errorCode != 'not_found') {
+            final resolvedCode = (errorCode != null && errorCode.isNotEmpty)
+                ? errorCode
+                : 'io_error';
+            _recordPersistenceError(action: 'read', code: resolvedCode);
+            throw FormatException('Native readDetailed failed: $resolvedCode');
+          }
+          if (exists == false) {
+            return null;
+          }
+          final content = detailed['content'];
+          return content is String ? content : null;
+        }
+        if (detailed is String) {
+          return detailed;
+        }
+      } on MissingPluginException {
+        // Fall through to legacy read channel.
+      }
+    }
+    return _channel.invokeMethod<String>('read', args);
   }
 
   Future<void> _read(AlbumModel? initialSeedAlbum) async {
     String? raw;
     try {
-      raw = await _channel.invokeMethod<String>('read', <String, dynamic>{
-        'fileName': _storageFileName,
-      });
+      raw = await _invokeReadRaw();
     } on MissingPluginException {
       // Preserve the demo fallback when the platform channel is unavailable.
     }
 
     var cleanedLegacyDemo = false;
     if (raw != null) {
-      final decoded = jsonDecode(raw);
+      final Object? decoded;
+      if (_canUseBackgroundIsolate() &&
+          raw.length >= isolateDecodeByteThreshold) {
+        Object? isolateDecoded;
+        try {
+          isolateDecoded = await _decodeJsonInIsolate(raw);
+        } catch (_) {
+          isolateDecoded = null;
+        }
+        decoded = isolateDecoded ?? jsonDecode(raw);
+      } else {
+        decoded = jsonDecode(raw);
+      }
       if (decoded is! Map<String, dynamic>) {
         throw const FormatException('Invalid library state');
       }
       final rawAlbums = decoded['albums'];
+      final rawTrashItems = decoded['trashItems'];
       final rawCats = decoded['categories'];
       final pending = decoded['pendingFileDeletions'];
       final pendingInteractions = decoded['pendingInteractionCleanups'];
+      final committedVaultOps = decoded['committedVaultTransferOpIds'];
+      final heldVaultDeletions = decoded['heldVaultDeletions'];
       if (rawAlbums is! List ||
+          (rawTrashItems != null && rawTrashItems is! List) ||
+          (committedVaultOps != null &&
+              (committedVaultOps is! List ||
+                  committedVaultOps.any((op) => op is! String))) ||
+          (heldVaultDeletions != null &&
+              (heldVaultDeletions is! Map ||
+                  heldVaultDeletions.entries.any(
+                    (entry) =>
+                        entry.key is! String ||
+                        (entry.key as String).trim().isEmpty ||
+                        entry.value is! List ||
+                        (entry.value as List).any((p) => p is! String),
+                  ))) ||
           (pending != null &&
               (pending is! List ||
                   pending.any((p) => p is! String || p.isEmpty))) ||
@@ -569,6 +1035,18 @@ class AlbumLibraryStore extends ChangeNotifier {
         }
         return AlbumModel.fromJson(value);
       }).toList();
+      final parsedTrashItems = <TrashItemModel>[];
+      if (rawTrashItems is List) {
+        for (final value in rawTrashItems) {
+          if (value is! Map<String, dynamic>) {
+            throw const FormatException('Invalid trash item');
+          }
+          final parsed = TrashItemModel.fromJson(value);
+          if (parsed.id.isNotEmpty) {
+            parsedTrashItems.add(parsed);
+          }
+        }
+      }
       final cleanedAlbums = <AlbumModel>[];
       for (final album in parsedAlbums) {
         final keptPhotos = album.photos
@@ -613,6 +1091,29 @@ class AlbumLibraryStore extends ChangeNotifier {
       _albums
         ..clear()
         ..addAll(cleanedAlbums);
+      _trashItems
+        ..clear()
+        ..addAll(parsedTrashItems);
+      _committedVaultTransferOpIds.clear();
+      if (committedVaultOps is List) {
+        for (final op in committedVaultOps.cast<String>()) {
+          _recordCommittedVaultTransferOpId(op);
+        }
+      }
+      _heldVaultDeletions.clear();
+      if (heldVaultDeletions is Map) {
+        for (final entry in heldVaultDeletions.entries) {
+          final opId = (entry.key as String).trim();
+          final paths = (entry.value as List)
+              .cast<String>()
+              .map((p) => p.trim())
+              .where((p) => p.isNotEmpty && !p.startsWith('assets/'))
+              .toList(growable: false);
+          if (opId.isNotEmpty && paths.isNotEmpty) {
+            _heldVaultDeletions[opId] = paths;
+          }
+        }
+      }
       if (pending is List) {
         for (final path in pending.cast<String>()) {
           _pendingFileDeletions[path] = 0;
@@ -731,14 +1232,18 @@ class AlbumLibraryStore extends ChangeNotifier {
         ),
       );
     }
+    _libraryRevision++;
     _invalidateQueryCaches();
     _loaded = true;
     _loadFailed = false;
+    if (!_disposed) {
+      lastPersistenceErrorNotifier.value = null;
+    }
     if (cleanedLegacyDemo) {
       _scheduleWrite();
     }
     if (!_disposed) {
-      notifyListeners();
+      super.notifyListeners();
       unawaited(_hydratePalettes());
       if (_pendingFileDeletions.isNotEmpty ||
           _pendingInteractionCleanups.isNotEmpty) {
@@ -758,13 +1263,19 @@ class AlbumLibraryStore extends ChangeNotifier {
   /// 将当前浏览相册排入取色队列最高优先级。
   void prioritizeAlbumPalette(String albumId) {
     _priorityAlbumId = albumId;
-    if (_loaded && !_disposed) {
+    if (_loaded && !_disposed && !_storageFrozen) {
       unawaited(_hydratePalettes());
     }
   }
 
+  /// 低优维护任务：将旧版本（paletteVersion < currentPaletteVersion）或缺失色板的照片分批升级至最新取色版本。
+  Future<int> upgradeLegacyPalettes() async {
+    if (_disposed || _storageFrozen || !_loaded) return 0;
+    return _runPaletteHydrationPass(includeLegacyPaletteVersion: true);
+  }
+
   Future<void> _hydratePalettes() async {
-    if (_disposed) return;
+    if (_disposed || _storageFrozen) return;
     if (_hydratingPalettes) {
       _pendingHydration = true;
       return;
@@ -773,19 +1284,27 @@ class AlbumLibraryStore extends ChangeNotifier {
     try {
       do {
         _pendingHydration = false;
-        await _runPaletteHydrationPass();
-      } while (_pendingHydration && !_disposed);
+        await _runPaletteHydrationPass(includeLegacyPaletteVersion: false);
+      } while (_pendingHydration && !_disposed && !_storageFrozen);
     } finally {
       _hydratingPalettes = false;
     }
   }
 
-  List<({String albumId, PhotoItem photo})> _collectPaletteTargets() {
+  List<({String albumId, PhotoItem photo})> _collectPaletteTargets({
+    required bool includeLegacyPaletteVersion,
+  }) {
     final seen = <String>{};
     final result = <({String albumId, PhotoItem photo})>[];
 
+    bool needsExtraction(PhotoItem photo) {
+      if (photo.isLightTone == null) return true;
+      return includeLegacyPaletteVersion &&
+          photo.paletteVersion < PhotoItem.currentPaletteVersion;
+    }
+
     void addTarget(AlbumModel album, PhotoItem photo) {
-      if (photo.isLightTone != null) return;
+      if (!needsExtraction(photo)) return;
       final key = '${album.albumId}::${photo.id}::${photo.assetPath}';
       if (seen.add(key)) {
         result.add((albumId: album.albumId, photo: photo));
@@ -818,16 +1337,104 @@ class AlbumLibraryStore extends ChangeNotifier {
     return result;
   }
 
-  Future<void> _runPaletteHydrationPass() async {
-    const int batchSize = 6;
+  /// 仅原地同步色板更新涉及的已构建引用，避免单张取色触发全库排序、路径集与胶囊缓存失效。
+  void _syncAlbumPaletteSnapshotInPlace(
+    AlbumModel updatedAlbum,
+    PhotoItem updatedPhoto,
+  ) {
+    final albumId = updatedAlbum.albumId;
+    final byId = _albumByIdCache;
+    if (byId != null) {
+      byId[albumId] = updatedAlbum;
+    }
+    final sortedAlbums = _sortedAlbumsCache;
+    if (sortedAlbums != null) {
+      final idx = sortedAlbums.indexWhere((a) => a.albumId == albumId);
+      if (idx >= 0) {
+        final copy = List<AlbumModel>.of(sortedAlbums);
+        copy[idx] = updatedAlbum;
+        _sortedAlbumsCache = List<AlbumModel>.unmodifiable(copy);
+      }
+    }
+    final catList = _categoryAlbumsCache[updatedAlbum.category];
+    if (catList != null) {
+      final idx = catList.indexWhere((a) => a.albumId == albumId);
+      if (idx >= 0) {
+        final copy = List<AlbumModel>.of(catList);
+        copy[idx] = updatedAlbum;
+        _categoryAlbumsCache[updatedAlbum.category] =
+            List<AlbumModel>.unmodifiable(copy);
+      }
+    }
+    final ordered = _orderedPhotoEntries;
+    if (ordered != null) {
+      var replaced = false;
+      final copy = List<LibraryPhotoEntry>.of(ordered);
+      for (var i = 0; i < copy.length; i++) {
+        final entry = copy[i];
+        if (entry.album.albumId == albumId) {
+          copy[i] = LibraryPhotoEntry(
+            album: updatedAlbum,
+            photo: entry.photo.id == updatedPhoto.id
+                ? updatedPhoto
+                : entry.photo,
+          );
+          replaced = true;
+        }
+      }
+      if (replaced) {
+        _orderedPhotoEntries = List<LibraryPhotoEntry>.unmodifiable(copy);
+      }
+    }
+    final motionEntries = _motionPhotoEntriesCache;
+    if (motionEntries != null) {
+      var replaced = false;
+      final copy = List<LibraryPhotoEntry>.of(motionEntries);
+      for (var i = 0; i < copy.length; i++) {
+        final entry = copy[i];
+        if (entry.album.albumId == albumId) {
+          copy[i] = LibraryPhotoEntry(
+            album: updatedAlbum,
+            photo: entry.photo.id == updatedPhoto.id
+                ? updatedPhoto
+                : entry.photo,
+          );
+          replaced = true;
+        }
+      }
+      if (replaced) {
+        _motionPhotoEntriesCache = List<LibraryPhotoEntry>.unmodifiable(copy);
+      }
+    }
+  }
+
+  Future<int> _runPaletteHydrationPass({
+    required bool includeLegacyPaletteVersion,
+  }) async {
+    const int batchSize = 20;
+    const Duration paletteWriteDelay = Duration(milliseconds: 2000);
     final reloadEpoch = _reloadEpoch;
-    final targets = _collectPaletteTargets();
+    final freezeEpoch = _freezeEpoch;
+    final targets = _collectPaletteTargets(
+      includeLegacyPaletteVersion: includeLegacyPaletteVersion,
+    );
     var pendingBatch = 0;
+    var updatedTotal = 0;
     for (final target in targets) {
-      if (_disposed || reloadEpoch != _reloadEpoch) return;
+      if (_disposed ||
+          reloadEpoch != _reloadEpoch ||
+          freezeEpoch != _freezeEpoch ||
+          _storageFrozen) {
+        break;
+      }
       final photo = target.photo;
       final extracted = await _extractPalette(photo.assetPath);
-      if (_disposed || reloadEpoch != _reloadEpoch) return;
+      if (_disposed ||
+          reloadEpoch != _reloadEpoch ||
+          freezeEpoch != _freezeEpoch ||
+          _storageFrozen) {
+        break;
+      }
       if (extracted.isFallback) continue;
       final ai = _albums.indexWhere((album) => album.albumId == target.albumId);
       if (ai < 0) continue;
@@ -837,29 +1444,45 @@ class AlbumLibraryStore extends ChangeNotifier {
       );
       if (pi < 0) continue;
       final current = album.photos[pi];
-      if (current.isLightTone != null) continue;
+      final stillNeeds =
+          current.isLightTone == null ||
+          (includeLegacyPaletteVersion &&
+              current.paletteVersion < PhotoItem.currentPaletteVersion);
+      if (!stillNeeds) continue;
       final photos = List<PhotoItem>.from(album.photos);
-      photos[pi] = current.copyWith(
+      final updatedPhoto = current.copyWith(
         primaryAuraHex: extracted.primaryHex,
         secondaryAuraHex: extracted.secondaryHex,
         highlightAuraHex: extracted.highlightHex,
         isLightTone: extracted.isLight,
+        paletteVersion: extracted.paletteVersion,
       );
-      _albums[ai] = album.copyWith(photos: photos);
-      _invalidateQueryCaches();
+      photos[pi] = updatedPhoto;
+      final updatedAlbum = album.copyWith(photos: photos);
+      _albums[ai] = updatedAlbum;
+      _syncAlbumPaletteSnapshotInPlace(updatedAlbum, updatedPhoto);
       pendingBatch++;
+      updatedTotal++;
       if (pendingBatch >= batchSize) {
         pendingBatch = 0;
-        if (!_disposed) {
-          notifyListeners();
-          _scheduleWrite();
+        if (!_disposed &&
+            reloadEpoch == _reloadEpoch &&
+            freezeEpoch == _freezeEpoch &&
+            !_storageFrozen) {
+          super.notifyListeners();
+          _scheduleWrite(delay: paletteWriteDelay);
         }
       }
     }
-    if (pendingBatch > 0 && !_disposed) {
-      notifyListeners();
-      _scheduleWrite();
+    if (pendingBatch > 0 &&
+        !_disposed &&
+        reloadEpoch == _reloadEpoch &&
+        freezeEpoch == _freezeEpoch &&
+        !_storageFrozen) {
+      super.notifyListeners();
+      _scheduleWrite(delay: paletteWriteDelay);
     }
+    return updatedTotal;
   }
 
   AlbumModel? albumById(String albumId) {
@@ -911,8 +1534,59 @@ class AlbumLibraryStore extends ChangeNotifier {
         }
       }
     }
+    for (final item in _trashItems) {
+      paths.addAll(item.referencedLocalMediaPaths);
+    }
     return paths;
   }
+
+  /// 收集当前全库有效照片 ID（含公开相册与 30 天回收站，供互动孤儿对账保护回收站照片）。
+  Set<String> collectAllValidPhotoIds() {
+    final ids = <String>{};
+    for (final album in _albums) {
+      for (final photo in album.photos) {
+        ids.add(photo.id);
+      }
+    }
+    for (final item in _trashItems) {
+      for (final photo in item.allPhotos) {
+        ids.add(photo.id);
+      }
+    }
+    return ids;
+  }
+
+  /// 收集当前全部有效本地私有媒体路径（含公开相册与 30 天回收站的主图、实况视频与专属 BGM）。
+  Set<String> collectAllActiveMediaPaths() {
+    final paths = <String>{};
+    for (final path in (_mediaPathCache ??= _buildMediaPathCache())) {
+      if (path.isNotEmpty && !path.startsWith('assets/')) {
+        paths.add(path);
+      }
+    }
+    return paths;
+  }
+
+  /// 30 天本地回收站条目（按删除时间倒序，与公开图库视图严格隔离）。
+  List<TrashItemModel> get trashItems {
+    final cached = _sortedTrashCache;
+    if (cached != null) return cached;
+    final sorted = List<TrashItemModel>.from(_trashItems)
+      ..sort((a, b) => b.deletedAtEpochMs.compareTo(a.deletedAtEpochMs));
+    return _sortedTrashCache = List<TrashItemModel>.unmodifiable(sorted);
+  }
+
+  /// 回收站内总照片张数（相册条目展开计入其照片数）。
+  int get trashCount =>
+      _trashItems.fold<int>(0, (sum, item) => sum + item.totalPhotoCount);
+
+  /// 回收站条目个数（含空相册条目）。
+  int get trashEntryCount => _trashItems.length;
+
+  bool get hasTrash => _trashItems.isNotEmpty;
+
+  int get trashEstimatedBytes =>
+      _trashItems.fold<int>(0, (sum, item) => sum + item.estimatedBytes);
 
   bool _canAttachPhoto(PhotoItem photo) {
     if (_interactionCleanupIds.contains(photo.id) ||
@@ -1061,12 +1735,27 @@ class AlbumLibraryStore extends ChangeNotifier {
     DateTime? now,
     int Function(PhotoItem photo)? heartCountFor,
     int Function(PhotoItem photo)? whisperCountFor,
+    int? interactionRevision,
   }) {
     final today = now ?? DateTime.now();
     final dateKey = _formatDate(today);
-    final canUseCache = heartCountFor == null && whisperCountFor == null;
-    if (canUseCache && _hasCapsuleCache && _capsuleCacheDateKey == dateKey) {
+    final canUsePureCache = heartCountFor == null && whisperCountFor == null;
+    if (canUsePureCache &&
+        _hasCapsuleCache &&
+        _capsuleCacheDateKey == dateKey &&
+        _capsuleCacheLibraryRevision == _libraryRevision &&
+        _capsuleCacheAnniversaryDate == _anniversaryDate) {
       return _capsuleCache;
+    }
+    final canUseInteractiveCache =
+        !canUsePureCache && interactionRevision != null;
+    if (canUseInteractiveCache &&
+        _hasCapsuleInteractiveCache &&
+        _capsuleInteractiveDateKey == dateKey &&
+        _capsuleInteractiveLibRev == _libraryRevision &&
+        _capsuleInteractiveIntRev == interactionRevision &&
+        _capsuleInteractiveAnniversaryDate == _anniversaryDate) {
+      return _capsuleInteractiveCache;
     }
 
     final payload = _computeTodayCapsule(
@@ -1075,10 +1764,19 @@ class AlbumLibraryStore extends ChangeNotifier {
       heartCountFor: heartCountFor,
       whisperCountFor: whisperCountFor,
     );
-    if (canUseCache) {
+    if (canUsePureCache) {
       _capsuleCacheDateKey = dateKey;
+      _capsuleCacheLibraryRevision = _libraryRevision;
+      _capsuleCacheAnniversaryDate = _anniversaryDate;
       _capsuleCache = payload;
       _hasCapsuleCache = true;
+    } else if (canUseInteractiveCache) {
+      _capsuleInteractiveDateKey = dateKey;
+      _capsuleInteractiveLibRev = _libraryRevision;
+      _capsuleInteractiveIntRev = interactionRevision;
+      _capsuleInteractiveAnniversaryDate = _anniversaryDate;
+      _capsuleInteractiveCache = payload;
+      _hasCapsuleInteractiveCache = true;
     }
     return payload;
   }
@@ -1255,28 +1953,28 @@ class AlbumLibraryStore extends ChangeNotifier {
     final key = _formatDate(now ?? DateTime.now());
     if (_dismissedCapsuleDate == key) return;
     _dismissedCapsuleDate = key;
-    notifyListeners();
+    _notifyPreferencesChanged();
     _scheduleWrite();
   }
 
   void expandCapsule() {
     if (_dismissedCapsuleDate == null) return;
     _dismissedCapsuleDate = null;
-    notifyListeners();
+    _notifyPreferencesChanged();
     _scheduleWrite();
   }
 
   void markIntroSeen() {
     if (_hasSeenIntro) return;
     _hasSeenIntro = true;
-    notifyListeners();
+    _notifyPreferencesChanged();
     _scheduleWrite();
   }
 
   void setMotionSoundEnabled(bool enabled) {
     if (_motionSoundEnabled == enabled) return;
     _motionSoundEnabled = enabled;
-    notifyListeners();
+    _notifyPreferencesChanged();
     _scheduleWrite();
   }
 
@@ -1289,7 +1987,7 @@ class AlbumLibraryStore extends ChangeNotifier {
   void setSpaceSaverEnabled(bool enabled) {
     if (_spaceSaverEnabled == enabled) return;
     _spaceSaverEnabled = enabled;
-    notifyListeners();
+    _notifyPreferencesChanged();
     _scheduleWrite();
   }
 
@@ -1307,10 +2005,12 @@ class AlbumLibraryStore extends ChangeNotifier {
         _lastLightGalleryTheme = _galleryTheme;
       }
       _galleryTheme = GalleryThemeId.eveningCinema;
-    } else if (mode == ThemeAtmosphere.morningLight && _galleryTheme.isDark) {
+    } else if ((mode == ThemeAtmosphere.morningLight ||
+            mode == ThemeAtmosphere.adaptive) &&
+        _galleryTheme.isDark) {
       _galleryTheme = _lastLightGalleryTheme;
     }
-    notifyListeners();
+    _notifyPreferencesChanged();
     _scheduleWrite();
   }
 
@@ -1324,14 +2024,14 @@ class AlbumLibraryStore extends ChangeNotifier {
       _lastLightGalleryTheme = id;
     }
     _themeAtmosphere = nextAtmosphere;
-    notifyListeners();
+    _notifyPreferencesChanged();
     _scheduleWrite();
   }
 
   void setAmbientTintEnabled(bool enabled) {
     if (_ambientTintEnabled == enabled) return;
     _ambientTintEnabled = enabled;
-    notifyListeners();
+    _notifyPreferencesChanged();
     _scheduleWrite();
   }
 
@@ -1362,7 +2062,8 @@ class AlbumLibraryStore extends ChangeNotifier {
         _parseDate(anniversaryDate) == null) {
       throw const FormatException('Invalid anniversary date');
     }
-    bool changed = false;
+    var albumsChanged = false;
+    var prefsChanged = false;
     if (coupleLabel != null) {
       final trimmed = coupleLabel.trim();
       if (trimmed.isNotEmpty && trimmed != _coupleLabel) {
@@ -1370,7 +2071,7 @@ class AlbumLibraryStore extends ChangeNotifier {
         for (var i = 0; i < _albums.length; i++) {
           _albums[i] = _albums[i].copyWith(coupleLabel: _coupleLabel);
         }
-        changed = true;
+        albumsChanged = true;
       }
     }
     if (anniversaryDate != null) {
@@ -1378,7 +2079,8 @@ class AlbumLibraryStore extends ChangeNotifier {
       if (trimmed.isEmpty) {
         if (_anniversaryDate.isNotEmpty) {
           _anniversaryDate = '';
-          changed = true;
+          _invalidateCapsuleCache();
+          prefsChanged = true;
         }
         final primaryIdx = _anniversaries.indexWhere((e) => e.isPrimary);
         if (primaryIdx >= 0) {
@@ -1390,13 +2092,15 @@ class AlbumLibraryStore extends ChangeNotifier {
               isPrimary: false,
             );
           }
-          changed = true;
+          _invalidateCapsuleCache();
+          prefsChanged = true;
         }
       } else {
         final normalized = normalizeAnniversaryDate(trimmed)!;
         if (normalized != _anniversaryDate) {
           _anniversaryDate = normalized;
-          changed = true;
+          _invalidateCapsuleCache();
+          prefsChanged = true;
         }
         final primaryIdx = _anniversaries.indexWhere((e) => e.isPrimary);
         if (primaryIdx >= 0) {
@@ -1404,7 +2108,8 @@ class AlbumLibraryStore extends ChangeNotifier {
             _anniversaries[primaryIdx] = _anniversaries[primaryIdx].copyWith(
               date: normalized,
             );
-            changed = true;
+            _invalidateCapsuleCache();
+            prefsChanged = true;
           }
         } else {
           final hasDefaultId = _anniversaries.any(
@@ -1419,7 +2124,8 @@ class AlbumLibraryStore extends ChangeNotifier {
               isPrimary: true,
             ),
           );
-          changed = true;
+          _invalidateCapsuleCache();
+          prefsChanged = true;
         }
       }
     }
@@ -1427,11 +2133,15 @@ class AlbumLibraryStore extends ChangeNotifier {
       final trimmed = signature.trim();
       if (trimmed != _coupleSignature) {
         _coupleSignature = trimmed.isEmpty ? '把并肩看过的光影，都收进私人画册' : trimmed;
-        changed = true;
+        prefsChanged = true;
       }
     }
-    if (!changed) return;
-    notifyListeners();
+    if (!albumsChanged && !prefsChanged) return;
+    if (albumsChanged) {
+      _notifyLibraryDataChanged();
+    } else {
+      _notifyPreferencesChanged();
+    }
     _scheduleWrite();
   }
 
@@ -1853,9 +2563,15 @@ class AlbumLibraryStore extends ChangeNotifier {
 
   Future<void> _cleanupPendingFilesAfterCommit() async {
     final reloadEpoch = _reloadEpoch;
+    final freezeEpoch = _freezeEpoch;
+    if (_storageFrozen) return;
     try {
       await flushChanges();
-      if (reloadEpoch != _reloadEpoch) return;
+      if (_storageFrozen ||
+          reloadEpoch != _reloadEpoch ||
+          freezeEpoch != _freezeEpoch) {
+        return;
+      }
       await _cleanupFiles();
     } catch (_) {
       // Keep pendingFileDeletions persisted for next startup or retryPendingDeletion.
@@ -1938,12 +2654,19 @@ class AlbumLibraryStore extends ChangeNotifier {
           initialHearts: 1,
           createdAtMs: r.createdAtMs,
           takenAtMs: r.takenAtMs,
+          capturedAtEpochMs: r.takenAtMs,
           takenTimeSource: r.takenTimeSource ?? 'unknown',
           exifSummary: r.exifSummary,
           mediaType: r.mediaType,
           motionVideoPath: r.motionVideoPath,
           motionDurationMs: r.motionDurationMs,
           hasMotionAudio: r.hasMotionAudio,
+          sha256: r.sha256,
+          dHash: r.dHash,
+          fileSizeBytes: r.fileSizeBytes,
+          motionWidth: r.motionWidth,
+          motionHeight: r.motionHeight,
+          motionRotation: r.motionRotation,
         ),
       );
     }
@@ -2198,6 +2921,1269 @@ class AlbumLibraryStore extends ChangeNotifier {
     await _finishDeletion();
   }
 
+  /// 串行化全部回收站变更，确保并发软删/恢复/永久删除/清空按序提交，写盘失败回滚互不踩踏。
+  Future<T> _enqueueTrashMutation<T>(Future<T> Function() action) {
+    final completer = Completer<T>();
+    final previous = _trashMutationQueue;
+    Future<void> run() async {
+      try {
+        await previous;
+      } catch (_) {
+        // 前序失败不得阻塞后续排队变更。
+      }
+      try {
+        final result = await action();
+        if (!completer.isCompleted) {
+          completer.complete(result);
+        }
+      } catch (error, stack) {
+        if (!completer.isCompleted) {
+          completer.completeError(error, stack);
+        }
+      }
+    }
+
+    _trashMutationQueue = run();
+    return completer.future;
+  }
+
+  String _buildTrashPersistenceErrorMessage(String fallbackPrefix) {
+    final detail = lastPersistenceError?.trim();
+    if (detail != null && detail.isNotEmpty) {
+      final friendly = DiagnosticLogService.describeStructuredError(detail);
+      return '$fallbackPrefix：$friendly';
+    }
+    return '$fallbackPrefix，原内容已保留，请稍后重试';
+  }
+
+  void _rollbackUncommittedVersion({
+    required int previousVersion,
+    required int targetVersion,
+    required int previousPersistedVersion,
+  }) {
+    if (_version == targetVersion &&
+        _persistedVersion == previousPersistedVersion) {
+      _debounce?.cancel();
+      _debounce = null;
+      _version = previousVersion;
+      if (_persistedVersion < _version && !_storageFrozen && !_disposed) {
+        _scheduleWrite(bumpVersion: false);
+      }
+    }
+  }
+
+  /// 软删除单个相册内的指定照片至 30 天本地回收站（保留物理文件与心动/悄悄话），
+  /// 必须确认本次快照持久化落盘后才返回可用于一键撤销的 batchId；落盘失败精准回滚并抛出 [AlbumDeletionException]。
+  Future<String?> softDeletePhotos({
+    required String albumId,
+    required List<String> photoIds,
+    DateTime? now,
+  }) async {
+    if (photoIds.isEmpty) return null;
+    return softDeletePhotoBatch(<String, List<String>>{
+      albumId: photoIds,
+    }, now: now);
+  }
+
+  /// 跨相册批量软删除照片至 30 天本地回收站（串行队列 + 单次事务持久化确认），返回 batchId；
+  /// 冻结态或写盘失败时精准回滚本次变更（绝不覆盖无关并发变更）并抛出 `AlbumDeletionException(committed: false)`。
+  Future<String?> softDeletePhotoBatch(
+    Map<String, List<String>> groups, {
+    DateTime? now,
+  }) {
+    if (groups.isEmpty) return Future<String?>.value(null);
+    return _enqueueTrashMutation(
+      () => _softDeletePhotoBatchImpl(groups, now: now),
+    );
+  }
+
+  Future<String?> _softDeletePhotoBatchImpl(
+    Map<String, List<String>> groups, {
+    DateTime? now,
+  }) async {
+    if (groups.isEmpty) return null;
+    if (_disposed || _storageFrozen) {
+      throw AlbumDeletionException(
+        committed: false,
+        cause: StateError('Storage is frozen or disposed during soft delete'),
+        message: '当前正在同步或恢复数据，暂时无法移入回收站，请稍后重试',
+      );
+    }
+    final current = now ?? DateTime.now();
+    final nowMs = current.millisecondsSinceEpoch;
+    final expiresAtMs = nowMs + TrashItemModel.defaultRetentionMs;
+    final batchId = 'trash_batch_${nowMs}_${_idSeq++}';
+    final createdTrash = <TrashItemModel>[];
+    final albumDiffs =
+        <
+          ({
+            String albumId,
+            List<({int index, PhotoItem photo})> removed,
+            String previousCoverPhotoId,
+            String mutatedCoverPhotoId,
+            String previousClosingLine,
+            String mutatedClosingLine,
+          })
+        >[];
+
+    for (final entry in groups.entries) {
+      if (entry.value.isEmpty) continue;
+      final ai = _albums.indexWhere((a) => a.albumId == entry.key);
+      if (ai < 0) continue;
+      final album = _albums[ai];
+      final idSet = entry.value.toSet();
+      final removedWithIndices = <({int index, PhotoItem photo})>[];
+      final remaining = <PhotoItem>[];
+      for (var i = 0; i < album.photos.length; i++) {
+        final photo = album.photos[i];
+        if (idSet.contains(photo.id)) {
+          removedWithIndices.add((index: i, photo: photo));
+        } else {
+          remaining.add(photo);
+        }
+      }
+      if (removedWithIndices.isEmpty) continue;
+      final nextCover = remaining.any((p) => p.id == album.coverPhotoId)
+          ? album.coverPhotoId
+          : (remaining.isEmpty ? '' : remaining.first.id);
+      final nextClosingLine = '那天一共 ${remaining.length} 张，下一次去哪呢';
+      albumDiffs.add((
+        albumId: album.albumId,
+        removed: removedWithIndices,
+        previousCoverPhotoId: album.coverPhotoId,
+        mutatedCoverPhotoId: nextCover,
+        previousClosingLine: album.closingLine,
+        mutatedClosingLine: nextClosingLine,
+      ));
+      _albums[ai] = album.copyWith(
+        photos: remaining,
+        coverPhotoId: nextCover,
+        closingLine: nextClosingLine,
+      );
+      for (final item in removedWithIndices) {
+        createdTrash.add(
+          TrashItemModel(
+            id: 'tr_${nowMs}_${_idSeq++}',
+            kind: TrashItemKind.photo,
+            deletedAtEpochMs: nowMs,
+            expiresAtEpochMs: expiresAtMs,
+            originalAlbumId: album.albumId,
+            originalAlbumTitle: album.title,
+            originalAlbumCategory: album.category,
+            photo: item.photo,
+            batchId: batchId,
+          ),
+        );
+      }
+    }
+    if (createdTrash.isEmpty) return null;
+
+    final createdTrashIds = createdTrash.map((item) => item.id).toSet();
+    final reloadEpoch = _reloadEpoch;
+    final previousVersion = _version;
+    final previousPersistedVersion = _persistedVersion;
+
+    _trashItems.addAll(createdTrash);
+    _notifyLibraryDataChanged();
+    _scheduleWrite();
+    final targetVersion = _version;
+
+    try {
+      await flushChanges();
+      if (reloadEpoch != _reloadEpoch || _persistedVersion < targetVersion) {
+        throw StateError('Soft-delete snapshot was not durably persisted');
+      }
+    } catch (error) {
+      if (reloadEpoch == _reloadEpoch) {
+        _trashItems.removeWhere((item) => createdTrashIds.contains(item.id));
+        for (final diff in albumDiffs) {
+          final curIdx = _albums.indexWhere((a) => a.albumId == diff.albumId);
+          if (curIdx < 0) continue;
+          final currentAlbum = _albums[curIdx];
+          final restoredPhotos = List<PhotoItem>.of(currentAlbum.photos);
+          final existingIds = restoredPhotos.map((p) => p.id).toSet();
+          for (final removedItem in diff.removed) {
+            if (existingIds.contains(removedItem.photo.id)) continue;
+            final insertAt = removedItem.index.clamp(0, restoredPhotos.length);
+            restoredPhotos.insert(insertAt, removedItem.photo);
+            existingIds.add(removedItem.photo.id);
+          }
+          final restoredCover =
+              (currentAlbum.coverPhotoId == diff.mutatedCoverPhotoId &&
+                  (diff.previousCoverPhotoId.isEmpty ||
+                      existingIds.contains(diff.previousCoverPhotoId)))
+              ? diff.previousCoverPhotoId
+              : (currentAlbum.coverPhotoId.isNotEmpty
+                    ? currentAlbum.coverPhotoId
+                    : (restoredPhotos.isNotEmpty
+                          ? restoredPhotos.first.id
+                          : ''));
+          final restoredClosingLine =
+              currentAlbum.closingLine == diff.mutatedClosingLine
+              ? (restoredPhotos.length ==
+                        currentAlbum.photos.length + diff.removed.length
+                    ? diff.previousClosingLine
+                    : '那天一共 ${restoredPhotos.length} 张，下一次去哪呢')
+              : currentAlbum.closingLine;
+          _albums[curIdx] = currentAlbum.copyWith(
+            photos: restoredPhotos,
+            coverPhotoId: restoredCover,
+            closingLine: restoredClosingLine,
+          );
+        }
+        _rollbackUncommittedVersion(
+          previousVersion: previousVersion,
+          targetVersion: targetVersion,
+          previousPersistedVersion: previousPersistedVersion,
+        );
+        _notifyLibraryDataChanged();
+      }
+      throw AlbumDeletionException(
+        committed: false,
+        cause: error,
+        message: _buildTrashPersistenceErrorMessage('未能移入回收站'),
+      );
+    }
+    return batchId;
+  }
+
+  /// 软删除整本相册至 30 天本地回收站（保留照片、伴生实况视频、专属 BGM 与全部互动），
+  /// 必须确认持久化落盘后才返回 batchId；失败精准回滚并抛出 `AlbumDeletionException(committed: false)`。
+  Future<String?> softDeleteAlbum(String albumId, {DateTime? now}) {
+    return _enqueueTrashMutation(
+      () => _softDeleteAlbumImpl(albumId, now: now),
+    );
+  }
+
+  Future<String?> _softDeleteAlbumImpl(
+    String albumId, {
+    DateTime? now,
+  }) async {
+    if (_disposed || _storageFrozen) {
+      throw AlbumDeletionException(
+        committed: false,
+        cause: StateError('Storage is frozen or disposed during album soft delete'),
+        message: '当前正在同步或恢复数据，暂时无法将相册移入回收站，请稍后重试',
+      );
+    }
+    final idx = _albums.indexWhere((a) => a.albumId == albumId);
+    if (idx < 0) return null;
+    final removed = _albums.removeAt(idx);
+    final current = now ?? DateTime.now();
+    final nowMs = current.millisecondsSinceEpoch;
+    final batchId = 'trash_batch_${nowMs}_${_idSeq++}';
+    final createdItem = TrashItemModel(
+      id: 'tr_${nowMs}_${_idSeq++}',
+      kind: TrashItemKind.album,
+      deletedAtEpochMs: nowMs,
+      expiresAtEpochMs: nowMs + TrashItemModel.defaultRetentionMs,
+      originalAlbumId: removed.albumId,
+      originalAlbumTitle: removed.title,
+      originalAlbumCategory: removed.category,
+      originalBgmPath: removed.bgmPath,
+      album: removed,
+      batchId: batchId,
+    );
+
+    final reloadEpoch = _reloadEpoch;
+    final previousVersion = _version;
+    final previousPersistedVersion = _persistedVersion;
+
+    _trashItems.add(createdItem);
+    _notifyLibraryDataChanged();
+    _scheduleWrite();
+    final targetVersion = _version;
+
+    try {
+      await flushChanges();
+      if (reloadEpoch != _reloadEpoch || _persistedVersion < targetVersion) {
+        throw StateError('Soft-delete album snapshot was not durably persisted');
+      }
+    } catch (error) {
+      if (reloadEpoch == _reloadEpoch) {
+        _trashItems.removeWhere((item) => item.id == createdItem.id);
+        if (!_albums.any((a) => a.albumId == removed.albumId)) {
+          final insertAt = idx.clamp(0, _albums.length);
+          _albums.insert(insertAt, removed);
+        }
+        _rollbackUncommittedVersion(
+          previousVersion: previousVersion,
+          targetVersion: targetVersion,
+          previousPersistedVersion: previousPersistedVersion,
+        );
+        _notifyLibraryDataChanged();
+      }
+      throw AlbumDeletionException(
+        committed: false,
+        cause: error,
+        message: _buildTrashPersistenceErrorMessage('未能将相册移入回收站'),
+      );
+    }
+    return batchId;
+  }
+
+  /// 撤销刚软删的整批照片或相册（常用于 5 秒底部 GlassToast 撤销按钮），
+  /// 在串行队列中执行并等待持久化落盘确认；失败精准回滚并抛出 `AlbumDeletionException(committed: false)`。
+  Future<int> restoreTrashBatch(String batchId) {
+    final trimmed = batchId.trim();
+    if (trimmed.isEmpty) return Future<int>.value(0);
+    return _enqueueTrashMutation(() async {
+      final ids = _trashItems
+          .where((item) => item.batchId == trimmed)
+          .map((item) => item.id)
+          .toList(growable: false);
+      if (ids.isEmpty) return 0;
+      return _restoreTrashItemsImpl(ids);
+    });
+  }
+
+  /// 从 30 天本地回收站恢复指定条目：优先恢复整本相册再恢复单张照片；
+  /// 单张/批量照片按 `originalAlbumId` 恢复回原相册（封面为空自动补位）；
+  /// 若原相册缺失则严格归入稳定 ID [recoveredMemoriesAlbumId] 的「恢复的回忆」相册（绝不按标题误合同名相册）；
+  /// 必须持久化落盘确认后才返回恢复条数，失败精准回滚并抛出 `AlbumDeletionException(committed: false)`。
+  Future<int> restoreTrashItems(List<String> trashItemIds) {
+    if (trashItemIds.isEmpty) return Future<int>.value(0);
+    return _enqueueTrashMutation(() => _restoreTrashItemsImpl(trashItemIds));
+  }
+
+  Future<int> _restoreTrashItemsImpl(List<String> trashItemIds) async {
+    if (trashItemIds.isEmpty) return 0;
+    if (_disposed || _storageFrozen) {
+      throw AlbumDeletionException(
+        committed: false,
+        cause: StateError('Storage is frozen or disposed during trash restore'),
+        message: '当前正在同步或恢复数据，暂时无法从回收站恢复，请稍后重试',
+      );
+    }
+    final targetIds = trashItemIds.toSet();
+    final matchedWithIndices = <({int index, TrashItemModel item})>[];
+    for (var i = 0; i < _trashItems.length; i++) {
+      final item = _trashItems[i];
+      if (targetIds.contains(item.id)) {
+        matchedWithIndices.add((index: i, item: item));
+      }
+    }
+    if (matchedWithIndices.isEmpty) return 0;
+
+    final matched =
+        matchedWithIndices.map((entry) => entry.item).toList()..sort((a, b) {
+          if (a.kind != b.kind) {
+            return a.kind == TrashItemKind.album ? -1 : 1;
+          }
+          return a.deletedAtEpochMs.compareTo(b.deletedAtEpochMs);
+        });
+
+    final categoriesBefore = _categories.toSet();
+    final albumsBeforeById = <String, AlbumModel>{
+      for (final album in _albums) album.albumId: album,
+    };
+    final createdAlbumIds = <String>{};
+    final addedPhotoIdsByAlbum = <String, Set<String>>{};
+
+    var restoredCount = 0;
+    final restoredIds = <String>{};
+    for (final item in matched) {
+      if (item.kind == TrashItemKind.album) {
+        final album = item.album;
+        if (album == null) {
+          restoredIds.add(item.id);
+          continue;
+        }
+        final existedBefore = albumsBeforeById.containsKey(album.albumId);
+        final existingBeforeIds = existedBefore
+            ? albumsBeforeById[album.albumId]!.photos.map((p) => p.id).toSet()
+            : const <String>{};
+        _restoreAlbumRecord(album);
+        if (!existedBefore) {
+          createdAlbumIds.add(album.albumId);
+        }
+        final tracked = addedPhotoIdsByAlbum.putIfAbsent(
+          album.albumId,
+          () => <String>{},
+        );
+        for (final p in album.photos) {
+          if (!existingBeforeIds.contains(p.id)) {
+            tracked.add(p.id);
+          }
+        }
+        restoredIds.add(item.id);
+        restoredCount++;
+      } else {
+        final photo = item.photo;
+        if (photo == null) {
+          restoredIds.add(item.id);
+          continue;
+        }
+        final albumIdx = _restoreSinglePhotoRecord(
+          photo,
+          targetAlbumId: item.originalAlbumId,
+          fallbackAlbumTitle: recoveredMemoriesAlbumTitle,
+          fallbackCategory: _categories.isEmpty ? '' : _categories.first,
+          preserveTargetAlbumId: false,
+          missingTargetAlbumId: recoveredMemoriesAlbumId,
+          matchByTitleFallback: false,
+        );
+        if (albumIdx >= 0 && albumIdx < _albums.length) {
+          final targetAlbum = _albums[albumIdx];
+          final existedBefore = albumsBeforeById.containsKey(
+            targetAlbum.albumId,
+          );
+          if (!existedBefore) {
+            createdAlbumIds.add(targetAlbum.albumId);
+          }
+          final beforePhotos = existedBefore
+              ? albumsBeforeById[targetAlbum.albumId]!.photos
+                    .map((p) => p.id)
+                    .toSet()
+              : const <String>{};
+          if (!beforePhotos.contains(photo.id)) {
+            addedPhotoIdsByAlbum
+                .putIfAbsent(targetAlbum.albumId, () => <String>{})
+                .add(photo.id);
+          }
+        }
+        restoredIds.add(item.id);
+        restoredCount++;
+      }
+    }
+
+    final mutatedAlbumsSnapshot = <String, ({String cover, String closing})>{
+      for (final albumId in addedPhotoIdsByAlbum.keys)
+        if (_albums.any((a) => a.albumId == albumId))
+          albumId: (() {
+            final album = _albums.firstWhere((a) => a.albumId == albumId);
+            return (cover: album.coverPhotoId, closing: album.closingLine);
+          })(),
+    };
+    final addedCategories = _categories
+        .where((cat) => !categoriesBefore.contains(cat))
+        .toSet();
+
+    final reloadEpoch = _reloadEpoch;
+    final previousVersion = _version;
+    final previousPersistedVersion = _persistedVersion;
+
+    _trashItems.removeWhere((item) => restoredIds.contains(item.id));
+    if (restoredCount > 0 || restoredIds.isNotEmpty) {
+      _notifyLibraryDataChanged();
+      _scheduleWrite();
+      final targetVersion = _version;
+      try {
+        await flushChanges();
+        if (reloadEpoch != _reloadEpoch || _persistedVersion < targetVersion) {
+          throw StateError('Trash restore snapshot was not durably persisted');
+        }
+      } catch (error) {
+        if (reloadEpoch == _reloadEpoch) {
+          // 1) 精准回滚新建相册与既有相册中本次新增的照片/封面/尾注
+          for (final entry in addedPhotoIdsByAlbum.entries) {
+            final albumId = entry.key;
+            final addedPhotoIds = entry.value;
+            final curIdx = _albums.indexWhere((a) => a.albumId == albumId);
+            if (curIdx < 0) continue;
+            final currentAlbum = _albums[curIdx];
+            if (createdAlbumIds.contains(albumId)) {
+              final remainingPhotos = currentAlbum.photos
+                  .where((p) => !addedPhotoIds.contains(p.id))
+                  .toList(growable: false);
+              if (remainingPhotos.isEmpty) {
+                _albums.removeAt(curIdx);
+              } else {
+                final nextCover =
+                    remainingPhotos.any(
+                      (p) => p.id == currentAlbum.coverPhotoId,
+                    )
+                    ? currentAlbum.coverPhotoId
+                    : remainingPhotos.first.id;
+                _albums[curIdx] = currentAlbum.copyWith(
+                  photos: remainingPhotos,
+                  coverPhotoId: nextCover,
+                  closingLine: '那天一共 ${remainingPhotos.length} 张，下一次去哪呢',
+                );
+              }
+            } else {
+              final beforeAlbum = albumsBeforeById[albumId];
+              final mutated = mutatedAlbumsSnapshot[albumId];
+              final remainingPhotos = currentAlbum.photos
+                  .where((p) => !addedPhotoIds.contains(p.id))
+                  .toList(growable: false);
+              final remainingIds = remainingPhotos.map((p) => p.id).toSet();
+              final restoredCover =
+                  (beforeAlbum != null &&
+                      mutated != null &&
+                      currentAlbum.coverPhotoId == mutated.cover &&
+                      (beforeAlbum.coverPhotoId.isEmpty ||
+                          remainingIds.contains(beforeAlbum.coverPhotoId)))
+                  ? beforeAlbum.coverPhotoId
+                  : (remainingIds.contains(currentAlbum.coverPhotoId)
+                        ? currentAlbum.coverPhotoId
+                        : (remainingPhotos.isNotEmpty
+                              ? remainingPhotos.first.id
+                              : ''));
+              final restoredClosing =
+                  (beforeAlbum != null &&
+                      mutated != null &&
+                      currentAlbum.closingLine == mutated.closing &&
+                      remainingPhotos.length == beforeAlbum.photos.length)
+                  ? beforeAlbum.closingLine
+                  : '那天一共 ${remainingPhotos.length} 张，下一次去哪呢';
+              _albums[curIdx] = currentAlbum.copyWith(
+                photos: remainingPhotos,
+                coverPhotoId: restoredCover,
+                closingLine: restoredClosing,
+              );
+            }
+          }
+          // 2) 精准移除仅由本次恢复创建且不再被任何相册引用的分类
+          if (addedCategories.isNotEmpty) {
+            final usedCategories = _albums.map((a) => a.category).toSet();
+            _categories.removeWhere(
+              (cat) =>
+                  addedCategories.contains(cat) &&
+                  !usedCategories.contains(cat),
+            );
+          }
+          // 3) 按原顺序插回本次被移出的回收站条目
+          final existingTrashIds = _trashItems.map((item) => item.id).toSet();
+          for (final entry in matchedWithIndices) {
+            if (existingTrashIds.contains(entry.item.id)) continue;
+            final insertAt = entry.index.clamp(0, _trashItems.length);
+            _trashItems.insert(insertAt, entry.item);
+            existingTrashIds.add(entry.item.id);
+          }
+          _rollbackUncommittedVersion(
+            previousVersion: previousVersion,
+            targetVersion: targetVersion,
+            previousPersistedVersion: previousPersistedVersion,
+          );
+          _notifyLibraryDataChanged();
+        }
+        throw AlbumDeletionException(
+          committed: false,
+          cause: error,
+          message: _buildTrashPersistenceErrorMessage('从回收站恢复未能保存'),
+        );
+      }
+      unawaited(_hydratePalettes());
+    }
+    return restoredCount;
+  }
+
+  void _restoreAlbumRecord(AlbumModel album) {
+    final cleanCat = album.category.trim();
+    if (cleanCat.isNotEmpty &&
+        cleanCat != '全部' &&
+        !_categories.contains(cleanCat)) {
+      _categories.add(cleanCat);
+    }
+    final existingIdx = _albums.indexWhere((a) => a.albumId == album.albumId);
+    if (existingIdx < 0) {
+      _albums.add(album);
+      return;
+    }
+    final existing = _albums[existingIdx];
+    final existingPhotoIds = existing.photos.map((p) => p.id).toSet();
+    final merged = <PhotoItem>[
+      ...existing.photos,
+      ...album.photos.where((p) => !existingPhotoIds.contains(p.id)),
+    ];
+    final hasValidExistingCover =
+        existing.coverPhotoId.isNotEmpty &&
+        merged.any(
+          (p) => p.id == existing.coverPhotoId && p.assetPath.trim().isNotEmpty,
+        );
+    final hasValidIncomingCover =
+        album.coverPhotoId.isNotEmpty &&
+        merged.any(
+          (p) => p.id == album.coverPhotoId && p.assetPath.trim().isNotEmpty,
+        );
+    final nextCover = hasValidExistingCover
+        ? existing.coverPhotoId
+        : (hasValidIncomingCover
+              ? album.coverPhotoId
+              : (merged.isNotEmpty ? merged.first.id : ''));
+    _albums[existingIdx] = existing.copyWith(
+      photos: merged,
+      coverPhotoId: nextCover,
+      closingLine: '那天一共 ${merged.length} 张，下一次去哪呢',
+    );
+  }
+
+  int _restoreSinglePhotoRecord(
+    PhotoItem photo, {
+    String? targetAlbumId,
+    required String fallbackAlbumTitle,
+    String? fallbackCategory,
+    bool preserveTargetAlbumId = false,
+    String? missingTargetAlbumId,
+    bool matchByTitleFallback = true,
+  }) {
+    final cleanTargetId = targetAlbumId?.trim();
+    var targetIdx = (cleanTargetId != null && cleanTargetId.isNotEmpty)
+        ? _albums.indexWhere((a) => a.albumId == cleanTargetId)
+        : -1;
+    final cleanMissingId = missingTargetAlbumId?.trim();
+    if (targetIdx < 0) {
+      if (matchByTitleFallback) {
+        targetIdx = _albums.indexWhere((a) => a.title == fallbackAlbumTitle);
+      } else if (cleanMissingId != null && cleanMissingId.isNotEmpty) {
+        targetIdx = _albums.indexWhere((a) => a.albumId == cleanMissingId);
+      }
+    }
+    if (targetIdx >= 0) {
+      final album = _albums[targetIdx];
+      final alreadyExists = album.photos.any((p) => p.id == photo.id);
+      if (alreadyExists) return targetIdx;
+      final updatedPhotos = <PhotoItem>[...album.photos, photo];
+      final hasValidCover =
+          album.coverPhotoId.isNotEmpty &&
+          updatedPhotos.any(
+            (p) => p.id == album.coverPhotoId && p.assetPath.trim().isNotEmpty,
+          );
+      final nextCover = hasValidCover ? album.coverPhotoId : photo.id;
+      _albums[targetIdx] = album.copyWith(
+        photos: updatedPhotos,
+        coverPhotoId: nextCover,
+        closingLine: '那天一共 ${updatedPhotos.length} 张，下一次去哪呢',
+      );
+      return targetIdx;
+    }
+
+    final trimmedFallback = fallbackCategory?.trim();
+    final String cleanCat;
+    if (trimmedFallback != null &&
+        trimmedFallback.isNotEmpty &&
+        trimmedFallback != '全部') {
+      cleanCat = trimmedFallback;
+    } else {
+      cleanCat = _categories.isEmpty ? '' : _categories.first;
+    }
+    if (cleanCat.isNotEmpty && !_categories.contains(cleanCat)) {
+      _categories.add(cleanCat);
+    }
+    final now = DateTime.now();
+    final nowMs = now.millisecondsSinceEpoch;
+    final String resolvedAlbumId;
+    if (!matchByTitleFallback &&
+        cleanMissingId != null &&
+        cleanMissingId.isNotEmpty) {
+      resolvedAlbumId = cleanMissingId;
+    } else if (preserveTargetAlbumId &&
+        cleanTargetId != null &&
+        cleanTargetId.isNotEmpty &&
+        !_albums.any((a) => a.albumId == cleanTargetId)) {
+      resolvedAlbumId = cleanTargetId;
+    } else {
+      resolvedAlbumId = 'album_${nowMs}_${_idSeq++}';
+    }
+    _albums.add(
+      AlbumModel(
+        albumId: resolvedAlbumId,
+        title: fallbackAlbumTitle,
+        date: photo.dateLabel.isNotEmpty ? photo.dateLabel : _formatDate(now),
+        subtitle: '从珍藏记忆中找回的光影',
+        coupleLabel: _coupleLabel,
+        coverPhotoId: photo.id,
+        closingLine: '那天一共 1 张，下一次去哪呢',
+        photos: <PhotoItem>[photo],
+        category: cleanCat,
+        createdAtMs: nowMs,
+      ),
+    );
+    return _albums.length - 1;
+  }
+
+  /// 从回收站彻底物理销毁指定条目（严格两步：先单次快照持久化确认再执行物理文件与互动清理）。
+  /// - Step 1 快照落盘失败：精准回滚回收站条目与清理队列，抛出 `AlbumDeletionException(committed: false)`；
+  /// - Step 2 物理文件或互动清理失败：条目保持已删除并保留持久化重试队列，抛出 `AlbumDeletionException(committed: true)`。
+  Future<int> purgeTrashItems(
+    List<String> trashItemIds, {
+    bool deleteLocalFiles = true,
+  }) {
+    if (trashItemIds.isEmpty) return Future<int>.value(0);
+    return _enqueueTrashMutation(
+      () => _purgeTrashItemsImpl(
+        trashItemIds,
+        deleteLocalFiles: deleteLocalFiles,
+      ),
+    );
+  }
+
+  /// 一键清空回收站全部条目并彻底物理清理（严格两步持久化确认）。
+  Future<int> emptyTrash({bool deleteLocalFiles = true}) {
+    return _enqueueTrashMutation(() async {
+      if (_trashItems.isEmpty) return 0;
+      final ids = _trashItems.map((item) => item.id).toList(growable: false);
+      return _purgeTrashItemsImpl(ids, deleteLocalFiles: deleteLocalFiles);
+    });
+  }
+
+  Future<int> _purgeTrashItemsImpl(
+    List<String> trashItemIds, {
+    required bool deleteLocalFiles,
+  }) async {
+    if (trashItemIds.isEmpty) return 0;
+    if (_disposed || _storageFrozen) {
+      throw AlbumDeletionException(
+        committed: false,
+        cause: StateError('Storage is frozen or disposed during trash purge'),
+        message: '当前正在同步或恢复数据，暂时无法永久删除，请稍后重试',
+      );
+    }
+    final targetIds = trashItemIds.toSet();
+    final removedWithIndices = <({int index, TrashItemModel item})>[];
+    for (var i = 0; i < _trashItems.length; i++) {
+      final item = _trashItems[i];
+      if (targetIds.contains(item.id)) {
+        removedWithIndices.add((index: i, item: item));
+      }
+    }
+    if (removedWithIndices.isEmpty) return 0;
+    final removed = removedWithIndices
+        .map((entry) => entry.item)
+        .toList(growable: false);
+    final removedIds = removed.map((item) => item.id).toSet();
+
+    final previousPendingInteractions =
+        <String, ({String path, bool isLocal, int version})?>{};
+    final previousPendingFiles = <String, int?>{};
+    for (final item in removed) {
+      for (final photo in item.allPhotos) {
+        previousPendingInteractions.putIfAbsent(
+          photo.id,
+          () => _pendingInteractionCleanups[photo.id],
+        );
+      }
+      if (deleteLocalFiles) {
+        for (final path in item.referencedLocalMediaPaths) {
+          previousPendingFiles.putIfAbsent(
+            path,
+            () => _pendingFileDeletions[path],
+          );
+        }
+      }
+    }
+
+    final reloadEpoch = _reloadEpoch;
+    final previousVersion = _version;
+    final previousPersistedVersion = _persistedVersion;
+
+    // Step 1: 单次快照持久化确认（移除回收站条目 + 登记待删文件/互动清理队列）
+    _trashItems.removeWhere((item) => removedIds.contains(item.id));
+    _enqueueTrashPhysicalCleanup(removed, deleteLocalFiles: deleteLocalFiles);
+    final targetVersion = _version;
+    _notifyLibraryDataChanged();
+
+    try {
+      await flushChanges();
+      if (reloadEpoch != _reloadEpoch || _persistedVersion < targetVersion) {
+        throw StateError('Trash purge snapshot was not durably persisted');
+      }
+    } catch (error) {
+      if (reloadEpoch == _reloadEpoch) {
+        final existingIds = _trashItems.map((item) => item.id).toSet();
+        for (final entry in removedWithIndices) {
+          if (existingIds.contains(entry.item.id)) continue;
+          final insertAt = entry.index.clamp(0, _trashItems.length);
+          _trashItems.insert(insertAt, entry.item);
+          existingIds.add(entry.item.id);
+        }
+        for (final entry in previousPendingInteractions.entries) {
+          final currentMeta = _pendingInteractionCleanups[entry.key];
+          if (currentMeta != null && currentMeta.version == targetVersion) {
+            if (entry.value == null) {
+              _pendingInteractionCleanups.remove(entry.key);
+            } else {
+              _pendingInteractionCleanups[entry.key] = entry.value!;
+            }
+          }
+        }
+        for (final entry in previousPendingFiles.entries) {
+          if (_pendingFileDeletions[entry.key] == targetVersion) {
+            if (entry.value == null) {
+              _pendingFileDeletions.remove(entry.key);
+            } else {
+              _pendingFileDeletions[entry.key] = entry.value!;
+            }
+          }
+        }
+        _rollbackUncommittedVersion(
+          previousVersion: previousVersion,
+          targetVersion: targetVersion,
+          previousPersistedVersion: previousPersistedVersion,
+        );
+        _notifyLibraryDataChanged();
+      }
+      throw AlbumDeletionException(
+        committed: false,
+        cause: error,
+        message: _buildTrashPersistenceErrorMessage('永久删除未能保存'),
+      );
+    }
+
+    // Step 2: 快照已落盘提交 -> 执行物理文件与互动清理；失败或中途冻结则保留已删态与持久化重试队列。
+    try {
+      if (_disposed || _storageFrozen) {
+        throw StateError('Storage is frozen before post-commit cleanup');
+      }
+      final freezeEpochBeforeCleanup = _freezeEpoch;
+      await _runPostCommitCleanupsMerged();
+      if (reloadEpoch == _reloadEpoch &&
+          (freezeEpochBeforeCleanup != _freezeEpoch || _storageFrozen)) {
+        final hasRemainingFiles = previousPendingFiles.keys.any(
+          _pendingFileDeletions.containsKey,
+        );
+        final hasRemainingInteractions = previousPendingInteractions.keys.any(
+          _pendingInteractionCleanups.containsKey,
+        );
+        if (hasRemainingFiles || hasRemainingInteractions) {
+          throw StateError('Storage freeze interrupted post-commit cleanup');
+        }
+      }
+    } catch (error) {
+      throw AlbumDeletionException(
+        committed: true,
+        cause: error,
+        message: '已从回收站移除，残留文件或互动清理将在稍后或重启后自动继续',
+      );
+    }
+    return removed.length;
+  }
+
+  /// 后台静默扫描并彻底销毁超过 30 天留存期的回收站条目（串行入队，冻结期跳过，异常不外抛留待下次重试）。
+  Future<int> purgeExpiredTrashIfNeeded({
+    DateTime? now,
+    MemoryInteractionStore? interactionStore,
+  }) {
+    if (_disposed || _storageFrozen || _trashItems.isEmpty) {
+      return Future<int>.value(0);
+    }
+    return _enqueueTrashMutation(() async {
+      if (_disposed || _storageFrozen || _trashItems.isEmpty) return 0;
+      final current = now ?? DateTime.now();
+      final expiredIds = _trashItems
+          .where((item) => item.isExpiredAt(current))
+          .map((item) => item.id)
+          .toList(growable: false);
+      if (expiredIds.isEmpty) return 0;
+      try {
+        final purged = await _purgeTrashItemsImpl(
+          expiredIds,
+          deleteLocalFiles: true,
+        );
+        if (interactionStore != null &&
+            _durableInteractionCleanup == null &&
+            onPhotosDeletedCommitted == null) {
+          await interactionStore.reconcileOrphans(collectAllValidPhotoIds());
+        }
+        return purged;
+      } on AlbumDeletionException catch (error) {
+        // Step 1 失败已自动回滚返回 0；Step 2 失败条目已持久删除、清理队列留待下次重试。
+        return error.committed ? expiredIds.length : 0;
+      } catch (_) {
+        return 0;
+      }
+    });
+  }
+
+  void _enqueueTrashPhysicalCleanup(
+    List<TrashItemModel> removedItems, {
+    required bool deleteLocalFiles,
+  }) {
+    _scheduleWrite();
+    for (final item in removedItems) {
+      for (final photo in item.allPhotos) {
+        _pendingInteractionCleanups[photo.id] = (
+          path: photo.assetPath,
+          isLocal: photo.isLocalFile,
+          version: _version,
+        );
+      }
+      if (deleteLocalFiles) {
+        for (final path in item.referencedLocalMediaPaths) {
+          _pendingFileDeletions[path] = _version;
+        }
+      }
+    }
+  }
+
+  /// 暗室迁入专用：单次原子快照移出指定照片（及按需删空册）、记录 [transferOpId]
+  /// 并将 [pendingPlaintextDeletions] 合并入持久化 `_pendingFileDeletions` 队列；
+  /// 写盘失败时整体回滚内存状态并向上抛出异常；重复调用同一已提交 [transferOpId] 严格幂等。
+  Future<List<PhotoItem>> removePhotosForVaultTransfer(
+    String albumId,
+    List<String> photoIds, {
+    bool removeEmptyAlbum = false,
+    String? transferOpId,
+    List<String> pendingPlaintextDeletions = const <String>[],
+    bool deferFileCleanup = false,
+  }) async {
+    final cleanOpId = transferOpId?.trim();
+    final hasOpId = cleanOpId != null && cleanOpId.isNotEmpty;
+    if (hasOpId && hasCommittedVaultTransferOp(cleanOpId)) {
+      var queuedNewPaths = false;
+      final nextPaths = pendingPlaintextDeletions
+          .map((p) => p.trim())
+          .where((p) => p.isNotEmpty && !p.startsWith('assets/'))
+          .toList(growable: false);
+      if (nextPaths.isNotEmpty) {
+        final toAdd = <String>[];
+        for (final path in nextPaths) {
+          if (!_pendingFileDeletions.containsKey(path) &&
+              !_deletedLocalPhotoPaths.contains(path) &&
+              !containsMediaPath(path)) {
+            toAdd.add(path);
+          }
+        }
+        if (toAdd.isNotEmpty) {
+          if (_storageFrozen) {
+            throw StateError('Storage is frozen during vault transfer');
+          }
+          final previousPending = Map<String, int>.of(_pendingFileDeletions);
+          final previousHeld = <String, List<String>>{
+            for (final entry in _heldVaultDeletions.entries)
+              entry.key: List<String>.of(entry.value),
+          };
+          final previousVersion = _version;
+          _scheduleWrite();
+          for (final path in toAdd) {
+            _pendingFileDeletions[path] = _version;
+          }
+          if (deferFileCleanup) {
+            final existingHeld = _heldVaultDeletions[cleanOpId];
+            final mergedHeld = <String>{...?existingHeld, ...toAdd};
+            _heldVaultDeletions[cleanOpId] = mergedHeld.toList(growable: false);
+          }
+          try {
+            await flushChanges();
+            queuedNewPaths = true;
+          } catch (_) {
+            _pendingFileDeletions
+              ..clear()
+              ..addAll(previousPending);
+            _heldVaultDeletions
+              ..clear()
+              ..addAll(previousHeld);
+            if (_persistedVersion == previousVersion) {
+              _debounce?.cancel();
+              _debounce = null;
+              _version = previousVersion;
+            }
+            rethrow;
+          }
+        }
+      }
+      if (!deferFileCleanup &&
+          (queuedNewPaths || _hasUnheldPendingFileDeletions)) {
+        await flushPendingFileDeletionsNow();
+      }
+      return const <PhotoItem>[];
+    }
+
+    if (photoIds.isEmpty) return const <PhotoItem>[];
+    if (_storageFrozen) {
+      throw StateError('Storage is frozen during vault transfer');
+    }
+    final idx = _albums.indexWhere((a) => a.albumId == albumId);
+    if (idx < 0) return const <PhotoItem>[];
+    final album = _albums[idx];
+    final idSet = photoIds.toSet();
+    final removed = album.photos
+        .where((p) => idSet.contains(p.id))
+        .toList(growable: false);
+    if (removed.isEmpty) return const <PhotoItem>[];
+
+    final previousAlbums = List<AlbumModel>.of(_albums);
+    final previousOpIds = List<String>.of(_committedVaultTransferOpIds);
+    final previousPendingDeletions = Map<String, int>.of(_pendingFileDeletions);
+    final previousHeldDeletions = <String, List<String>>{
+      for (final entry in _heldVaultDeletions.entries)
+        entry.key: List<String>.of(entry.value),
+    };
+    final previousVersion = _version;
+
+    final remaining = album.photos
+        .where((p) => !idSet.contains(p.id))
+        .toList(growable: false);
+    if (removeEmptyAlbum && remaining.isEmpty) {
+      _albums.removeAt(idx);
+    } else {
+      final nextCover = remaining.any((p) => p.id == album.coverPhotoId)
+          ? album.coverPhotoId
+          : (remaining.isEmpty ? '' : remaining.first.id);
+      _albums[idx] = album.copyWith(
+        photos: remaining,
+        coverPhotoId: nextCover,
+        closingLine: '那天一共 ${remaining.length} 张，下一次去哪呢',
+      );
+    }
+    if (hasOpId) {
+      _recordCommittedVaultTransferOpId(cleanOpId);
+    }
+    _notifyLibraryDataChanged();
+    _scheduleWrite();
+    final normalizedPendingPaths = <String>[];
+    for (final rawPath in pendingPlaintextDeletions) {
+      final path = rawPath.trim();
+      if (path.isNotEmpty && !path.startsWith('assets/')) {
+        _pendingFileDeletions[path] = _version;
+        normalizedPendingPaths.add(path);
+      }
+    }
+    if (deferFileCleanup && hasOpId && normalizedPendingPaths.isNotEmpty) {
+      _heldVaultDeletions[cleanOpId] = List<String>.unmodifiable(
+        normalizedPendingPaths.toSet(),
+      );
+    }
+    try {
+      await flushChanges();
+    } catch (_) {
+      _albums
+        ..clear()
+        ..addAll(previousAlbums);
+      _committedVaultTransferOpIds
+        ..clear()
+        ..addAll(previousOpIds);
+      _pendingFileDeletions
+        ..clear()
+        ..addAll(previousPendingDeletions);
+      _heldVaultDeletions
+        ..clear()
+        ..addAll(previousHeldDeletions);
+      if (_persistedVersion == previousVersion) {
+        _debounce?.cancel();
+        _debounce = null;
+        _version = previousVersion;
+      }
+      _notifyLibraryDataChanged();
+      rethrow;
+    }
+    if (!deferFileCleanup && normalizedPendingPaths.isNotEmpty) {
+      await flushPendingFileDeletionsNow();
+    }
+    return removed;
+  }
+
+  /// 立即冲刷持久化 `_pendingFileDeletions` 队列：
+  /// 若传入 [releaseVaultOpId]，先解除该暗室迁移事务的延迟删除 hold 并落盘持久化；
+  /// 逐项复核公开相册（照片/实况/BGM）与 30 天回收站均无有效引用（且未被其它暗室事务 hold）后再物理删盘，
+  /// 删除失败的路径严格保留在队列中供后续/冷启重试；返回所有未受 hold 的待删队列是否已全部清空。
+  Future<bool> flushPendingFileDeletionsNow({String? releaseVaultOpId}) async {
+    final cleanReleaseId = releaseVaultOpId?.trim();
+    final hasReleaseId = cleanReleaseId != null && cleanReleaseId.isNotEmpty;
+    if (_disposed || _storageFrozen) {
+      if (hasReleaseId && _heldVaultDeletions.containsKey(cleanReleaseId)) {
+        return false;
+      }
+      return !_hasUnheldPendingFileDeletions;
+    }
+    final previousVersion = _version;
+    List<String>? releasedHeldPaths;
+    if (hasReleaseId) {
+      releasedHeldPaths = _heldVaultDeletions.remove(cleanReleaseId);
+      if (releasedHeldPaths != null) {
+        _scheduleWrite();
+      }
+    }
+    void rollbackReleasedHold() {
+      if (releasedHeldPaths == null || !hasReleaseId) return;
+      _heldVaultDeletions[cleanReleaseId] = releasedHeldPaths;
+      if (_persistedVersion == previousVersion) {
+        _debounce?.cancel();
+        _debounce = null;
+        _version = previousVersion;
+      }
+    }
+
+    if (_pendingFileDeletions.isEmpty) {
+      if (releasedHeldPaths != null) {
+        try {
+          await flushChanges();
+        } catch (_) {
+          rollbackReleasedHold();
+          return false;
+        }
+      }
+      return true;
+    }
+    if (_persistedVersion < _version) {
+      try {
+        await flushChanges();
+      } catch (_) {
+        rollbackReleasedHold();
+        return false;
+      }
+    }
+    try {
+      await _cleanupFiles(deferJournalPersist: false, throwOnFailure: false);
+    } catch (_) {
+      // 持久化更新或文件删除失败时保留队列供下次重试。
+    }
+    return !_hasUnheldPendingFileDeletions;
+  }
+
+  /// 暗室迁入专用：将整本相册移出公开图库（不进入回收站、不删本地文件），
+  /// 必须确认落盘成功后才返回；落盘失败则回滚内存并抛出异常。
+  Future<AlbumModel?> removeAlbumForVaultTransfer(String albumId) async {
+    if (_storageFrozen) {
+      throw StateError('Storage is frozen during vault transfer');
+    }
+    final idx = _albums.indexWhere((a) => a.albumId == albumId);
+    if (idx < 0) return null;
+    final previousAlbums = List<AlbumModel>.of(_albums);
+    final removed = _albums.removeAt(idx);
+    _notifyLibraryDataChanged();
+    _scheduleWrite();
+    try {
+      await flushChanges();
+    } catch (_) {
+      _albums
+        ..clear()
+        ..addAll(previousAlbums);
+      _notifyLibraryDataChanged();
+      rethrow;
+    }
+    return removed;
+  }
+
+  /// 暗室移出专用：将解密还原后的单张照片放回目标相册（若原相册不存在则放入 [fallbackAlbumTitle]），
+  /// 必须确认落盘成功后才返回；落盘失败则回滚内存并向上抛异常，防止暗室误删密文致永久丢图。
+  Future<void> restorePhotoFromVault({
+    required PhotoItem photo,
+    String? targetAlbumId,
+    String fallbackAlbumTitle = '从暗室移出',
+  }) async {
+    if (_storageFrozen) {
+      throw StateError('Storage is frozen during vault restore');
+    }
+    final previousAlbums = List<AlbumModel>.of(_albums);
+    final previousCategories = List<String>.of(_categories);
+    _restoreSinglePhotoRecord(
+      photo,
+      targetAlbumId: targetAlbumId,
+      fallbackAlbumTitle: fallbackAlbumTitle,
+    );
+    _notifyLibraryDataChanged();
+    _scheduleWrite();
+    try {
+      await flushChanges();
+    } catch (_) {
+      _albums
+        ..clear()
+        ..addAll(previousAlbums);
+      _categories
+        ..clear()
+        ..addAll(previousCategories);
+      _notifyLibraryDataChanged();
+      rethrow;
+    }
+    unawaited(_hydratePalettes());
+  }
+
+  /// 暗室批量移出专用：单次原子事务将整批解密照片、可选专属 BGM 与 [transferOpId] 挂回公开图库，
+  /// 仅执行 1 次 `flushChanges()`；若落盘失败则完整回滚 `_albums` / `_categories` / `_committedVaultTransferOpIds` 并向上抛异常；
+  /// 重复传入同一已提交 [transferOpId] 严格幂等直接返回。
+  Future<void> restorePhotosFromVaultBatch(
+    List<VaultRestorePhotoEntry> entries, {
+    String? transferOpId,
+  }) async {
+    final cleanOpId = transferOpId?.trim();
+    final hasOpId = cleanOpId != null && cleanOpId.isNotEmpty;
+    if (hasOpId && hasCommittedVaultTransferOp(cleanOpId)) {
+      return;
+    }
+    if (entries.isEmpty && !hasOpId) return;
+    if (_storageFrozen) {
+      throw StateError('Storage is frozen during vault batch restore');
+    }
+    final previousAlbums = List<AlbumModel>.of(_albums);
+    final previousCategories = List<String>.of(_categories);
+    final previousOpIds = List<String>.of(_committedVaultTransferOpIds);
+    final previousVersion = _version;
+
+    for (final entry in entries) {
+      final fallbackTitle = entry.fallbackAlbumTitle.trim().isNotEmpty
+          ? entry.fallbackAlbumTitle.trim()
+          : '恢复的回忆';
+      _deletedLocalPhotoPaths.remove(entry.photo.assetPath);
+      if (entry.photo.hasLocalMotionVideo) {
+        _deletedLocalPhotoPaths.remove(entry.photo.motionVideoPath!);
+      }
+      final albumIdx = _restoreSinglePhotoRecord(
+        entry.photo,
+        targetAlbumId: entry.targetAlbumId,
+        fallbackAlbumTitle: fallbackTitle,
+        fallbackCategory: entry.fallbackCategory,
+        preserveTargetAlbumId: true,
+      );
+      final cleanBgmPath = entry.bgmPath?.trim();
+      if (albumIdx >= 0 &&
+          cleanBgmPath != null &&
+          cleanBgmPath.isNotEmpty &&
+          !_albums[albumIdx].hasCustomBgm) {
+        _deletedLocalPhotoPaths.remove(cleanBgmPath);
+        final cleanBgmTitle = entry.bgmTitle?.trim();
+        _albums[albumIdx] = _albums[albumIdx].copyWith(
+          bgmPath: cleanBgmPath,
+          bgmTitle: cleanBgmTitle != null && cleanBgmTitle.isNotEmpty
+              ? cleanBgmTitle
+              : '自定义配乐',
+        );
+      }
+    }
+    if (hasOpId) {
+      _recordCommittedVaultTransferOpId(cleanOpId);
+    }
+    _notifyLibraryDataChanged();
+    _scheduleWrite();
+    try {
+      await flushChanges();
+    } catch (_) {
+      _albums
+        ..clear()
+        ..addAll(previousAlbums);
+      _categories
+        ..clear()
+        ..addAll(previousCategories);
+      _committedVaultTransferOpIds
+        ..clear()
+        ..addAll(previousOpIds);
+      if (_persistedVersion == previousVersion) {
+        _debounce?.cancel();
+        _debounce = null;
+        _version = previousVersion;
+      }
+      _notifyLibraryDataChanged();
+      rethrow;
+    }
+    unawaited(_hydratePalettes());
+  }
+
+  /// 暗室移出专用：将整本相册移回公开图库，必须确认落盘成功后才返回。
+  Future<void> restoreAlbumFromVault(AlbumModel album) async {
+    if (_storageFrozen) {
+      throw StateError('Storage is frozen during vault restore');
+    }
+    final previousAlbums = List<AlbumModel>.of(_albums);
+    final previousCategories = List<String>.of(_categories);
+    _restoreAlbumRecord(album);
+    _notifyLibraryDataChanged();
+    _scheduleWrite();
+    try {
+      await flushChanges();
+    } catch (_) {
+      _albums
+        ..clear()
+        ..addAll(previousAlbums);
+      _categories
+        ..clear()
+        ..addAll(previousCategories);
+      _notifyLibraryDataChanged();
+      rethrow;
+    }
+    unawaited(_hydratePalettes());
+  }
+
   /// Retries an optimistic removal and any deferred file cleanup.
   Future<void> retryPendingDeletion() => _finishDeletion();
 
@@ -2205,8 +4191,7 @@ class AlbumLibraryStore extends ChangeNotifier {
     final deletionVersion = _version;
     try {
       await flushChanges();
-      await _flushCommittedInteractionCleanups();
-      await _cleanupFiles();
+      await _runPostCommitCleanupsMerged();
     } catch (error) {
       throw AlbumDeletionException(
         committed: _persistedVersion >= deletionVersion,
@@ -2215,18 +4200,82 @@ class AlbumLibraryStore extends ChangeNotifier {
     }
   }
 
-  Future<void> _flushCommittedInteractionCleanups() async {
+  /// 合并执行已落盘删除的互动清理与本地文件清理，将清理完成后的 journal 更新合并为至多 1 次写盘
+  /// （整套硬删/清空回收站写盘次数由最多 3 次收敛至 <= 2 次）。
+  Future<void> _runPostCommitCleanupsMerged() async {
+    if (_storageFrozen) return;
     final reloadEpoch = _reloadEpoch;
+    final freezeEpoch = _freezeEpoch;
+    var journalDirty = false;
+    Object? deferredError;
+    StackTrace? deferredStack;
+
+    try {
+      journalDirty =
+          await _flushCommittedInteractionCleanups(deferJournalPersist: true) ||
+          journalDirty;
+    } catch (error, stack) {
+      deferredError = error;
+      deferredStack = stack;
+    }
+
+    if (deferredError == null &&
+        reloadEpoch == _reloadEpoch &&
+        freezeEpoch == _freezeEpoch &&
+        !_storageFrozen) {
+      try {
+        journalDirty =
+            await _cleanupFiles(deferJournalPersist: true) || journalDirty;
+      } catch (error, stack) {
+        deferredError = error;
+        deferredStack = stack;
+      }
+    }
+
+    if (reloadEpoch == _reloadEpoch &&
+        freezeEpoch == _freezeEpoch &&
+        !_storageFrozen &&
+        (journalDirty || _persistedVersion < _version)) {
+      try {
+        if (_persistedVersion >= _version) {
+          _scheduleWrite();
+        }
+        await flushChanges();
+      } catch (error, stack) {
+        deferredError ??= error;
+        deferredStack ??= stack;
+      }
+    }
+
+    if (deferredError != null) {
+      Error.throwWithStackTrace(deferredError, deferredStack!);
+    }
+  }
+
+  Future<bool> _flushCommittedInteractionCleanups({
+    bool deferJournalPersist = false,
+  }) async {
+    if (_storageFrozen) return false;
+    final reloadEpoch = _reloadEpoch;
+    final freezeEpoch = _freezeEpoch;
     final existing = _interactionCleanupFuture;
     if (existing != null) {
       await existing;
-      if (reloadEpoch != _reloadEpoch) return;
-      return _flushCommittedInteractionCleanups();
+      if (reloadEpoch != _reloadEpoch ||
+          freezeEpoch != _freezeEpoch ||
+          _storageFrozen) {
+        return false;
+      }
+      return _flushCommittedInteractionCleanups(
+        deferJournalPersist: deferJournalPersist,
+      );
     }
-    final future = _runInteractionCleanup();
+    final future = _runInteractionCleanup(
+      deferJournalPersist: deferJournalPersist,
+    );
     _interactionCleanupFuture = future;
     try {
-      await future;
+      return await future;
     } finally {
       if (identical(_interactionCleanupFuture, future)) {
         _interactionCleanupFuture = null;
@@ -2234,28 +4283,44 @@ class AlbumLibraryStore extends ChangeNotifier {
     }
   }
 
-  Future<void> _runInteractionCleanup() async {
+  Future<bool> _runInteractionCleanup({
+    bool deferJournalPersist = false,
+  }) async {
+    if (_storageFrozen) return false;
     final reloadEpoch = _reloadEpoch;
+    final freezeEpoch = _freezeEpoch;
     final durable = _durableInteractionCleanup;
     final legacy = onPhotosDeletedCommitted;
-    if (durable == null && legacy == null) return;
+    if (durable == null && legacy == null) return false;
     if (_persistedVersion < _version) {
       await flushChanges();
-      if (reloadEpoch != _reloadEpoch) return;
+      if (reloadEpoch != _reloadEpoch ||
+          freezeEpoch != _freezeEpoch ||
+          _storageFrozen) {
+        return false;
+      }
     }
-    if (_pendingInteractionCleanups.isEmpty) return;
+    if (_pendingInteractionCleanups.isEmpty) return false;
     final committedIds = <String>[];
     for (final entry in _pendingInteractionCleanups.entries) {
       if (entry.value.version <= _persistedVersion) {
         committedIds.add(entry.key);
       }
     }
-    if (committedIds.isEmpty) return;
+    if (committedIds.isEmpty) return false;
 
     final activePhotoIds = <String>{};
     final activeLocalPaths = <String>{};
     for (final album in _albums) {
       for (final photo in album.photos) {
+        activePhotoIds.add(photo.id);
+        if (photo.isLocalFile) {
+          activeLocalPaths.add(photo.assetPath);
+        }
+      }
+    }
+    for (final item in _trashItems) {
+      for (final photo in item.allPhotos) {
         activePhotoIds.add(photo.id);
         if (photo.isLocalFile) {
           activeLocalPaths.add(photo.assetPath);
@@ -2271,6 +4336,7 @@ class AlbumLibraryStore extends ChangeNotifier {
       if (meta.isLocal && activeLocalPaths.contains(meta.path)) continue;
       orphanIds.add(id);
     }
+    var journalChanged = false;
     if (orphanIds.isNotEmpty) {
       final entries = {
         for (final id in orphanIds) id: _pendingInteractionCleanups[id]!,
@@ -2284,19 +4350,25 @@ class AlbumLibraryStore extends ChangeNotifier {
       try {
         if (durable != null) {
           await durable(orphanIds);
-          if (reloadEpoch != _reloadEpoch) return;
+          if (reloadEpoch != _reloadEpoch ||
+              freezeEpoch != _freezeEpoch ||
+              _storageFrozen) {
+            return false;
+          }
         } else {
           legacy!(orphanIds);
-          if (reloadEpoch != _reloadEpoch) return;
+          if (reloadEpoch != _reloadEpoch ||
+              freezeEpoch != _freezeEpoch ||
+              _storageFrozen) {
+            return false;
+          }
         }
         for (final entry in entries.entries) {
           if (_pendingInteractionCleanups[entry.key] == entry.value) {
             _pendingInteractionCleanups.remove(entry.key);
+            journalChanged = true;
           }
         }
-        _scheduleWrite();
-        await flushChanges();
-        if (reloadEpoch != _reloadEpoch) return;
       } finally {
         if (reloadEpoch == _reloadEpoch) {
           _interactionCleanupIds.removeAll(orphanIds);
@@ -2306,37 +4378,88 @@ class AlbumLibraryStore extends ChangeNotifier {
         }
       }
     }
+    if (journalChanged) {
+      _scheduleWrite();
+      if (!deferJournalPersist) {
+        await flushChanges();
+        if (reloadEpoch != _reloadEpoch ||
+            freezeEpoch != _freezeEpoch ||
+            _storageFrozen) {
+          return false;
+        }
+      }
+    }
+    return journalChanged;
   }
 
-  Future<void> _cleanupFiles() async {
+  Future<bool> _cleanupFiles({
+    bool deferJournalPersist = false,
+    bool throwOnFailure = true,
+  }) async {
+    if (_storageFrozen) return false;
     final reloadEpoch = _reloadEpoch;
+    final freezeEpoch = _freezeEpoch;
     final existing = _cleanupFuture;
     if (existing != null) {
-      await existing;
-      if (reloadEpoch != _reloadEpoch) return;
-      return _cleanupFiles();
+      try {
+        await existing;
+      } catch (_) {
+        if (throwOnFailure) rethrow;
+      }
+      if (reloadEpoch != _reloadEpoch ||
+          freezeEpoch != _freezeEpoch ||
+          _storageFrozen) {
+        return false;
+      }
+      return _cleanupFiles(
+        deferJournalPersist: deferJournalPersist,
+        throwOnFailure: throwOnFailure,
+      );
     }
-    final future = _runCleanup();
+    final future = _runCleanup(
+      deferJournalPersist: deferJournalPersist,
+      throwOnFailure: throwOnFailure,
+    );
     _cleanupFuture = future;
     try {
-      await future;
+      return await future;
     } finally {
       if (identical(_cleanupFuture, future)) _cleanupFuture = null;
     }
   }
 
-  Future<void> _runCleanup() async {
+  Future<bool> _runCleanup({
+    bool deferJournalPersist = false,
+    bool throwOnFailure = true,
+  }) async {
+    if (_storageFrozen) return false;
     final reloadEpoch = _reloadEpoch;
+    final freezeEpoch = _freezeEpoch;
     var changed = false;
     var hasFailures = false;
+    final heldPaths = _collectHeldVaultDeletionPaths();
     for (final entry in Map<String, int>.from(_pendingFileDeletions).entries) {
-      if (reloadEpoch != _reloadEpoch) return;
+      if (reloadEpoch != _reloadEpoch ||
+          freezeEpoch != _freezeEpoch ||
+          _storageFrozen) {
+        return false;
+      }
       if (entry.value > _persistedVersion) continue;
+      if (heldPaths.contains(entry.key)) continue;
       if (!containsMediaPath(entry.key)) {
-        final deleted = await MediaImportService.instance.deleteLocalFile(
-          entry.key,
-        );
-        if (reloadEpoch != _reloadEpoch) return;
+        var deleted = false;
+        try {
+          deleted = await MediaImportService.instance.deleteLocalFile(
+            entry.key,
+          );
+        } catch (_) {
+          deleted = false;
+        }
+        if (reloadEpoch != _reloadEpoch ||
+            freezeEpoch != _freezeEpoch ||
+            _storageFrozen) {
+          return false;
+        }
         if (!deleted) {
           hasFailures = true;
           continue;
@@ -2348,13 +4471,26 @@ class AlbumLibraryStore extends ChangeNotifier {
         changed = true;
       }
     }
-    if (reloadEpoch != _reloadEpoch) return;
+    if (reloadEpoch != _reloadEpoch ||
+        freezeEpoch != _freezeEpoch ||
+        _storageFrozen) {
+      return false;
+    }
     if (changed) {
       _scheduleWrite();
-      await flushChanges();
-      if (reloadEpoch != _reloadEpoch) return;
+      if (!deferJournalPersist) {
+        await flushChanges();
+        if (reloadEpoch != _reloadEpoch ||
+            freezeEpoch != _freezeEpoch ||
+            _storageFrozen) {
+          return false;
+        }
+      }
     }
-    if (hasFailures) throw StateError('Unable to delete some local photos');
+    if (hasFailures && throwOnFailure) {
+      throw StateError('Unable to delete some local photos');
+    }
+    return changed;
   }
 
   String _formatDate(DateTime dt) {
@@ -2364,10 +4500,20 @@ class AlbumLibraryStore extends ChangeNotifier {
     return '$y.$m.$d';
   }
 
-  void _scheduleWrite() {
-    _version++;
+  void _scheduleWrite({
+    bool bumpVersion = true,
+    Duration delay = const Duration(milliseconds: 350),
+  }) {
+    if (bumpVersion) {
+      _version++;
+    }
     _debounce?.cancel();
-    _debounce = Timer(const Duration(milliseconds: 350), () {
+    _debounce = null;
+    if (_storageFrozen) {
+      _pendingWriteWhileFrozen = true;
+      return;
+    }
+    _debounce = Timer(delay, () {
       _debounce = null;
       unawaited(_persist().catchError((Object _) {}));
     });
@@ -2377,22 +4523,34 @@ class AlbumLibraryStore extends ChangeNotifier {
   Future<void> flushChanges() async {
     _debounce?.cancel();
     _debounce = null;
+    if (_storageFrozen) {
+      if (_persistedVersion < _version) {
+        _pendingWriteWhileFrozen = true;
+      }
+      return;
+    }
     await _persist(flushVersion: _version);
   }
 
   Future<void> flush() async {
+    if (_storageFrozen) {
+      if (_persistedVersion < _version) {
+        _pendingWriteWhileFrozen = true;
+      }
+      return;
+    }
     await flushChanges();
-    await _flushCommittedInteractionCleanups();
-    await _cleanupFiles();
+    await _runPostCommitCleanupsMerged();
   }
 
   Future<void> _persist({int? flushVersion}) async {
     final reloadEpoch = _reloadEpoch;
+    if (_storageFrozen) return;
     if (_version == _persistedVersion) return;
     if (_loadFailed) throw StateError('Library must be loaded before saving');
     await load();
     while (_persistedVersion < _version) {
-      if (reloadEpoch != _reloadEpoch) return;
+      if (reloadEpoch != _reloadEpoch || _storageFrozen) return;
       if (_debounce != null &&
           (flushVersion == null || _persistedVersion >= flushVersion)) {
         return;
@@ -2400,7 +4558,7 @@ class AlbumLibraryStore extends ChangeNotifier {
       final current = _writeFuture ??= _writeSnapshot();
       final succeeded = await current;
       if (identical(_writeFuture, current)) _writeFuture = null;
-      if (reloadEpoch != _reloadEpoch) return;
+      if (reloadEpoch != _reloadEpoch || _storageFrozen) return;
       if (!succeeded) throw StateError('Unable to persist library');
     }
   }
@@ -2412,9 +4570,13 @@ class AlbumLibraryStore extends ChangeNotifier {
   Future<bool> _writeSnapshot() async {
     final version = _version;
     final reloadEpoch = _reloadEpoch;
+    if (_storageFrozen) return false;
     var photoCount = 0;
     for (final album in _albums) {
       photoCount += album.photos.length;
+    }
+    for (final item in _trashItems) {
+      photoCount += item.totalPhotoCount;
     }
     final payload = <String, dynamic>{
       'schemaVersion': currentSchemaVersion,
@@ -2441,41 +4603,89 @@ class AlbumLibraryStore extends ChangeNotifier {
           )
           .toList(),
       'albums': _albums.map((a) => a.toJson()).toList(),
+      if (_trashItems.isNotEmpty)
+        'trashItems': _trashItems.map((item) => item.toJson()).toList(),
+      if (_committedVaultTransferOpIds.isNotEmpty)
+        'committedVaultTransferOpIds': List<String>.of(
+          _committedVaultTransferOpIds,
+        ),
+      if (_heldVaultDeletions.isNotEmpty)
+        'heldVaultDeletions': _heldVaultDeletions.map(
+          (key, value) => MapEntry(key, List<String>.of(value)),
+        ),
     };
     final String encoded;
-    if (!kIsWeb && photoCount >= isolateEncodePhotoThreshold) {
+    if (_canUseBackgroundIsolate() &&
+        photoCount >= isolateEncodePhotoThreshold) {
       String? isolateResult;
       try {
         isolateResult = await _encodePayloadInIsolate(payload);
       } catch (_) {
         isolateResult = null;
       }
-      if (reloadEpoch != _reloadEpoch) return false;
+      if (reloadEpoch != _reloadEpoch || _storageFrozen) return false;
       if (_version != version) return true;
       encoded = isolateResult ?? jsonEncode(payload);
     } else {
       encoded = jsonEncode(payload);
     }
+    final args = <String, dynamic>{
+      'fileName': _storageFileName,
+      'content': encoded,
+    };
     try {
-      final result = await _channel.invokeMethod<bool>(
-        'write',
-        <String, dynamic>{
-          'fileName': _storageFileName,
-          'content': encoded,
-        },
-      );
-      if (result != true || reloadEpoch != _reloadEpoch) return false;
+      Object? result;
+      if (_useDetailedStorage) {
+        try {
+          result = await _channel.invokeMethod<Object?>('writeDetailed', args);
+        } on MissingPluginException {
+          result = await _channel.invokeMethod<Object?>('write', args);
+        }
+      } else {
+        result = await _channel.invokeMethod<Object?>('write', args);
+      }
+      if (reloadEpoch != _reloadEpoch) return false;
+      if (result is Map) {
+        final ok = result['ok'] == true;
+        if (!ok) {
+          final rawErrorCode = result['errorCode'];
+          final normalizedCode = rawErrorCode?.toString().trim();
+          final errorCode =
+              (normalizedCode != null && normalizedCode.isNotEmpty)
+              ? normalizedCode
+              : 'io_error';
+          _recordPersistenceError(action: 'write', code: errorCode);
+          return false;
+        }
+        _persistedVersion = version;
+        if (!_disposed) {
+          lastPersistenceErrorNotifier.value = null;
+        }
+        return true;
+      }
+      if (result != true) {
+        _recordPersistenceError(action: 'write', code: 'io_error');
+        return false;
+      }
       _persistedVersion = version;
+      if (!_disposed) {
+        lastPersistenceErrorNotifier.value = null;
+      }
       return true;
     } on MissingPluginException {
       return false;
-    } on PlatformException {
+    } on PlatformException catch (error) {
+      _recordPersistenceError(
+        action: 'write',
+        code: error.code.isNotEmpty ? error.code : 'io_error',
+      );
       return false;
     }
   }
 
   @override
   void notifyListeners() {
+    _libraryRevision++;
     _invalidateQueryCaches();
     super.notifyListeners();
   }
@@ -2484,6 +4694,8 @@ class AlbumLibraryStore extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     unawaited(flush().catchError((Object _) {}));
+    lastPersistenceErrorNotifier.dispose();
+    pendingImportFilesNotifier.dispose();
     super.dispose();
   }
 }

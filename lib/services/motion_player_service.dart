@@ -1,6 +1,9 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+/// V7 兼容命名别名。
+typedef MotionPlaybackEvent = MotionPlayerEvent;
+
 /// 原生单实例纹理播放器准备完成后的会话元信息。
 @immutable
 class MotionPlayerSession {
@@ -52,7 +55,8 @@ class MotionPlayerSession {
       'height: $height, durationMs: $durationMs)';
 }
 
-/// 原生纹理播放器事件类型。
+/// 原生纹理播放器事件类型（保持三态枚举兼容红区穷举 switch；生命周期暂停通过
+/// [MotionPlayerEvent.pausedByLifecycle] 标志位区分）。
 enum MotionPlayerEventType {
   firstFrame('first_frame'),
   completed('completed'),
@@ -66,6 +70,8 @@ enum MotionPlayerEventType {
     return switch (raw.trim()) {
       'first_frame' || 'firstFrame' => MotionPlayerEventType.firstFrame,
       'completed' => MotionPlayerEventType.completed,
+      'paused_by_lifecycle' ||
+      'pausedByLifecycle' => MotionPlayerEventType.completed,
       'error' => MotionPlayerEventType.error,
       _ => null,
     };
@@ -78,6 +84,7 @@ class MotionPlayerEvent {
   const MotionPlayerEvent({
     required this.textureId,
     required this.type,
+    this.pausedByLifecycle = false,
     this.width,
     this.height,
     this.durationMs,
@@ -86,6 +93,10 @@ class MotionPlayerEvent {
 
   final int textureId;
   final MotionPlayerEventType type;
+
+  /// 为 true 表示原生 `onPause()` / 后台生命周期强制暂停当前活跃实况纹理。
+  final bool pausedByLifecycle;
+
   final int? width;
   final int? height;
   final int? durationMs;
@@ -94,7 +105,15 @@ class MotionPlayerEvent {
   static MotionPlayerEvent? fromEvent(Object? raw) {
     if (raw is! Map) return null;
     final textureId = raw['textureId'];
-    final type = MotionPlayerEventType.fromWire(raw['type']);
+    final rawType = raw['type'];
+    final trimmedType = rawType is String ? rawType.trim() : null;
+    final isLifecyclePause =
+        trimmedType == 'paused_by_lifecycle' ||
+        trimmedType == 'pausedByLifecycle' ||
+        raw['pausedByLifecycle'] == true;
+    final type = isLifecyclePause
+        ? MotionPlayerEventType.completed
+        : MotionPlayerEventType.fromWire(rawType);
     if (textureId is! num || type == null) return null;
     final width = raw['width'];
     final height = raw['height'];
@@ -103,6 +122,7 @@ class MotionPlayerEvent {
     return MotionPlayerEvent(
       textureId: textureId.toInt(),
       type: type,
+      pausedByLifecycle: isLifecyclePause,
       width: width is num ? width.toInt() : null,
       height: height is num ? height.toInt() : null,
       durationMs: durationMs is num ? durationMs.toInt() : null,
@@ -116,6 +136,7 @@ class MotionPlayerEvent {
     return other is MotionPlayerEvent &&
         other.textureId == textureId &&
         other.type == type &&
+        other.pausedByLifecycle == pausedByLifecycle &&
         other.width == width &&
         other.height == height &&
         other.durationMs == durationMs &&
@@ -123,14 +144,21 @@ class MotionPlayerEvent {
   }
 
   @override
-  int get hashCode =>
-      Object.hash(textureId, type, width, height, durationMs, message);
+  int get hashCode => Object.hash(
+    textureId,
+    type,
+    pausedByLifecycle,
+    width,
+    height,
+    durationMs,
+    message,
+  );
 
   @override
   String toString() =>
       'MotionPlayerEvent(textureId: $textureId, type: $type, '
-      'width: $width, height: $height, durationMs: $durationMs, '
-      'message: $message)';
+      'pausedByLifecycle: $pausedByLifecycle, width: $width, height: $height, '
+      'durationMs: $durationMs, message: $message)';
 }
 
 /// 原生单实例纹理播放服务：封装 `MediaPlayer` + `SurfaceTexture` 通道，
@@ -179,6 +207,9 @@ class MotionPlayerService {
     String path, {
     required bool muted,
     bool looping = false,
+    int? motionWidth,
+    int? motionHeight,
+    int? motionRotation,
     int? ownerToken,
   }) async {
     if (path.isEmpty || path.startsWith('assets/')) return null;
@@ -197,6 +228,11 @@ class MotionPlayerService {
           'path': path,
           'muted': muted,
           'looping': looping,
+          if (motionWidth != null && motionWidth > 0)
+            'motionWidth': motionWidth,
+          if (motionHeight != null && motionHeight > 0)
+            'motionHeight': motionHeight,
+          'motionRotation': ?motionRotation,
         },
       );
       return MotionPlayerSession.fromMap(raw);

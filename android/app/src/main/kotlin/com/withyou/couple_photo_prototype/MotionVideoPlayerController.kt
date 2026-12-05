@@ -12,6 +12,9 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.view.TextureRegistry
 import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 轻量化原生单实例动态视频纹理播放器。
@@ -27,6 +30,11 @@ internal class MotionVideoPlayerController(
         const val METHOD_CHANNEL = "couple_photo_prototype/motion_player"
         const val EVENT_CHANNEL = "couple_photo_prototype/motion_player_events"
         private const val ERROR_PREPARE_FAILED = "MOTION_PREPARE_FAILED"
+        private val metaExecutor = Executors.newSingleThreadExecutor(
+            ThreadFactory { runnable ->
+                Thread(runnable, "motion-meta").apply { isDaemon = true }
+            },
+        )
     }
 
     private data class RotationMeta(
@@ -42,6 +50,7 @@ internal class MotionVideoPlayerController(
         val mediaPlayer: MediaPlayer,
         var muted: Boolean,
         var pendingPrepareResult: MethodChannel.Result?,
+        initialRotationMeta: RotationMeta? = null,
     ) {
         val textureId: Long = textureEntry.id()
         var prepared: Boolean = false
@@ -49,7 +58,7 @@ internal class MotionVideoPlayerController(
         var displayWidth: Int = 0
         var displayHeight: Int = 0
         var durationMs: Int = 0
-        var rotationMeta: RotationMeta? = null
+        val rotationMetaRef = AtomicReference<RotationMeta?>(initialRotationMeta)
     }
 
     private val appContext = context.applicationContext
@@ -71,6 +80,9 @@ internal class MotionVideoPlayerController(
                 path = call.argument<String>("path"),
                 muted = call.argument<Boolean>("muted") ?: true,
                 looping = call.argument<Boolean>("looping") ?: false,
+                motionWidth = call.argument<Number>("motionWidth")?.toInt(),
+                motionHeight = call.argument<Number>("motionHeight")?.toInt(),
+                motionRotation = call.argument<Number>("motionRotation")?.toInt(),
                 result = result,
             )
             "play" -> {
@@ -99,7 +111,7 @@ internal class MotionVideoPlayerController(
         }
     }
 
-    /** 供 `MainActivity.onPause()` 调用：暂停当前活跃播放，避免后台消耗硬件解码器。 */
+    /** 供 `MainActivity.onPause()` 调用：暂停当前活跃播放并通知 Flutter 同步状态，避免后台消耗硬件解码器。 */
     fun pauseActive() {
         runOnMainThread {
             val session = activeSession ?: return@runOnMainThread
@@ -107,6 +119,12 @@ internal class MotionVideoPlayerController(
             try {
                 if (session.mediaPlayer.isPlaying) {
                     session.mediaPlayer.pause()
+                    emitEvent(
+                        mapOf(
+                            "textureId" to session.textureId,
+                            "type" to "paused_by_lifecycle",
+                        ),
+                    )
                 }
             } catch (_: IllegalStateException) {
             }
@@ -125,6 +143,9 @@ internal class MotionVideoPlayerController(
         path: String?,
         muted: Boolean,
         looping: Boolean,
+        motionWidth: Int?,
+        motionHeight: Int?,
+        motionRotation: Int?,
         result: MethodChannel.Result,
     ) {
         // 严格单活跃实例：先释放旧活跃实例并结束其未完成的准备回调。
@@ -139,6 +160,20 @@ internal class MotionVideoPlayerController(
                 null,
             )
             return
+        }
+
+        val initialRotationMeta = if (
+            motionWidth != null && motionWidth > 0 &&
+            motionHeight != null && motionHeight > 0 &&
+            motionRotation != null
+        ) {
+            RotationMeta(
+                width = motionWidth,
+                height = motionHeight,
+                rotation = ((motionRotation % 360) + 360) % 360,
+            )
+        } else {
+            null
         }
 
         var textureEntry: TextureRegistry.SurfaceTextureEntry? = null
@@ -157,8 +192,27 @@ internal class MotionVideoPlayerController(
                 mediaPlayer = mediaPlayer,
                 muted = muted,
                 pendingPrepareResult = result,
+                initialRotationMeta = initialRotationMeta,
             )
             activeSession = session
+
+            if (initialRotationMeta == null) {
+                metaExecutor.execute {
+                    if (session.disposed || activeSession !== session) return@execute
+                    val meta = readRotationMeta(videoFile)
+                    session.rotationMetaRef.set(meta)
+                    runOnMainThread {
+                        if (activeSession !== session || session.disposed) return@runOnMainThread
+                        val currentW = if (session.prepared) safeVideoWidth(session.mediaPlayer) else session.displayWidth
+                        val currentH = if (session.prepared) safeVideoHeight(session.mediaPlayer) else session.displayHeight
+                        val resolved = resolveDisplaySize(session, currentW, currentH)
+                        if (resolved.first > 0 && resolved.second > 0) {
+                            session.displayWidth = resolved.first
+                            session.displayHeight = resolved.second
+                        }
+                    }
+                }
+            }
 
             mediaPlayer.setAudioAttributes(
                 AudioAttributes.Builder()
@@ -411,7 +465,10 @@ internal class MotionVideoPlayerController(
     }
 
     private fun resolveDisplaySize(session: PlayerSession, playerWidth: Int, playerHeight: Int): Pair<Int, Int> {
-        val meta = session.rotationMeta ?: readRotationMeta(session.file).also { session.rotationMeta = it }
+        val meta = session.rotationMetaRef.get()
+        if (meta == null) {
+            return playerWidth.coerceAtLeast(0) to playerHeight.coerceAtLeast(0)
+        }
         var width = if (playerWidth > 0) playerWidth else meta.width
         var height = if (playerHeight > 0) playerHeight else meta.height
         val rotated90 = meta.rotation == 90 || meta.rotation == 270
@@ -425,6 +482,18 @@ internal class MotionVideoPlayerController(
             }
         }
         return width to height
+    }
+
+    private fun safeVideoWidth(mp: MediaPlayer): Int = try {
+        mp.videoWidth.coerceAtLeast(0)
+    } catch (_: Exception) {
+        0
+    }
+
+    private fun safeVideoHeight(mp: MediaPlayer): Int = try {
+        mp.videoHeight.coerceAtLeast(0)
+    } catch (_: Exception) {
+        0
     }
 
     private fun readRotationMeta(file: File): RotationMeta {

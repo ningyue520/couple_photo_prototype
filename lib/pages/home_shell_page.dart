@@ -6,7 +6,11 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
 import '../services/album_library_store.dart';
+import '../services/diagnostic_log_service.dart';
+import '../services/media_import_service.dart';
 import '../services/memory_interaction_store.dart';
+import '../services/vault_service.dart';
+import '../services/vault_store.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
@@ -34,7 +38,11 @@ import 'home/home_types.dart';
 import 'home/layouts/desk_home_view.dart';
 import 'memory_player_page.dart';
 import 'motion_moments_page.dart';
+import 'photo_compare_page.dart';
 import 'photo_viewer_page.dart';
+import 'quick_triage_page.dart';
+import 'trash_bin_page.dart';
+import 'vault_gate_page.dart';
 
 /// V5 高定画廊双态主壳首页：
 /// - 极简杂志刊头（含「相伴 X 天」纪念日、全局回忆搜索、主题氛围切换）
@@ -67,6 +75,8 @@ class _HomeShellPageState extends State<HomeShellPage> {
   int _gridColumns = 3;
 
   bool _isTimelineSelecting = false;
+  bool _trashMutationBusy = false;
+  bool _isVaultBusy = false;
   bool _importFlowBusy = false;
   final Set<String> _selectedCompositeKeys = <String>{};
 
@@ -327,12 +337,193 @@ class _HomeShellPageState extends State<HomeShellPage> {
     );
   }
 
+  Future<void> _openTrashBin() async {
+    V3HapticsBridge.trigger('light_tap');
+    await Navigator.of(context).push<void>(
+      GalleryPageRoute<void>(
+        builder: (_) => TrashBinPage(
+          libraryStore: widget.libraryStore,
+          interactionStore: widget.interactionStore,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openVaultEntry(
+    AdaptivePhotoTheme theme, {
+    bool popOnUnlock = false,
+  }) async {
+    final vaultStore = VaultScope.readMaybeOf(context);
+    await Navigator.of(context).push<bool>(
+      GalleryPageRoute<bool>(
+        builder: (_) => VaultGatePage(
+          libraryStore: widget.libraryStore,
+          interactionStore: widget.interactionStore,
+          vaultStore: vaultStore,
+          popOnUnlock: popOnUnlock,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openQuickTriageForAlbum(
+    AlbumModel album,
+    AdaptivePhotoTheme theme,
+  ) async {
+    if (album.photos.isEmpty) {
+      GlassToast.show(
+        context,
+        '请先往这本相册里添加照片哦',
+        theme: theme,
+        icon: Icons.photo_library_outlined,
+      );
+      return;
+    }
+    V3HapticsBridge.trigger('light_tap');
+    final result = await Navigator.of(context).push<QuickTriageResult?>(
+      GalleryPageRoute<QuickTriageResult?>(
+        builder: (_) => QuickTriagePage(
+          albumId: album.albumId,
+          libraryStore: widget.libraryStore,
+          interactionStore: widget.interactionStore,
+        ),
+      ),
+    );
+    if (!mounted || result == null || !result.hasDeletedBatch) return;
+    _showSoftDeleteUndoSnackBar(
+      message: '已将 ${result.deletedCount} 张照片移入最近删除（保留 30 天）',
+      batchId: result.deletedBatchId!,
+      theme: theme,
+    );
+  }
+
+  String _describeTrashFailure(
+    Object error, {
+    required String fallback,
+  }) {
+    if (error is AlbumDeletionException) {
+      final cause = error.cause;
+      if (cause is PlatformException) {
+        return DiagnosticLogService.describeStructuredError(cause.code);
+      }
+      if (cause is StorageFreezeException) {
+        final msg = cause.message.trim();
+        if (msg.isNotEmpty) return msg;
+      }
+    } else if (error is PlatformException) {
+      return DiagnosticLogService.describeStructuredError(error.code);
+    } else if (error is StorageFreezeException) {
+      final msg = error.message.trim();
+      if (msg.isNotEmpty) return msg;
+    }
+    final persistCode = widget.libraryStore.lastPersistenceErrorNotifier.value;
+    if (persistCode != null && persistCode.trim().isNotEmpty) {
+      return DiagnosticLogService.describeStructuredError(persistCode);
+    }
+    return fallback;
+  }
+
+  void _showSoftDeleteUndoSnackBar({
+    required String message,
+    required String batchId,
+    required AdaptivePhotoTheme theme,
+    String? undoSuccessMessage,
+  }) {
+    if (!mounted) return;
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger == null) return;
+    final safeBottom = MediaQuery.paddingOf(context).bottom;
+    var undoRunning = false;
+    messenger
+      ..clearSnackBars()
+      ..showSnackBar(
+        SnackBar(
+          key: const Key('trash_undo_snackbar'),
+          duration: const Duration(seconds: 5),
+          persist: false,
+          behavior: SnackBarBehavior.floating,
+          margin: EdgeInsets.fromLTRB(16, 0, 16, safeBottom + 78),
+          backgroundColor: theme.paperFrameBg,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+            side: BorderSide(
+              color: theme.cardBorderColor,
+              width: theme.cardBorderWidth,
+            ),
+          ),
+          content: Text(
+            message,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: AppTheme.bodyStyle.copyWith(
+              fontSize: 13,
+              color: theme.textPrimary,
+            ),
+          ),
+          action: SnackBarAction(
+            key: const Key('trash_undo_action_btn'),
+            label: '撤销',
+            textColor: theme.accent,
+            onPressed: () {
+              if (undoRunning) return;
+              undoRunning = true;
+              unawaited(
+                () async {
+                  try {
+                    final restored = await widget.libraryStore
+                        .restoreTrashBatch(batchId);
+                    if (!mounted) return;
+                    if (restored > 0) {
+                      V3HapticsBridge.trigger('heart_bloom');
+                      GlassToast.show(
+                        context,
+                        undoSuccessMessage ?? '已撤销删除，恢复 $restored 张照片',
+                        theme: theme,
+                        icon: Icons.restore_rounded,
+                      );
+                    } else {
+                      GlassToast.show(
+                        context,
+                        '该项目已恢复或不在回收站中',
+                        theme: theme,
+                        icon: Icons.info_outline_rounded,
+                      );
+                    }
+                  } catch (error) {
+                    if (!mounted) return;
+                    final reason = _describeTrashFailure(
+                      error,
+                      fallback: '撤销恢复失败，请稍后重试或前往最近删除恢复',
+                    );
+                    GlassToast.show(
+                      context,
+                      reason.contains('恢复')
+                          ? reason
+                          : '撤销恢复失败（$reason），请稍后重试或前往最近删除恢复',
+                      theme: theme,
+                      icon: Icons.error_outline_rounded,
+                    );
+                  } finally {
+                    undoRunning = false;
+                  }
+                }(),
+              );
+            },
+          ),
+        ),
+      );
+  }
+
   Future<void> _openSettingsSheet(AdaptivePhotoTheme theme) async {
     await showGallerySettingsSheet(
       context,
       libraryStore: widget.libraryStore,
       interactionStore: widget.interactionStore,
       theme: theme,
+      vaultStore: VaultScope.readMaybeOf(context),
+      mediaService: MediaImportService.instance,
+      onOpenTrashBin: _openTrashBin,
+      onOpenVault: () => _openVaultEntry(theme),
       onRestored: () {
         if (!mounted) return;
         setState(() {
@@ -771,6 +962,25 @@ class _HomeShellPageState extends State<HomeShellPage> {
                       ),
                       Divider(height: 1, color: theme.dividerColor),
                       ListTile(
+                        key: const Key('home_album_quick_triage_tile'),
+                        leading: Icon(Icons.bolt_rounded, color: theme.accent),
+                        title: Text(
+                          '闪电筛图',
+                          style: TextStyle(color: theme.textPrimary),
+                        ),
+                        subtitle: Text(
+                          '左滑待删 · 右滑保留 · 上滑心动',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: theme.textSecondary,
+                          ),
+                        ),
+                        onTap: () => Navigator.of(sheetCtx).pop('triage'),
+                      ),
+                      Divider(height: 1, color: theme.dividerColor),
+                      ListTile(
                         leading: Icon(
                           Icons.delete_outline_rounded,
                           color: theme.dangerColor,
@@ -823,15 +1033,24 @@ class _HomeShellPageState extends State<HomeShellPage> {
       } finally {
         _importFlowBusy = false;
       }
+    } else if (action == 'triage') {
+      await _openQuickTriageForAlbum(album, theme);
     } else if (action == 'delete') {
       final confirm = await showDialog<bool>(
         context: context,
         builder: (dCtx) => AlertDialog(
-          backgroundColor: theme.surfaceSecondary,
+          backgroundColor: theme.paperFrameBg,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(22),
+            side: BorderSide(
+              color: theme.cardBorderColor,
+              width: theme.cardBorderWidth,
+            ),
+          ),
           title: Text('删除「${album.title}」？',
               style: TextStyle(color: theme.textPrimary, fontSize: 17)),
           content: Text(
-            '该相册及其内的 ${album.photos.length} 张照片记录将从本地移除。',
+            '该相册及其内的 ${album.photos.length} 张照片将移入「最近删除」，30 天内可随时恢复。',
             style: TextStyle(color: theme.textSecondary, fontSize: 13.5),
           ),
           actions: <Widget>[
@@ -847,18 +1066,43 @@ class _HomeShellPageState extends State<HomeShellPage> {
                 if (ModalRoute.of(dCtx)?.isCurrent != true) return;
                 Navigator.of(dCtx).pop(true);
               },
-              child: Text('确认删除',
+              child: Text('移入回收站',
                   style: TextStyle(color: theme.dangerColor)),
             ),
           ],
         ),
       );
-      if (confirm == true && mounted) {
-        await performAlbumDeletion(
-          context,
-          widget.libraryStore,
-          () => widget.libraryStore.deleteAlbum(album.albumId),
-        );
+      if (confirm == true && mounted && !_trashMutationBusy) {
+        _trashMutationBusy = true;
+        try {
+          final batchId = await widget.libraryStore.softDeleteAlbum(
+            album.albumId,
+          );
+          if (batchId != null && mounted) {
+            V3HapticsBridge.trigger('light_tap');
+            _showSoftDeleteUndoSnackBar(
+              message: '已将「${album.title}」移入最近删除（保留 30 天）',
+              batchId: batchId,
+              theme: theme,
+              undoSuccessMessage: '已撤销删除，恢复相册「${album.title}」',
+            );
+          }
+        } catch (error) {
+          if (mounted) {
+            final reason = _describeTrashFailure(
+              error,
+              fallback: '移入最近删除失败，原相册已保留，请重试',
+            );
+            GlassToast.show(
+              context,
+              reason,
+              theme: theme,
+              icon: Icons.error_outline_rounded,
+            );
+          }
+        } finally {
+          _trashMutationBusy = false;
+        }
       }
     }
   }
@@ -1039,60 +1283,250 @@ class _HomeShellPageState extends State<HomeShellPage> {
     );
   }
 
+  Future<void> _compareSelectedTimelinePhotos(
+    List<LibraryPhotoEntry> allEntries,
+    AdaptivePhotoTheme theme,
+  ) async {
+    final selectedEntries = allEntries
+        .where((e) => _selectedCompositeKeys.contains(_compositeKey(e)))
+        .toList(growable: false);
+    if (selectedEntries.length != 2) return;
+    final entryA = selectedEntries[0];
+    final entryB = selectedEntries[1];
+    final sharedAlbumId = entryA.album.albumId == entryB.album.albumId
+        ? entryA.album.albumId
+        : null;
+
+    String? eliminatedBatchId;
+    String? eliminatedCompositeKey;
+
+    V3HapticsBridge.trigger('light_tap');
+    await Navigator.of(context).push<void>(
+      GalleryPageRoute<void>(
+        builder: (_) => PhotoComparePage(
+          photoA: entryA.photo,
+          photoB: entryB.photo,
+          libraryStore: widget.libraryStore,
+          interactionStore: widget.interactionStore,
+          albumId: sharedAlbumId,
+          onEliminate: (target) async {
+            final ownerAlbumId = target.id == entryA.photo.id
+                ? entryA.album.albumId
+                : entryB.album.albumId;
+            final batchId = await widget.libraryStore.softDeletePhotos(
+              albumId: ownerAlbumId,
+              photoIds: <String>[target.id],
+            );
+            if (batchId == null) {
+              throw const AlbumDeletionException(
+                committed: false,
+                cause: 'soft_delete_failed',
+              );
+            }
+            eliminatedBatchId = batchId;
+            eliminatedCompositeKey = '$ownerAlbumId::${target.id}';
+          },
+        ),
+      ),
+    );
+
+    if (!mounted || eliminatedBatchId == null) return;
+    setState(() {
+      if (eliminatedCompositeKey != null) {
+        _selectedCompositeKeys.remove(eliminatedCompositeKey);
+      }
+    });
+    _showSoftDeleteUndoSnackBar(
+      message: '已将淘汰照片移入最近删除（保留 30 天）',
+      batchId: eliminatedBatchId!,
+      theme: theme,
+    );
+  }
+
+  Future<void> _moveSelectedTimelinePhotosToVault(
+    List<LibraryPhotoEntry> allEntries,
+    AdaptivePhotoTheme theme,
+  ) async {
+    if (_selectedCompositeKeys.isEmpty || _isVaultBusy) return;
+    final vaultStore = VaultScope.readMaybeOf(context);
+    if (vaultStore == null) {
+      GlassToast.show(
+        context,
+        '当前环境暂未启用隐私暗室',
+        theme: theme,
+        icon: Icons.lock_outline_rounded,
+      );
+      return;
+    }
+    _isVaultBusy = true;
+    try {
+      if (!vaultStore.isInitialized || !vaultStore.isUnlocked) {
+        await _openVaultEntry(theme, popOnUnlock: true);
+        if (!mounted || !vaultStore.isUnlocked) return;
+      }
+
+      final groupedByFrom = <String, List<String>>{};
+      var localCount = 0;
+      for (final entry in allEntries) {
+        if (_selectedCompositeKeys.contains(_compositeKey(entry))) {
+          if (entry.photo.isLocalFile) {
+            localCount++;
+            groupedByFrom
+                .putIfAbsent(entry.album.albumId, () => <String>[])
+                .add(entry.photo.id);
+          }
+        }
+      }
+      if (localCount == 0) {
+        GlassToast.show(
+          context,
+          '内置示例照片不支持移入暗室，请选择已导入的照片',
+          theme: theme,
+          icon: Icons.info_outline_rounded,
+        );
+        return;
+      }
+
+      var completedTotal = 0;
+      var hasInProgress = false;
+      final processedKeys = <String>{};
+      String? failedMessage;
+
+      try {
+        for (final kv in groupedByFrom.entries) {
+          final result = await vaultStore.movePhotosToVaultDetailed(
+            libraryStore: widget.libraryStore,
+            interactionStore: widget.interactionStore,
+            sourceAlbumId: kv.key,
+            photoIds: kv.value,
+          );
+          if (result.isCompleted) {
+            completedTotal += result.count;
+            for (final pid in kv.value) {
+              processedKeys.add('${kv.key}::$pid');
+            }
+          } else if (result.isInProgress) {
+            hasInProgress = true;
+            for (final pid in kv.value) {
+              processedKeys.add('${kv.key}::$pid');
+            }
+          } else if (result.isFailed) {
+            final msg = result.message.trim();
+            failedMessage = msg.isNotEmpty
+                ? msg
+                : DiagnosticLogService.describeStructuredError(result.errorCode);
+            break;
+          }
+        }
+      } on VaultException catch (error) {
+        failedMessage = error.code == 'busy'
+            ? '暗室操作正在进行，请稍候'
+            : DiagnosticLogService.describeStructuredError(error.code);
+      } catch (_) {
+        failedMessage = '移入隐私暗室失败，请稍后重试';
+      }
+
+      if (!mounted) return;
+      if (processedKeys.isNotEmpty) {
+        setState(() {
+          _selectedCompositeKeys.removeAll(processedKeys);
+          if (failedMessage == null || _selectedCompositeKeys.isEmpty) {
+            _selectedCompositeKeys.clear();
+            _isTimelineSelecting = false;
+          }
+        });
+      }
+
+      if (hasInProgress) {
+        V3HapticsBridge.trigger('light_tap');
+        GlassToast.show(
+          context,
+          failedMessage != null
+              ? '部分迁移尚在处理，原文件清理或后续收尾将自动继续（$failedMessage）'
+              : '迁移尚在处理，原文件清理或后续收尾将自动继续',
+          theme: theme,
+          icon: Icons.schedule_rounded,
+        );
+        return;
+      }
+
+      if (failedMessage != null) {
+        GlassToast.show(
+          context,
+          completedTotal > 0
+              ? '已移入 $completedTotal 张，其余移入失败：$failedMessage'
+              : failedMessage,
+          theme: theme,
+          icon: Icons.error_outline_rounded,
+        );
+        return;
+      }
+
+      if (completedTotal > 0) {
+        V3HapticsBridge.trigger('heart_bloom');
+        GlassToast.show(
+          context,
+          '已移入隐私暗室（共 $completedTotal 张）',
+          theme: theme,
+          icon: Icons.lock_rounded,
+        );
+      }
+    } finally {
+      _isVaultBusy = false;
+    }
+  }
+
   Future<void> _deleteSelectedTimelinePhotos(
     List<LibraryPhotoEntry> allEntries,
     AdaptivePhotoTheme theme,
   ) async {
-    if (_selectedCompositeKeys.isEmpty) return;
-    final count = _selectedCompositeKeys.length;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dCtx) => AlertDialog(
-        backgroundColor: theme.surfaceSecondary,
-        title: Text('删除选中的 $count 张照片？',
-            style: TextStyle(color: theme.textPrimary, fontSize: 17)),
-        content: Text(
-          '删除后照片将从对应相册移除，无法撤销。',
-          style: TextStyle(color: theme.textSecondary, fontSize: 13.5),
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () {
-              if (ModalRoute.of(dCtx)?.isCurrent != true) return;
-              Navigator.of(dCtx).pop(false);
-            },
-            child: Text('取消', style: TextStyle(color: theme.textSecondary)),
-          ),
-          TextButton(
-            onPressed: () {
-              if (ModalRoute.of(dCtx)?.isCurrent != true) return;
-              Navigator.of(dCtx).pop(true);
-            },
-            child: Text('删除', style: TextStyle(color: theme.dangerColor)),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true || !mounted) return;
+    if (_trashMutationBusy || _selectedCompositeKeys.isEmpty) return;
 
     final groupedByFrom = <String, List<String>>{};
+    var totalSelected = 0;
     for (final entry in allEntries) {
       if (_selectedCompositeKeys.contains(_compositeKey(entry))) {
         groupedByFrom
             .putIfAbsent(entry.album.albumId, () => <String>[])
             .add(entry.photo.id);
+        totalSelected++;
       }
     }
-    final removed = await performAlbumDeletion(
-      context,
-      widget.libraryStore,
-      () => widget.libraryStore.deletePhotoBatch(groupedByFrom),
-    );
-    if (removed && mounted) {
-      setState(() {
-        _selectedCompositeKeys.clear();
-        _isTimelineSelecting = false;
-      });
+    if (groupedByFrom.isEmpty) return;
+
+    _trashMutationBusy = true;
+    try {
+      final batchId = await widget.libraryStore.softDeletePhotoBatch(
+        groupedByFrom,
+      );
+      if (!mounted) return;
+      if (batchId != null) {
+        setState(() {
+          _selectedCompositeKeys.clear();
+          _isTimelineSelecting = false;
+        });
+        V3HapticsBridge.trigger('light_tap');
+        _showSoftDeleteUndoSnackBar(
+          message: '已将 $totalSelected 张照片移入最近删除（保留 30 天）',
+          batchId: batchId,
+          theme: theme,
+        );
+      }
+    } catch (error) {
+      if (mounted) {
+        final reason = _describeTrashFailure(
+          error,
+          fallback: '移入最近删除失败，所选照片已保留，请重试',
+        );
+        GlassToast.show(
+          context,
+          reason,
+          theme: theme,
+          icon: Icons.error_outline_rounded,
+        );
+      }
+    } finally {
+      _trashMutationBusy = false;
     }
   }
 
@@ -1218,6 +1652,9 @@ class _HomeShellPageState extends State<HomeShellPage> {
                             onAtmosphereTap: () =>
                                 _openThemePaletteSheet(theme),
                             onSettingsTap: () => _openSettingsSheet(theme),
+                            onVaultSecretTrigger: () =>
+                                _openVaultEntry(theme),
+                            statusBanner: _buildSystemStatusBanners(theme),
                             onCoupleProfileTap: () =>
                                 showCoupleAnniversarySheet(
                               context,
@@ -1335,6 +1772,11 @@ class _HomeShellPageState extends State<HomeShellPage> {
                         ? HomeTimelineSelectionBar(
                             theme: theme,
                             selectedCount: _selectedCompositeKeys.length,
+                            onComparePressed: () =>
+                                _compareSelectedTimelinePhotos(
+                                  allEntries,
+                                  theme,
+                                ),
                             onBatchEditPressed: () =>
                                 _batchEditSelectedTimelinePhotos(
                                   allEntries,
@@ -1342,6 +1784,11 @@ class _HomeShellPageState extends State<HomeShellPage> {
                                 ),
                             onMovePressed: () =>
                                 _moveSelectedTimelinePhotos(allEntries, theme),
+                            onMoveToVaultPressed: () =>
+                                _moveSelectedTimelinePhotosToVault(
+                                  allEntries,
+                                  theme,
+                                ),
                             onDeletePressed: () =>
                                 _deleteSelectedTimelinePhotos(
                                   allEntries,
@@ -1384,6 +1831,283 @@ class _HomeShellPageState extends State<HomeShellPage> {
     );
   }
 
+  Future<void> _handleResumePendingImports(AdaptivePhotoTheme theme) async {
+    final service = MediaImportService.instance;
+    List<MediaImportResult> pendingBatches = const <MediaImportResult>[];
+    try {
+      pendingBatches = await service.listPendingImports();
+    } on PlatformException {
+      pendingBatches = const <MediaImportResult>[];
+    } on FormatException {
+      pendingBatches = const <MediaImportResult>[];
+    }
+    if (!mounted) return;
+
+    final store = widget.libraryStore;
+    final activePaths = store.collectAllActiveMediaPaths();
+    final seenPaths = <String>{};
+    final unclaimedRecords = <ImportedPhotoRecord>[];
+    final allOperationIds = <String>{};
+
+    for (final batch in pendingBatches) {
+      final batchOpId = batch.operationId?.trim();
+      if (batchOpId != null && batchOpId.isNotEmpty) {
+        allOperationIds.add(batchOpId);
+      }
+      for (final photo in batch.photos) {
+        final opId = photo.operationId?.trim();
+        if (opId != null && opId.isNotEmpty) {
+          allOperationIds.add(opId);
+        }
+        final path = photo.path.trim();
+        if (path.isEmpty ||
+            activePaths.contains(path) ||
+            !seenPaths.add(path)) {
+          continue;
+        }
+        unclaimedRecords.add(photo);
+      }
+    }
+
+    if (unclaimedRecords.isEmpty) {
+      for (final opId in allOperationIds) {
+        await service.acknowledgeImport(opId).catchError((Object _) => false);
+      }
+      await service.clearPendingImportFiles().catchError((Object _) => false);
+      store.clearPendingImportFiles();
+      if (!mounted) return;
+      GlassToast.show(
+        context,
+        '未完成的导入暂存已自动清理',
+        theme: theme,
+        icon: Icons.check_circle_outline_rounded,
+      );
+      return;
+    }
+
+    String? targetAlbumId;
+    if (store.albums.isEmpty) {
+      final created = await showCreateOrEditAlbumSheet(
+        context,
+        libraryStore: store,
+        theme: theme,
+      );
+      targetAlbumId = created?.albumId;
+    } else if (store.albums.length == 1) {
+      targetAlbumId = store.albums.first.albumId;
+    } else {
+      targetAlbumId = await showMovePhotosSheet(
+        context,
+        libraryStore: store,
+        theme: theme,
+      );
+    }
+    if (targetAlbumId == null || !mounted) return;
+
+    await store.addPhotosToAlbum(targetAlbumId, unclaimedRecords);
+    if (!mounted) return;
+    final saved = await saveImportedPhotos(
+      context,
+      store,
+      unclaimedRecords,
+      theme: theme,
+    );
+    if (!saved || !mounted) return;
+
+    final acknowledgedInSave = unclaimedRecords
+        .map((photo) => photo.operationId)
+        .nonNulls
+        .toSet();
+    for (final opId in allOperationIds) {
+      if (!acknowledgedInSave.contains(opId)) {
+        await service.acknowledgeImport(opId).catchError((Object _) => false);
+      }
+    }
+    await service.clearPendingImportFiles().catchError((Object _) => false);
+    store.clearPendingImportFiles();
+    if (!mounted) return;
+    V3HapticsBridge.trigger('heart_bloom');
+    GlassToast.show(
+      context,
+      '已恢复导入 ${unclaimedRecords.length} 张照片',
+      theme: theme,
+      icon: Icons.check_circle_outline_rounded,
+    );
+  }
+
+  Widget _buildSystemStatusBanners(AdaptivePhotoTheme theme) {
+    return ValueListenableBuilder<String?>(
+      valueListenable: widget.libraryStore.lastPersistenceErrorNotifier,
+      builder: (context, errorCode, _) {
+        return ValueListenableBuilder<List<String>>(
+          valueListenable: widget.libraryStore.pendingImportFilesNotifier,
+          builder: (context, pendingFiles, _) {
+            final hasError = errorCode != null && errorCode.trim().isNotEmpty;
+            final hasPending = pendingFiles.isNotEmpty;
+            if (!hasError && !hasPending) {
+              return const SizedBox.shrink();
+            }
+            return Padding(
+              padding: const EdgeInsets.fromLTRB(20, 2, 20, 6),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  if (hasError)
+                    Container(
+                      key: const Key('home_persistence_error_banner'),
+                      margin: EdgeInsets.only(bottom: hasPending ? 6 : 0),
+                      padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(14),
+                        color: theme.dangerColor.withValues(
+                          alpha: theme.isLight ? 0.10 : 0.18,
+                        ),
+                        border: Border.all(
+                          color: theme.dangerColor.withValues(alpha: 0.40),
+                          width: theme.cardBorderWidth,
+                        ),
+                      ),
+                      child: Row(
+                        children: <Widget>[
+                          Icon(
+                            Icons.warning_amber_rounded,
+                            size: 16,
+                            color: theme.dangerColor,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              DiagnosticLogService.describeStructuredError(
+                                errorCode,
+                              ),
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: AppTheme.secondaryMetaStyle.copyWith(
+                                fontSize: 11.8,
+                                color: theme.textPrimary,
+                              ),
+                            ),
+                          ),
+                          Semantics(
+                            button: true,
+                            label: '关闭错误提示',
+                            child: GestureDetector(
+                              key: const Key(
+                                'home_persistence_error_dismiss_btn',
+                              ),
+                              behavior: HitTestBehavior.opaque,
+                              onTap: widget.libraryStore.clearPersistenceError,
+                              child: Padding(
+                                padding: const EdgeInsets.all(6),
+                                child: Icon(
+                                  Icons.close_rounded,
+                                  size: 15,
+                                  color: theme.textSecondary,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  if (hasPending)
+                    Container(
+                      key: const Key('home_pending_imports_banner'),
+                      padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(14),
+                        color: theme.accent.withValues(
+                          alpha: theme.isLight ? 0.10 : 0.16,
+                        ),
+                        border: Border.all(
+                          color: theme.accent.withValues(alpha: 0.35),
+                          width: theme.cardBorderWidth,
+                        ),
+                      ),
+                      child: Row(
+                        children: <Widget>[
+                          Icon(
+                            Icons.history_rounded,
+                            size: 16,
+                            color: theme.accent,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              '检测到 ${pendingFiles.length} 个未完成的导入暂存文件',
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: AppTheme.secondaryMetaStyle.copyWith(
+                                fontSize: 11.8,
+                                color: theme.textPrimary,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          SpringPressable(
+                            key: const Key('home_pending_imports_resume_btn'),
+                            onTap: () => _handleResumePendingImports(theme),
+                            borderRadius: 999,
+                            rippleColor: theme.accent,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 9,
+                                vertical: 4,
+                              ),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(999),
+                                color: theme.accent,
+                              ),
+                              child: Text(
+                                '继续',
+                                style: AppTheme.secondaryMetaStyle.copyWith(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
+                                  color: theme.onAccent,
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          Semantics(
+                            button: true,
+                            label: '忽略未完成导入',
+                            child: GestureDetector(
+                              key: const Key(
+                                'home_pending_imports_dismiss_btn',
+                              ),
+                              behavior: HitTestBehavior.opaque,
+                              onTap: () {
+                                widget.libraryStore.clearPendingImportFiles();
+                                unawaited(
+                                  MediaImportService.instance
+                                      .clearPendingImportFiles()
+                                      .catchError((Object _) => false),
+                                );
+                              },
+                              child: Padding(
+                                padding: const EdgeInsets.all(5),
+                                child: Icon(
+                                  Icons.close_rounded,
+                                  size: 15,
+                                  color: theme.textSecondary,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
   Widget _buildCategoryGalleryPage(
     BuildContext context, {
     required String category,
@@ -1400,6 +2124,7 @@ class _HomeShellPageState extends State<HomeShellPage> {
             heartCountFor: widget.interactionStore.heartCountFor,
             whisperCountFor: (p) =>
                 widget.interactionStore.whispersFor(p).length,
+            interactionRevision: widget.interactionStore.revision,
           )
         : null;
     final capsuleDismissed =
@@ -1513,6 +2238,8 @@ class _HomeAlbumsTabView extends StatefulWidget {
     required this.onSearchTap,
     required this.onAtmosphereTap,
     required this.onSettingsTap,
+    this.onVaultSecretTrigger,
+    this.statusBanner,
     required this.onCoupleProfileTap,
     required this.onSelectCategory,
     required this.onLongPressCategory,
@@ -1533,6 +2260,8 @@ class _HomeAlbumsTabView extends StatefulWidget {
   final VoidCallback onSearchTap;
   final VoidCallback onAtmosphereTap;
   final VoidCallback onSettingsTap;
+  final VoidCallback? onVaultSecretTrigger;
+  final Widget? statusBanner;
   final VoidCallback onCoupleProfileTap;
   final ValueChanged<String> onSelectCategory;
   final ValueChanged<String> onLongPressCategory;
@@ -1645,8 +2374,10 @@ class _HomeAlbumsTabViewState extends State<_HomeAlbumsTabView> {
           onSearchTap: widget.onSearchTap,
           onAtmosphereTap: widget.onAtmosphereTap,
           onSettingsTap: widget.onSettingsTap,
+          onVaultSecretTrigger: widget.onVaultSecretTrigger,
           onCoupleProfileTap: widget.onCoupleProfileTap,
         ),
+        if (widget.statusBanner != null) widget.statusBanner!,
         HomeCategoryTabBar(
           tabs: widget.tabs,
           categoryPageValue: widget.categoryPageValue,

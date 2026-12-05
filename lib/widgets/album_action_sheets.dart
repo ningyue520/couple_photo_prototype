@@ -26,6 +26,7 @@ Future<bool> performAlbumDeletion(
     if (context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
+          persist: false,
           content: Text(
             error.committed ? '删除已保存，照片文件待清理。' : '删除尚未保存，照片文件已保留。',
           ),
@@ -199,6 +200,9 @@ String? formatImportStatusMessage(MediaImportResult result) {
 
 List<String> _describeImportFailureReasons(List<String> failureReasons) {
   const priority = <String>[
+    'restore_in_progress',
+    'disk_full',
+    'permission_denied',
     'interrupted',
     'invalid_image',
     'open_failed',
@@ -221,6 +225,12 @@ List<String> _describeImportFailureReasons(List<String> failureReasons) {
   for (final code in priority) {
     if (!reasonSet.contains(code)) continue;
     switch (code) {
+      case 'restore_in_progress':
+        addOnce('正在执行备份恢复，请稍候');
+      case 'disk_full':
+        addOnce('手机剩余存储空间不足');
+      case 'permission_denied':
+        addOnce('未获得相册或文件读取权限');
       case 'interrupted':
         addOnce('导入中途中断');
       case 'invalid_image':
@@ -228,7 +238,7 @@ List<String> _describeImportFailureReasons(List<String> failureReasons) {
       case 'open_failed':
         addOnce('部分照片无法读取（可能尚未下载至本机）');
       case 'selection_limit':
-        addOnce('超出单次 30 张上限');
+        addOnce('超出单次 ${MediaImportService.maxImportBatchSize} 张上限');
       case 'missing_file':
         addOnce('部分暂存文件缺失');
       case 'copy_failed':
@@ -246,8 +256,17 @@ List<String> _describeImportFailureReasons(List<String> failureReasons) {
 
 String _formatImportFailureMessage(MediaImportResult result) {
   final reasons = result.failureReasons;
+  if (reasons.contains('restore_in_progress')) {
+    return '正在执行备份恢复，请等待恢复完成后再导入照片。';
+  }
+  if (reasons.contains('disk_full')) {
+    return '手机存储空间不足，无法完成导入，请清理少量空间后重试。';
+  }
+  if (reasons.contains('permission_denied')) {
+    return '未获得照片读取权限，请在系统选择器中重新授权后重试。';
+  }
   if (reasons.contains('selection_limit')) {
-    return '单次最多收录 30 张照片，部分未能导入，请分批选择。';
+    return '单次最多收录 ${MediaImportService.maxImportBatchSize} 张照片，部分未能导入，请分批选择。';
   }
   if (reasons.contains('open_failed')) {
     return '部分照片无法读取（可能尚未下载至本机），请重试。';

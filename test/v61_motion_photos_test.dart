@@ -1835,7 +1835,9 @@ void main() {
       expect(savedCount, 1);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
-      await tester.pump();
+      PaintingBinding.instance.imageCache.clear();
+      PaintingBinding.instance.imageCache.clearLiveImages();
+      await tester.pump(const Duration(milliseconds: 200));
     });
   });
 

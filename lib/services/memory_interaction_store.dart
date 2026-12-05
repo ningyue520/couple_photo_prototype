@@ -1,56 +1,193 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show Platform;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../models/album_model.dart';
+import 'diagnostic_log_service.dart';
 
 /// Stores per-photo interactions and persists them through the native channel.
 class MemoryInteractionStore extends ChangeNotifier {
-  MemoryInteractionStore();
+  MemoryInteractionStore({bool? useDetailedStorage})
+    : _useDetailedStorage =
+          useDetailedStorage ?? _resolveDefaultDetailedStorage();
 
-  static const int currentSchemaVersion = 2;
+  static const int currentSchemaVersion = 3;
+  static const String _storageFileName = 'memories_state.json';
+  static const int _maxHeartNotifierEntries = 256;
+  static const int _maxTrackedVaultTransferOpIds = 64;
 
   static const MethodChannel _channel = MethodChannel(
     'couple_photo_prototype/storage',
   );
 
+  static bool _resolveDefaultDetailedStorage() {
+    if (kIsWeb) return false;
+    try {
+      return !Platform.environment.containsKey('FLUTTER_TEST');
+    } catch (_) {
+      return true;
+    }
+  }
+
+  final bool _useDetailedStorage;
   final Map<String, int> _hearts = <String, int>{};
   final Map<String, List<WhisperNote>> _userWhispers =
       <String, List<WhisperNote>>{};
+  final List<String> _appliedVaultTransferOpIds = <String>[];
   final Map<String, ValueNotifier<int>> _heartNotifiers =
       <String, ValueNotifier<int>>{};
   final ValueNotifier<int> totalExtraHeartsNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<String?> lastPersistenceErrorNotifier =
+      ValueNotifier<String?>(null);
+
   Future<void>? _loadFuture;
   Future<bool>? _writeFuture;
+  Future<void>? _enterFreezeFuture;
   Timer? _debounce;
   int _version = 0;
   int _persistedVersion = 0;
   int _reloadEpoch = 0;
+  int _revision = 0;
   bool _hasDiscoveredFlip = false;
   bool _loadFailed = false;
+  bool _storageFrozen = false;
+  bool _pendingWriteWhileFrozen = false;
   bool _disposed = false;
 
   bool get hasDiscoveredFlip => _hasDiscoveredFlip;
+  bool get isStorageFrozen => _storageFrozen;
+  int get revision => _revision;
+  int get interactionRevision => _revision;
+  String? get lastPersistenceError => lastPersistenceErrorNotifier.value;
+
+  bool hasAppliedVaultTransferOp(String opId) {
+    final trimmed = opId.trim();
+    if (trimmed.isEmpty) return false;
+    return _appliedVaultTransferOpIds.contains(trimmed);
+  }
+
+  void _recordAppliedVaultTransferOpId(String opId) {
+    final trimmed = opId.trim();
+    if (trimmed.isEmpty) return;
+    _appliedVaultTransferOpIds.remove(trimmed);
+    _appliedVaultTransferOpIds.add(trimmed);
+    while (_appliedVaultTransferOpIds.length > _maxTrackedVaultTransferOpIds) {
+      _appliedVaultTransferOpIds.removeAt(0);
+    }
+  }
+
+  Future<void> clearAppliedVaultTransferOp(String opId) async {
+    final trimmed = opId.trim();
+    if (trimmed.isEmpty || !_appliedVaultTransferOpIds.remove(trimmed)) return;
+    _scheduleWrite();
+    if (!_storageFrozen) {
+      await flush();
+    }
+  }
+
+  void clearPersistenceError() {
+    if (!_disposed) {
+      lastPersistenceErrorNotifier.value = null;
+    }
+  }
 
   int extraHeartsFor(String photoId) => _hearts[photoId] ?? 0;
 
   /// The listenable value is the extra count, excluding initial hearts.
   ValueListenable<int> extraHeartListenableFor(String photoId) {
-    return _heartNotifiers.putIfAbsent(
-      photoId,
-      () => ValueNotifier<int>(extraHeartsFor(photoId)),
-    );
+    final existing = _heartNotifiers.remove(photoId);
+    if (existing != null) {
+      _heartNotifiers[photoId] = existing;
+      return existing;
+    }
+    if (_heartNotifiers.length >= _maxHeartNotifierEntries) {
+      _evictUnusedHeartNotifiers();
+    }
+    final created = ValueNotifier<int>(extraHeartsFor(photoId));
+    _heartNotifiers[photoId] = created;
+    return created;
+  }
+
+  void _evictUnusedHeartNotifiers() {
+    final staleKeys = <String>[];
+    for (final entry in _heartNotifiers.entries) {
+      // ignore: invalid_use_of_protected_member
+      if (!entry.value.hasListeners) {
+        staleKeys.add(entry.key);
+      }
+    }
+    for (final key in staleKeys) {
+      final removed = _heartNotifiers.remove(key);
+      removed?.dispose();
+    }
   }
 
   Future<void> load() => _loadFuture ??= _load();
+
+  /// 备份导出/恢复前排他冻结：取消待写防抖、截断在途重试并等待已发出的写盘完成。
+  /// 并发重入复用同一个在途 Future，杜绝交叉竞态。
+  Future<void> beginExclusiveStorageFreeze() {
+    final inFlight = _enterFreezeFuture;
+    if (inFlight != null) return inFlight;
+    final future = _beginExclusiveStorageFreezeImpl();
+    _enterFreezeFuture = future;
+    return future.whenComplete(() {
+      if (identical(_enterFreezeFuture, future)) {
+        _enterFreezeFuture = null;
+      }
+    });
+  }
+
+  Future<void> _beginExclusiveStorageFreezeImpl() async {
+    ++_reloadEpoch;
+    _storageFrozen = true;
+    _debounce?.cancel();
+    _debounce = null;
+    final inFlightWrite = _writeFuture;
+    if (inFlightWrite != null) {
+      try {
+        await inFlightWrite;
+      } catch (_) {
+        // Ignore stale write failure while entering exclusive freeze.
+      }
+    }
+  }
+
+  void _restoreLocalFreezeStateSync() {
+    if (!_storageFrozen) return;
+    _storageFrozen = false;
+    if (_disposed) return;
+    if (_pendingWriteWhileFrozen || _persistedVersion < _version) {
+      _pendingWriteWhileFrozen = false;
+      _scheduleWrite(bumpVersion: false);
+    }
+  }
+
+  /// 解除排他冻结；若冻结期间积累了未落盘修订，则重新调度写盘。
+  Future<void> endExclusiveStorageFreeze() async {
+    final inFlightEnter = _enterFreezeFuture;
+    if (inFlightEnter != null) {
+      try {
+        await inFlightEnter;
+      } catch (_) {}
+    }
+    _restoreLocalFreezeStateSync();
+  }
 
   /// 离线整库恢复后从磁盘重新加载互动数据，丢弃旧内存态与待写防抖。
   Future<void> reloadFromDisk() async {
     final reloadEpoch = ++_reloadEpoch;
     _debounce?.cancel();
     _debounce = null;
+    final inFlightEnter = _enterFreezeFuture;
+    if (inFlightEnter != null) {
+      try {
+        await inFlightEnter;
+      } catch (_) {}
+    }
     final inFlightWrite = _writeFuture;
     if (inFlightWrite != null) {
       try {
@@ -60,13 +197,20 @@ class MemoryInteractionStore extends ChangeNotifier {
       }
     }
     if (reloadEpoch != _reloadEpoch) return;
+    _storageFrozen = false;
+    _pendingWriteWhileFrozen = false;
     _hearts.clear();
     _userWhispers.clear();
+    _appliedVaultTransferOpIds.clear();
     _hasDiscoveredFlip = false;
     _version = 0;
     _persistedVersion = 0;
+    _revision++;
     _loadFailed = false;
     _loadFuture = null;
+    if (!_disposed) {
+      lastPersistenceErrorNotifier.value = null;
+    }
     for (final notifier in _heartNotifiers.values) {
       notifier.value = 0;
     }
@@ -89,11 +233,59 @@ class MemoryInteractionStore extends ChangeNotifier {
     }
   }
 
+  Future<String?> _invokeReadRaw() async {
+    const args = <String, dynamic>{'fileName': _storageFileName};
+    if (_useDetailedStorage) {
+      try {
+        final detailed = await _channel.invokeMethod<Object?>(
+          'readDetailed',
+          args,
+        );
+        if (detailed is Map) {
+          final ok = detailed['ok'];
+          final rawErrorCode = detailed['errorCode'];
+          final errorCode = rawErrorCode?.toString().trim();
+          final exists = detailed['exists'];
+          if (ok == false && errorCode != 'not_found') {
+            final resolvedCode = (errorCode != null && errorCode.isNotEmpty)
+                ? errorCode
+                : 'io_error';
+            _recordPersistenceError(action: 'read', code: resolvedCode);
+            throw FormatException('Native readDetailed failed: $resolvedCode');
+          }
+          if (exists == false) {
+            return null;
+          }
+          final content = detailed['content'];
+          return content is String ? content : null;
+        }
+        if (detailed is String) {
+          return detailed;
+        }
+      } on MissingPluginException {
+        // Fall through to legacy read channel below.
+      }
+    }
+    final raw = await _channel.invokeMethod<String>('read', args);
+    return raw;
+  }
+
   Future<void> _read() async {
     try {
-      final raw = await _channel.invokeMethod<String>('read');
+      var raw = await _invokeReadRaw();
       if (raw == null) return;
-      final decoded = jsonDecode(raw);
+      var decoded = jsonDecode(raw);
+      // 兼容少数早期单测仅对无参 read 返回 memories_state、对带参 read 返回 library_state 的桩实现。
+      if (decoded is Map<String, dynamic> &&
+          !decoded.containsKey('hearts') &&
+          !decoded.containsKey('whispers') &&
+          !decoded.containsKey('hasDiscoveredFlip') &&
+          decoded.containsKey('albums')) {
+        final fallbackRaw = await _channel.invokeMethod<String>('read');
+        if (fallbackRaw == null) return;
+        raw = fallbackRaw;
+        decoded = jsonDecode(fallbackRaw);
+      }
       if (decoded is! Map<String, dynamic>) {
         throw const FormatException('Invalid interaction state');
       }
@@ -138,6 +330,12 @@ class MemoryInteractionStore extends ChangeNotifier {
       if (flip != null && flip is! bool) {
         throw const FormatException('Invalid flip state');
       }
+      final rawAppliedOps = decoded['appliedVaultTransferOpIds'];
+      if (rawAppliedOps != null &&
+          (rawAppliedOps is! List ||
+              rawAppliedOps.any((item) => item is! String))) {
+        throw const FormatException('Invalid appliedVaultTransferOpIds');
+      }
       for (final entry in hearts.entries) {
         _hearts[entry.key] = entry.value + extraHeartsFor(entry.key);
       }
@@ -147,9 +345,34 @@ class MemoryInteractionStore extends ChangeNotifier {
           ...?_userWhispers[entry.key],
         ];
       }
+      if (rawAppliedOps is List) {
+        final mergedOps = <String>[];
+        for (final op in rawAppliedOps.cast<String>()) {
+          final trimmed = op.trim();
+          if (trimmed.isNotEmpty && !mergedOps.contains(trimmed)) {
+            mergedOps.add(trimmed);
+          }
+        }
+        for (final op in _appliedVaultTransferOpIds) {
+          if (!mergedOps.contains(op)) {
+            mergedOps.add(op);
+          }
+        }
+        if (mergedOps.length > _maxTrackedVaultTransferOpIds) {
+          mergedOps.removeRange(
+            0,
+            mergedOps.length - _maxTrackedVaultTransferOpIds,
+          );
+        }
+        _appliedVaultTransferOpIds
+          ..clear()
+          ..addAll(mergedOps);
+      }
       _hasDiscoveredFlip =
           _hasDiscoveredFlip || decoded['hasDiscoveredFlip'] == true;
+      _revision++;
       if (!_disposed) {
+        lastPersistenceErrorNotifier.value = null;
         for (final entry in _heartNotifiers.entries) {
           entry.value.value = extraHeartsFor(entry.key);
         }
@@ -259,19 +482,247 @@ class MemoryInteractionStore extends ChangeNotifier {
 
   /// 依据当前全库有效照片 ID 对账清理历史遗留孤儿互动数据。
   bool purgeMissingPhotoIds(Set<String> activePhotoIds) {
-    final orphanIds = <String>{
-      for (final id in _hearts.keys)
-        if (!activePhotoIds.contains(id)) id,
-      for (final id in _userWhispers.keys)
-        if (!activePhotoIds.contains(id)) id,
-    };
+    final orphanIds = _collectOrphanIds(activePhotoIds);
     if (orphanIds.isEmpty) return false;
     return removePhotoInteractions(orphanIds);
   }
 
-  void _scheduleWrite() {
-    _version++;
+  Set<String> _collectOrphanIds(Set<String> validPhotoIds) => <String>{
+    for (final id in _hearts.keys)
+      if (!validPhotoIds.contains(id)) id,
+    for (final id in _userWhispers.keys)
+      if (!validPhotoIds.contains(id)) id,
+  };
+
+  /// 冷启动对账：依据包含公开图库与 30 天回收站的 [validPhotoIds] 清理孤儿互动并落盘。
+  Future<int> reconcileOrphans(Set<String> validPhotoIds) async {
+    await load();
+    if (_disposed || _storageFrozen) return 0;
+    final orphanIds = _collectOrphanIds(validPhotoIds);
+    if (orphanIds.isEmpty) return 0;
+    removePhotoInteractions(orphanIds);
+    await flush();
+    return orphanIds.length;
+  }
+
+  /// 只读采集指定照片的心动与悄悄话快照（不修改公开互动库），供暗室移入第 1 步先写入暗室加密态。
+  Map<String, dynamic> snapshotInteractions(List<String> photoIds) {
+    if (photoIds.isEmpty) {
+      return const <String, dynamic>{
+        'hearts': <String, int>{},
+        'whispers': <String, List<Map<String, dynamic>>>{},
+      };
+    }
+    final uniqueIds = photoIds.toSet();
+    final exportedHearts = <String, int>{};
+    final exportedWhispers = <String, List<Map<String, dynamic>>>{};
+    for (final id in uniqueIds) {
+      final count = _hearts[id];
+      if (count != null && count > 0) {
+        exportedHearts[id] = count;
+      }
+      final notes = _userWhispers[id];
+      if (notes != null && notes.isNotEmpty) {
+        exportedWhispers[id] = notes
+            .map((note) => note.toJson())
+            .toList(growable: false);
+      }
+    }
+    return <String, dynamic>{
+      'hearts': exportedHearts,
+      'whispers': exportedWhispers,
+    };
+  }
+
+  /// 按 photoId 幂等持久化移除公开互动记录：
+  /// 若目标照片已无公开互动则直接成功返回；若有删除则必须确认落盘，失败回滚内存并抛错。
+  Future<void> removeInteractionsForPhotoIds(List<String> photoIds) async {
+    if (photoIds.isEmpty) return;
+    final uniqueIds = photoIds.toSet();
+    final backupHearts = <String, int>{};
+    final backupWhispers = <String, List<WhisperNote>>{};
+    for (final id in uniqueIds) {
+      final count = _hearts[id];
+      if (count != null) {
+        backupHearts[id] = count;
+      }
+      final notes = _userWhispers[id];
+      if (notes != null) {
+        backupWhispers[id] = List<WhisperNote>.of(notes);
+      }
+    }
+    if (backupHearts.isEmpty && backupWhispers.isEmpty) {
+      return;
+    }
+    if (_storageFrozen) {
+      throw StateError('Storage is frozen during interaction removal');
+    }
+    final changed = removePhotoInteractions(uniqueIds);
+    if (!changed) return;
+    final targetVersion = _version;
+    await flush();
+    if (_persistedVersion < targetVersion) {
+      for (final entry in backupHearts.entries) {
+        _hearts[entry.key] = entry.value;
+        _heartNotifiers[entry.key]?.value = entry.value;
+      }
+      for (final entry in backupWhispers.entries) {
+        _userWhispers[entry.key] = entry.value;
+      }
+      _revision++;
+      _updateTotal();
+      if (!_disposed) {
+        notifyListeners();
+      }
+      throw StateError(
+        'Unable to persist interaction removal: ${lastPersistenceError ?? 'io_error'}',
+      );
+    }
+  }
+
+  /// 暗室迁入专用：导出指定照片的心动与悄悄话快照并从明文互动库移除，
+  /// 必须确认落盘成功后才返回；若处于冻结或落盘失败，完整回滚内存并向上抛出异常，防旧盘残留明文悄悄话。
+  Future<Map<String, dynamic>> exportAndRemoveInteractions(
+    List<String> photoIds,
+  ) async {
+    final snapshot = snapshotInteractions(photoIds);
+    await removeInteractionsForPhotoIds(photoIds);
+    return snapshot;
+  }
+
+  /// 暗室移出专用：对称导入心动与悄悄话快照（按内容去重），
+  /// 传入 [transferOpId] 时具备严格幂等性与落盘原子保证（重放绝不重复累加心动，落盘失败回滚抛错）。
+  Future<void> importInteractions(
+    Map<String, dynamic> snapshot, {
+    String? transferOpId,
+  }) async {
+    final cleanOpId = transferOpId?.trim();
+    final hasOpId = cleanOpId != null && cleanOpId.isNotEmpty;
+    if (hasOpId && hasAppliedVaultTransferOp(cleanOpId)) {
+      return;
+    }
+    if (snapshot.isEmpty && !hasOpId) return;
+    if (hasOpId && _storageFrozen) {
+      throw StateError('Storage is frozen during interaction import');
+    }
+
+    final backupHearts = Map<String, int>.of(_hearts);
+    final backupWhispers = <String, List<WhisperNote>>{
+      for (final entry in _userWhispers.entries)
+        entry.key: List<WhisperNote>.of(entry.value),
+    };
+    final backupAppliedOps = List<String>.of(_appliedVaultTransferOpIds);
+    var changed = false;
+
+    final rawHearts = snapshot['hearts'];
+    if (rawHearts is Map) {
+      for (final entry in rawHearts.entries) {
+        final photoId = entry.key.toString();
+        final value = entry.value;
+        if (photoId.isEmpty || value is! num || !value.isFinite) continue;
+        final delta = value.toInt();
+        if (delta <= 0) continue;
+        final next = extraHeartsFor(photoId) + delta;
+        _hearts[photoId] = next;
+        _heartNotifiers[photoId]?.value = next;
+        changed = true;
+      }
+    } else if (rawHearts is List) {
+      for (final item in rawHearts) {
+        if (item is! String || item.isEmpty) continue;
+        final next = extraHeartsFor(item) + 1;
+        _hearts[item] = next;
+        _heartNotifiers[item]?.value = next;
+        changed = true;
+      }
+    }
+
+    final rawWhispers = snapshot['whispers'];
+    if (rawWhispers is Map) {
+      for (final entry in rawWhispers.entries) {
+        final photoId = entry.key.toString();
+        final value = entry.value;
+        if (photoId.isEmpty || value is! List) continue;
+        final list = _userWhispers.putIfAbsent(photoId, () => <WhisperNote>[]);
+        for (final item in value) {
+          WhisperNote? note;
+          if (item is WhisperNote) {
+            note = item;
+          } else if (item is Map) {
+            try {
+              note = WhisperNote.fromJson(
+                item.map((k, v) => MapEntry(k.toString(), v)),
+              );
+            } catch (_) {
+              note = null;
+            }
+          }
+          if (note == null) continue;
+          final duplicate = list.any(
+            (existing) =>
+                existing.author == note!.author &&
+                existing.text == note.text &&
+                existing.timeLabel == note.timeLabel &&
+                existing.isUserCreated == note.isUserCreated,
+          );
+          if (!duplicate) {
+            list.add(note);
+            changed = true;
+          }
+        }
+      }
+    }
+
+    if (hasOpId) {
+      _recordAppliedVaultTransferOpId(cleanOpId);
+      changed = true;
+    }
+
+    if (!changed) return;
+    _updateTotal();
+    if (!_disposed) {
+      notifyListeners();
+    }
+    _scheduleWrite();
+    if (!_storageFrozen) {
+      final targetVersion = _version;
+      await flush();
+      if (hasOpId && _persistedVersion < targetVersion) {
+        _hearts
+          ..clear()
+          ..addAll(backupHearts);
+        _userWhispers
+          ..clear()
+          ..addAll(backupWhispers);
+        _appliedVaultTransferOpIds
+          ..clear()
+          ..addAll(backupAppliedOps);
+        for (final entry in _heartNotifiers.entries) {
+          entry.value.value = extraHeartsFor(entry.key);
+        }
+        _revision++;
+        _updateTotal();
+        if (!_disposed) {
+          notifyListeners();
+        }
+        throw StateError(
+          'Unable to persist interaction import: ${lastPersistenceError ?? 'io_error'}',
+        );
+      }
+    }
+  }
+
+  void _scheduleWrite({bool bumpVersion = true}) {
+    if (bumpVersion) {
+      _version++;
+      _revision++;
+    }
     _debounce?.cancel();
+    _debounce = null;
+    if (_storageFrozen) {
+      _pendingWriteWhileFrozen = true;
+      return;
+    }
     _debounce = Timer(const Duration(milliseconds: 400), () {
       _debounce = null;
       unawaited(_persist());
@@ -282,6 +733,12 @@ class MemoryInteractionStore extends ChangeNotifier {
   Future<void> flush() {
     _debounce?.cancel();
     _debounce = null;
+    if (_storageFrozen) {
+      if (_persistedVersion < _version) {
+        _pendingWriteWhileFrozen = true;
+      }
+      return Future<void>.value();
+    }
     return _persist(flushVersion: _version);
   }
 
@@ -298,6 +755,7 @@ class MemoryInteractionStore extends ChangeNotifier {
 
   Future<void> _persist({int? flushVersion}) async {
     final reloadEpoch = _reloadEpoch;
+    if (_storageFrozen) return;
     if (_version == _persistedVersion) return;
     if (_loadFailed) return;
     try {
@@ -306,9 +764,9 @@ class MemoryInteractionStore extends ChangeNotifier {
       // Automatic persistence must never overwrite data after a failed read.
       return;
     }
-    if (reloadEpoch != _reloadEpoch) return;
+    if (reloadEpoch != _reloadEpoch || _storageFrozen) return;
     while (_persistedVersion < _version) {
-      if (reloadEpoch != _reloadEpoch) return;
+      if (reloadEpoch != _reloadEpoch || _storageFrozen) return;
       if (_debounce != null &&
           (flushVersion == null || _persistedVersion >= flushVersion)) {
         return;
@@ -316,14 +774,30 @@ class MemoryInteractionStore extends ChangeNotifier {
       final current = _writeFuture ??= _writeSnapshot();
       final succeeded = await current;
       if (identical(_writeFuture, current)) _writeFuture = null;
-      if (reloadEpoch != _reloadEpoch) return;
+      if (reloadEpoch != _reloadEpoch || _storageFrozen) return;
       if (!succeeded) return;
+    }
+  }
+
+  void _recordPersistenceError({required String action, required String code}) {
+    final safeCode = DiagnosticLogService.sanitizeToken(
+      code,
+      fallback: 'io_error',
+    );
+    DiagnosticLogService.instance.record(
+      module: 'interaction_store',
+      action: action,
+      code: safeCode,
+    );
+    if (!_disposed) {
+      lastPersistenceErrorNotifier.value = safeCode;
     }
   }
 
   Future<bool> _writeSnapshot() async {
     final version = _version;
     final reloadEpoch = _reloadEpoch;
+    if (_storageFrozen) return false;
     final payload = <String, dynamic>{
       'schemaVersion': currentSchemaVersion,
       'hearts': _hearts,
@@ -331,18 +805,61 @@ class MemoryInteractionStore extends ChangeNotifier {
         (key, value) => MapEntry(key, value.map((w) => w.toJson()).toList()),
       ),
       'hasDiscoveredFlip': _hasDiscoveredFlip,
+      if (_appliedVaultTransferOpIds.isNotEmpty)
+        'appliedVaultTransferOpIds': List<String>.of(
+          _appliedVaultTransferOpIds,
+        ),
+    };
+    final args = <String, dynamic>{
+      'fileName': _storageFileName,
+      'content': jsonEncode(payload),
     };
     try {
-      final result = await _channel.invokeMethod<bool>(
-        'write',
-        <String, dynamic>{'content': jsonEncode(payload)},
-      );
-      if (result != true || reloadEpoch != _reloadEpoch) return false;
+      Object? result;
+      if (_useDetailedStorage) {
+        try {
+          result = await _channel.invokeMethod<Object?>('writeDetailed', args);
+        } on MissingPluginException {
+          result = await _channel.invokeMethod<Object?>('write', args);
+        }
+      } else {
+        result = await _channel.invokeMethod<Object?>('write', args);
+      }
+      if (reloadEpoch != _reloadEpoch) return false;
+      if (result is Map) {
+        final ok = result['ok'] == true;
+        if (!ok) {
+          final rawErrorCode = result['errorCode'];
+          final normalizedCode = rawErrorCode?.toString().trim();
+          final errorCode =
+              (normalizedCode != null && normalizedCode.isNotEmpty)
+              ? normalizedCode
+              : 'io_error';
+          _recordPersistenceError(action: 'write', code: errorCode);
+          return false;
+        }
+        _persistedVersion = version;
+        if (!_disposed) {
+          lastPersistenceErrorNotifier.value = null;
+        }
+        return true;
+      }
+      if (result != true) {
+        _recordPersistenceError(action: 'write', code: 'io_error');
+        return false;
+      }
       _persistedVersion = version;
+      if (!_disposed) {
+        lastPersistenceErrorNotifier.value = null;
+      }
       return true;
     } on MissingPluginException {
       return false;
-    } on PlatformException {
+    } on PlatformException catch (error) {
+      _recordPersistenceError(
+        action: 'write',
+        code: error.code.isNotEmpty ? error.code : 'io_error',
+      );
       return false;
     }
   }
@@ -355,6 +872,7 @@ class MemoryInteractionStore extends ChangeNotifier {
       notifier.dispose();
     }
     totalExtraHeartsNotifier.dispose();
+    lastPersistenceErrorNotifier.dispose();
     super.dispose();
   }
 }

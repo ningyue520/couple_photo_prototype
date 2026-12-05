@@ -244,9 +244,10 @@ void main() {
   testWidgets(
     'PhotoViewerPage 删除最后 1 张遇持久化失败仍安全退出看图页，绝不黑屏卡死',
     (tester) async {
+      var failWrite = true;
       messenger.setMockMethodCallHandler(_storageChannel, (call) async {
         if (call.method == 'read') return null;
-        return false; // 强制写盘失败触发 AlbumDeletionException(committed: false)
+        return !failWrite; // 首次强制写盘失败，随后恢复正常写盘
       });
       final dir = await tester.runAsync(
         () => Directory.systemTemp.createTemp('v72_viewer_del_fail_'),
@@ -323,10 +324,24 @@ void main() {
       await tester.tap(find.text('删除这张照片'));
       await _pumpFrames(tester, 600);
 
+      // V7.0 原子软删：写盘失败自动回滚保留原照片，看图页保持正常展示绝不黑屏卡死
+      expect(find.byType(PhotoViewerPage), findsOneWidget);
+      expect(library.albumById('df_album')!.photos.length, 1);
+      expect(tester.takeException(), isNull);
+
+      // 恢复写盘能力后再次删除最后 1 张：安全移入 30 天回收站并自动退出看图页
+      failWrite = false;
+      await _pumpFrames(tester, 2000);
+      await tester.tap(find.byTooltip('更多操作'));
+      await _pumpFrames(tester, 450);
+      await tester.tap(find.text('删除这张照片'));
+      await _pumpFrames(tester, 600);
+
       expect(find.byType(PhotoViewerPage), findsNothing);
       expect(find.text('打开单图'), findsOneWidget);
-      expect(find.text('删除尚未保存，照片文件已保留。'), findsOneWidget);
+      expect(library.trashCount, 1);
       expect(tester.takeException(), isNull);
+      await _pumpFrames(tester, 5500);
       await tester.pumpWidget(const SizedBox());
     },
   );
@@ -951,7 +966,9 @@ void main() {
       await _pumpFrames(tester, 250);
       await tester.tap(find.byType(GalleryPhotoCard).first);
       await _pumpFrames(tester, 250);
-      await tester.tap(find.text('整理'));
+      await tester.tap(find.byKey(const Key('album_selection_more_btn')));
+      await _pumpFrames(tester, 350);
+      await tester.tap(find.byKey(const Key('album_selection_batch_edit_tile')));
       await _pumpFrames(tester, 350);
       await tester.tap(find.text('应用'));
       await tester.pump();

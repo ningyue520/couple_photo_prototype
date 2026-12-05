@@ -668,7 +668,9 @@ void main() {
       await tester.pump(const Duration(milliseconds: 200));
       await tester.tap(find.byType(GalleryPhotoCard).first);
       await tester.pump(const Duration(milliseconds: 200));
-      await tester.tap(find.text('整理'));
+      await tester.tap(find.byKey(const Key('album_selection_more_btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('album_selection_batch_edit_tile')));
       await tester.pumpAndSettle();
 
       await tester.enterText(find.byType(TextField).first, '青岛八大关');
@@ -696,7 +698,9 @@ void main() {
       await tester.pump(const Duration(milliseconds: 200));
       await tester.tap(find.byType(GalleryPhotoCard).first);
       await tester.pump(const Duration(milliseconds: 200));
-      await tester.tap(find.text('整理'));
+      await tester.tap(find.byKey(const Key('timeline_selection_more_btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('timeline_batch_edit_tile')));
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextField).first, '栈桥');
       await tester.pump();

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
@@ -5,7 +6,9 @@ import 'dart:ui' as ui;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
-/// 从照片像素中提取的自适应配色结果（含感知明暗判断与 Hex 编码）。
+import '../models/album_model.dart';
+
+/// 从照片像素中提取的自适应配色结果（含感知明暗判断、Hex 编码与取色算法版本号）。
 class ExtractedPhotoPalette {
   const ExtractedPhotoPalette({
     required this.primaryHex,
@@ -13,6 +16,7 @@ class ExtractedPhotoPalette {
     required this.highlightHex,
     required this.isLight,
     this.isFallback = false,
+    this.paletteVersion = PhotoItem.currentPaletteVersion,
   });
 
   final String primaryHex;
@@ -20,6 +24,7 @@ class ExtractedPhotoPalette {
   final String highlightHex;
   final bool isLight;
   final bool isFallback;
+  final int paletteVersion;
 }
 
 class _HueBucket {
@@ -39,7 +44,11 @@ class PhotoPaletteExtractor {
       <String, ExtractedPhotoPalette>{};
 
   static const int _maximumCacheEntries = 256;
+  static const int maxConcurrentExtractions = 2;
   static final Map<String, Future<ExtractedPhotoPalette>> _inFlight = {};
+  static int _activeExtractions = 0;
+  static bool _paused = false;
+  static final List<Completer<void>> _waitQueue = <Completer<void>>[];
 
   static const ExtractedPhotoPalette _fallback = ExtractedPhotoPalette(
     primaryHex: '#1F1C19',
@@ -47,13 +56,56 @@ class PhotoPaletteExtractor {
     highlightHex: '#DDA8B3',
     isLight: false,
     isFallback: true,
+    paletteVersion: 1,
   );
+
+  static bool get isPaused => _paused;
+  static int get activeExtractionCount => _activeExtractions;
+
+  /// 在排他存储冻结或高优交互期间暂停新的后台取色解码，恢复后自动继续放行队列。
+  static void setPaused(bool paused) {
+    if (_paused == paused) return;
+    _paused = paused;
+    if (!paused) {
+      _drainWaitQueue();
+    }
+  }
+
+  static void _drainWaitQueue() {
+    while (!_paused &&
+        _activeExtractions < maxConcurrentExtractions &&
+        _waitQueue.isNotEmpty) {
+      final next = _waitQueue.removeAt(0);
+      if (!next.isCompleted) {
+        _activeExtractions++;
+        next.complete();
+      }
+    }
+  }
+
+  static Future<void> _acquireSlot() async {
+    if (!_paused && _activeExtractions < maxConcurrentExtractions) {
+      _activeExtractions++;
+      return;
+    }
+    final completer = Completer<void>();
+    _waitQueue.add(completer);
+    await completer.future;
+  }
+
+  static void _releaseSlot() {
+    if (_activeExtractions > 0) {
+      _activeExtractions--;
+    }
+    _drainWaitQueue();
+  }
 
   static void clearCache() => _cache.clear();
 
   static ExtractedPhotoPalette? cachedFor(String path) => _cache[path];
 
   /// Extracts a palette once per path while concurrent callers wait.
+  /// Enforces a cross-path concurrency cap of [maxConcurrentExtractions].
   static Future<ExtractedPhotoPalette> extractFromPath(String path) {
     final cached = _cache.remove(path);
     if (cached != null) {
@@ -62,11 +114,20 @@ class PhotoPaletteExtractor {
     }
     final pending = _inFlight[path];
     if (pending != null) return pending;
-    final future = _extract(path).whenComplete(() {
+    final future = _extractQueued(path).whenComplete(() {
       _inFlight.remove(path);
     });
     _inFlight[path] = future;
     return future;
+  }
+
+  static Future<ExtractedPhotoPalette> _extractQueued(String path) async {
+    await _acquireSlot();
+    try {
+      return await _extract(path);
+    } finally {
+      _releaseSlot();
+    }
   }
 
   static Future<ExtractedPhotoPalette> _extract(String path) async {

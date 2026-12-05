@@ -6,8 +6,10 @@ import 'package:material_ui/material_ui.dart';
 import 'models/album_model.dart';
 import 'pages/home_shell_page.dart';
 import 'services/album_library_store.dart';
+import 'services/media_import_service.dart';
 import 'services/memory_interaction_store.dart';
 import 'services/photo_warmup_service.dart';
+import 'services/vault_store.dart';
 import 'theme/app_theme.dart';
 import 'widgets/intro_ritual_overlay.dart';
 
@@ -29,50 +31,187 @@ Future<void> main() async {
   runApp(const CouplePhotoApp());
 }
 
-/// 《与你同框》V4 高定摄影画廊 × 自适应流动光影多相册主入口。
+/// 《与你同框》V7 高定摄影画廊 × 五维材质主题 × 真隐私暗室主入口。
 class CouplePhotoApp extends StatefulWidget {
   const CouplePhotoApp({
     super.key,
     this.albumOverride,
     this.libraryStoreOverride,
+    this.vaultStoreOverride,
     this.skipIntro = false,
+    this.maintenanceDelay = const Duration(seconds: 3),
   });
 
   final AlbumModel? albumOverride;
   final AlbumLibraryStore? libraryStoreOverride;
+  final VaultStore? vaultStoreOverride;
   final bool skipIntro;
+  final Duration maintenanceDelay;
 
   @override
   State<CouplePhotoApp> createState() => _CouplePhotoAppState();
 }
 
-class _CouplePhotoAppState extends State<CouplePhotoApp> {
+class _CouplePhotoAppState extends State<CouplePhotoApp>
+    with WidgetsBindingObserver {
   late final MemoryInteractionStore _interactionStore;
   late final AlbumLibraryStore _libraryStore;
+  late final VaultStore _vaultStore;
   late final bool _ownsLibraryStore;
-  late final AppLifecycleListener _lifecycleListener;
+  late final bool _ownsVaultStore;
   late Future<void> _initFuture;
+  Timer? _maintenanceTimer;
   bool _introFinished = false;
+  bool _maintenanceCompleted = false;
+  bool _disposed = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _introFinished = widget.skipIntro;
     _interactionStore = MemoryInteractionStore();
     _ownsLibraryStore = widget.libraryStoreOverride == null;
     _libraryStore = widget.libraryStoreOverride ?? AlbumLibraryStore();
+    _ownsVaultStore = widget.vaultStoreOverride == null;
+    _vaultStore = widget.vaultStoreOverride ?? VaultStore();
+    _vaultStore.attachStores(
+      libraryStore: _libraryStore,
+      interactionStore: _interactionStore,
+    );
     _libraryStore.attachDurableInteractionCleanup(
       _interactionStore.removePhotoInteractionsDurably,
     );
 
     _initFuture = _loadStores();
-    _lifecycleListener = AppLifecycleListener(onHide: _savePendingState);
   }
 
-  Future<void> _loadStores() => Future.wait<void>(<Future<void>>[
-    _interactionStore.load(),
-    _libraryStore.load(initialSeedAlbum: widget.albumOverride),
-  ]);
+  Future<void> _loadStores() async {
+    unawaited(
+      _vaultStore.refreshStatus().then<void>((_) {}).catchError((Object _) {}),
+    );
+    await Future.wait<void>(<Future<void>>[
+      _interactionStore.load(),
+      _libraryStore.load(initialSeedAlbum: widget.albumOverride),
+    ]);
+    unawaited(
+      _vaultStore
+          .reconcilePendingTransfersOnStartup(
+            libraryStore: _libraryStore,
+            interactionStore: _interactionStore,
+          )
+          .catchError((Object _) {}),
+    );
+    _scheduleStartupMaintenance();
+  }
+
+  void _scheduleStartupMaintenance() {
+    if (!mounted || _disposed || _maintenanceCompleted) return;
+    _maintenanceTimer?.cancel();
+    _maintenanceTimer = Timer(widget.maintenanceDelay, () {
+      _maintenanceTimer = null;
+      unawaited(_runStartupMaintenance());
+    });
+  }
+
+  bool get _isStorageFrozen =>
+      _libraryStore.isStorageFrozen || _interactionStore.isStorageFrozen;
+
+  /// 冷启动延迟 3 秒后静默执行低优先级维护队列（排他冻结期自动跳过）。
+  Future<void> _runStartupMaintenance() async {
+    if (!mounted || _disposed || _maintenanceCompleted || _isStorageFrozen) {
+      return;
+    }
+    _maintenanceCompleted = true;
+
+    // 1. 按原生设备内存分档动态配置图片解码缓存上限。
+    try {
+      final tierInfo = await MediaImportService.instance.getDeviceMemoryTier();
+      if (!mounted || _disposed) return;
+      PhotoWarmupService.configureImageCacheForTier(tierInfo.tier);
+    } catch (_) {}
+
+    if (!mounted || _disposed || _isStorageFrozen) return;
+
+    // 2. 静默清理超过 30 天宽限期的回收站到期条目。
+    try {
+      await _libraryStore.purgeExpiredTrashIfNeeded(
+        interactionStore: _interactionStore,
+      );
+    } catch (_) {}
+
+    if (!mounted || _disposed || _isStorageFrozen) return;
+
+    // 3. 延迟孤儿互动对账（完整保留公开相册与回收站内的心动及短句）。
+    try {
+      final validPhotoIds = _libraryStore.collectAllValidPhotoIds();
+      await _interactionStore.reconcileOrphans(validPhotoIds);
+    } catch (_) {}
+
+    if (!mounted || _disposed || _isStorageFrozen) return;
+
+    // 4. 7 天宽限期孤儿媒体文件安全 GC。
+    try {
+      final activeMediaPaths = _libraryStore.collectAllActiveMediaPaths();
+      await MediaImportService.instance.purgeOrphanMedia(activeMediaPaths);
+    } catch (_) {}
+
+    if (!mounted || _disposed || _isStorageFrozen) return;
+
+    // 5. 静默检查未认领导入批次（listPendingImports）与临时暂存残余（getPendingImportFiles），
+    // 汇总写入 notifier 供首页轻提示恢复或清理。
+    try {
+      final activeMediaPaths = _libraryStore.collectAllActiveMediaPaths();
+      final pendingPaths = <String>{};
+      try {
+        final pendingBatches = await MediaImportService.instance
+            .listPendingImports();
+        for (final batch in pendingBatches) {
+          for (final photo in batch.photos) {
+            final path = photo.path.trim();
+            if (path.isNotEmpty && !activeMediaPaths.contains(path)) {
+              pendingPaths.add(path);
+            }
+          }
+        }
+      } catch (_) {}
+      final stagedFiles = await MediaImportService.instance
+          .getPendingImportFiles();
+      for (final file in stagedFiles) {
+        final path = file.trim();
+        if (path.isNotEmpty) {
+          pendingPaths.add(path);
+        }
+      }
+      if (mounted && !_disposed && pendingPaths.isNotEmpty) {
+        _libraryStore.pendingImportFilesNotifier.value =
+            List<String>.unmodifiable(pendingPaths);
+      }
+    } catch (_) {}
+
+    if (!mounted || _disposed || _isStorageFrozen) return;
+
+    // 6. 低优重算旧版色板（paletteVersion < 2）。
+    try {
+      await _libraryStore.upgradeLegacyPalettes();
+    } catch (_) {}
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    switch (state) {
+      case AppLifecycleState.hidden:
+      case AppLifecycleState.paused:
+      case AppLifecycleState.detached:
+        _savePendingState();
+        unawaited(_vaultStore.onAppBackgrounded());
+      case AppLifecycleState.inactive:
+      case AppLifecycleState.resumed:
+        // 不在 inactive 触发重锁：系统 BiometricPrompt 透明窗或下拉通知栏均会进入 inactive，
+        // 避免指纹解锁瞬间自杀取消；多任务切换预览由原生 FLAG_SECURE 系统级黑屏保护。
+        break;
+    }
+  }
 
   void _savePendingState() {
     // A failed snapshot stays dirty so a later save can retry it.
@@ -82,103 +221,112 @@ class _CouplePhotoAppState extends State<CouplePhotoApp> {
 
   @override
   void dispose() {
-    _lifecycleListener.dispose();
+    _disposed = true;
+    _maintenanceTimer?.cancel();
+    _maintenanceTimer = null;
+    WidgetsBinding.instance.removeObserver(this);
     _interactionStore.dispose();
     if (_ownsLibraryStore) {
       _libraryStore.dispose();
+    }
+    if (_ownsVaultStore) {
+      _vaultStore.dispose();
     }
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: '与你同框',
-      debugShowCheckedModeBanner: false,
-      locale: const Locale('zh', 'CN'),
-      supportedLocales: const <Locale>[
-        Locale('zh', 'CN'),
-        Locale('en', 'US'),
-      ],
-      localizationsDelegates: GlobalMaterialLocalizations.delegates,
-      theme: AppTheme.buildTheme(),
-      home: FutureBuilder<void>(
-        future: _initFuture,
-        builder: (context, snapshot) {
-          if (snapshot.connectionState != ConnectionState.done) {
-            return const Scaffold(
-              backgroundColor: AppTheme.pageBg,
-              body: Center(
-                child: SizedBox(
-                  width: 24,
-                  height: 24,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    color: AppTheme.accentGold,
+    return VaultScope(
+      notifier: _vaultStore,
+      child: MaterialApp(
+        title: '与你同框',
+        debugShowCheckedModeBanner: false,
+        locale: const Locale('zh', 'CN'),
+        supportedLocales: const <Locale>[
+          Locale('zh', 'CN'),
+          Locale('en', 'US'),
+        ],
+        localizationsDelegates: GlobalMaterialLocalizations.delegates,
+        theme: AppTheme.buildTheme(),
+        home: FutureBuilder<void>(
+          future: _initFuture,
+          builder: (context, snapshot) {
+            if (snapshot.connectionState != ConnectionState.done) {
+              return const Scaffold(
+                backgroundColor: AppTheme.pageBg,
+                body: Center(
+                  child: SizedBox(
+                    width: 24,
+                    height: 24,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: AppTheme.accentGold,
+                    ),
                   ),
                 ),
-              ),
-            );
-          }
+              );
+            }
 
-          if (snapshot.hasError) {
-            return Scaffold(
-              backgroundColor: AppTheme.pageBg,
-              body: Center(
-                child: Padding(
-                  padding: const EdgeInsets.all(24),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        '暂时无法读取影集，请重试。',
-                        textAlign: TextAlign.center,
-                        style: AppTheme.bodyStyle.copyWith(
-                          color: AppTheme.textSecondary,
+            if (snapshot.hasError) {
+              return Scaffold(
+                backgroundColor: AppTheme.pageBg,
+                body: Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          '暂时无法读取影集，请重试。',
+                          textAlign: TextAlign.center,
+                          style: AppTheme.bodyStyle.copyWith(
+                            color: AppTheme.textSecondary,
+                          ),
                         ),
-                      ),
-                      const SizedBox(height: 12),
-                      TextButton(
-                        onPressed: () => setState(() {
-                          _initFuture = _loadStores();
-                        }),
-                        child: const Text('重试'),
-                      ),
-                    ],
+                        const SizedBox(height: 12),
+                        TextButton(
+                          onPressed: () => setState(() {
+                            _initFuture = _loadStores();
+                          }),
+                          child: const Text('重试'),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
-              ),
+              );
+            }
+
+            final reduceMotion = MediaQuery.disableAnimationsOf(context);
+            final shouldShowIntro =
+                !_introFinished && !_libraryStore.hasSeenIntro && !reduceMotion;
+
+            return Stack(
+              fit: StackFit.expand,
+              children: <Widget>[
+                HomeShellPage(
+                  libraryStore: _libraryStore,
+                  interactionStore: _interactionStore,
+                ),
+                if (shouldShowIntro)
+                  IntroRitualOverlay(
+                    coupleLabel: _libraryStore.coupleLabel,
+                    theme: AdaptivePhotoTheme.fromGalleryTheme(
+                      themeId: _libraryStore.galleryTheme,
+                      ambientTintEnabled: false,
+                    ),
+                    onFinished: () {
+                      _libraryStore.markIntroSeen();
+                      if (mounted) {
+                        setState(() => _introFinished = true);
+                      }
+                    },
+                  ),
+              ],
             );
-          }
-
-          final reduceMotion = MediaQuery.disableAnimationsOf(context);
-          final shouldShowIntro =
-              !_introFinished && !_libraryStore.hasSeenIntro && !reduceMotion;
-
-          return Stack(
-            fit: StackFit.expand,
-            children: <Widget>[
-              HomeShellPage(
-                libraryStore: _libraryStore,
-                interactionStore: _interactionStore,
-              ),
-              if (shouldShowIntro)
-                IntroRitualOverlay(
-                  coupleLabel: _libraryStore.coupleLabel,
-                  theme: AdaptivePhotoTheme.fromGalleryTheme(
-                    themeId: _libraryStore.galleryTheme,
-                    ambientTintEnabled: false,
-                  ),
-                  onFinished: () {
-                    _libraryStore.markIntroSeen();
-                    if (mounted) {
-                      setState(() => _introFinished = true);
-                    }
-                  },
-                ),
-            ],
-          );
-        },
+          },
+        ),
       ),
     );
   }

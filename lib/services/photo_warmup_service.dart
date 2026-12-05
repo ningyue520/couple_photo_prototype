@@ -13,6 +13,24 @@ class PhotoWarmupService {
     cache.maximumSizeBytes = 180 << 20;
   }
 
+  /// 按设备内存档位（low / mid / high）动态配置 Flutter ImageCache 上限，
+  /// 避免低内存设备因解码缓存膨胀触发 LMK。
+  static void configureImageCacheForTier(String tier) {
+    final cache = PaintingBinding.instance.imageCache;
+    switch (tier.trim().toLowerCase()) {
+      case 'low':
+        cache.maximumSize = 80;
+        cache.maximumSizeBytes = 96 << 20;
+      case 'high':
+        cache.maximumSize = 150;
+        cache.maximumSizeBytes = 220 << 20;
+      case 'mid':
+      default:
+        cache.maximumSize = 120;
+        cache.maximumSizeBytes = 160 << 20;
+    }
+  }
+
   static Future<void> warmupEditorialBatch(
     BuildContext context,
     AlbumModel album, {
@@ -69,6 +87,7 @@ class PhotoWarmupService {
               logicalScreenWidth: width,
               devicePixelRatio: ratio,
               isAnimated: photo.isAnimatedImage,
+              sha256: photo.sha256,
             )
           : PhotoImageProviders.forTier(
               photo.assetPath,

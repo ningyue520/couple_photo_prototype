@@ -4,6 +4,7 @@ import '../services/album_library_store.dart';
 import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
+import 'pure_switch.dart';
 import 'spring_pressable.dart';
 
 /// V7.2 首页快捷「纯色主题与柔光」实景微缩浮卡抽屉：
@@ -244,11 +245,10 @@ class _ThemePaletteSheetBody extends StatelessWidget {
                                 ),
                               ),
                               const SizedBox(width: 8),
-                              Switch(
-                                key: const Key('theme_ambient_tint_switch'),
+                              PureSwitch(
+                                switchKey: const Key('theme_ambient_tint_switch'),
                                 value: ambientEnabled,
-                                activeTrackColor: currentTheme.accent,
-                                activeThumbColor: currentTheme.onAccent,
+                                theme: currentTheme,
                                 onChanged: (val) {
                                   V3HapticsBridge.trigger('light_tap');
                                   libraryStore.setAmbientTintEnabled(val);

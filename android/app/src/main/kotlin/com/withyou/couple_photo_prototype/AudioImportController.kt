@@ -18,6 +18,7 @@ import java.io.InputStream
 import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -321,20 +322,24 @@ internal object AudioImportEngine {
  * - 独立后台单线程执行流式拷贝、25MB 熔断、真实音轨与 3s–15min 时长校验；
  * - 校验通过后原子提交至 `filesDir/user_audio/<uuid>.<ext>`。
  */
-internal class AudioImportController(private val activity: Activity) {
+internal class AudioImportController(
+    private val activity: Activity,
+    private val sharedStorageGuard: (() -> Unit) -> Unit = { it() },
+) {
     companion object {
         const val PICK_AUDIO_REQUEST = 4301
         private val audioExecutor = ThreadPoolExecutor(1, 1, 0L, TimeUnit.SECONDS, ArrayBlockingQueue(4))
         private val mainHandler = Handler(Looper.getMainLooper())
 
-        @Volatile
-        internal var activeTempFileName: String? = null
+        internal val activeTempFileNames: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+        internal fun isActiveTempFile(name: String): Boolean = name in activeTempFileNames
     }
 
     private val audioDir: File by lazy { File(activity.filesDir, "user_audio").apply { mkdirs() } }
     private val busy = AtomicBoolean(false)
     @Volatile
-    private var runningInBackground = false
+    private var taskRunning = false
     @Volatile
     private var pendingResult: MethodChannel.Result? = null
     @Volatile
@@ -379,7 +384,7 @@ internal class AudioImportController(private val activity: Activity) {
     }
 
     private fun reclaimStaleAwaitingIfPossible() {
-        if (!busy.get() || runningInBackground || pendingToken == null) return
+        if (!busy.get() || taskRunning || pendingToken == null) return
         if (!activity.hasWindowFocus()) return
         onHostPaused()
         val callback = pendingResult
@@ -452,54 +457,63 @@ internal class AudioImportController(private val activity: Activity) {
             return true
         }
 
-        runningInBackground = true
         try {
+            taskRunning = true
             audioExecutor.execute {
+                var currentTempName: String? = null
                 try {
-                    val (displayName, declaredSize) = queryOpenableMeta(uri)
-                    if (AudioImportEngine.isEncryptedExtension(displayName)) {
-                        throw AudioImportEngine.AudioImportException(
-                            ErrorClassifier.CODE_UNSUPPORTED_AUDIO,
-                            "Encrypted audio format is not supported",
+                    sharedStorageGuard {
+                        val (displayName, declaredSize) = queryOpenableMeta(uri)
+                        if (AudioImportEngine.isEncryptedExtension(displayName)) {
+                            throw AudioImportEngine.AudioImportException(
+                                ErrorClassifier.CODE_UNSUPPORTED_AUDIO,
+                                "Encrypted audio format is not supported",
+                            )
+                        }
+                        if (declaredSize > AudioImportEngine.MAX_AUDIO_BYTES) {
+                            throw AudioImportEngine.AudioImportException(
+                                ErrorClassifier.CODE_AUDIO_TOO_LARGE,
+                                "Audio file exceeds 25MB limit",
+                            )
+                        }
+                        val mimeType = try {
+                            activity.contentResolver.getType(uri)
+                        } catch (_: Exception) {
+                            null
+                        }
+                        val input = activity.contentResolver.openInputStream(uri)
+                            ?: throw AudioImportEngine.AudioImportException(
+                                ErrorClassifier.CODE_IO_ERROR,
+                                "Could not open selected audio stream",
+                            )
+                        val imported = input.use { stream ->
+                            AudioImportEngine.importAudioStream(
+                                audioDir = audioDir,
+                                source = stream,
+                                displayName = displayName,
+                                mimeType = mimeType,
+                                declaredSizeBytes = declaredSize,
+                                availableSpaceBytes = audioDir.usableSpace,
+                                onTempCreated = { name ->
+                                    currentTempName = name
+                                    activeTempFileNames.add(name)
+                                },
+                                onTempCleared = {
+                                    currentTempName?.let { activeTempFileNames.remove(it) }
+                                    currentTempName = null
+                                },
+                            )
+                        }
+                        postResult(
+                            callback,
+                            mapOf(
+                                "status" to "success",
+                                "path" to imported.path,
+                                "title" to imported.title,
+                                "durationMs" to imported.durationMs,
+                            ),
                         )
                     }
-                    if (declaredSize > AudioImportEngine.MAX_AUDIO_BYTES) {
-                        throw AudioImportEngine.AudioImportException(
-                            ErrorClassifier.CODE_AUDIO_TOO_LARGE,
-                            "Audio file exceeds 25MB limit",
-                        )
-                    }
-                    val mimeType = try {
-                        activity.contentResolver.getType(uri)
-                    } catch (_: Exception) {
-                        null
-                    }
-                    val input = activity.contentResolver.openInputStream(uri)
-                        ?: throw AudioImportEngine.AudioImportException(
-                            ErrorClassifier.CODE_IO_ERROR,
-                            "Could not open selected audio stream",
-                        )
-                    val imported = input.use { stream ->
-                        AudioImportEngine.importAudioStream(
-                            audioDir = audioDir,
-                            source = stream,
-                            displayName = displayName,
-                            mimeType = mimeType,
-                            declaredSizeBytes = declaredSize,
-                            availableSpaceBytes = audioDir.usableSpace,
-                            onTempCreated = { name -> activeTempFileName = name },
-                            onTempCleared = { activeTempFileName = null },
-                        )
-                    }
-                    postResult(
-                        callback,
-                        mapOf(
-                            "status" to "success",
-                            "path" to imported.path,
-                            "title" to imported.title,
-                            "durationMs" to imported.durationMs,
-                        ),
-                    )
                 } catch (error: AudioImportEngine.AudioImportException) {
                     ErrorClassifier.DiagnosticRing.record("audio_import", "pick", error.errorCode)
                     postResult(callback, mapOf("status" to "failure", "errorCode" to error.errorCode))
@@ -508,18 +522,18 @@ internal class AudioImportController(private val activity: Activity) {
                     ErrorClassifier.DiagnosticRing.record("audio_import", "pick", code)
                     postResult(callback, mapOf("status" to "failure", "errorCode" to code))
                 } finally {
-                    activeTempFileName = null
-                    runningInBackground = false
+                    currentTempName?.let { activeTempFileNames.remove(it) }
+                    taskRunning = false
                     busy.set(false)
                 }
             }
         } catch (_: RejectedExecutionException) {
-            runningInBackground = false
+            taskRunning = false
             busy.set(false)
             ErrorClassifier.DiagnosticRing.record("audio_import", "pick", ErrorClassifier.CODE_BUSY)
             callback.success(mapOf("status" to "failure", "errorCode" to ErrorClassifier.CODE_BUSY))
         } catch (t: Throwable) {
-            runningInBackground = false
+            taskRunning = false
             busy.set(false)
             val code = ErrorClassifier.classify(t, ErrorClassifier.CODE_IO_ERROR)
             ErrorClassifier.DiagnosticRing.record("audio_import", "pick_submit", code)
@@ -533,7 +547,8 @@ internal class AudioImportController(private val activity: Activity) {
         pendingToken = null
         val callback = pendingResult
         pendingResult = null
-        if (callback != null) {
+        // 仅当尚未进入后台任务时在主线程取消并释放 busy；已运行中的任务由后台 finally 严格释放。
+        if (callback != null && !taskRunning) {
             busy.set(false)
             mainHandler.post {
                 callback.success(mapOf("status" to "cancelled"))

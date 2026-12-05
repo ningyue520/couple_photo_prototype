@@ -12,20 +12,23 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
 import '../services/album_library_store.dart';
+import '../services/diagnostic_log_service.dart';
 import '../services/memory_interaction_store.dart';
 import '../services/motion_player_service.dart';
 import '../services/sound_service.dart';
 import '../services/tilt_sensor_service.dart';
+import '../services/vault_service.dart';
+import '../services/vault_store.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../utils/image_providers.dart';
-import '../widgets/album_action_sheets.dart' show performAlbumDeletion;
 import '../widgets/glass_toast.dart';
 import '../widgets/liquid_glass.dart';
 import '../widgets/photo_zoom_route.dart';
 import '../widgets/postcard_export_sheet.dart';
 import '../widgets/silk_shader_canvas.dart';
 import '../widgets/sparkle_burst_overlay.dart';
+import 'vault_gate_page.dart';
 import 'viewer/viewer_overlay_chrome.dart';
 import 'viewer/viewer_postcard_back.dart';
 
@@ -200,6 +203,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   bool _showOverlay = true;
   bool _isPopping = false;
   bool _deletingPhoto = false;
+  bool _isTrashBusy = false;
   bool _isFlipped = false;
   String? _lastActivePhotoId;
   late String _activeAuthor;
@@ -725,6 +729,9 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       muted: initialMuted,
       looping: false,
       ownerToken: _motionOwnerToken,
+      motionWidth: photo.motionWidth,
+      motionHeight: photo.motionHeight,
+      motionRotation: photo.motionRotation,
     );
 
     if (!mounted ||
@@ -806,6 +813,10 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     if (!mounted) return;
     final current = _motionState.value;
     if (current.textureId == null || event.textureId != current.textureId) {
+      return;
+    }
+    if (event.pausedByLifecycle) {
+      _stopLivePhotoPlayback();
       return;
     }
     switch (event.type) {
@@ -1592,6 +1603,19 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                       },
                     ),
                   ViewerSheetActionTile(
+                    key: const Key('viewer_move_to_vault_tile'),
+                    icon: Icons.lock_outline_rounded,
+                    label: '移入隐私暗室',
+                    theme: theme,
+                    onTap: () async {
+                      if (ModalRoute.of(sheetContext)?.isCurrent != true) {
+                        return;
+                      }
+                      Navigator.of(sheetContext).pop();
+                      await _movePhotoToVault(entry, theme);
+                    },
+                  ),
+                  ViewerSheetActionTile(
                     icon: Icons.delete_outline_rounded,
                     label: '删除这张照片',
                     theme: theme,
@@ -1601,27 +1625,9 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                         return;
                       }
                       Navigator.of(sheetContext).pop();
-                      _stopLivePhotoPlayback(
-                        clearAutoPlayMark: true,
-                        resetAnimatedImagePause: true,
-                      );
-                      _deletingPhoto = true;
-                      try {
-                        await performAlbumDeletion(
-                          context,
-                          widget.libraryStore,
-                          () => widget.libraryStore.deletePhotos(
-                            albumId: entry.album.albumId,
-                            photoIds: <String>[entry.photo.id],
-                          ),
-                        );
-                      } finally {
-                        _deletingPhoto = false;
-                      }
-                      if (!mounted) return;
-                      _reconcileEntriesAfterMutation();
+                      await _softDeleteCurrentPhoto(entry, theme);
                     },
-                    ),
+                  ),
                   ],
                 ),
               ),
@@ -1630,6 +1636,287 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
         ),
         );
       },
+    );
+  }
+
+  Future<void> _movePhotoToVault(
+    LibraryPhotoEntry entry,
+    AdaptivePhotoTheme theme,
+  ) async {
+    if (_deletingPhoto || _isTrashBusy) return;
+    _stopLivePhotoPlayback(
+      clearAutoPlayMark: true,
+      resetAnimatedImagePause: true,
+    );
+    final vaultStore = VaultScope.readMaybeOf(context);
+    if (vaultStore == null) {
+      GlassToast.show(
+        context,
+        '当前环境暂未启用隐私暗室',
+        theme: theme,
+        icon: Icons.lock_outline_rounded,
+      );
+      return;
+    }
+    if (!vaultStore.isUnlocked) {
+      V3HapticsBridge.trigger('light_tap');
+      await Navigator.of(context).push<bool>(
+        MaterialPageRoute<bool>(
+          builder: (_) => VaultGatePage(
+            libraryStore: widget.libraryStore,
+            interactionStore: widget.interactionStore,
+            vaultStore: vaultStore,
+            popOnUnlock: true,
+          ),
+        ),
+      );
+      if (!mounted || !vaultStore.isUnlocked) return;
+    }
+    _deletingPhoto = true;
+    try {
+      final result = await vaultStore.movePhotosToVaultDetailed(
+        libraryStore: widget.libraryStore,
+        interactionStore: widget.interactionStore,
+        sourceAlbumId: entry.album.albumId,
+        photoIds: <String>[entry.photo.id],
+      );
+      if (!mounted) return;
+      if (result.isFailed) {
+        final errorText =
+            (result.errorCode != null && result.errorCode!.trim().isNotEmpty)
+            ? DiagnosticLogService.describeStructuredError(result.errorCode)
+            : (result.message.trim().isNotEmpty
+                  ? result.message.trim()
+                  : '移入隐私暗室失败，请稍后重试');
+        GlassToast.show(
+          context,
+          errorText,
+          theme: theme,
+          icon: Icons.lock_outline_rounded,
+        );
+        return;
+      }
+      if (result.isCompleted && result.count == 0) {
+        GlassToast.show(
+          context,
+          '仅支持将本机导入的照片移入隐私暗室',
+          theme: theme,
+          icon: Icons.info_outline_rounded,
+        );
+        return;
+      }
+      if (result.isInProgress) {
+        V3HapticsBridge.trigger('light_tap');
+        GlassToast.show(
+          context,
+          '迁移尚在处理，将在重试或解锁后自动完成',
+          theme: theme,
+          icon: Icons.hourglass_top_rounded,
+          duration: const Duration(milliseconds: 2400),
+        );
+      } else {
+        V3HapticsBridge.trigger('heart_bloom');
+        GlassToast.show(
+          context,
+          '已移入隐私暗室',
+          theme: theme,
+          icon: Icons.lock_rounded,
+        );
+      }
+      _reconcileEntriesAfterMutation();
+    } on VaultException catch (error) {
+      if (!mounted) return;
+      GlassToast.show(
+        context,
+        error.code == 'busy'
+            ? '暗室操作正在进行，请稍候'
+            : DiagnosticLogService.describeStructuredError(error.code),
+        theme: theme,
+        icon: Icons.lock_outline_rounded,
+      );
+    } catch (_) {
+      if (!mounted) return;
+      final last = vaultStore.lastTransferResult;
+      final errorText =
+          (last?.errorCode != null && last!.errorCode!.trim().isNotEmpty)
+          ? DiagnosticLogService.describeStructuredError(last.errorCode)
+          : (last != null && last.message.trim().isNotEmpty
+                ? last.message.trim()
+                : '移入隐私暗室未完成，原照片已完整保留');
+      GlassToast.show(
+        context,
+        errorText,
+        theme: theme,
+        icon: Icons.lock_outline_rounded,
+      );
+    } finally {
+      _deletingPhoto = false;
+      if (mounted && _liveEntries.isEmpty && !_isPopping) {
+        _reconcileEntriesAfterMutation();
+      }
+    }
+  }
+
+  String _describeTrashFailure(Object error, {required String fallback}) {
+    if (error is AlbumDeletionException) {
+      if (error.message != null && error.message!.trim().isNotEmpty) {
+        return error.message!.trim();
+      }
+      final cause = error.cause;
+      if (cause is String && cause.trim().isNotEmpty) {
+        return DiagnosticLogService.describeStructuredError(cause);
+      }
+      if (cause is StorageFreezeException &&
+          cause.errorCode != null &&
+          cause.errorCode!.trim().isNotEmpty) {
+        return DiagnosticLogService.describeStructuredError(cause.errorCode);
+      }
+      return error.displayMessage;
+    }
+    if (error is StorageFreezeException &&
+        error.errorCode != null &&
+        error.errorCode!.trim().isNotEmpty) {
+      return DiagnosticLogService.describeStructuredError(error.errorCode);
+    }
+    return fallback;
+  }
+
+  Future<void> _softDeleteCurrentPhoto(
+    LibraryPhotoEntry entry,
+    AdaptivePhotoTheme theme,
+  ) async {
+    if (_isTrashBusy || _deletingPhoto) return;
+    _isTrashBusy = true;
+    _deletingPhoto = true;
+    _stopLivePhotoPlayback(
+      clearAutoPlayMark: true,
+      resetAnimatedImagePause: true,
+    );
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    final safeBottom = MediaQuery.paddingOf(context).bottom;
+    try {
+      final batchId = await widget.libraryStore.softDeletePhotos(
+        albumId: entry.album.albumId,
+        photoIds: <String>[entry.photo.id],
+      );
+      if (!mounted) return;
+      if (batchId == null) {
+        GlassToast.show(
+          context,
+          '照片列表已变化，请稍后重试',
+          theme: theme,
+          icon: Icons.info_outline_rounded,
+        );
+        return;
+      }
+      V3HapticsBridge.trigger('glass_switch');
+      final double undoBottomMargin =
+          (_showOverlay && !_isFlipped) ? (safeBottom + 116) : (safeBottom + 24);
+      _showTrashUndoBar(
+        messenger: messenger,
+        theme: theme,
+        message: '已移入 30 天回收站',
+        batchId: batchId,
+        bottomMargin: undoBottomMargin,
+      );
+      _reconcileEntriesAfterMutation();
+    } catch (error) {
+      if (!mounted) return;
+      GlassToast.show(
+        context,
+        _describeTrashFailure(
+          error,
+          fallback: '移入回收站失败，原照片已保留，请重试',
+        ),
+        theme: theme,
+        icon: Icons.error_outline_rounded,
+      );
+    } finally {
+      _deletingPhoto = false;
+      _isTrashBusy = false;
+      if (mounted && _liveEntries.isEmpty && !_isPopping) {
+        _reconcileEntriesAfterMutation();
+      }
+    }
+  }
+
+  void _showTrashUndoBar({
+    required ScaffoldMessengerState? messenger,
+    required AdaptivePhotoTheme theme,
+    required String message,
+    required String batchId,
+    required double bottomMargin,
+  }) {
+    if (messenger == null) return;
+    messenger.hideCurrentSnackBar();
+    final Color bg = theme.paperFrameBg;
+    final Color fg = theme.textPrimary;
+    final shape = RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(16),
+      side: BorderSide(
+        color: theme.cardBorderColor,
+        width: theme.cardBorderWidth,
+      ),
+    );
+    var undoRunning = false;
+    messenger.showSnackBar(
+      SnackBar(
+        key: const Key('trash_undo_snackbar'),
+        behavior: SnackBarBehavior.floating,
+        margin: EdgeInsets.fromLTRB(16, 0, 16, bottomMargin),
+        duration: const Duration(seconds: 5),
+        persist: false,
+        backgroundColor: bg,
+        shape: shape,
+        content: Text(
+          message,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(color: fg, fontSize: 13),
+        ),
+        action: SnackBarAction(
+          key: const Key('trash_undo_action_btn'),
+          label: '撤销',
+          textColor: theme.accent,
+          onPressed: () {
+            if (undoRunning) return;
+            undoRunning = true;
+            V3HapticsBridge.trigger('light_tap');
+            unawaited(() async {
+              try {
+                final restored = await widget.libraryStore.restoreTrashBatch(
+                  batchId,
+                );
+                if (restored > 0) {
+                  V3HapticsBridge.trigger('heart_bloom');
+                }
+              } catch (error) {
+                messenger.hideCurrentSnackBar();
+                messenger.showSnackBar(
+                  SnackBar(
+                    behavior: SnackBarBehavior.floating,
+                    margin: EdgeInsets.fromLTRB(16, 0, 16, bottomMargin),
+                    duration: const Duration(seconds: 4),
+                    backgroundColor: bg,
+                    shape: shape,
+                    content: Text(
+                      _describeTrashFailure(
+                        error,
+                        fallback: '撤销恢复失败，请稍后重试或前往回收站恢复',
+                      ),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(color: fg, fontSize: 13),
+                    ),
+                  ),
+                );
+              } finally {
+                undoRunning = false;
+              }
+            }());
+          },
+        ),
+      ),
     );
   }
 

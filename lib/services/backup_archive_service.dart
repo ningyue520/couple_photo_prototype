@@ -3,6 +3,9 @@ import 'package:flutter/services.dart';
 
 import 'diagnostic_log_service.dart';
 
+/// V7 兼容命名别名。
+typedef BackupInspectionResult = BackupInspectResult;
+
 /// 离线整库备份与恢复操作结果状态。
 enum BackupOpStatus {
   success,
@@ -83,6 +86,10 @@ class BackupExportResult {
     this.motionPhotoCount = 0,
     this.whisperCount = 0,
     this.customAudioCount = 0,
+    this.isEncrypted = false,
+    this.hasVault = false,
+    this.vaultItemCount = 0,
+    this.trashCount = 0,
     this.errorCode,
   });
 
@@ -92,6 +99,10 @@ class BackupExportResult {
   final int motionPhotoCount;
   final int whisperCount;
   final int customAudioCount;
+  final bool isEncrypted;
+  final bool hasVault;
+  final int vaultItemCount;
+  final int trashCount;
   final String? errorCode;
 
   static BackupExportResult fromRaw(Object? raw) {
@@ -108,6 +119,8 @@ class BackupExportResult {
         errorCode: 'invalid_response',
       );
     }
+    final vaultCount =
+        _nonNegativeInt(raw['vaultItemCount'] ?? raw['vaultAlbumCount']) ?? 0;
     return BackupExportResult(
       status: status,
       albumCount: _nonNegativeInt(raw['albumCount']) ?? 0,
@@ -115,12 +128,16 @@ class BackupExportResult {
       motionPhotoCount: _nonNegativeInt(raw['motionPhotoCount']) ?? 0,
       whisperCount: _nonNegativeInt(raw['whisperCount']) ?? 0,
       customAudioCount: _nonNegativeInt(raw['customAudioCount']) ?? 0,
+      isEncrypted: raw['isEncrypted'] == true || raw['encrypted'] == true,
+      hasVault: raw['hasVault'] == true || vaultCount > 0,
+      vaultItemCount: vaultCount,
+      trashCount: _nonNegativeInt(raw['trashCount']) ?? 0,
       errorCode: _optionalSafeErrorCode(raw['errorCode']),
     );
   }
 }
 
-/// 备份包预览与校验结果（恢复前向用户展示清单与空间检查）。
+/// 备份包预览与校验结果（恢复前向用户展示清单、加密状态、暗室/回收站与空间检查）。
 @immutable
 class BackupInspectResult {
   const BackupInspectResult({
@@ -134,6 +151,14 @@ class BackupInspectResult {
     this.customAudioBytes = 0,
     this.exportedAtMs,
     this.estimatedBytes,
+    this.isEncrypted = false,
+    this.requiresPassphrase = false,
+    this.hasVault = false,
+    this.vaultItemCount = 0,
+    this.trashCount = 0,
+    this.schemaVersion = 2,
+    this.localHasVault = false,
+    this.uri,
     this.errorCode,
   });
 
@@ -147,6 +172,14 @@ class BackupInspectResult {
   final int customAudioBytes;
   final int? exportedAtMs;
   final int? estimatedBytes;
+  final bool isEncrypted;
+  final bool requiresPassphrase;
+  final bool hasVault;
+  final int vaultItemCount;
+  final int trashCount;
+  final int schemaVersion;
+  final bool localHasVault;
+  final String? uri;
   final String? errorCode;
 
   static BackupInspectResult fromRaw(Object? raw) {
@@ -163,13 +196,18 @@ class BackupInspectResult {
         errorCode: 'invalid_response',
       );
     }
-    final sessionId = _optionalNonEmptyString(raw['sessionId']);
+    final uri = _optionalNonEmptyString(raw['uri']);
+    final sessionId = _optionalNonEmptyString(raw['sessionId']) ?? uri;
     if (status == BackupOpStatus.ready && sessionId == null) {
       return const BackupInspectResult(
         status: BackupOpStatus.failure,
         errorCode: 'invalid_response',
       );
     }
+    final isEncrypted = raw['isEncrypted'] == true || raw['encrypted'] == true;
+    final vaultItemCount =
+        _nonNegativeInt(raw['vaultItemCount'] ?? raw['vaultAlbumCount']) ?? 0;
+    final schemaVersion = _nonNegativeInt(raw['schemaVersion']) ?? 2;
     return BackupInspectResult(
       status: status,
       sessionId: sessionId,
@@ -181,6 +219,14 @@ class BackupInspectResult {
       customAudioBytes: _nonNegativeInt(raw['customAudioBytes']) ?? 0,
       exportedAtMs: _nonNegativeInt(raw['exportedAtMs']),
       estimatedBytes: _nonNegativeInt(raw['estimatedBytes']),
+      isEncrypted: isEncrypted,
+      requiresPassphrase: raw['requiresPassphrase'] == true,
+      hasVault: raw['hasVault'] == true || vaultItemCount > 0,
+      vaultItemCount: vaultItemCount,
+      trashCount: _nonNegativeInt(raw['trashCount']) ?? 0,
+      schemaVersion: schemaVersion < 1 ? 2 : schemaVersion,
+      localHasVault: raw['localHasVault'] == true,
+      uri: uri,
       errorCode: _optionalSafeErrorCode(raw['errorCode']),
     );
   }
@@ -192,10 +238,12 @@ class BackupRestoreResult {
   const BackupRestoreResult({
     required this.status,
     this.errorCode,
+    this.rollbackIncomplete = false,
   });
 
   final BackupOpStatus status;
   final String? errorCode;
+  final bool rollbackIncomplete;
 
   static BackupRestoreResult fromRaw(Object? raw) {
     if (raw is! Map) {
@@ -211,14 +259,20 @@ class BackupRestoreResult {
         errorCode: 'invalid_response',
       );
     }
+    final rawCode = _optionalSafeErrorCode(raw['errorCode']);
+    final rollbackIncomplete =
+        raw['rollbackIncomplete'] == true ||
+        rawCode == 'rollback_incomplete' ||
+        rawCode == 'rollback_failed';
     return BackupRestoreResult(
       status: status,
-      errorCode: _optionalSafeErrorCode(raw['errorCode']),
+      errorCode: rawCode ?? (rollbackIncomplete ? 'rollback_incomplete' : null),
+      rollbackIncomplete: rollbackIncomplete,
     );
   }
 }
 
-/// 离线整库 `.withyou` 备份、预览校验与原子恢复服务。
+/// 离线整库 `.withyou` 备份（含可选 `WYE1` 分块口令加密与暗室分舱）、预览校验与原子恢复服务。
 class BackupArchiveService {
   BackupArchiveService({
     MethodChannel? channel,
@@ -251,9 +305,23 @@ class BackupArchiveService {
             error is PlatformException || error is MissingPluginException,
       );
 
-  Future<BackupExportResult> exportBackup() async {
+  /// 导出离线整库 `.withyou` 归档，可选传入 [passphrase] 启用 `WYE1` 256KB 分块加密，
+  /// 以及 [includeVault] 控制是否一并密文打包本机暗室分舱。
+  Future<BackupExportResult> exportBackup({
+    String? passphrase,
+    bool includeVault = false,
+  }) async {
+    final hasPassphrase = passphrase != null && passphrase.isNotEmpty;
+    final Map<String, dynamic>? args = (!hasPassphrase && !includeVault)
+        ? null
+        : <String, dynamic>{
+            if (hasPassphrase) 'passphrase': passphrase,
+            'includeVault': includeVault,
+          };
     try {
-      final raw = await _channel.invokeMethod<Object?>('exportBackup');
+      final raw = args == null
+          ? await _channel.invokeMethod<Object?>('exportBackup')
+          : await _channel.invokeMethod<Object?>('exportBackup', args);
       final result = BackupExportResult.fromRaw(raw);
       if (result.status == BackupOpStatus.failure) {
         DiagnosticLogService.instance.record(
@@ -297,9 +365,17 @@ class BackupArchiveService {
     }
   }
 
-  Future<BackupInspectResult> inspectBackup() async {
+  /// 预览并校验 `.withyou` 备份包（不传 [uri] 时由原生调起系统 SAF 选择器）。
+  Future<BackupInspectResult> inspectBackup([String? uri]) async {
+    final cleanUri = uri?.trim();
+    final hasUri = cleanUri != null && cleanUri.isNotEmpty;
     try {
-      final raw = await _channel.invokeMethod<Object?>('inspectBackup');
+      final raw = hasUri
+          ? await _channel.invokeMethod<Object?>(
+              'inspectBackup',
+              <String, dynamic>{'uri': cleanUri},
+            )
+          : await _channel.invokeMethod<Object?>('inspectBackup');
       final result = BackupInspectResult.fromRaw(raw);
       if (result.status == BackupOpStatus.failure) {
         DiagnosticLogService.instance.record(
@@ -343,19 +419,98 @@ class BackupArchiveService {
     }
   }
 
-  Future<BackupRestoreResult> commitRestore(String sessionId) async {
-    final cleanId = sessionId.trim();
+  /// 校验 `WYE1` 口令并解密预览加密备份包的完整清单（错口令 `< 50ms` 返回 `wrong_passphrase`）。
+  Future<BackupInspectResult> unlockInspectBackup(
+    String sessionIdOrUri,
+    String passphrase,
+  ) async {
+    final cleanTarget = sessionIdOrUri.trim();
+    if (cleanTarget.isEmpty) {
+      return const BackupInspectResult(
+        status: BackupOpStatus.failure,
+        errorCode: 'invalid_session',
+      );
+    }
+    if (passphrase.isEmpty) {
+      return const BackupInspectResult(
+        status: BackupOpStatus.failure,
+        errorCode: 'wrong_passphrase',
+      );
+    }
+    final isUri = _looksLikeUri(cleanTarget);
+    try {
+      final raw = await _channel.invokeMethod<Object?>(
+        'unlockInspectBackup',
+        <String, dynamic>{
+          if (isUri) 'uri': cleanTarget else 'sessionId': cleanTarget,
+          'passphrase': passphrase,
+        },
+      );
+      final result = BackupInspectResult.fromRaw(raw);
+      if (result.status == BackupOpStatus.failure) {
+        DiagnosticLogService.instance.record(
+          module: 'backup',
+          action: 'unlock_inspect',
+          code: result.errorCode ?? 'io_error',
+        );
+      }
+      return result;
+    } on MissingPluginException {
+      DiagnosticLogService.instance.record(
+        module: 'backup',
+        action: 'unlock_inspect',
+        code: 'unsupported',
+      );
+      return const BackupInspectResult(
+        status: BackupOpStatus.failure,
+        errorCode: 'unsupported',
+      );
+    } on PlatformException catch (error) {
+      final code = _safeErrorCode(error.code);
+      DiagnosticLogService.instance.record(
+        module: 'backup',
+        action: 'unlock_inspect',
+        code: code,
+      );
+      return BackupInspectResult(
+        status: BackupOpStatus.failure,
+        errorCode: code,
+      );
+    } on TypeError {
+      DiagnosticLogService.instance.record(
+        module: 'backup',
+        action: 'unlock_inspect',
+        code: 'invalid_response',
+      );
+      return const BackupInspectResult(
+        status: BackupOpStatus.failure,
+        errorCode: 'invalid_response',
+      );
+    }
+  }
+
+  /// 提交两阶段持久化事务原子恢复；默认 `replaceLocalVault = false`，老包恢复时完整保留本机暗室。
+  Future<BackupRestoreResult> commitRestore(
+    String sessionIdOrUri, {
+    String? passphrase,
+    bool replaceLocalVault = false,
+  }) async {
+    final cleanId = sessionIdOrUri.trim();
     if (cleanId.isEmpty) {
       return const BackupRestoreResult(
         status: BackupOpStatus.failure,
         errorCode: 'invalid_session',
       );
     }
+    final hasPassphrase = passphrase != null && passphrase.isNotEmpty;
+    final isUri = _looksLikeUri(cleanId);
+    final args = <String, dynamic>{
+      if (isUri) 'uri': cleanId else 'sessionId': cleanId,
+      if (hasPassphrase) 'passphrase': passphrase,
+      'replaceLocalVault': replaceLocalVault,
+    };
     try {
-      final raw = await _channel.invokeMethod<Object?>(
-        'commitRestore',
-        <String, dynamic>{'sessionId': cleanId},
-      );
+      final raw = await _channel.invokeMethod<Object?>('commitRestore', args);
       final result = BackupRestoreResult.fromRaw(raw);
       if (result.status == BackupOpStatus.failure) {
         DiagnosticLogService.instance.record(
@@ -385,6 +540,8 @@ class BackupArchiveService {
       return BackupRestoreResult(
         status: BackupOpStatus.failure,
         errorCode: code,
+        rollbackIncomplete:
+            code == 'rollback_incomplete' || code == 'rollback_failed',
       );
     } on TypeError {
       DiagnosticLogService.instance.record(
@@ -442,3 +599,5 @@ String? _optionalSafeErrorCode(Object? raw) {
 
 String _safeErrorCode(String raw) =>
     DiagnosticLogService.sanitizeToken(raw, fallback: 'io_error');
+
+bool _looksLikeUri(String value) => value.contains('://');

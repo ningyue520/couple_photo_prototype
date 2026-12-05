@@ -128,7 +128,17 @@ class PhotoItem {
     this.motionVideoPath,
     this.motionDurationMs,
     this.hasMotionAudio,
+    this.sha256,
+    this.dHash,
+    this.paletteVersion = 1,
+    this.motionWidth,
+    this.motionHeight,
+    this.motionRotation,
+    this.fileSizeBytes,
+    this.capturedAtEpochMs,
   });
+
+  static const int currentPaletteVersion = 2;
 
   final String id;
   final String assetPath;
@@ -157,6 +167,14 @@ class PhotoItem {
   final String? motionVideoPath;
   final int? motionDurationMs;
   final bool? hasMotionAudio;
+  final String? sha256;
+  final String? dHash;
+  final int paletteVersion;
+  final int? motionWidth;
+  final int? motionHeight;
+  final int? motionRotation;
+  final int? fileSizeBytes;
+  final int? capturedAtEpochMs;
 
   PhotoMediaType get resolvedMediaType => PhotoMediaType.fromStorage(mediaType);
 
@@ -176,7 +194,7 @@ class PhotoItem {
       motionVideoPath!.isNotEmpty &&
       !motionVideoPath!.startsWith('assets/');
 
-  int get effectiveTakenAtMs => takenAtMs ?? createdAtMs;
+  int get effectiveTakenAtMs => takenAtMs ?? capturedAtEpochMs ?? createdAtMs;
 
   String get displayExifTag {
     final summary = exifSummary?.trim();
@@ -233,6 +251,14 @@ class PhotoItem {
     String? motionVideoPath,
     int? motionDurationMs,
     bool? hasMotionAudio,
+    String? sha256,
+    String? dHash,
+    int? paletteVersion,
+    int? motionWidth,
+    int? motionHeight,
+    int? motionRotation,
+    int? fileSizeBytes,
+    int? capturedAtEpochMs,
   }) {
     return PhotoItem(
       id: id ?? this.id,
@@ -262,6 +288,14 @@ class PhotoItem {
       motionVideoPath: motionVideoPath ?? this.motionVideoPath,
       motionDurationMs: motionDurationMs ?? this.motionDurationMs,
       hasMotionAudio: hasMotionAudio ?? this.hasMotionAudio,
+      sha256: sha256 ?? this.sha256,
+      dHash: dHash ?? this.dHash,
+      paletteVersion: paletteVersion ?? this.paletteVersion,
+      motionWidth: motionWidth ?? this.motionWidth,
+      motionHeight: motionHeight ?? this.motionHeight,
+      motionRotation: motionRotation ?? this.motionRotation,
+      fileSizeBytes: fileSizeBytes ?? this.fileSizeBytes,
+      capturedAtEpochMs: capturedAtEpochMs ?? this.capturedAtEpochMs,
     );
   }
 
@@ -285,14 +319,22 @@ class PhotoItem {
     'presetWhispers': presetWhispers.map((w) => w.toJson()).toList(),
     'dateLabel': dateLabel,
     'createdAtMs': createdAtMs,
-    if (takenAtMs != null) 'takenAtMs': takenAtMs,
-    if (takenTimeSource != null) 'takenTimeSource': takenTimeSource,
-    if (exifSummary != null) 'exifSummary': exifSummary,
-    if (isLightTone != null) 'isLightTone': isLightTone,
-    if (mediaType != null) 'mediaType': mediaType,
-    if (motionVideoPath != null) 'motionVideoPath': motionVideoPath,
-    if (motionDurationMs != null) 'motionDurationMs': motionDurationMs,
-    if (hasMotionAudio != null) 'hasMotionAudio': hasMotionAudio,
+    'takenAtMs': ?takenAtMs,
+    'takenTimeSource': ?takenTimeSource,
+    'exifSummary': ?exifSummary,
+    'isLightTone': ?isLightTone,
+    'mediaType': ?mediaType,
+    'motionVideoPath': ?motionVideoPath,
+    'motionDurationMs': ?motionDurationMs,
+    'hasMotionAudio': ?hasMotionAudio,
+    'sha256': ?sha256,
+    'dHash': ?dHash,
+    if (paletteVersion != 1) 'paletteVersion': paletteVersion,
+    'motionWidth': ?motionWidth,
+    'motionHeight': ?motionHeight,
+    'motionRotation': ?motionRotation,
+    'fileSizeBytes': ?fileSizeBytes,
+    'capturedAtEpochMs': ?capturedAtEpochMs,
   };
 
   factory PhotoItem.fromJson(Map<String, dynamic> json) {
@@ -329,7 +371,7 @@ class PhotoItem {
                   (item) => WhisperNote.fromJson(item as Map<String, dynamic>),
                 )
                 .toList(growable: false),
-      dateLabel: (json['dateLabel'] as String?) ?? '2026.09.19',
+      dateLabel: (json['dateLabel'] as String?) ?? '',
       createdAtMs: (json['createdAtMs'] as num?)?.toInt() ?? 0,
       takenAtMs: (json['takenAtMs'] as num?)?.toInt(),
       takenTimeSource: json['takenTimeSource'] as String?,
@@ -346,6 +388,26 @@ class PhotoItem {
           : null,
       hasMotionAudio: json['hasMotionAudio'] is bool
           ? json['hasMotionAudio'] as bool
+          : null,
+      sha256: json['sha256'] is String ? json['sha256'] as String : null,
+      dHash: json['dHash'] is String ? json['dHash'] as String : null,
+      paletteVersion: json['paletteVersion'] is num
+          ? (json['paletteVersion'] as num).toInt()
+          : 1,
+      motionWidth: json['motionWidth'] is num
+          ? (json['motionWidth'] as num).toInt()
+          : null,
+      motionHeight: json['motionHeight'] is num
+          ? (json['motionHeight'] as num).toInt()
+          : null,
+      motionRotation: json['motionRotation'] is num
+          ? (json['motionRotation'] as num).toInt()
+          : null,
+      fileSizeBytes: json['fileSizeBytes'] is num
+          ? (json['fileSizeBytes'] as num).toInt()
+          : null,
+      capturedAtEpochMs: json['capturedAtEpochMs'] is num
+          ? (json['capturedAtEpochMs'] as num).toInt()
           : null,
     );
   }
@@ -492,7 +554,7 @@ class AlbumModel {
 
   factory AlbumModel.fromJson(Map<String, dynamic> json) {
     final rawPhotos = (json['photos'] as List<dynamic>?) ?? const <dynamic>[];
-    final date = (json['date'] as String?) ?? '2026.09.19';
+    final date = (json['date'] as String?) ?? '';
     final rawBgmPath = json['bgmPath'];
     final rawBgmTitle = json['bgmTitle'];
     final rawCategory = json['category'];
@@ -525,7 +587,13 @@ class AlbumModel {
             (item) => PhotoItem.fromJson(item as Map<String, dynamic>),
           )
           .map(
-            (photo) => photo.dateLabel == '2026.09.19' && date != '2026.09.19'
+            (photo) =>
+                photo.dateLabel == '2026.09.19' &&
+                    photo.takenTimeSource == null &&
+                    photo.takenAtMs == null &&
+                    photo.assetPath.startsWith('assets/') &&
+                    date.isNotEmpty &&
+                    date != '2026.09.19'
                 ? photo.copyWith(dateLabel: date)
                 : photo,
           )

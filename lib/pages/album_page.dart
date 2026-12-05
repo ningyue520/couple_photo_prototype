@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:ui';
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -11,6 +10,8 @@ import '../services/diagnostic_log_service.dart';
 import '../services/media_import_service.dart';
 import '../services/memory_interaction_store.dart';
 import '../services/photo_warmup_service.dart';
+import '../services/vault_service.dart';
+import '../services/vault_store.dart';
 import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
@@ -26,7 +27,10 @@ import '../widgets/spring_pressable.dart';
 import '../widgets/surface_texture_layer.dart';
 import 'album/desk_album_layout.dart';
 import 'memory_player_page.dart';
+import 'photo_compare_page.dart';
 import 'photo_viewer_page.dart';
+import 'quick_triage_page.dart';
+import 'vault_gate_page.dart';
 
 enum AlbumLayoutMode { editorial, grid }
 
@@ -62,6 +66,8 @@ class _AlbumPageState extends State<AlbumPage> {
   double _lastHeroHeight = 320.0;
   bool _isHeaderPinned = false;
   bool _isSelecting = false;
+  bool _isTrashBusy = false;
+  bool _isVaultBusy = false;
   bool _importFlowBusy = false;
   bool _pickingAudio = false;
   final Set<String> _selectedPhotoIds = <String>{};
@@ -337,6 +343,23 @@ class _AlbumPageState extends State<AlbumPage> {
                       ),
                       Divider(height: 1, color: theme.dividerColor),
                       ListTile(
+                        key: const Key('album_quick_triage_tile'),
+                        leading: Icon(Icons.bolt_rounded, color: theme.accent),
+                        title: Text('闪电筛图',
+                            style: TextStyle(color: theme.textPrimary)),
+                        subtitle: Text(
+                          '左滑待删 · 右滑保留 · 上滑心动',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: theme.textSecondary,
+                          ),
+                        ),
+                        onTap: () => Navigator.of(sheetCtx).pop('triage'),
+                      ),
+                      Divider(height: 1, color: theme.dividerColor),
+                      ListTile(
                         leading: Icon(Icons.checklist_rounded,
                             color: theme.accent),
                         title: Text('批量管理相册内照片',
@@ -373,6 +396,8 @@ class _AlbumPageState extends State<AlbumPage> {
       await _showAlbumBgmSheet(album, theme);
     } else if (action == 'play') {
       await _playMemory(album);
+    } else if (action == 'triage') {
+      await _openQuickTriage(album, theme);
     } else if (action == 'select') {
       setState(() {
         _isSelecting = true;
@@ -382,11 +407,18 @@ class _AlbumPageState extends State<AlbumPage> {
       final confirm = await showDialog<bool>(
         context: context,
         builder: (dCtx) => AlertDialog(
-          backgroundColor: theme.surfaceSecondary,
+          backgroundColor: theme.paperFrameBg,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(22),
+            side: BorderSide(
+              color: theme.cardBorderColor,
+              width: theme.cardBorderWidth,
+            ),
+          ),
           title: Text('删除「${album.title}」？',
               style: TextStyle(color: theme.textPrimary, fontSize: 17)),
           content: Text(
-            '相册内 ${album.photos.length} 帧记录也将一并从本地移除。',
+            '相册内 ${album.photos.length} 帧记录将移入 30 天回收站，30 天内随时可恢复。',
             style: TextStyle(color: theme.textSecondary, fontSize: 13.5),
           ),
           actions: <Widget>[
@@ -409,16 +441,394 @@ class _AlbumPageState extends State<AlbumPage> {
         ),
       );
       if (confirm == true && mounted) {
-        final removed = await performAlbumDeletion(
-          context,
-          widget.libraryStore,
-          () => widget.libraryStore.deleteAlbum(album.albumId),
-        );
-        if (removed && mounted) {
-          Navigator.of(context).pop();
+        if (_isTrashBusy) return;
+        _isTrashBusy = true;
+        final messenger = ScaffoldMessenger.maybeOf(context);
+        final safeBottom = MediaQuery.paddingOf(context).bottom;
+        try {
+          final batchId = await widget.libraryStore.softDeleteAlbum(
+            album.albumId,
+          );
+          if (!mounted) return;
+          if (batchId == null) {
+            GlassToast.show(
+              context,
+              '该相册已变化，请稍后重试',
+              theme: theme,
+              icon: Icons.info_outline_rounded,
+            );
+            return;
+          }
+          V3HapticsBridge.trigger('glass_switch');
+          _showTrashUndoBar(
+            messenger: messenger,
+            theme: theme,
+            message: '已将「${album.title}」移入 30 天回收站',
+            batchId: batchId,
+            bottomMargin: safeBottom + 78,
+          );
+          if (Navigator.of(context).canPop()) {
+            Navigator.of(context).pop();
+          }
+        } catch (error) {
+          if (!mounted) return;
+          GlassToast.show(
+            context,
+            _describeTrashFailure(
+              error,
+              fallback: '删除相册失败，原相册已保留，请重试',
+            ),
+            theme: theme,
+            icon: Icons.error_outline_rounded,
+          );
+        } finally {
+          _isTrashBusy = false;
         }
       }
     }
+  }
+
+  Future<void> _openQuickTriage(
+    AlbumModel album,
+    AdaptivePhotoTheme theme,
+  ) async {
+    if (album.photos.isEmpty) {
+      GlassToast.show(
+        context,
+        '请先往这本相册里添加照片哦',
+        theme: theme,
+        icon: Icons.photo_library_outlined,
+      );
+      return;
+    }
+    V3HapticsBridge.trigger('light_tap');
+    final result = await Navigator.of(context).push<QuickTriageResult?>(
+      MaterialPageRoute<QuickTriageResult?>(
+        builder: (_) => QuickTriagePage(
+          albumId: album.albumId,
+          libraryStore: widget.libraryStore,
+          interactionStore: widget.interactionStore,
+        ),
+      ),
+    );
+    if (!mounted || result == null || !result.hasDeletedBatch) return;
+    final latestAlbum = widget.libraryStore.albumById(album.albumId);
+    final remainingMotion = latestAlbum == null
+        ? 0
+        : widget.libraryStore
+              .photosInAlbumFiltered(album.albumId, onlyMotion: true)
+              .length;
+    if (_onlyMotionFilter && remainingMotion == 0) {
+      setState(() {
+        _onlyMotionFilter = false;
+      });
+    }
+    _showTrashUndoBar(
+      messenger: ScaffoldMessenger.maybeOf(context),
+      theme: theme,
+      message: '已将 ${result.deletedCount} 张照片移入 30 天回收站',
+      batchId: result.deletedBatchId!,
+      bottomMargin: MediaQuery.paddingOf(context).bottom + 78,
+    );
+  }
+
+  Future<void> _openCompareSelected(
+    AlbumModel album,
+    AdaptivePhotoTheme theme,
+  ) async {
+    if (_selectedPhotoIds.length != 2) return;
+    final selected = album.photos
+        .where((p) => _selectedPhotoIds.contains(p.id))
+        .toList(growable: false);
+    if (selected.length != 2) return;
+    V3HapticsBridge.trigger('light_tap');
+    String? eliminatedBatchId;
+    String? eliminatedPhotoId;
+    await Navigator.of(context).push<PhotoItem?>(
+      MaterialPageRoute<PhotoItem?>(
+        builder: (_) => PhotoComparePage(
+          photoA: selected[0],
+          photoB: selected[1],
+          albumId: album.albumId,
+          libraryStore: widget.libraryStore,
+          interactionStore: widget.interactionStore,
+          onEliminate: (target) async {
+            final batchId = await widget.libraryStore.softDeletePhotos(
+              albumId: album.albumId,
+              photoIds: <String>[target.id],
+            );
+            if (batchId == null) {
+              throw const AlbumDeletionException(
+                committed: false,
+                cause: 'photo_not_found',
+              );
+            }
+            eliminatedBatchId = batchId;
+            eliminatedPhotoId = target.id;
+          },
+        ),
+      ),
+    );
+    if (!mounted) return;
+    if (eliminatedBatchId == null || eliminatedPhotoId == null) return;
+    final latestAlbum = widget.libraryStore.albumById(album.albumId);
+    final validIds =
+        latestAlbum?.photos.map((p) => p.id).toSet() ?? const <String>{};
+    final remainingMotion = latestAlbum == null
+        ? 0
+        : widget.libraryStore
+              .photosInAlbumFiltered(album.albumId, onlyMotion: true)
+              .length;
+    setState(() {
+      _selectedPhotoIds.remove(eliminatedPhotoId);
+      _selectedPhotoIds.removeWhere((id) => !validIds.contains(id));
+      if (_selectedPhotoIds.isEmpty) {
+        _isSelecting = false;
+      }
+      if (_onlyMotionFilter && remainingMotion == 0) {
+        _onlyMotionFilter = false;
+      }
+    });
+    V3HapticsBridge.trigger('glass_switch');
+    _showTrashUndoBar(
+      messenger: ScaffoldMessenger.maybeOf(context),
+      theme: theme,
+      message: '已将淘汰照片移入 30 天回收站',
+      batchId: eliminatedBatchId!,
+      bottomMargin: MediaQuery.paddingOf(context).bottom + 78,
+    );
+  }
+
+  Future<void> _moveSelectedPhotosToVault(
+    AlbumModel album,
+    AdaptivePhotoTheme theme,
+  ) async {
+    if (_selectedPhotoIds.isEmpty || _isVaultBusy) return;
+    final vaultStore = VaultScope.readMaybeOf(context);
+    if (vaultStore == null) {
+      GlassToast.show(
+        context,
+        '当前环境暂未启用隐私暗室',
+        theme: theme,
+        icon: Icons.lock_outline_rounded,
+      );
+      return;
+    }
+    _isVaultBusy = true;
+    try {
+      if (!vaultStore.isUnlocked) {
+        V3HapticsBridge.trigger('light_tap');
+        await Navigator.of(context).push<bool>(
+          MaterialPageRoute<bool>(
+            builder: (_) => VaultGatePage(
+              libraryStore: widget.libraryStore,
+              interactionStore: widget.interactionStore,
+              vaultStore: vaultStore,
+              popOnUnlock: true,
+            ),
+          ),
+        );
+        if (!mounted || !vaultStore.isUnlocked) return;
+      }
+      final ids = _selectedPhotoIds.toList(growable: false);
+      if (ids.isEmpty) return;
+      final result = await vaultStore.movePhotosToVaultDetailed(
+        libraryStore: widget.libraryStore,
+        interactionStore: widget.interactionStore,
+        sourceAlbumId: album.albumId,
+        photoIds: ids,
+      );
+      if (!mounted) return;
+      if (result.isFailed) {
+        final errorText =
+            (result.errorCode != null && result.errorCode!.trim().isNotEmpty)
+            ? DiagnosticLogService.describeStructuredError(result.errorCode)
+            : (result.message.trim().isNotEmpty
+                  ? result.message.trim()
+                  : '移入隐私暗室失败，请稍后重试');
+        GlassToast.show(
+          context,
+          errorText,
+          theme: theme,
+          icon: Icons.lock_outline_rounded,
+        );
+        return;
+      }
+      if (result.isCompleted && result.count == 0) {
+        GlassToast.show(
+          context,
+          '仅支持将本机导入的照片移入隐私暗室',
+          theme: theme,
+          icon: Icons.info_outline_rounded,
+        );
+        return;
+      }
+      if (result.isInProgress) {
+        V3HapticsBridge.trigger('light_tap');
+        GlassToast.show(
+          context,
+          '迁移尚在处理，将在重试或解锁后自动完成',
+          theme: theme,
+          icon: Icons.hourglass_top_rounded,
+          duration: const Duration(milliseconds: 2400),
+        );
+      } else {
+        V3HapticsBridge.trigger('heart_bloom');
+        GlassToast.show(
+          context,
+          '已移入隐私暗室（${result.count} 张）',
+          theme: theme,
+          icon: Icons.lock_rounded,
+        );
+      }
+      if (widget.libraryStore.albumById(album.albumId) == null) {
+        if (Navigator.of(context).canPop()) {
+          Navigator.of(context).pop();
+        }
+        return;
+      }
+      final remainingMotion = widget.libraryStore
+          .photosInAlbumFiltered(album.albumId, onlyMotion: true)
+          .length;
+      setState(() {
+        _selectedPhotoIds.clear();
+        _isSelecting = false;
+        if (_onlyMotionFilter && remainingMotion == 0) {
+          _onlyMotionFilter = false;
+        }
+      });
+    } on VaultException catch (error) {
+      if (!mounted) return;
+      GlassToast.show(
+        context,
+        error.code == 'busy'
+            ? '暗室操作正在进行，请稍候'
+            : DiagnosticLogService.describeStructuredError(error.code),
+        theme: theme,
+        icon: Icons.lock_outline_rounded,
+      );
+    } catch (_) {
+      if (!mounted) return;
+      final last = vaultStore.lastTransferResult;
+      final errorText =
+          (last?.errorCode != null && last!.errorCode!.trim().isNotEmpty)
+          ? DiagnosticLogService.describeStructuredError(last.errorCode)
+          : (last != null && last.message.trim().isNotEmpty
+                ? last.message.trim()
+                : '移入隐私暗室未完成，原相册已完整保留');
+      GlassToast.show(
+        context,
+        errorText,
+        theme: theme,
+        icon: Icons.lock_outline_rounded,
+      );
+    } finally {
+      _isVaultBusy = false;
+    }
+  }
+
+  String _describeTrashFailure(Object error, {required String fallback}) {
+    if (error is AlbumDeletionException) {
+      if (error.message != null && error.message!.trim().isNotEmpty) {
+        return error.message!.trim();
+      }
+      final cause = error.cause;
+      if (cause is String && cause.trim().isNotEmpty) {
+        return DiagnosticLogService.describeStructuredError(cause);
+      }
+      if (cause is StorageFreezeException &&
+          cause.errorCode != null &&
+          cause.errorCode!.trim().isNotEmpty) {
+        return DiagnosticLogService.describeStructuredError(cause.errorCode);
+      }
+      return error.displayMessage;
+    }
+    if (error is StorageFreezeException &&
+        error.errorCode != null &&
+        error.errorCode!.trim().isNotEmpty) {
+      return DiagnosticLogService.describeStructuredError(error.errorCode);
+    }
+    return fallback;
+  }
+
+  void _showTrashUndoBar({
+    required ScaffoldMessengerState? messenger,
+    required AdaptivePhotoTheme theme,
+    required String message,
+    required String batchId,
+    required double bottomMargin,
+  }) {
+    if (messenger == null) return;
+    messenger.hideCurrentSnackBar();
+    final Color bg = theme.paperFrameBg;
+    final Color fg = theme.textPrimary;
+    final shape = RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(16),
+      side: BorderSide(
+        color: theme.cardBorderColor,
+        width: theme.cardBorderWidth,
+      ),
+    );
+    var undoRunning = false;
+    messenger.showSnackBar(
+      SnackBar(
+        key: const Key('trash_undo_snackbar'),
+        behavior: SnackBarBehavior.floating,
+        margin: EdgeInsets.fromLTRB(16, 0, 16, bottomMargin),
+        duration: const Duration(seconds: 5),
+        persist: false,
+        backgroundColor: bg,
+        shape: shape,
+        content: Text(
+          message,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(color: fg, fontSize: 13),
+        ),
+        action: SnackBarAction(
+          key: const Key('trash_undo_action_btn'),
+          label: '撤销',
+          textColor: theme.accent,
+          onPressed: () {
+            if (undoRunning) return;
+            undoRunning = true;
+            V3HapticsBridge.trigger('light_tap');
+            unawaited(() async {
+              try {
+                final restored = await widget.libraryStore.restoreTrashBatch(
+                  batchId,
+                );
+                if (restored > 0) {
+                  V3HapticsBridge.trigger('heart_bloom');
+                }
+              } catch (error) {
+                messenger.hideCurrentSnackBar();
+                messenger.showSnackBar(
+                  SnackBar(
+                    behavior: SnackBarBehavior.floating,
+                    margin: EdgeInsets.fromLTRB(16, 0, 16, bottomMargin),
+                    duration: const Duration(seconds: 4),
+                    backgroundColor: bg,
+                    shape: shape,
+                    content: Text(
+                      _describeTrashFailure(
+                        error,
+                        fallback: '撤销恢复失败，请稍后重试或前往回收站恢复',
+                      ),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(color: fg, fontSize: 13),
+                    ),
+                  ),
+                );
+              } finally {
+                undoRunning = false;
+              }
+            }());
+          },
+        ),
+      ),
+    );
   }
 
   Future<void> _showAlbumBgmSheet(
@@ -716,11 +1126,18 @@ class _AlbumPageState extends State<AlbumPage> {
     final ok = await showDialog<bool>(
       context: context,
       builder: (dCtx) => AlertDialog(
-        backgroundColor: theme.surfaceSecondary,
+        backgroundColor: theme.paperFrameBg,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(22),
+          side: BorderSide(
+            color: theme.cardBorderColor,
+            width: theme.cardBorderWidth,
+          ),
+        ),
         title: Text('删除这 $count 张照片？',
             style: TextStyle(color: theme.textPrimary, fontSize: 17)),
         content: Text(
-          '它们将从当前相册中永久移除。',
+          '它们将移入 30 天回收站，30 天内可随时恢复。',
           style: TextStyle(color: theme.textSecondary, fontSize: 13.5),
         ),
         actions: <Widget>[
@@ -742,16 +1159,26 @@ class _AlbumPageState extends State<AlbumPage> {
         ],
       ),
     );
-    if (ok != true || !mounted) return;
-    final removed = await performAlbumDeletion(
-      context,
-      widget.libraryStore,
-      () => widget.libraryStore.deletePhotos(
+    if (ok != true || !mounted || _isTrashBusy) return;
+    _isTrashBusy = true;
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    final safeBottom = MediaQuery.paddingOf(context).bottom;
+    final ids = _selectedPhotoIds.toList(growable: false);
+    try {
+      final batchId = await widget.libraryStore.softDeletePhotos(
         albumId: album.albumId,
-        photoIds: _selectedPhotoIds.toList(growable: false),
-      ),
-    );
-    if (removed && mounted) {
+        photoIds: ids,
+      );
+      if (!mounted) return;
+      if (batchId == null) {
+        GlassToast.show(
+          context,
+          '选中照片列表已变化，请重新选择后重试',
+          theme: theme,
+          icon: Icons.info_outline_rounded,
+        );
+        return;
+      }
       final remainingMotion = widget.libraryStore
           .photosInAlbumFiltered(album.albumId, onlyMotion: true)
           .length;
@@ -763,6 +1190,27 @@ class _AlbumPageState extends State<AlbumPage> {
         }
       });
       _scheduleSyncHeaderPinned();
+      V3HapticsBridge.trigger('glass_switch');
+      _showTrashUndoBar(
+        messenger: messenger,
+        theme: theme,
+        message: '已将 $count 张照片移入 30 天回收站',
+        batchId: batchId,
+        bottomMargin: safeBottom + 78,
+      );
+    } catch (error) {
+      if (!mounted) return;
+      GlassToast.show(
+        context,
+        _describeTrashFailure(
+          error,
+          fallback: '移入回收站失败，原照片已保留，请重试',
+        ),
+        theme: theme,
+        icon: Icons.error_outline_rounded,
+      );
+    } finally {
+      _isTrashBusy = false;
     }
   }
 
@@ -1565,30 +2013,35 @@ class _AlbumPageState extends State<AlbumPage> {
               borderRadius: 999,
               rippleColor: theme.accent,
               feedbackStyle: SpringFeedbackStyle.ritual,
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 20,
-                  vertical: 10,
-                ),
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(999),
-                  color: theme.controlActiveBg,
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    Icon(Icons.play_arrow_rounded,
-                        size: 18, color: theme.controlActiveFg),
-                    const SizedBox(width: 4),
-                    Text(
-                      '开启双模式回忆剧场',
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                        color: theme.controlActiveFg,
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 20,
+                    vertical: 10,
+                  ),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(999),
+                    color: theme.controlActiveBg,
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Icon(Icons.play_arrow_rounded,
+                          size: 18, color: theme.controlActiveFg),
+                      const SizedBox(width: 4),
+                      Text(
+                        '开启双模式回忆剧场',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: theme.controlActiveFg,
+                        ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -1598,173 +2051,433 @@ class _AlbumPageState extends State<AlbumPage> {
     );
   }
 
+  Future<void> _openSelectionMoreMenu(
+    AlbumModel album,
+    AdaptivePhotoTheme theme,
+  ) async {
+    V3HapticsBridge.trigger('light_tap');
+    final count = _selectedPhotoIds.length;
+    final bool canSetCover = count == 1;
+    final bool canCompare = count == 2;
+    final bool hasSelection = count > 0;
+    final Color shadowInk =
+        theme.isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
+
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (sheetCtx) {
+        final maxSheetHeight =
+            (MediaQuery.sizeOf(sheetCtx).height * 0.85).clamp(240.0, 520.0);
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: maxSheetHeight),
+              child: Container(
+                key: const Key('album_selection_more_sheet'),
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                decoration: BoxDecoration(
+                  color: theme.paperFrameBg,
+                  borderRadius: BorderRadius.circular(24),
+                  border: Border.all(
+                    color: theme.cardBorderColor,
+                    width: theme.cardBorderWidth,
+                  ),
+                  boxShadow: <BoxShadow>[
+                    BoxShadow(
+                      color: shadowInk.withValues(
+                        alpha: theme.isLight ? 0.08 : 0.30,
+                      ),
+                      blurRadius: 24,
+                      offset: const Offset(0, 8),
+                    ),
+                  ],
+                ),
+                child: Material(
+                  type: MaterialType.transparency,
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        ListTile(
+                          key: const Key('album_compare_btn'),
+                          leading: Icon(
+                            Icons.compare_rounded,
+                            color: canCompare
+                                ? theme.accent
+                                : theme.textSecondary.withValues(alpha: 0.48),
+                          ),
+                          title: Text(
+                            '双图对比',
+                            style: TextStyle(
+                              color: canCompare
+                                  ? theme.textPrimary
+                                  : theme.textSecondary.withValues(alpha: 0.55),
+                              fontWeight:
+                                  canCompare ? FontWeight.w600 : FontWeight.w400,
+                            ),
+                          ),
+                          subtitle: Text(
+                            canCompare
+                                ? '同步 5× 放大对比所选 2 张照片'
+                                : '请正好选中 2 张照片以开启对比',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: theme.textSecondary,
+                            ),
+                          ),
+                          onTap: () => Navigator.of(sheetCtx).pop(
+                            canCompare ? 'compare' : 'compare_disabled',
+                          ),
+                        ),
+                        Divider(height: 1, color: theme.dividerColor),
+                        ListTile(
+                          key: const Key('album_selection_batch_edit_tile'),
+                          leading: Icon(
+                            Icons.edit_note_rounded,
+                            color: hasSelection
+                                ? theme.accent
+                                : theme.textSecondary.withValues(alpha: 0.48),
+                          ),
+                          title: Text(
+                            '批量整理',
+                            style: TextStyle(
+                              color: hasSelection
+                                  ? theme.textPrimary
+                                  : theme.textSecondary.withValues(alpha: 0.55),
+                            ),
+                          ),
+                          subtitle: Text(
+                            hasSelection
+                                ? '统一修改所选 $count 张照片的地点与日期'
+                                : '请先选中至少 1 张照片',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: theme.textSecondary,
+                            ),
+                          ),
+                          onTap: () => Navigator.of(sheetCtx).pop(
+                            hasSelection ? 'batch_edit' : 'none_selected',
+                          ),
+                        ),
+                        Divider(height: 1, color: theme.dividerColor),
+                        ListTile(
+                          key: const Key('album_selection_triage_tile'),
+                          leading: Icon(
+                            Icons.bolt_rounded,
+                            color: theme.accent,
+                          ),
+                          title: Text(
+                            '闪电筛图',
+                            style: TextStyle(color: theme.textPrimary),
+                          ),
+                          subtitle: Text(
+                            '左滑待删 · 右滑保留 · 上滑心动',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: theme.textSecondary,
+                            ),
+                          ),
+                          onTap: () => Navigator.of(sheetCtx).pop('triage'),
+                        ),
+                        Divider(height: 1, color: theme.dividerColor),
+                        ListTile(
+                          key: const Key('album_move_to_vault_btn'),
+                          leading: Icon(
+                            Icons.lock_outline_rounded,
+                            color: hasSelection
+                                ? theme.accent
+                                : theme.textSecondary.withValues(alpha: 0.48),
+                          ),
+                          title: Text(
+                            '移入隐私暗室',
+                            style: TextStyle(
+                              color: hasSelection
+                                  ? theme.textPrimary
+                                  : theme.textSecondary.withValues(alpha: 0.55),
+                            ),
+                          ),
+                          subtitle: Text(
+                            hasSelection
+                                ? '硬件级加密迁移所选 $count 张照片'
+                                : '请先选中至少 1 张照片',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: theme.textSecondary,
+                            ),
+                          ),
+                          onTap: () => Navigator.of(sheetCtx).pop(
+                            hasSelection ? 'vault' : 'none_selected',
+                          ),
+                        ),
+                        if (canSetCover) ...<Widget>[
+                          Divider(height: 1, color: theme.dividerColor),
+                          ListTile(
+                            key: const Key('album_selection_set_cover_tile'),
+                            leading: Icon(
+                              Icons.photo_album_outlined,
+                              color: theme.accent,
+                            ),
+                            title: Text(
+                              '设为封面',
+                              style: TextStyle(color: theme.textPrimary),
+                            ),
+                            onTap: () =>
+                                Navigator.of(sheetCtx).pop('set_cover'),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+
+    if (!mounted || action == null) return;
+    if (action == 'compare') {
+      await _openCompareSelected(album, theme);
+    } else if (action == 'compare_disabled') {
+      GlassToast.show(
+        context,
+        '请正好选择 2 张照片以开启双图对比',
+        theme: theme,
+        icon: Icons.compare_rounded,
+      );
+    } else if (action == 'none_selected') {
+      GlassToast.show(
+        context,
+        '请先勾选至少 1 张照片',
+        theme: theme,
+        icon: Icons.info_outline_rounded,
+      );
+    } else if (action == 'batch_edit') {
+      await _batchEditSelectedPhotos(album, theme);
+    } else if (action == 'triage') {
+      await _openQuickTriage(album, theme);
+    } else if (action == 'vault') {
+      await _moveSelectedPhotosToVault(album, theme);
+    } else if (action == 'set_cover' && _selectedPhotoIds.length == 1) {
+      widget.libraryStore.setAlbumCover(
+        albumId: album.albumId,
+        photoId: _selectedPhotoIds.first,
+      );
+      V3HapticsBridge.trigger('light_tap');
+      setState(() {
+        _selectedPhotoIds.clear();
+        _isSelecting = false;
+      });
+      GlassToast.show(
+        context,
+        '已设为「${album.title}」封面',
+        theme: theme,
+        icon: Icons.check_circle_outline_rounded,
+      );
+    }
+  }
+
   Widget _buildSelectionBottomBar(
     AlbumModel album,
     AdaptivePhotoTheme theme,
   ) {
     final count = _selectedPhotoIds.length;
     final compact = MediaQuery.sizeOf(context).width <= 350;
-    final buttonHPad = compact ? 7.5 : 10.0;
-    final buttonFontSize = compact ? 11.5 : 12.0;
-    final buttonGap = compact ? 4.0 : 6.0;
+    final buttonHPad = compact ? 9.5 : 12.0;
+    final buttonFontSize = compact ? 11.8 : 12.5;
+    final buttonGap = compact ? 5.0 : 7.0;
+    final Color shadowInk =
+        theme.isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
 
     return MediaQuery.withClampedTextScaling(
       maxScaleFactor: 1.15,
-      child: LiquidGlassContainer(
-        theme: theme,
-        borderRadius: 999,
-        blurSigma: 12,
-        fillColor: theme.glassFillElevated,
+      child: Container(
+        key: const Key('album_selection_bottom_bar'),
         padding: EdgeInsets.symmetric(
-          horizontal: compact ? 10 : 14,
+          horizontal: compact ? 12 : 14,
           vertical: 8,
         ),
-        child: Row(
-          children: <Widget>[
-            Text(
-              '已选 $count 帧',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: compact ? 11.8 : 12.5,
-                fontWeight: FontWeight.w500,
-                color: theme.textPrimary,
-              ),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(999),
+          color: theme.glassFillElevated,
+          border: Border.all(
+            color: theme.cardBorderColor,
+            width: theme.cardBorderWidth,
+          ),
+          boxShadow: <BoxShadow>[
+            BoxShadow(
+              color: shadowInk.withValues(alpha: theme.isLight ? 0.08 : 0.30),
+              blurRadius: 20,
+              offset: const Offset(0, 6),
             ),
-            SizedBox(width: compact ? 6 : 8),
-            Expanded(
-              child: Align(
-                alignment: Alignment.centerRight,
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
+          ],
+        ),
+        child: Material(
+          type: MaterialType.transparency,
+          child: Row(
+            children: <Widget>[
+              Text(
+                '已选 $count 帧',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: compact ? 11.8 : 12.5,
+                  fontWeight: FontWeight.w500,
+                  color: theme.textPrimary,
+                  fontFeatures: ThemeTypography.tabularFigures,
+                ),
+              ),
+              SizedBox(width: compact ? 6 : 8),
+              Expanded(
+                child: Align(
                   alignment: Alignment.centerRight,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      if (count == 1) ...<Widget>[
-                        SpringPressable(
-                          onTap: () {
-                            widget.libraryStore.setAlbumCover(
-                              albumId: album.albumId,
-                              photoId: _selectedPhotoIds.first,
-                            );
-                            V3HapticsBridge.trigger('light_tap');
-                            setState(() {
-                              _selectedPhotoIds.clear();
-                              _isSelecting = false;
-                            });
-                          },
-                          borderRadius: 999,
-                          rippleColor: theme.accent,
-                          child: Container(
-                            padding: EdgeInsets.symmetric(
-                              horizontal: buttonHPad,
-                              vertical: 7,
-                            ),
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(999),
-                              color: theme.accent.withValues(alpha: 0.18),
-                            ),
-                            child: Text(
-                              '设为封面',
-                              style: TextStyle(
-                                fontSize: buttonFontSize,
-                                color: theme.accent,
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerRight,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Semantics(
+                          button: true,
+                          label: '移入相册',
+                          child: Tooltip(
+                            message: '移入相册',
+                            child: SpringPressable(
+                              key: const Key('album_selection_move_btn'),
+                              onTap: count == 0
+                                  ? () {}
+                                  : () => _moveSelectedPhotos(album, theme),
+                              borderRadius: 999,
+                              rippleColor: theme.accent,
+                              child: Container(
+                                padding: EdgeInsets.symmetric(
+                                  horizontal: buttonHPad,
+                                  vertical: 7,
+                                ),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(999),
+                                  color: count == 0
+                                      ? theme.controlActiveBg
+                                          .withValues(alpha: 0.35)
+                                      : theme.controlActiveBg,
+                                ),
+                                child: Text(
+                                  '移入相册',
+                                  style: TextStyle(
+                                    fontSize: buttonFontSize,
+                                    fontWeight: FontWeight.w600,
+                                    color: theme.controlActiveFg,
+                                  ),
+                                ),
                               ),
                             ),
                           ),
                         ),
                         SizedBox(width: buttonGap),
+                        Semantics(
+                          button: true,
+                          label: '删除',
+                          child: Tooltip(
+                            message: '删除所选照片',
+                            child: SpringPressable(
+                              key: const Key('album_selection_delete_btn'),
+                              onTap: count == 0
+                                  ? () {}
+                                  : () => _deleteSelectedPhotos(album, theme),
+                              borderRadius: 999,
+                              rippleColor: theme.dangerColor,
+                              child: Container(
+                                padding: EdgeInsets.symmetric(
+                                  horizontal: buttonHPad,
+                                  vertical: 7,
+                                ),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(999),
+                                  color: theme.dangerColor.withValues(
+                                    alpha: count == 0 ? 0.10 : 0.16,
+                                  ),
+                                ),
+                                child: Text(
+                                  '删除',
+                                  style: TextStyle(
+                                    fontSize: buttonFontSize,
+                                    fontWeight: FontWeight.w500,
+                                    color: count == 0
+                                        ? theme.textSecondary
+                                        : theme.dangerColor,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        SizedBox(width: buttonGap),
+                        Semantics(
+                          button: true,
+                          label: '更多操作',
+                          child: Tooltip(
+                            message: '更多操作',
+                            child: SpringPressable(
+                              key: const Key('album_selection_more_btn'),
+                              onTap: () =>
+                                  _openSelectionMoreMenu(album, theme),
+                              borderRadius: 999,
+                              rippleColor: theme.accent,
+                              child: Container(
+                                padding: EdgeInsets.symmetric(
+                                  horizontal: compact ? 9 : 11,
+                                  vertical: 7,
+                                ),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(999),
+                                  color: theme.cardSurfaceBg,
+                                  border: Border.all(
+                                    color: theme.cardBorderColor,
+                                    width: theme.cardBorderWidth,
+                                  ),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    Text(
+                                      '更多',
+                                      style: TextStyle(
+                                        fontSize: buttonFontSize,
+                                        fontWeight: FontWeight.w500,
+                                        color: theme.textPrimary,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 2),
+                                    Icon(
+                                      Icons.more_horiz_rounded,
+                                      size: compact ? 14 : 15,
+                                      color: theme.textPrimary,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
                       ],
-                      SpringPressable(
-                        onTap: count == 0
-                            ? () {}
-                            : () => _batchEditSelectedPhotos(album, theme),
-                        borderRadius: 999,
-                        rippleColor: theme.accent,
-                        child: Container(
-                          padding: EdgeInsets.symmetric(
-                            horizontal: buttonHPad,
-                            vertical: 7,
-                          ),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(999),
-                            color: theme.cardSurfaceBg,
-                            border: Border.all(color: theme.cardBorderColor),
-                          ),
-                          child: Text(
-                            '整理',
-                            style: TextStyle(
-                              fontSize: buttonFontSize,
-                              color: count == 0
-                                  ? theme.textSecondary
-                                  : theme.textPrimary,
-                            ),
-                          ),
-                        ),
-                      ),
-                      SizedBox(width: buttonGap),
-                      SpringPressable(
-                        onTap: count == 0
-                            ? () {}
-                            : () => _moveSelectedPhotos(album, theme),
-                        borderRadius: 999,
-                        rippleColor: theme.accent,
-                        child: Container(
-                          padding: EdgeInsets.symmetric(
-                            horizontal: compact ? 8.5 : 11,
-                            vertical: 7,
-                          ),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(999),
-                            color: count == 0
-                                ? theme.controlActiveBg.withValues(alpha: 0.35)
-                                : theme.controlActiveBg,
-                          ),
-                          child: Text(
-                            '移动',
-                            style: TextStyle(
-                              fontSize: compact ? 11.5 : 12.5,
-                              fontWeight: FontWeight.w600,
-                              color: theme.controlActiveFg,
-                            ),
-                          ),
-                        ),
-                      ),
-                      SizedBox(width: buttonGap),
-                      SpringPressable(
-                        onTap: count == 0
-                            ? () {}
-                            : () => _deleteSelectedPhotos(album, theme),
-                        borderRadius: 999,
-                        rippleColor: theme.dangerColor,
-                        child: Container(
-                          padding: EdgeInsets.symmetric(
-                            horizontal: buttonHPad,
-                            vertical: 7,
-                          ),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(999),
-                            color: theme.dangerColor
-                                .withValues(alpha: count == 0 ? 0.12 : 0.2),
-                          ),
-                          child: Text(
-                            '删除',
-                            style: TextStyle(
-                              fontSize: compact ? 11.5 : 12.5,
-                              color: count == 0
-                                  ? theme.textSecondary
-                                  : theme.dangerColor,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
+                    ),
                   ),
                 ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -2021,12 +2734,7 @@ class _AlbumModeHeaderDelegate extends SliverPersistentHeaderDelegate {
       ),
     );
     if (!pinned) return bar;
-    return ClipRect(
-      child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
-        child: bar,
-      ),
-    );
+    return RepaintBoundary(child: bar);
   }
 
   Widget _buildSegment(

@@ -762,6 +762,10 @@ void main() {
       (tester) async {
         final storage = <String, String>{};
         messenger.setMockMethodCallHandler(_storageChannel, (call) async {
+          if (call.method == 'enterStorageFreeze' ||
+              call.method == 'exitStorageFreeze') {
+            return true;
+          }
           final fileName = resolveStorageFile(call.arguments);
           if (call.method == 'read') return storage[fileName];
           if (call.method == 'write') {
@@ -961,6 +965,10 @@ void main() {
         await _pumpFrames(tester, 400);
 
         await tester.tap(find.byKey(const Key('settings_export_backup_btn')));
+        await _pumpFrames(tester, 250);
+        await tester.tap(
+          find.byKey(const Key('backup_export_passphrase_confirm_btn')),
+        );
         await _pumpFrames(tester, 150);
 
         // 校验正在导出横幅出现 & 实时进度更新
@@ -1004,6 +1012,10 @@ void main() {
       (tester) async {
         final storage = <String, String>{};
         messenger.setMockMethodCallHandler(_storageChannel, (call) async {
+          if (call.method == 'enterStorageFreeze' ||
+              call.method == 'exitStorageFreeze') {
+            return true;
+          }
           final fileName = resolveStorageFile(call.arguments);
           if (call.method == 'read') return storage[fileName];
           if (call.method == 'write') {
@@ -1117,6 +1129,10 @@ void main() {
           }),
         };
         messenger.setMockMethodCallHandler(_storageChannel, (call) async {
+          if (call.method == 'enterStorageFreeze' ||
+              call.method == 'exitStorageFreeze') {
+            return true;
+          }
           final fileName = resolveStorageFile(call.arguments);
           if (call.method == 'read') return storage[fileName];
           if (call.method == 'write') {
@@ -1218,7 +1234,10 @@ void main() {
         expect(commitCalls, hasLength(1));
         expect(
           commitCalls.single.arguments,
-          equals(<String, dynamic>{'sessionId': 'sess-commit-999'}),
+          equals(<String, dynamic>{
+            'sessionId': 'sess-commit-999',
+            'replaceLocalVault': false,
+          }),
         );
         expect(restoredCallbackCount, 1);
         expect(libraryStore.coupleLabel, '恢复成功的新名字');

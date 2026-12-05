@@ -1153,6 +1153,10 @@ void main() {
         await _pumpFrames(tester, 400);
 
         await tester.tap(find.byKey(const Key('settings_export_backup_btn')));
+        await _pumpFrames(tester, 250);
+        await tester.tap(
+          find.byKey(const Key('backup_export_passphrase_confirm_btn')),
+        );
         await _pumpFrames(tester, 350);
         expect(
           find.text('已导出 2 本相册 · 8 张照片（含 2 张动态） · 含 2 首专属配乐'),

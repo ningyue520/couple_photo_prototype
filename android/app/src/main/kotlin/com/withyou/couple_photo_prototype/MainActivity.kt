@@ -19,6 +19,7 @@ import android.media.SoundPool
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -28,26 +29,60 @@ import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.WindowManager
 import io.flutter.FlutterInjector
-import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
+import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import org.json.JSONObject
 import java.io.File
+import java.io.RandomAccessFile
 import java.util.Collections
 import java.util.concurrent.Executors
 import kotlin.math.abs
 
-class MainActivity : FlutterActivity() {
+class MainActivity : FlutterFragmentActivity() {
     companion object {
         // A recreated Activity can overlap writes from the previous instance.
         private val storageExecutor = Executors.newSingleThreadExecutor()
+        // Dedicated single-thread executor for enter/exitStorageFreeze so UI thread never blocks on 10s lock wait.
+        private val freezeExecutor = Executors.newSingleThreadExecutor()
+        private val storageGate = StorageMaintenanceGate()
+        private val VALID_STORAGE_FILE_NAME_REGEX = Regex("^(?:library_state|memories_state|rituals_state|widget_snapshot)\\.json$")
+
+        /**
+         * 严格白名单校验存储文件名（纯函数，支持 JVM 单测直接调用）：
+         * - `raw == null` 向后兼容默认返回 `"memories_state.json"`；
+         * - 仅放行 `library_state.json` / `memories_state.json` / `rituals_state.json` / `widget_snapshot.json`，
+         *   彻底拒绝暗室文件（`vault_header.json` / `vault_state_*.enc` / `.vault_hmac_fallback`）、事务日志（`restore_tx.json`）及路径穿越。
+         */
+        internal fun validateStorageFileName(raw: String?): String? {
+            if (raw == null) return "memories_state.json"
+            val safe = raw.trim()
+            if (safe.isEmpty() || safe.length > 64) return null
+            if (safe == "." || safe == ".." || safe.contains('/') || safe.contains('\\') || safe.contains("..")) {
+                return null
+            }
+            return if (VALID_STORAGE_FILE_NAME_REGEX.matches(safe)) safe else null
+        }
     }
 
-    private val mediaImport by lazy { MediaImportController(this) }
-    private val audioImport by lazy { AudioImportController(this) }
+    private val mediaImport by lazy { MediaImportController(this, storageGate) }
+    private val audioImport by lazy {
+        AudioImportController(this) { block -> storageGate.withSharedAccess(block) }
+    }
     private val postcardExport by lazy { PostcardExportController(this) }
-    private val backupArchive by lazy { BackupArchiveController(this, storageExecutor) }
+    private val backupArchive by lazy {
+        BackupArchiveController(
+            activity = this,
+            storageExecutor = storageExecutor,
+            sharedStorageGuard = { block -> storageGate.withSharedAccess(block) },
+            exclusiveStorageGuard = { block -> storageGate.withExclusiveAccess(block) },
+            onClearThumbCache = { MediaFingerprintAndThumbEngine.clearThumbCache(this) },
+            onVaultReplaced = { runOnUiThread { vaultController.onVaultReplacedByBackupRestore() } },
+        )
+    }
+    private val vaultController by lazy { VaultSecurityController(this, storageGate) }
     private var motionPlayer: MotionVideoPlayerController? = null
 
     private var tiltEvents: EventChannel.EventSink? = null
@@ -83,6 +118,7 @@ class MainActivity : FlutterActivity() {
                     soundEvents?.success(mapOf("type" to "audio_focus_gained"))
                 }
                 AudioManager.AUDIOFOCUS_LOSS -> {
+                    wantsAmbient = false
                     interruptPlayback()
                     soundEvents?.success(mapOf("type" to "audio_focus_lost"))
                 }
@@ -98,6 +134,41 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 冷启动第一时间清理明文解密暂存并通过 storageExecutor 优先自愈未完成的整库恢复事务（先于一切 Dart 存储读写）
+        val appContext = applicationContext
+        val appFilesDir = filesDir
+        val appCacheDir = cacheDir
+        storageExecutor.execute {
+            try {
+                BackupArchiveController.purgeDecryptedStagingFiles(appCacheDir, includeExportTemp = true)
+                if (File(appFilesDir, BackupArchiveEngine.RESTORE_TX_FILE_NAME).isFile) {
+                    val outcome = storageGate.withExclusiveAccess {
+                        BackupArchiveController.recoverIncompleteRestoreDetailed(appFilesDir)
+                    }
+                    if (outcome.handled) {
+                        MediaFingerprintAndThumbEngine.clearThumbCache(appContext)
+                    }
+                    if (outcome.status == BackupArchiveEngine.TxRecoveryStatus.ROLLBACK_INCOMPLETE) {
+                        ErrorClassifier.DiagnosticRing.record(
+                            "backup",
+                            "cold_recover",
+                            ErrorClassifier.CODE_ROLLBACK_INCOMPLETE,
+                        )
+                    }
+                } else {
+                    val leftoverRbTmp = File(appFilesDir, BackupArchiveEngine.RESTORE_RB_TMP_DIR_NAME)
+                    if (leftoverRbTmp.exists()) {
+                        try { leftoverRbTmp.deleteRecursively() } catch (_: Exception) {}
+                    }
+                }
+            } catch (error: Exception) {
+                ErrorClassifier.DiagnosticRing.record(
+                    "backup",
+                    "cold_recover",
+                    ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR),
+                )
+            }
+        }
         mediaImport.restore(savedInstanceState)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
             window.decorView.setRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_HIGH)
@@ -210,73 +281,142 @@ class MainActivity : FlutterActivity() {
             }
         }
         MethodChannel(messenger, "couple_photo_prototype/storage").setMethodCallHandler { call, result ->
-            val fileName = sanitizeStorageFileName(call.argument<String>("fileName"))
             when (call.method) {
-                "read" -> storageExecutor.execute {
-                    val file = File(filesDir, fileName)
-                    val backup = File(filesDir, "$fileName.bak")
-                    try {
-                        val outcome = readStateWithBackup(file, backup)
-                        runOnUiThread {
-                            if (outcome.hasError) {
-                                result.error("READ_FAILED", "Could not read the saved state.", null)
-                            } else {
-                                result.success(outcome.content)
+                "read" -> {
+                    val fileName = sanitizeStorageFileName(call.argument<String>("fileName"))
+                    if (fileName == null) {
+                        ErrorClassifier.DiagnosticRing.record("storage", "read", ErrorClassifier.CODE_INVALID_FILE_NAME)
+                        result.error(ErrorClassifier.CODE_INVALID_FILE_NAME, "Invalid storage file name.", null)
+                        return@setMethodCallHandler
+                    }
+                    storageExecutor.execute {
+                        val file = File(filesDir, fileName)
+                        val backup = File(filesDir, "$fileName.bak")
+                        try {
+                            val outcome = storageGate.withSharedAccess {
+                                readStateWithBackup(file, backup)
+                            }
+                            runOnUiThread {
+                                if (outcome.hasError) {
+                                    result.error("READ_FAILED", "Could not read the saved state.", null)
+                                } else {
+                                    result.success(outcome.content)
+                                }
+                            }
+                        } catch (error: Throwable) {
+                            val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
+                            lastStorageError = code
+                            ErrorClassifier.DiagnosticRing.record("storage", "read", code)
+                            runOnUiThread {
+                                result.error(
+                                    if (code == ErrorClassifier.CODE_RESTORE_IN_PROGRESS) code else "READ_FAILED",
+                                    "Could not read the saved state.",
+                                    null,
+                                )
                             }
                         }
-                    } catch (error: Throwable) {
-                        val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
-                        lastStorageError = code
-                        ErrorClassifier.DiagnosticRing.record("storage", "read", code)
-                        runOnUiThread {
-                            result.error("READ_FAILED", "Could not read the saved state.", null)
+                    }
+                }
+                "readDetailed" -> {
+                    val fileName = sanitizeStorageFileName(call.argument<String>("fileName"))
+                    if (fileName == null) {
+                        ErrorClassifier.DiagnosticRing.record("storage", "read_detailed", ErrorClassifier.CODE_INVALID_FILE_NAME)
+                        result.success(
+                            mapOf(
+                                "ok" to false,
+                                "errorCode" to ErrorClassifier.CODE_INVALID_FILE_NAME,
+                                "recoveredFromBackup" to false,
+                            ),
+                        )
+                        return@setMethodCallHandler
+                    }
+                    storageExecutor.execute {
+                        val file = File(filesDir, fileName)
+                        val backup = File(filesDir, "$fileName.bak")
+                        try {
+                            val outcome = storageGate.withSharedAccess {
+                                readStateWithBackup(file, backup)
+                            }
+                            runOnUiThread {
+                                if (outcome.hasError) {
+                                    result.success(
+                                        mapOf(
+                                            "ok" to false,
+                                            "errorCode" to ErrorClassifier.CODE_CORRUPT_STATE,
+                                            "recoveredFromBackup" to false,
+                                        ),
+                                    )
+                                } else {
+                                    val payload = mutableMapOf<String, Any?>(
+                                        "ok" to true,
+                                        "recoveredFromBackup" to outcome.recoveredFromBackup,
+                                    )
+                                    if (outcome.content != null) {
+                                        payload["content"] = outcome.content
+                                    }
+                                    result.success(payload)
+                                }
+                            }
+                        } catch (error: Throwable) {
+                            val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
+                            lastStorageError = code
+                            ErrorClassifier.DiagnosticRing.record("storage", "read_detailed", code)
+                            runOnUiThread {
+                                result.success(
+                                    mapOf(
+                                        "ok" to false,
+                                        "errorCode" to code,
+                                        "recoveredFromBackup" to false,
+                                    ),
+                                )
+                            }
                         }
                     }
                 }
                 "write" -> {
+                    val fileName = sanitizeStorageFileName(call.argument<String>("fileName"))
+                    if (fileName == null) {
+                        ErrorClassifier.DiagnosticRing.record("storage", "write", ErrorClassifier.CODE_INVALID_FILE_NAME)
+                        result.error(ErrorClassifier.CODE_INVALID_FILE_NAME, "Invalid storage file name.", null)
+                        return@setMethodCallHandler
+                    }
                     val content = call.argument<String>("content")
                     if (content == null) {
                         result.success(false)
                         return@setMethodCallHandler
                     }
                     storageExecutor.execute {
-                        val file = File(filesDir, fileName)
-                        val backup = File(filesDir, "$fileName.bak")
-                        val temporary = File(filesDir, "$fileName.tmp")
-                        val backupTemp = File(filesDir, "$fileName.bak.tmp")
-                        val success = try {
-                            if (file.exists() && file.length() > 0L) {
-                                try {
-                                    val existing = file.readText(Charsets.UTF_8)
-                                    if (isValidJsonObject(existing)) {
-                                        backupTemp.outputStream().use { stream ->
-                                            stream.write(existing.toByteArray(Charsets.UTF_8))
-                                            stream.fd.sync()
-                                        }
-                                        Os.rename(backupTemp.absolutePath, backup.absolutePath)
-                                    }
-                                } catch (_: Exception) {
-                                    backupTemp.delete()
-                                }
-                            }
-                            temporary.outputStream().use { stream ->
-                                stream.write(content.toByteArray(Charsets.UTF_8))
-                                stream.fd.sync()
-                            }
-                            Os.rename(temporary.absolutePath, file.absolutePath)
-                            lastStorageError = null
-                            true
-                        } catch (error: Throwable) {
-                            val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
-                            lastStorageError = code
-                            ErrorClassifier.DiagnosticRing.record("storage", "write", code)
-                            temporary.delete()
-                            backupTemp.delete()
-                            false
-                        }
-                        runOnUiThread { result.success(success) }
+                        val errorCode = writeStateAtomic(fileName, content)
+                        runOnUiThread { result.success(errorCode == null) }
                     }
                 }
+                "writeDetailed" -> {
+                    val fileName = sanitizeStorageFileName(call.argument<String>("fileName"))
+                    if (fileName == null) {
+                        ErrorClassifier.DiagnosticRing.record("storage", "write_detailed", ErrorClassifier.CODE_INVALID_FILE_NAME)
+                        result.success(mapOf("ok" to false, "errorCode" to ErrorClassifier.CODE_INVALID_FILE_NAME))
+                        return@setMethodCallHandler
+                    }
+                    val content = call.argument<String>("content")
+                    if (content == null) {
+                        result.success(mapOf("ok" to false, "errorCode" to ErrorClassifier.CODE_IO_ERROR))
+                        return@setMethodCallHandler
+                    }
+                    storageExecutor.execute {
+                        val errorCode = writeStateAtomic(fileName, content)
+                        runOnUiThread {
+                            if (errorCode == null) {
+                                result.success(mapOf("ok" to true))
+                            } else {
+                                result.success(mapOf("ok" to false, "errorCode" to errorCode))
+                            }
+                        }
+                    }
+                }
+                "enterStorageFreeze" -> dispatchEnterStorageFreeze(result)
+                "exitStorageFreeze" -> dispatchExitStorageFreeze(result)
+                "getDeviceMemoryTier" -> result.success(MediaFingerprintAndThumbEngine.getDeviceMemoryTier(this).toMap())
+                "runStorageHealthAudit" -> dispatchStorageHealthAudit(call, result)
                 else -> result.notImplemented()
             }
         }
@@ -309,12 +449,16 @@ class MainActivity : FlutterActivity() {
             when (call.method) {
                 "pickPhotos" -> {
                     val spaceSaver = call.argument<Boolean>("spaceSaver") ?: false
-                    mediaImport.pick(result, false, spaceSaver)
+                    val maxCount = call.argument<Number>("maxCount")?.toInt()
+                        ?: MediaImportController.MAX_IMPORT_PHOTOS
+                    mediaImport.pick(result, false, spaceSaver, maxCount)
                 }
                 "capturePhoto" -> mediaImport.capture(result, false)
                 "pickPhotosDetailed" -> {
                     val spaceSaver = call.argument<Boolean>("spaceSaver") ?: false
-                    mediaImport.pick(result, true, spaceSaver)
+                    val maxCount = call.argument<Number>("maxCount")?.toInt()
+                        ?: MediaImportController.MAX_IMPORT_PHOTOS
+                    mediaImport.pick(result, true, spaceSaver, maxCount)
                 }
                 "capturePhotoDetailed" -> mediaImport.capture(result, true)
                 "listPendingImports" -> mediaImport.pending(result)
@@ -323,12 +467,47 @@ class MainActivity : FlutterActivity() {
                 "pickAudio" -> audioImport.pick(result)
                 "exportDiagnostics" -> result.success(ErrorClassifier.DiagnosticRing.snapshot())
                 "saveImageToGallery" -> postcardExport.save(
-                    call.argument<ByteArray>("bytes"), call.argument<String>("fileName"), result
+                    call.argument<ByteArray>("bytes"),
+                    call.argument<String>("fileName"),
+                    result,
                 )
                 "shareImage" -> postcardExport.share(
-                    call.argument<ByteArray>("bytes"), call.argument<String>("fileName"),
-                    call.argument<String>("text"), result
+                    call.argument<ByteArray>("bytes"),
+                    call.argument<String>("fileName"),
+                    call.argument<String>("text"),
+                    result,
                 )
+                "saveFileToGallery" -> postcardExport.saveFileToGallery(
+                    tempFilePath = call.argument<String>("filePath"),
+                    rawName = call.argument<String>("fileName") ?: call.argument<String>("displayName"),
+                    mimeType = call.argument<String>("mimeType"),
+                    result = result,
+                )
+                "shareFile" -> postcardExport.shareFile(
+                    tempFilePath = call.argument<String>("filePath"),
+                    rawName = call.argument<String>("fileName"),
+                    mimeType = call.argument<String>("mimeType"),
+                    shareText = call.argument<String>("text"),
+                    result = result,
+                )
+                "getOrBuildThumbnail" -> mediaImport.getOrBuildThumbnail(
+                    path = call.argument<String>("path"),
+                    sha256 = call.argument<String>("sha256"),
+                    maxEdge = call.argument<Number>("maxEdge")?.toInt()
+                        ?: MediaFingerprintAndThumbEngine.DEFAULT_THUMB_SHORT_EDGE,
+                    result = result,
+                )
+                "purgeOrphanMedia" -> mediaImport.purgeOrphanMedia(
+                    activePaths = call.argument<List<*>>("activePaths")?.mapNotNull { it as? String },
+                    dryRun = call.argument<Boolean>("dryRun") ?: false,
+                    result = result,
+                )
+                "getPendingImportFiles" -> mediaImport.getPendingImportFiles(result)
+                "clearPendingImportFiles" -> mediaImport.clearPendingImportFiles(result)
+                "getDeviceMemoryTier" -> result.success(MediaFingerprintAndThumbEngine.getDeviceMemoryTier(this).toMap())
+                "enterStorageFreeze" -> dispatchEnterStorageFreeze(result)
+                "exitStorageFreeze" -> dispatchExitStorageFreeze(result)
+                "runStorageHealthAudit" -> dispatchStorageHealthAudit(call, result)
                 else -> result.notImplemented()
             }
         }
@@ -378,9 +557,124 @@ class MainActivity : FlutterActivity() {
                 motionController.setEventSink(null)
             }
         })
+        vaultController.register(messenger, flutterEngine.renderer)
     }
 
-    private data class ReadOutcome(val content: String?, val hasError: Boolean)
+    private fun dispatchEnterStorageFreeze(result: MethodChannel.Result) {
+        freezeExecutor.execute {
+            val acquired = try {
+                storageGate.enterExclusiveFreeze()
+            } catch (_: Exception) {
+                false
+            }
+            runOnUiThread { result.success(acquired) }
+        }
+    }
+
+    private fun dispatchExitStorageFreeze(result: MethodChannel.Result) {
+        freezeExecutor.execute {
+            try {
+                storageGate.exitExclusiveFreeze()
+            } catch (_: Exception) {
+            }
+            runOnUiThread { result.success(true) }
+        }
+    }
+
+    private fun dispatchStorageHealthAudit(call: MethodCall, result: MethodChannel.Result) {
+        val referencedPhotos = call.argument<List<*>>("referencedPhotoNames")
+            ?.mapNotNull { it as? String }
+            ?.toSet()
+        val referencedAudio = call.argument<List<*>>("referencedAudioNames")
+            ?.mapNotNull { it as? String }
+            ?.toSet()
+        val activePaths = call.argument<List<*>>("activePaths")
+            ?.mapNotNull { it as? String }
+            ?.toSet()
+        val dryRun = call.argument<Boolean>("dryRun") ?: false
+        mediaImport.runStorageHealthAudit(
+            referencedPhotoNames = referencedPhotos,
+            referencedAudioNames = referencedAudio,
+            activePaths = activePaths,
+            dryRun = dryRun,
+            result = result,
+        )
+    }
+
+    /**
+     * 原子单次写盘状态文件：先写 `.tmp` 并 `fd.sync()`，若原主文件首尾健康则直接 `Os.rename(file, backup)`，
+     * 再 `Os.rename(tmp, file)`（仅 1 次数据写入与 1 次 fsync，零双倍拷贝损耗）。
+     * 返回 `null` 表示成功，非空为归一化错误码。
+     */
+    private fun writeStateAtomic(fileName: String, content: String): String? {
+        val file = File(filesDir, fileName)
+        val backup = File(filesDir, "$fileName.bak")
+        val temporary = File(filesDir, "$fileName.tmp")
+        var movedOldToBackup = false
+        return try {
+            storageGate.withSharedAccess {
+                temporary.outputStream().use { stream ->
+                    stream.write(content.toByteArray(Charsets.UTF_8))
+                    stream.flush()
+                    stream.fd.sync()
+                }
+                if (file.isFile && looksLikeHealthyJsonObjectFile(file)) {
+                    try {
+                        Os.rename(file.absolutePath, backup.absolutePath)
+                        movedOldToBackup = true
+                    } catch (_: Exception) {
+                        movedOldToBackup = false
+                    }
+                }
+                Os.rename(temporary.absolutePath, file.absolutePath)
+                lastStorageError = null
+            }
+            null
+        } catch (error: Throwable) {
+            if (movedOldToBackup && !file.exists() && backup.isFile) {
+                try {
+                    Os.rename(backup.absolutePath, file.absolutePath)
+                } catch (_: Throwable) {
+                }
+            }
+            temporary.delete()
+            val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
+            lastStorageError = code
+            ErrorClassifier.DiagnosticRing.record("storage", "write", code)
+            code
+        }
+    }
+
+    /** O(1) 快速检查已有主文件首尾非空字节是否为 `{` 与 `}`，避免写盘前把大 JSON 全量读入内存。 */
+    private fun looksLikeHealthyJsonObjectFile(file: File): Boolean {
+        val len = file.length()
+        if (len < 2L) return false
+        return try {
+            RandomAccessFile(file, "r").use { raf ->
+                val headLen = minOf(len, 64L).toInt()
+                val head = ByteArray(headLen)
+                raf.seek(0L)
+                raf.readFully(head)
+                val firstNonWs = head.firstOrNull { !it.toInt().toChar().isWhitespace() }?.toInt()?.toChar()
+                if (firstNonWs != '{') return false
+
+                val tailLen = minOf(len, 64L).toInt()
+                val tail = ByteArray(tailLen)
+                raf.seek(len - tailLen.toLong())
+                raf.readFully(tail)
+                val lastNonWs = tail.lastOrNull { !it.toInt().toChar().isWhitespace() }?.toInt()?.toChar()
+                lastNonWs == '}'
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private data class ReadOutcome(
+        val content: String?,
+        val hasError: Boolean,
+        val recoveredFromBackup: Boolean = false,
+    )
 
     private fun isValidJsonObject(raw: String): Boolean {
         val trimmed = raw.trim()
@@ -400,7 +694,7 @@ class MainActivity : FlutterActivity() {
             try {
                 primaryText = file.readText(Charsets.UTF_8)
                 if (isValidJsonObject(primaryText)) {
-                    return ReadOutcome(content = primaryText, hasError = false)
+                    return ReadOutcome(content = primaryText, hasError = false, recoveredFromBackup = false)
                 }
             } catch (_: Exception) {
                 primaryReadFailed = true
@@ -411,29 +705,22 @@ class MainActivity : FlutterActivity() {
             try {
                 val backupText = backup.readText(Charsets.UTF_8)
                 if (isValidJsonObject(backupText)) {
-                    return ReadOutcome(content = backupText, hasError = false)
+                    return ReadOutcome(content = backupText, hasError = false, recoveredFromBackup = true)
                 }
             } catch (_: Exception) {
             }
         }
         if (primaryText != null) {
-            // 主备均不健康但主文件可读出文本时交由 Dart 抛 FormatException 并阻断覆盖写。
-            return ReadOutcome(content = primaryText, hasError = false)
+            // Return unreadable primary text so Dart throws FormatException and blocks overwrite.
+            return ReadOutcome(content = primaryText, hasError = false, recoveredFromBackup = false)
         }
         if (primaryReadFailed || backupExists) {
-            return ReadOutcome(content = null, hasError = true)
+            return ReadOutcome(content = null, hasError = true, recoveredFromBackup = false)
         }
-        return ReadOutcome(content = null, hasError = false)
+        return ReadOutcome(content = null, hasError = false, recoveredFromBackup = false)
     }
 
-    private fun sanitizeStorageFileName(raw: String?): String {
-        if (raw.isNullOrBlank()) return "memories_state.json"
-        val safe = raw.trim()
-        if (safe.contains('/') || safe.contains('\\') || safe.contains("..")) {
-            return "memories_state.json"
-        }
-        return if (Regex("^[A-Za-z0-9_.-]+$").matches(safe)) safe else "memories_state.json"
-    }
+    private fun sanitizeStorageFileName(raw: String?): String? = validateStorageFileName(raw)
 
     override fun onRequestPermissionsResult(
         requestCode: Int, permissions: Array<out String>, grantResults: IntArray
@@ -748,8 +1035,10 @@ class MainActivity : FlutterActivity() {
 
     private fun playHaptic(cue: String?) {
         if (cue !in setOf("light_tap", "glass_switch", "magnetic_snap", "sparkle_charge", "polaroid_drop")) return
-        @Suppress("DEPRECATION")
-        if (Settings.System.getInt(contentResolver, Settings.System.HAPTIC_FEEDBACK_ENABLED, 1) == 0) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            @Suppress("DEPRECATION")
+            if (Settings.System.getInt(contentResolver, Settings.System.HAPTIC_FEEDBACK_ENABLED, 1) == 0) return
+        }
         val vibrator = resolveVibrator()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && vibrator?.hasVibrator() == true && checkSelfPermission(Manifest.permission.VIBRATE) == PackageManager.PERMISSION_GRANTED) {
             try {
@@ -760,7 +1049,15 @@ class MainActivity : FlutterActivity() {
                     "polaroid_drop" -> VibrationEffect.createOneShot(22, 110)
                     else -> VibrationEffect.createOneShot(10, 55)
                 }
-                vibrator.vibrate(effect)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    val attrs = VibrationAttributes.Builder()
+                        .setUsage(VibrationAttributes.USAGE_TOUCH)
+                        .build()
+                    vibrator.vibrate(effect, attrs)
+                } else {
+                    @Suppress("DEPRECATION")
+                    vibrator.vibrate(effect)
+                }
                 return
             } catch (_: SecurityException) {}
         }
@@ -776,6 +1073,7 @@ class MainActivity : FlutterActivity() {
         audioImport.onHostResumed()
         backupArchive.onHostResumed()
         postcardExport.onHostResumed()
+        vaultController.onAppResumed()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -790,6 +1088,7 @@ class MainActivity : FlutterActivity() {
             backupArchive.onHostPaused()
         }
     }
+
     override fun onPause() {
         resumed = false
         unregisterTilt()
@@ -801,11 +1100,24 @@ class MainActivity : FlutterActivity() {
         postcardExport.onHostPaused()
         super.onPause()
     }
+    override fun onStop() {
+        // 仅在真正进入后台（onStop）时锁定并清零暗室内存 DEK，防止弹出 BiometricPrompt/通知栏触发 onPause 误取消认证
+        vaultController.onAppBackgrounded()
+        val appCacheDir = applicationContext.cacheDir
+        storageExecutor.execute {
+            try {
+                BackupArchiveController.purgeDecryptedStagingFiles(appCacheDir)
+            } catch (_: Exception) {
+            }
+        }
+        super.onStop()
+    }
     override fun onDestroy() {
         mediaImport.dispose()
         audioImport.dispose()
         postcardExport.dispose()
         backupArchive.dispose()
+        vaultController.dispose()
         motionPlayer?.disposeAll()
         motionPlayer = null
         soundEvents = null

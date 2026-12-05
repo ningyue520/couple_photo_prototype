@@ -20,6 +20,8 @@ class HomeMagazineHeader extends StatelessWidget {
     required this.onAtmosphereTap,
     required this.onCoupleProfileTap,
     this.onSettingsTap,
+    this.onVaultSecretTrigger,
+    this.onTitleLongPress,
   });
 
   final AdaptivePhotoTheme theme;
@@ -32,6 +34,8 @@ class HomeMagazineHeader extends StatelessWidget {
   final VoidCallback onAtmosphereTap;
   final VoidCallback onCoupleProfileTap;
   final VoidCallback? onSettingsTap;
+  final VoidCallback? onVaultSecretTrigger;
+  final VoidCallback? onTitleLongPress;
 
   @override
   Widget build(BuildContext context) {
@@ -69,20 +73,31 @@ class HomeMagazineHeader extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.center,
                   children: <Widget>[
                     Expanded(
-                      child: Align(
-                        alignment: Alignment.centerLeft,
-                        child: FittedBox(
-                          fit: BoxFit.scaleDown,
+                      child: GestureDetector(
+                        key: const Key('home_vault_secret_title'),
+                        behavior: HitTestBehavior.opaque,
+                        onLongPress:
+                            (onVaultSecretTrigger ?? onTitleLongPress) == null
+                            ? null
+                            : () {
+                                V3HapticsBridge.trigger('glass_switch');
+                                (onVaultSecretTrigger ?? onTitleLongPress)!();
+                              },
+                        child: Align(
                           alignment: Alignment.centerLeft,
-                          child: Text(
-                            '与你同框',
-                            maxLines: 1,
-                            softWrap: false,
-                            style: ThemeTypography.titleStyle(
-                              fontSize: 27,
-                              letterSpacing: pack.titleLetterSpacing,
-                              fontWeight: FontWeight.w600,
-                              color: theme.textPrimary,
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            alignment: Alignment.centerLeft,
+                            child: Text(
+                              '与你同框',
+                              maxLines: 1,
+                              softWrap: false,
+                              style: ThemeTypography.titleStyle(
+                                fontSize: 27,
+                                letterSpacing: pack.titleLetterSpacing,
+                                fontWeight: FontWeight.w600,
+                                color: theme.textPrimary,
+                              ),
                             ),
                           ),
                         ),

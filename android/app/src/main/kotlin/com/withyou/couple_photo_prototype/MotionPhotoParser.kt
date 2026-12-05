@@ -2,11 +2,13 @@ package com.withyou.couple_photo_prototype
 
 import android.media.MediaMetadataRetriever
 import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.RandomAccessFile
+import java.lang.reflect.Method
 import java.nio.charset.StandardCharsets
 
 /**
@@ -37,6 +39,17 @@ object MotionPhotoParser {
     private const val MIN_EMBEDDED_MP4_LENGTH = 32L
     private const val COPY_BUFFER_SIZE = 32 * 1024
     private const val SCAN_BUFFER_SIZE = 64 * 1024
+    private const val EXTRACT_SPACE_SAFETY_MARGIN_BYTES = 32L * 1024L * 1024L
+    private const val METADATA_KEY_VIDEO_ROTATION_CODE = 24
+
+    private val osRenameMethod: Method? by lazy {
+        try {
+            Class.forName("android.system.Os")
+                .getMethod("rename", String::class.java, String::class.java)
+        } catch (_: Throwable) {
+            null
+        }
+    }
 
     private val XMP_STD_HEADER = "http://ns.adobe.com/xap/1.0/\u0000".toByteArray(StandardCharsets.ISO_8859_1)
     private val XMP_EXT_HEADER = "http://ns.adobe.com/xmp/extension/\u0000".toByteArray(StandardCharsets.ISO_8859_1)
@@ -82,6 +95,9 @@ object MotionPhotoParser {
     data class MotionVideoInfo(
         val durationMs: Int,
         val hasAudio: Boolean,
+        val width: Int? = null,
+        val height: Int? = null,
+        val rotation: Int? = null,
     )
 
     data class EmbeddedVideoRange(
@@ -95,6 +111,9 @@ object MotionPhotoParser {
         val motionVideoPath: String? = null,
         val motionDurationMs: Int? = null,
         val hasMotionAudio: Boolean? = null,
+        val motionWidth: Int? = null,
+        val motionHeight: Int? = null,
+        val motionRotation: Int? = null,
     )
 
     private data class DirectoryItem(
@@ -126,6 +145,7 @@ object MotionPhotoParser {
         photoFile: File,
         targetVideoFile: File = companionVideoFile(photoFile),
         tempVideoFile: File = companionTempFile(photoFile),
+        precomputedCandidates: List<EmbeddedVideoRange>? = null,
         videoProbe: (File) -> MotionVideoInfo? = ::probeWithAndroidMediaMetadataRetriever,
     ): MotionMediaMetadata {
         if (!photoFile.isFile || photoFile.length() < 12L) {
@@ -141,6 +161,9 @@ object MotionPhotoParser {
                         motionVideoPath = targetVideoFile.absolutePath,
                         motionDurationMs = existingInfo.durationMs,
                         hasMotionAudio = existingInfo.hasAudio,
+                        motionWidth = existingInfo.width,
+                        motionHeight = existingInfo.height,
+                        motionRotation = existingInfo.rotation,
                     )
                 }
                 targetVideoFile.delete()
@@ -158,7 +181,7 @@ object MotionPhotoParser {
                 return MotionMediaMetadata(if (animated) MEDIA_TYPE_ANIMATED_WEBP else MEDIA_TYPE_STILL)
             }
 
-            val candidates = findEmbeddedVideoCandidates(photoFile)
+            val candidates = precomputedCandidates ?: findEmbeddedVideoCandidates(photoFile)
             for (candidate in candidates) {
                 val extracted = extractAndVerifyCandidate(
                     photoFile = photoFile,
@@ -292,10 +315,53 @@ object MotionPhotoParser {
     }
 
     /**
+     * 快速判定普通静态 JPEG 是否以 EOI (`0xFF 0xD9`，允许末尾至多 4 字节 `0x00` 填充) 结束。
+     * 用于在绝大多数静态照片导入时以 O(1) 跳过全文件 `ftyp` 尾部扫描。
+     */
+    internal fun isJpegEndingAtEoi(raf: RandomAccessFile, fileSize: Long): Boolean {
+        if (fileSize < 4L) return false
+        val soi = ByteArray(2)
+        raf.seek(0L)
+        if (raf.read(soi) != 2) return false
+        if ((soi[0].toInt() and 0xFF) != 0xFF || (soi[1].toInt() and 0xFF) != 0xD8) {
+            return false
+        }
+        val tailLen = minOf(6L, fileSize).toInt()
+        val tail = ByteArray(tailLen)
+        raf.seek(fileSize - tailLen.toLong())
+        raf.readFully(tail)
+        var end = tail.lastIndex
+        var trailingZeros = 0
+        while (end >= 1 && trailingZeros < 4 && tail[end] == 0.toByte()) {
+            end--
+            trailingZeros++
+        }
+        return end >= 1 &&
+            (tail[end - 1].toInt() and 0xFF) == 0xFF &&
+            (tail[end].toInt() and 0xFF) == 0xD9
+    }
+
+    /**
+     * 合并 Extended XMP 多分片原始字节后再统一以 UTF-8 解码，防止多字节 UTF-8 字符跨分片截断乱码。
+     */
+    internal fun mergeExtendedXmpChunks(parts: List<Pair<Int, ByteArray>>): String {
+        if (parts.isEmpty()) return ""
+        val sorted = parts.sortedBy { it.first }
+        val buffer = ByteArrayOutputStream()
+        for ((_, bytes) in sorted) {
+            if (bytes.isNotEmpty()) {
+                buffer.write(bytes)
+            }
+        }
+        return if (buffer.size() == 0) "" else String(buffer.toByteArray(), StandardCharsets.UTF_8)
+    }
+
+    /**
      * 查找图片中所有通过 MP4 容器结构校验的候选伴生视频区间，按置信优先级排序：
-     * 1. XMP V2 (`Container:Directory` / `GCamera:MotionPhoto`)
-     * 2. XMP V1 (`GCamera:MicroVideo` + `MicroVideoOffset`)
-     * 3. 尾部 MP4 `ftyp` 签名扫描二级兜底
+     * 1. 普通静态 JPEG EOI 尾部 O(1) 短路
+     * 2. XMP V2 (`Container:Directory` / `GCamera:MotionPhoto`)
+     * 3. XMP V1 (`GCamera:MicroVideo` + `MicroVideoOffset`)
+     * 4. 尾部 MP4 `ftyp` 签名扫描二级兜底
      */
     fun findEmbeddedVideoCandidates(photoFile: File): List<EmbeddedVideoRange> {
         if (!photoFile.isFile) return emptyList()
@@ -305,6 +371,9 @@ object MotionPhotoParser {
         }
         return try {
             RandomAccessFile(photoFile, "r").use { raf ->
+                if (isJpegEndingAtEoi(raf, fileSize)) {
+                    return emptyList()
+                }
                 val validated = mutableListOf<EmbeddedVideoRange>()
                 val seenOffsets = mutableSetOf<Long>()
 
@@ -363,10 +432,7 @@ object MotionPhotoParser {
                 tempVideoFile.delete()
                 return null
             }
-            if (targetVideoFile.exists()) {
-                targetVideoFile.delete()
-            }
-            if (!tempVideoFile.renameTo(targetVideoFile)) {
+            if (!atomicRenameFile(tempVideoFile, targetVideoFile)) {
                 tempVideoFile.delete()
                 return null
             }
@@ -382,6 +448,9 @@ object MotionPhotoParser {
                 motionVideoPath = targetVideoFile.absolutePath,
                 motionDurationMs = info.durationMs,
                 hasMotionAudio = info.hasAudio,
+                motionWidth = info.width,
+                motionHeight = info.height,
+                motionRotation = info.rotation,
             )
         } catch (_: Exception) {
             if (committed) {
@@ -396,6 +465,21 @@ object MotionPhotoParser {
         }
     }
 
+    private fun atomicRenameFile(source: File, target: File): Boolean {
+        val renameMethod = osRenameMethod
+        if (renameMethod != null) {
+            try {
+                renameMethod.invoke(null, source.absolutePath, target.absolutePath)
+                return true
+            } catch (_: Throwable) {
+            }
+        }
+        if (target.exists()) {
+            target.delete()
+        }
+        return source.renameTo(target)
+    }
+
     private fun copyRangeToTempFile(
         sourceFile: File,
         offset: Long,
@@ -404,7 +488,12 @@ object MotionPhotoParser {
     ): Boolean {
         if (offset < MIN_EMBEDDED_MP4_OFFSET || length < MIN_EMBEDDED_MP4_LENGTH) return false
         if (offset + length > sourceFile.length()) return false
-        tempFile.parentFile?.mkdirs()
+        val parentDir = tempFile.parentFile
+        parentDir?.mkdirs()
+        val usableSpace = parentDir?.usableSpace ?: 0L
+        if (usableSpace > 0L && usableSpace < length + EXTRACT_SPACE_SAFETY_MARGIN_BYTES) {
+            return false
+        }
         var totalWritten = 0L
         RandomAccessFile(sourceFile, "r").use { raf ->
             raf.seek(offset)
@@ -495,13 +584,9 @@ object MotionPhotoParser {
         }
 
         for ((_, parts) in extParts) {
-            parts.sortBy { it.first }
-            val joined = StringBuilder()
-            for ((_, bytes) in parts) {
-                joined.append(String(bytes, StandardCharsets.UTF_8))
-            }
+            val joined = mergeExtendedXmpChunks(parts)
             if (joined.isNotEmpty()) {
-                out.add(joined.toString())
+                out.add(joined)
             }
         }
     }
@@ -866,7 +951,15 @@ object MotionPhotoParser {
             val hasAudio = hasAudioRaw.equals("yes", ignoreCase = true) ||
                 hasAudioRaw == "1" ||
                 hasAudioRaw.equals("true", ignoreCase = true)
-            MotionVideoInfo(durationMs = durationMs, hasAudio = hasAudio)
+            val rawRotation = retriever.extractMetadata(METADATA_KEY_VIDEO_ROTATION_CODE)?.toIntOrNull() ?: 0
+            val normalizedRotation = ((rawRotation % 360) + 360) % 360
+            MotionVideoInfo(
+                durationMs = durationMs,
+                hasAudio = hasAudio,
+                width = width,
+                height = height,
+                rotation = normalizedRotation,
+            )
         } catch (_: Exception) {
             null
         } finally {

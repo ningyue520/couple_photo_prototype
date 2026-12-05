@@ -28,6 +28,18 @@ object ErrorClassifier {
     const val CODE_AUDIO_TOO_LONG = "audio_too_long"
     const val CODE_AUDIO_TOO_SHORT = "audio_too_short"
     const val CODE_CORRUPTED_ARCHIVE = "corrupted_archive"
+    const val CODE_CORRUPT_STATE = "corrupt_state"
+    const val CODE_WRONG_PASSPHRASE = "wrong_passphrase"
+    const val CODE_VAULT_LOCKED = "vault_locked"
+    const val CODE_VAULT_LOCKED_COOLDOWN = "vault_locked_cooldown"
+    const val CODE_WRONG_PIN = "wrong_pin"
+    const val CODE_BIOMETRIC_INVALIDATED = "biometric_invalidated"
+    const val CODE_INVALID_FILE_NAME = "invalid_file_name"
+    const val CODE_UNSUPPORTED_VERSION = "unsupported_version"
+    const val CODE_RESTORE_IN_PROGRESS = "restore_in_progress"
+    const val CODE_ROLLBACK_INCOMPLETE = "rollback_incomplete"
+    const val CODE_MISSING_MEDIA_FILE = "missing_media_file"
+    const val CODE_STORAGE_BUSY = "storage_busy"
     const val CODE_CANCELLED = "cancelled"
     const val CODE_BUSY = "busy"
     const val CODE_IO_ERROR = "io_error"
@@ -39,6 +51,12 @@ object ErrorClassifier {
         "user_audio",
         "library_state",
         "memories_state",
+        "vault_media",
+        "vault_state",
+        "vault_header",
+        "rituals_state",
+        "widget_snapshot",
+        "restore_tx",
     )
 
     private val KNOWN_STRUCTURED_CODES = setOf(
@@ -52,6 +70,18 @@ object ErrorClassifier {
         CODE_AUDIO_TOO_SHORT,
         CODE_CORRUPTED_ARCHIVE,
         "corrupt_archive",
+        CODE_CORRUPT_STATE,
+        CODE_WRONG_PASSPHRASE,
+        CODE_VAULT_LOCKED,
+        CODE_VAULT_LOCKED_COOLDOWN,
+        CODE_WRONG_PIN,
+        CODE_BIOMETRIC_INVALIDATED,
+        CODE_INVALID_FILE_NAME,
+        CODE_UNSUPPORTED_VERSION,
+        CODE_RESTORE_IN_PROGRESS,
+        CODE_ROLLBACK_INCOMPLETE,
+        CODE_MISSING_MEDIA_FILE,
+        CODE_STORAGE_BUSY,
         "invalid_manifest",
         "checksum_mismatch",
         "unreadable_media",

@@ -1,0 +1,2503 @@
+import 'dart:async';
+import 'dart:math' as math;
+
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../models/album_model.dart';
+import '../models/vault_model.dart';
+import '../services/album_library_store.dart';
+import '../services/diagnostic_log_service.dart';
+import '../services/memory_interaction_store.dart';
+import '../services/vault_service.dart';
+import '../services/vault_store.dart';
+import '../theme/app_motion.dart';
+import '../theme/app_theme.dart';
+import '../theme/gallery_theme_pack.dart';
+import '../theme/theme_typography.dart';
+import '../utils/vault_image_provider.dart';
+import '../widgets/framed_photo_shell.dart';
+import '../widgets/glass_toast.dart';
+import '../widgets/spring_pressable.dart';
+import '../widgets/surface_texture_layer.dart';
+import '../widgets/vault_setup_sheet.dart';
+import 'vault_gate_page.dart';
+
+/// 隐私暗室主空间页面：
+/// - 主模式与伪装模式视觉、标题、空态文案与交互 100% 一致，严禁暴露身份差异；
+/// - 全部图片通过 [VaultDecryptedImageProvider] 纯内存解密渲染，零明文落盘；
+/// - 监听切后台自动重锁与主动上锁，一旦 `!vaultStore.isUnlocked` 当帧抹除明文并立即退出。
+class VaultHomePage extends StatefulWidget {
+  const VaultHomePage({
+    super.key,
+    required this.libraryStore,
+    required this.interactionStore,
+    this.vaultStore,
+  });
+
+  final AlbumLibraryStore libraryStore;
+  final MemoryInteractionStore interactionStore;
+  final VaultStore? vaultStore;
+
+  @override
+  State<VaultHomePage> createState() => _VaultHomePageState();
+}
+
+class _VaultHomePageState extends State<VaultHomePage> {
+  VaultStore? _boundVaultStore;
+  bool _syncedScreenSecure = false;
+  bool _exitingOnLock = false;
+  bool _isSelecting = false;
+  bool _actionBusy = false;
+  bool _resumingTransfers = false;
+  final Set<String> _selectedIds = <String>{};
+
+  @override
+  void initState() {
+    super.initState();
+    widget.libraryStore.addListener(_onLibraryChanged);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final resolved = widget.vaultStore ?? VaultScope.maybeOf(context);
+    if (!identical(_boundVaultStore, resolved)) {
+      _boundVaultStore?.removeListener(_onVaultChanged);
+      _boundVaultStore = resolved;
+      _boundVaultStore?.addListener(_onVaultChanged);
+    }
+    if (!_syncedScreenSecure && resolved != null) {
+      _syncedScreenSecure = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        if (!resolved.isUnlocked) {
+          _exitAfterLock(resolved);
+          return;
+        }
+        if (resolved.screenSecureEnabled) {
+          unawaited(
+            resolved.service
+                .setScreenSecure(true)
+                .then<void>((_) {})
+                .catchError((Object _) {}),
+          );
+        }
+      });
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant VaultHomePage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.libraryStore, widget.libraryStore)) {
+      oldWidget.libraryStore.removeListener(_onLibraryChanged);
+      widget.libraryStore.addListener(_onLibraryChanged);
+    }
+    if (!identical(oldWidget.vaultStore, widget.vaultStore)) {
+      final resolved = widget.vaultStore ?? VaultScope.maybeOf(context);
+      if (!identical(_boundVaultStore, resolved)) {
+        _boundVaultStore?.removeListener(_onVaultChanged);
+        _boundVaultStore = resolved;
+        _boundVaultStore?.addListener(_onVaultChanged);
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.libraryStore.removeListener(_onLibraryChanged);
+    _boundVaultStore?.removeListener(_onVaultChanged);
+    super.dispose();
+  }
+
+  void _onLibraryChanged() {
+    if (mounted) setState(() {});
+  }
+
+  void _onVaultChanged() {
+    if (!mounted) return;
+    final store = _boundVaultStore;
+    if (store == null) return;
+    if (!store.isUnlocked) {
+      _selectedIds.clear();
+      _isSelecting = false;
+      setState(() {});
+      _exitAfterLock(store);
+      return;
+    }
+    final validIds = store.items.map((e) => e.id).toSet();
+    _selectedIds.removeWhere((id) => !validIds.contains(id));
+    if (store.items.isEmpty) {
+      _isSelecting = false;
+    }
+    setState(() {});
+  }
+
+  void _exitAfterLock(VaultStore store) {
+    if (_exitingOnLock || !mounted) return;
+    _exitingOnLock = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _popOrReplaceWithGate(store);
+    });
+  }
+
+  void _popOrReplaceWithGate(VaultStore store) {
+    if (!mounted) return;
+    final nav = Navigator.of(context);
+    final myRoute = ModalRoute.of(context);
+    if (myRoute != null && !myRoute.isCurrent) {
+      nav.popUntil((route) => identical(route, myRoute));
+    }
+    if (!mounted) return;
+    if (nav.canPop()) {
+      nav.pop();
+    } else {
+      nav.pushReplacement<void, void>(
+        PageRouteBuilder<void>(
+          transitionDuration: AppMotion.reducedMotionFade,
+          pageBuilder: (_, _, _) => VaultGatePage(
+            libraryStore: widget.libraryStore,
+            interactionStore: widget.interactionStore,
+            vaultStore: store,
+          ),
+          transitionsBuilder: (_, animation, _, child) =>
+              FadeTransition(opacity: animation, child: child),
+        ),
+      );
+    }
+  }
+
+  AdaptivePhotoTheme _currentTheme() {
+    final themeId =
+        widget.libraryStore.themeAtmosphere == ThemeAtmosphere.velvetDark
+        ? GalleryThemeId.eveningCinema
+        : widget.libraryStore.galleryTheme;
+    return AdaptivePhotoTheme.fromGalleryTheme(
+      themeId: themeId,
+      ambientTintEnabled: widget.libraryStore.ambientTintEnabled,
+    );
+  }
+
+  Future<void> _handleLockNow(VaultStore store) async {
+    if (_actionBusy || _exitingOnLock) return;
+    V3HapticsBridge.trigger('magnetic_snap');
+    _exitingOnLock = true;
+    setState(() {
+      _isSelecting = false;
+      _selectedIds.clear();
+    });
+    await store.lock();
+    if (!mounted) return;
+    _popOrReplaceWithGate(store);
+  }
+
+  Future<void> _openSettings(
+    VaultStore store,
+    AdaptivePhotoTheme theme,
+  ) async {
+    if (_actionBusy) return;
+    await VaultSetupSheet.show(
+      context,
+      vaultStore: store,
+      theme: theme,
+      isChangeMode: true,
+    );
+  }
+
+  void _enterSelection({String? initialItemId}) {
+    V3HapticsBridge.trigger('glass_switch');
+    setState(() {
+      _isSelecting = true;
+      _selectedIds.clear();
+      if (initialItemId != null) {
+        _selectedIds.add(initialItemId);
+      }
+    });
+  }
+
+  void _exitSelection() {
+    V3HapticsBridge.trigger('light_tap');
+    setState(() {
+      _isSelecting = false;
+      _selectedIds.clear();
+    });
+  }
+
+  void _toggleSelection(String itemId) {
+    V3HapticsBridge.trigger('light_tap');
+    setState(() {
+      if (!_selectedIds.remove(itemId)) {
+        _selectedIds.add(itemId);
+      }
+    });
+  }
+
+  void _toggleSelectAll(List<VaultPhotoItem> items) {
+    V3HapticsBridge.trigger('light_tap');
+    setState(() {
+      if (_selectedIds.length == items.length) {
+        _selectedIds.clear();
+      } else {
+        _selectedIds
+          ..clear()
+          ..addAll(items.map((item) => item.id));
+      }
+    });
+  }
+
+  bool _shouldShowPendingTransferBanner(VaultStore store) {
+    if (!store.hasPendingTransfers) return false;
+    if (store.isDecoyMode) {
+      if (store.pendingTransfers.isNotEmpty) return true;
+      return store.pendingJournalEntries.any(
+        (entry) => entry.mode == VaultMode.decoy,
+      );
+    }
+    return true;
+  }
+
+  Future<void> _resumePendingTransfers(
+    VaultStore store,
+    AdaptivePhotoTheme theme,
+  ) async {
+    if (_actionBusy || _resumingTransfers) return;
+    V3HapticsBridge.trigger('light_tap');
+    setState(() => _resumingTransfers = true);
+    try {
+      await store.resumePendingTransfersIfUnlocked(
+        libraryStore: widget.libraryStore,
+        interactionStore: widget.interactionStore,
+      );
+      if (!mounted) return;
+      if (!_shouldShowPendingTransferBanner(store)) {
+        V3HapticsBridge.trigger('sparkle_charge');
+        GlassToast.show(
+          context,
+          '未完成的迁移已继续处理完成',
+          theme: theme,
+          icon: Icons.check_circle_outline_rounded,
+        );
+      } else {
+        GlassToast.show(
+          context,
+          '迁移尚在处理，将在重新解锁或重启后自动完成',
+          theme: theme,
+          icon: Icons.schedule_rounded,
+        );
+      }
+    } on VaultException catch (error) {
+      if (!mounted) return;
+      GlassToast.show(
+        context,
+        DiagnosticLogService.describeStructuredError(error.code),
+        theme: theme,
+        icon: Icons.error_outline_rounded,
+      );
+    } catch (_) {
+      if (!mounted) return;
+      GlassToast.show(
+        context,
+        '继续处理迁移失败，请稍后重试',
+        theme: theme,
+        icon: Icons.error_outline_rounded,
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _resumingTransfers = false);
+      }
+    }
+  }
+
+  Widget _buildPendingTransferBanner(
+    VaultStore store,
+    AdaptivePhotoTheme theme,
+  ) {
+    final radius = theme.pack.photoRadius.clamp(10.0, 16.0);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 2, 12, 8),
+      child: Semantics(
+        button: true,
+        label: '有未完成的迁移正在处理，点击继续',
+        child: SpringPressable(
+          key: const Key('vault_pending_transfer_banner'),
+          onTap: (_actionBusy || _resumingTransfers)
+              ? null
+              : () => unawaited(_resumePendingTransfers(store, theme)),
+          borderRadius: radius,
+          rippleColor: theme.accent,
+          child: Container(
+            constraints: const BoxConstraints(minHeight: 44),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(radius),
+              color: theme.accentSoft,
+              border: Border.all(
+                color: theme.accent.withValues(alpha: 0.34),
+              ),
+            ),
+            child: Row(
+              children: <Widget>[
+                if (_resumingTransfers)
+                  SizedBox(
+                    width: 15,
+                    height: 15,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: theme.accent,
+                    ),
+                  )
+                else
+                  Icon(
+                    Icons.sync_rounded,
+                    size: 16,
+                    color: theme.accent,
+                  ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '有未完成的迁移正在处理，点击继续',
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.metaStyle(
+                      color: theme.textPrimary,
+                      fontSize: 12.2,
+                      fontWeight: FontWeight.w500,
+                      height: 1.35,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Icon(
+                  Icons.chevron_right_rounded,
+                  size: 16,
+                  color: theme.accent,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _restoreSelected(
+    VaultStore store,
+    AdaptivePhotoTheme theme,
+  ) async {
+    if (_actionBusy || _selectedIds.isEmpty) return;
+    final targetIds = _selectedIds.toList(growable: false);
+    setState(() => _actionBusy = true);
+    try {
+      final result = await store.restorePhotosFromVaultDetailed(
+        libraryStore: widget.libraryStore,
+        interactionStore: widget.interactionStore,
+        vaultItemIds: targetIds,
+      );
+      if (!mounted) return;
+      if (result.isCompleted) {
+        V3HapticsBridge.trigger('sparkle_charge');
+        setState(() {
+          _isSelecting = false;
+          _selectedIds.clear();
+        });
+        final msg = result.count > 1
+            ? '已将 ${result.count} 张照片移出并还原至公开相册'
+            : '已移出并还原至公开相册';
+        GlassToast.show(
+          context,
+          msg,
+          theme: theme,
+          icon: Icons.unarchive_outlined,
+        );
+      } else if (result.isInProgress) {
+        V3HapticsBridge.trigger('glass_switch');
+        setState(() {
+          _isSelecting = false;
+          _selectedIds.clear();
+        });
+        GlassToast.show(
+          context,
+          '迁移尚在处理，将在重新解锁或重启后自动完成',
+          theme: theme,
+          icon: Icons.schedule_rounded,
+        );
+      } else {
+        V3HapticsBridge.trigger('magnetic_snap');
+        GlassToast.show(
+          context,
+          _describeVaultRestoreFailure(result),
+          theme: theme,
+          icon: Icons.error_outline_rounded,
+        );
+      }
+    } on VaultException catch (error) {
+      if (!mounted) return;
+      GlassToast.show(
+        context,
+        DiagnosticLogService.describeStructuredError(error.code),
+        theme: theme,
+        icon: Icons.error_outline_rounded,
+      );
+    } catch (_) {
+      if (!mounted) return;
+      GlassToast.show(
+        context,
+        '移出暗室失败，请稍后重试',
+        theme: theme,
+        icon: Icons.error_outline_rounded,
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _actionBusy = false);
+      }
+    }
+  }
+
+  Future<bool> _confirmPermanentDelete(
+    AdaptivePhotoTheme theme,
+    int count,
+  ) async {
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        key: const Key('vault_delete_confirm_dialog'),
+        backgroundColor: theme.surfaceSecondary,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(theme.cardRadius),
+          side: BorderSide(color: theme.cardBorderColor),
+        ),
+        title: Text(
+          '永久销毁所选照片？',
+          style: ThemeTypography.sectionHeadingStyle(
+            color: theme.textPrimary,
+            fontSize: 17,
+          ),
+        ),
+        content: SingleChildScrollView(
+          child: Text(
+            '将永久销毁选中的 $count 张私密照片及其暗室记录，不会进入回收站且无法找回。',
+            style: ThemeTypography.bodyStyle(
+              color: theme.textSecondary,
+              fontSize: 13.8,
+              height: 1.5,
+            ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+          ),
+        ),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.of(dialogCtx).pop(false),
+            child: Text(
+              '取消',
+              style: ThemeTypography.bodyStyle(
+                color: theme.textSecondary,
+                fontSize: 14,
+              ),
+            ),
+          ),
+          TextButton(
+            key: const Key('vault_delete_confirm_btn'),
+            onPressed: () => Navigator.of(dialogCtx).pop(true),
+            child: Text(
+              '永久销毁',
+              style: ThemeTypography.bodyStyle(
+                color: theme.dangerColor,
+                fontSize: 14,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+    return result == true;
+  }
+
+  Future<void> _deleteSelected(
+    VaultStore store,
+    AdaptivePhotoTheme theme,
+  ) async {
+    if (_actionBusy || _selectedIds.isEmpty) return;
+    final targetIds = _selectedIds.toList(growable: false);
+    final confirmed = await _confirmPermanentDelete(theme, targetIds.length);
+    if (!confirmed || !mounted) return;
+
+    setState(() => _actionBusy = true);
+    try {
+      final deletedCount = await store.deleteVaultItems(targetIds);
+      if (!mounted) return;
+      V3HapticsBridge.trigger('magnetic_snap');
+      setState(() {
+        _isSelecting = false;
+        _selectedIds.clear();
+      });
+      GlassToast.show(
+        context,
+        '已永久销毁 $deletedCount 张私密照片',
+        theme: theme,
+        icon: Icons.delete_forever_outlined,
+      );
+    } on VaultException catch (error) {
+      if (!mounted) return;
+      GlassToast.show(
+        context,
+        DiagnosticLogService.describeStructuredError(error.code),
+        theme: theme,
+        icon: Icons.error_outline_rounded,
+      );
+    } catch (_) {
+      if (!mounted) return;
+      GlassToast.show(
+        context,
+        '销毁照片失败，请稍后重试',
+        theme: theme,
+        icon: Icons.error_outline_rounded,
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _actionBusy = false);
+      }
+    }
+  }
+
+  Future<void> _openVaultViewer(VaultStore store, int initialIndex) async {
+    if (_actionBusy || !store.isUnlocked) return;
+    V3HapticsBridge.trigger('light_tap');
+    await Navigator.of(context).push<void>(
+      PageRouteBuilder<void>(
+        transitionDuration: AppMotion.reduceMotionOf(context)
+            ? AppMotion.reducedMotionFade
+            : const Duration(milliseconds: 240),
+        reverseTransitionDuration: AppMotion.reduceMotionOf(context)
+            ? AppMotion.reducedMotionFade
+            : const Duration(milliseconds: 200),
+        pageBuilder: (_, _, _) => _VaultPhotoViewerPage(
+          vaultStore: store,
+          libraryStore: widget.libraryStore,
+          interactionStore: widget.interactionStore,
+          initialIndex: initialIndex,
+        ),
+        transitionsBuilder: (_, animation, _, child) => FadeTransition(
+          opacity: CurvedAnimation(
+            parent: animation,
+            curve: Curves.easeOutCubic,
+          ),
+          child: child,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildIconCircleButton({
+    required Key buttonKey,
+    required IconData icon,
+    required String semanticLabel,
+    required AdaptivePhotoTheme theme,
+    required VoidCallback? onTap,
+    bool highlight = false,
+  }) {
+    return Tooltip(
+      message: semanticLabel,
+      child: Semantics(
+        button: true,
+        label: semanticLabel,
+        child: SpringPressable(
+          key: buttonKey,
+          onTap: onTap,
+          borderRadius: 999,
+          rippleColor: theme.accent,
+          child: Container(
+            width: 38,
+            height: 38,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: highlight ? theme.accentSoft : theme.cardSurfaceBg,
+              border: Border.all(
+                color: highlight
+                    ? theme.accent.withValues(alpha: 0.4)
+                    : theme.cardBorderColor,
+              ),
+            ),
+            child: Icon(
+              icon,
+              size: 18,
+              color: highlight ? theme.accent : theme.textPrimary,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTopBar(
+    VaultStore store,
+    AdaptivePhotoTheme theme,
+    List<VaultPhotoItem> items,
+  ) {
+    final pack = theme.pack;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 6, 12, 6),
+      child: Row(
+        children: <Widget>[
+          if (_isSelecting)
+            _buildIconCircleButton(
+              buttonKey: const Key('vault_home_cancel_select_btn'),
+              icon: Icons.close_rounded,
+              semanticLabel: '取消多选',
+              theme: theme,
+              onTap: _actionBusy ? null : _exitSelection,
+            )
+          else
+            _buildIconCircleButton(
+              buttonKey: const Key('vault_home_back_btn'),
+              icon: Icons.arrow_back_ios_new_rounded,
+              semanticLabel: '返回',
+              theme: theme,
+              onTap: _actionBusy ? null : () => Navigator.of(context).maybePop(),
+            ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              _isSelecting ? '已选 ${_selectedIds.length} 项' : '隐私暗室',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: ThemeTypography.sectionHeadingStyle(
+                color: theme.textPrimary,
+                fontSize: 18,
+                letterSpacing: pack.titleLetterSpacing * 0.75,
+              ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+            ),
+          ),
+          const SizedBox(width: 6),
+          if (_isSelecting) ...<Widget>[
+            _buildIconCircleButton(
+              buttonKey: const Key('vault_home_select_all_btn'),
+              icon: _selectedIds.length == items.length && items.isNotEmpty
+                  ? Icons.deselect_rounded
+                  : Icons.select_all_rounded,
+              semanticLabel:
+                  _selectedIds.length == items.length ? '取消全选' : '全选',
+              theme: theme,
+              highlight:
+                  _selectedIds.length == items.length && items.isNotEmpty,
+              onTap: _actionBusy ? null : () => _toggleSelectAll(items),
+            ),
+            const SizedBox(width: 6),
+          ] else ...<Widget>[
+            if (items.isNotEmpty) ...<Widget>[
+              _buildIconCircleButton(
+                buttonKey: const Key('vault_home_select_btn'),
+                icon: Icons.checklist_rounded,
+                semanticLabel: '多选管理',
+                theme: theme,
+                onTap: _actionBusy ? null : _enterSelection,
+              ),
+              const SizedBox(width: 6),
+            ],
+            _buildIconCircleButton(
+              buttonKey: const Key('vault_home_settings_btn'),
+              icon: Icons.tune_rounded,
+              semanticLabel: '暗室安全设置',
+              theme: theme,
+              onTap: _actionBusy ? null : () => _openSettings(store, theme),
+            ),
+            const SizedBox(width: 6),
+          ],
+          _buildIconCircleButton(
+            buttonKey: const Key('vault_home_lock_btn'),
+            icon: Icons.lock_rounded,
+            semanticLabel: '立即上锁',
+            theme: theme,
+            highlight: true,
+            onTap: _actionBusy ? null : () => _handleLockNow(store),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSummaryStrip(
+    VaultStore store,
+    AdaptivePhotoTheme theme,
+    List<VaultPhotoItem> items,
+  ) {
+    final motionCount = items
+        .where((item) => item.isLivePhoto || item.hasMotionVideo || item.isAnimatedImage)
+        .length;
+    final summaryText = motionCount > 0
+        ? '共 ${items.length} 帧私密回忆 · 含 $motionCount 帧动态'
+        : '共 ${items.length} 帧私密回忆';
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 2, 14, 10),
+      child: Wrap(
+        spacing: 8,
+        runSpacing: 6,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: <Widget>[
+          Text(
+            summaryText,
+            style: ThemeTypography.metaStyle(
+              color: theme.textSecondary,
+              fontSize: 12.2,
+            ),
+          ),
+          if (store.screenSecureEnabled)
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(999),
+                color: theme.accentSoft,
+                border: Border.all(color: theme.accent.withValues(alpha: 0.28)),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Icon(
+                    Icons.verified_user_outlined,
+                    size: 12,
+                    color: theme.accent,
+                  ),
+                  const SizedBox(width: 4),
+                  Text(
+                    '防截屏已开启',
+                    style: ThemeTypography.metaStyle(
+                      color: theme.accent,
+                      fontSize: 10.8,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildEmptyState(VaultStore store, AdaptivePhotoTheme theme) {
+    final pack = theme.pack;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final compact = constraints.maxHeight < 440 || constraints.maxWidth <= 350;
+        return SingleChildScrollView(
+          physics: const BouncingScrollPhysics(),
+          padding: EdgeInsets.fromLTRB(
+            compact ? 16 : 24,
+            compact ? 12 : 28,
+            compact ? 16 : 24,
+            24,
+          ),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              minHeight: math.max(0.0, constraints.maxHeight - 40.0),
+            ),
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 380),
+                child: Container(
+                  key: const Key('vault_home_empty_state'),
+                  padding: EdgeInsets.all(compact ? 18 : 26),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(pack.cardRadius),
+                    color: theme.cardSurfaceBg,
+                    border: Border.all(color: theme.cardBorderColor),
+                    boxShadow: <BoxShadow>[
+                      BoxShadow(
+                        color: theme.subtleShadowColor,
+                        blurRadius: 18,
+                        offset: const Offset(0, 8),
+                      ),
+                    ],
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      Center(
+                        child: Container(
+                          width: compact ? 48 : 58,
+                          height: compact ? 48 : 58,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: theme.accentSoft,
+                            border: Border.all(
+                              color: theme.accent.withValues(alpha: 0.3),
+                            ),
+                          ),
+                          child: Icon(
+                            Icons.photo_library_outlined,
+                            size: compact ? 22 : 26,
+                            color: theme.accent,
+                          ),
+                        ),
+                      ),
+                      SizedBox(height: compact ? 12 : 16),
+                      Text(
+                        '暗室里还没有私密回忆',
+                        textAlign: TextAlign.center,
+                        style: ThemeTypography.sectionHeadingStyle(
+                          color: theme.textPrimary,
+                          fontSize: compact ? 16.5 : 18,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        '可在任意相册内页或时间流多选中，将私密回忆安全移入暗室。所有内容均在本地分块加密保存，离开应用后自动重锁。',
+                        textAlign: TextAlign.center,
+                        style: ThemeTypography.bodyStyle(
+                          color: theme.textSecondary,
+                          fontSize: compact ? 13 : 13.8,
+                          height: 1.55,
+                        ),
+                      ),
+                      SizedBox(height: compact ? 16 : 20),
+                      Semantics(
+                        button: true,
+                        label: '密码与安全设置',
+                        child: SpringPressable(
+                          key: const Key('vault_empty_settings_btn'),
+                          onTap: () => _openSettings(store, theme),
+                          borderRadius: pack.photoRadius.clamp(10.0, 18.0),
+                          rippleColor: theme.accent,
+                          child: Container(
+                            constraints: const BoxConstraints(minHeight: 44),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 16,
+                              vertical: 10,
+                            ),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(
+                                pack.photoRadius.clamp(10.0, 18.0),
+                              ),
+                              color: theme.surfaceSecondary,
+                              border: Border.all(color: theme.cardBorderColor),
+                            ),
+                            child: Center(
+                              child: Text(
+                                '密码与安全设置',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ThemeTypography.bodyStyle(
+                                  color: theme.textPrimary,
+                                  fontSize: 13.5,
+                                  fontWeight: FontWeight.w500,
+                                  height: 1.2,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildGridTile(
+    VaultStore store,
+    AdaptivePhotoTheme theme,
+    VaultPhotoItem item,
+    int index,
+  ) {
+    final isSelected = _selectedIds.contains(item.id);
+    final isHearted = item.isHearted || item.extraHearts > 0;
+    final isLive = item.isLivePhoto || item.hasMotionVideo;
+    final isAnimated = !isLive && item.isAnimatedImage;
+
+    final provider = store.imageProviderFor(
+      item,
+      maxDimension: 520,
+      allowAnimated: false,
+    );
+
+    return GestureDetector(
+      key: Key('vault_grid_item_${item.id}'),
+      onLongPress: _actionBusy
+          ? null
+          : () {
+              if (!_isSelecting) {
+                _enterSelection(initialItemId: item.id);
+              } else {
+                _toggleSelection(item.id);
+              }
+            },
+      child: SpringPressable(
+        onTap: _actionBusy
+            ? null
+            : () {
+                if (_isSelecting) {
+                  _toggleSelection(item.id);
+                } else {
+                  unawaited(_openVaultViewer(store, index));
+                }
+              },
+        borderRadius: 16,
+        rippleColor: theme.accent,
+        child: Align(
+          alignment: Alignment.topCenter,
+          child: FramedPhotoShell(
+            theme: theme,
+            compact: true,
+            child: AspectRatio(
+              aspectRatio: 1.0,
+              child: Stack(
+              fit: StackFit.expand,
+              children: <Widget>[
+                DecoratedBox(
+                  decoration: BoxDecoration(color: theme.surfaceSecondary),
+                  child: Image(
+                    image: provider,
+                    fit: BoxFit.cover,
+                    gaplessPlayback: false,
+                    frameBuilder: (context, child, frame, wasSync) {
+                      if (wasSync || frame != null) return child;
+                      return Center(
+                        child: Icon(
+                          Icons.lock_outline_rounded,
+                          size: 18,
+                          color: theme.textSecondary.withValues(alpha: 0.45),
+                        ),
+                      );
+                    },
+                    errorBuilder: (context, _, _) => Center(
+                      child: Icon(
+                        Icons.broken_image_outlined,
+                        size: 20,
+                        color: theme.textSecondary.withValues(alpha: 0.6),
+                      ),
+                    ),
+                  ),
+                ),
+                if (isLive || isAnimated)
+                  Positioned(
+                    top: 6,
+                    left: 6,
+                    child: IgnorePointer(
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(999),
+                          color: theme.controlActiveBg.withValues(alpha: 0.78),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            Icon(
+                              isLive
+                                  ? Icons.motion_photos_on_rounded
+                                  : Icons.gif_rounded,
+                              size: 11,
+                              color: theme.controlActiveFg,
+                            ),
+                            const SizedBox(width: 3),
+                            Text(
+                              isLive ? 'LIVE' : '动图',
+                              style: ThemeTypography.metaStyle(
+                                color: theme.controlActiveFg,
+                                fontSize: 9.5,
+                                fontWeight: FontWeight.w600,
+                                letterSpacing: 0.5,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                if (isHearted)
+                  Positioned(
+                    bottom: 6,
+                    left: 6,
+                    child: IgnorePointer(
+                      child: Container(
+                        padding: const EdgeInsets.all(4.5),
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: theme.glassFillElevated.withValues(alpha: 0.92),
+                          border: Border.all(
+                            color: theme.accent.withValues(alpha: 0.35),
+                          ),
+                        ),
+                        child: Icon(
+                          Icons.favorite_rounded,
+                          size: 12,
+                          color: theme.accent,
+                        ),
+                      ),
+                    ),
+                  ),
+                if (_isSelecting)
+                  Positioned.fill(
+                    child: IgnorePointer(
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: isSelected
+                              ? theme.accent.withValues(alpha: 0.18)
+                              : Colors.transparent,
+                          border: isSelected
+                              ? Border.all(color: theme.accent, width: 2.0)
+                              : null,
+                        ),
+                      ),
+                    ),
+                  ),
+                if (_isSelecting)
+                  Positioned(
+                    top: 6,
+                    right: 6,
+                    child: IgnorePointer(
+                      child: Container(
+                        width: 22,
+                        height: 22,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: isSelected
+                              ? theme.accent
+                              : theme.glassFillElevated.withValues(alpha: 0.88),
+                          border: Border.all(
+                            color: isSelected
+                                ? theme.accent
+                                : theme.textSecondary.withValues(alpha: 0.5),
+                            width: 1.4,
+                          ),
+                        ),
+                        child: isSelected
+                            ? Icon(
+                                Icons.check_rounded,
+                                size: 14,
+                                color: theme.onAccent,
+                              )
+                            : null,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSelectionBottomBar(
+    VaultStore store,
+    AdaptivePhotoTheme theme,
+  ) {
+    final pack = theme.pack;
+    final hasSelection = _selectedIds.isNotEmpty && !_actionBusy;
+    final radius = pack.photoRadius.clamp(12.0, 20.0);
+
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 6, 12, 10),
+        child: Container(
+          key: const Key('vault_selection_bottom_bar'),
+          padding: const EdgeInsets.all(10),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(pack.cardRadius),
+            color: theme.glassFillElevated,
+            border: Border.all(color: theme.cardBorderColor),
+            boxShadow: <BoxShadow>[
+              BoxShadow(
+                color: theme.subtleShadowColor,
+                blurRadius: 20,
+                offset: const Offset(0, 6),
+              ),
+            ],
+          ),
+          child: Row(
+            children: <Widget>[
+              Expanded(
+                child: Semantics(
+                  button: true,
+                  label: '移出暗室还原',
+                  child: SpringPressable(
+                    key: const Key('vault_restore_btn'),
+                    onTap: hasSelection
+                        ? () => unawaited(_restoreSelected(store, theme))
+                        : null,
+                    borderRadius: radius,
+                    rippleColor: theme.accent,
+                    child: Container(
+                      constraints: const BoxConstraints(minHeight: 44),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 10,
+                      ),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(radius),
+                        color: hasSelection
+                            ? theme.controlActiveBg
+                            : theme.surfaceSecondary,
+                      ),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: <Widget>[
+                          Icon(
+                            Icons.unarchive_outlined,
+                            size: 16,
+                            color: hasSelection
+                                ? theme.controlActiveFg
+                                : theme.textSecondary.withValues(alpha: 0.5),
+                          ),
+                          const SizedBox(width: 5),
+                          Flexible(
+                            child: Text(
+                              '移出还原',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: ThemeTypography.bodyStyle(
+                                color: hasSelection
+                                    ? theme.controlActiveFg
+                                    : theme.textSecondary.withValues(
+                                        alpha: 0.5,
+                                      ),
+                                fontSize: 13.2,
+                                fontWeight: FontWeight.w500,
+                                height: 1.2,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Semantics(
+                  button: true,
+                  label: '永久销毁',
+                  child: SpringPressable(
+                    key: const Key('vault_delete_btn'),
+                    onTap: hasSelection
+                        ? () => unawaited(_deleteSelected(store, theme))
+                        : null,
+                    borderRadius: radius,
+                    rippleColor: theme.dangerColor,
+                    child: Container(
+                      constraints: const BoxConstraints(minHeight: 44),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 10,
+                      ),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(radius),
+                        color: hasSelection
+                            ? theme.dangerColor.withValues(
+                                alpha: theme.isLight ? 0.12 : 0.22,
+                              )
+                            : theme.surfaceSecondary,
+                        border: Border.all(
+                          color: hasSelection
+                              ? theme.dangerColor.withValues(alpha: 0.4)
+                              : theme.cardBorderColor,
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: <Widget>[
+                          Icon(
+                            Icons.delete_forever_outlined,
+                            size: 16,
+                            color: hasSelection
+                                ? theme.dangerColor
+                                : theme.textSecondary.withValues(alpha: 0.5),
+                          ),
+                          const SizedBox(width: 5),
+                          Flexible(
+                            child: Text(
+                              '永久销毁',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: ThemeTypography.bodyStyle(
+                                color: hasSelection
+                                    ? theme.dangerColor
+                                    : theme.textSecondary.withValues(
+                                        alpha: 0.5,
+                                      ),
+                                fontSize: 13.2,
+                                fontWeight: FontWeight.w500,
+                                height: 1.2,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = _currentTheme();
+    final store = _boundVaultStore;
+
+    // 锁定瞬间当帧零明文输出，防止切后台或退场残留任何私密画面。
+    if (store == null || !store.isUnlocked) {
+      return Scaffold(
+        key: const Key('vault_home_locked_shield'),
+        backgroundColor: theme.canvasBase,
+        body: Stack(
+          fit: StackFit.expand,
+          children: <Widget>[
+            SurfaceTextureLayer(theme: theme),
+            Center(
+              child: Icon(
+                Icons.lock_outline_rounded,
+                size: 32,
+                color: theme.textSecondary.withValues(alpha: 0.5),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    final items = store.items;
+    final screenWidth = MediaQuery.sizeOf(context).width;
+    final crossAxisCount = screenWidth < 360 ? 2 : 3;
+
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: SystemUiOverlayStyle(
+        statusBarColor: Colors.transparent,
+        statusBarIconBrightness: theme.statusBarIconBrightness,
+        systemNavigationBarColor: theme.canvasBase,
+        systemNavigationBarIconBrightness: theme.statusBarIconBrightness,
+      ),
+      child: Scaffold(
+        key: const Key('vault_home_page'),
+        backgroundColor: theme.canvasBase,
+        body: Stack(
+          fit: StackFit.expand,
+          children: <Widget>[
+            SurfaceTextureLayer(theme: theme),
+            SafeArea(
+              bottom: false,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  _buildTopBar(store, theme, items),
+                  if (_actionBusy)
+                    LinearProgressIndicator(
+                      minHeight: 2,
+                      color: theme.accent,
+                      backgroundColor: theme.surfaceSecondary,
+                    ),
+                  if (_shouldShowPendingTransferBanner(store))
+                    _buildPendingTransferBanner(store, theme),
+                  if (items.isNotEmpty)
+                    _buildSummaryStrip(store, theme, items),
+                  Expanded(
+                    child: items.isEmpty
+                        ? _buildEmptyState(store, theme)
+                        : GridView.builder(
+                            key: const Key('vault_home_grid'),
+                            physics: const BouncingScrollPhysics(),
+                            padding: EdgeInsets.fromLTRB(
+                              12,
+                              2,
+                              12,
+                              _isSelecting
+                                  ? 16
+                                  : MediaQuery.paddingOf(context).bottom + 20,
+                            ),
+                            gridDelegate:
+                                SliverGridDelegateWithFixedCrossAxisCount(
+                                  crossAxisCount: crossAxisCount,
+                                  crossAxisSpacing: 8,
+                                  mainAxisSpacing: 8,
+                                  childAspectRatio: 0.99,
+                                ),
+                            itemCount: items.length,
+                            itemBuilder: (context, index) => _buildGridTile(
+                              store,
+                              theme,
+                              items[index],
+                              index,
+                            ),
+                          ),
+                  ),
+                  if (_isSelecting) _buildSelectionBottomBar(store, theme),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 暗室纯内存全屏私密看图器：
+/// - 消费暗房主题 [GalleryThemePack.eveningCinema]，严禁硬编码颜色与全屏模糊；
+/// - 图片经 [VaultDecryptedImageProvider] 纯内存渲染，支持双指/双击缩放；
+/// - 实况照片经 [VaultService.openVaultVideo] + `Texture(textureId: ...)` 零明文流式播放；
+/// - 监听 [VaultStore]，切后台自动重锁瞬间清空明文帧并立即退出。
+class _VaultPhotoViewerPage extends StatefulWidget {
+  const _VaultPhotoViewerPage({
+    required this.vaultStore,
+    required this.libraryStore,
+    required this.interactionStore,
+    required this.initialIndex,
+  });
+
+  final VaultStore vaultStore;
+  final AlbumLibraryStore libraryStore;
+  final MemoryInteractionStore interactionStore;
+  final int initialIndex;
+
+  @override
+  State<_VaultPhotoViewerPage> createState() => _VaultPhotoViewerPageState();
+}
+
+class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage> {
+  late final PageController _pageController;
+  final Map<String, TransformationController> _zoomControllers =
+      <String, TransformationController>{};
+
+  late int _currentIndex;
+  bool _isZoomed = false;
+  bool _showChrome = true;
+  bool _busy = false;
+  bool _didPop = false;
+  bool _scheduledAutoPop = false;
+
+  // 实况零明文流式播放会话状态
+  VaultVideoSession? _videoSession;
+  String? _videoItemId;
+  bool _videoLoading = false;
+  bool _videoPlaying = false;
+  bool _videoMuted = true;
+  int _videoGeneration = 0;
+
+  AdaptivePhotoTheme get _darkroomTheme => AdaptivePhotoTheme.fromGalleryTheme(
+    themeId: GalleryThemeId.eveningCinema,
+    ambientTintEnabled: false,
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    final total = widget.vaultStore.items.length;
+    _currentIndex = total > 0 ? widget.initialIndex.clamp(0, total - 1) : 0;
+    _pageController = PageController(initialPage: _currentIndex);
+    widget.vaultStore.addListener(_onVaultChanged);
+  }
+
+  @override
+  void dispose() {
+    widget.vaultStore.removeListener(_onVaultChanged);
+    _disposeActiveVideo(syncOnly: true);
+    _pageController.dispose();
+    for (final ctrl in _zoomControllers.values) {
+      ctrl.dispose();
+    }
+    _zoomControllers.clear();
+    super.dispose();
+  }
+
+  void _popViewerOnce() {
+    if (_didPop || !mounted) return;
+    final myRoute = ModalRoute.of(context);
+    if (myRoute != null && !myRoute.isCurrent) return;
+    final nav = Navigator.of(context);
+    if (!nav.canPop()) return;
+    _didPop = true;
+    nav.pop();
+  }
+
+  void _schedulePopViewerOnce() {
+    if (_didPop || _scheduledAutoPop || !mounted) return;
+    _scheduledAutoPop = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _scheduledAutoPop = false;
+      _popViewerOnce();
+    });
+  }
+
+  void _onVaultChanged() {
+    if (!mounted) return;
+    if (!widget.vaultStore.isUnlocked) {
+      _disposeActiveVideo(syncOnly: true);
+      setState(() {});
+      // 外层 VaultHomePage 会通过 popUntil 统一收口退出；此处仅在独立栈顶时做单次兜底。
+      _schedulePopViewerOnce();
+      return;
+    }
+    final items = widget.vaultStore.items;
+    if (items.isEmpty) {
+      _disposeActiveVideo(syncOnly: true);
+      // 若本页正在执行单张移出/销毁，由操作结束统一调用 _popViewerOnce()，杜绝双重 pop 踢出底层 VaultHomePage。
+      if (!_busy) {
+        _schedulePopViewerOnce();
+      }
+      return;
+    }
+    if (_currentIndex >= items.length) {
+      _currentIndex = items.length - 1;
+    }
+    setState(() {});
+  }
+
+  TransformationController _zoomControllerFor(String id) {
+    return _zoomControllers.putIfAbsent(id, TransformationController.new);
+  }
+
+  void _resetZoomFor(String id) {
+    final ctrl = _zoomControllers[id];
+    if (ctrl != null) {
+      ctrl.value = Matrix4.identity();
+    }
+    if (_isZoomed) {
+      setState(() => _isZoomed = false);
+    }
+  }
+
+  void _toggleDoubleTapZoom(String id) {
+    final ctrl = _zoomControllerFor(id);
+    final currentScale = ctrl.value.getMaxScaleOnAxis();
+    if (currentScale > 1.08) {
+      ctrl.value = Matrix4.identity();
+      setState(() => _isZoomed = false);
+    } else {
+      ctrl.value = Matrix4.diagonal3Values(2.2, 2.2, 1.0);
+      setState(() => _isZoomed = true);
+    }
+  }
+
+  void _disposeActiveVideo({bool syncOnly = false}) {
+    _videoGeneration++;
+    final session = _videoSession;
+    _videoSession = null;
+    _videoItemId = null;
+    _videoLoading = false;
+    _videoPlaying = false;
+    if (session != null) {
+      unawaited(
+        widget.vaultStore.service
+            .disposeVaultVideo(session.textureId)
+            .catchError((Object _) => false),
+      );
+    }
+    if (!syncOnly && mounted) {
+      setState(() {});
+    }
+  }
+
+  Future<void> _toggleLiveVideo(VaultPhotoItem item) async {
+    if (!item.hasMotionVideo || _videoLoading) return;
+    V3HapticsBridge.trigger('light_tap');
+
+    // 若当前已在播放此照片，切换暂停/继续
+    if (_videoSession != null && _videoItemId == item.id) {
+      final tid = _videoSession!.textureId;
+      if (_videoPlaying) {
+        await widget.vaultStore.service.pauseVaultVideo(tid);
+        if (!mounted) return;
+        setState(() => _videoPlaying = false);
+      } else {
+        await widget.vaultStore.service.playVaultVideo(tid);
+        if (!mounted) return;
+        setState(() => _videoPlaying = true);
+      }
+      return;
+    }
+
+    _disposeActiveVideo();
+    final gen = ++_videoGeneration;
+    setState(() {
+      _videoLoading = true;
+      _videoItemId = item.id;
+    });
+    try {
+      final session = await widget.vaultStore.service.openVaultVideo(
+        vaultFileName: item.vaultMotionFileName!,
+        muted: _videoMuted,
+        looping: true,
+      );
+      if (!mounted || gen != _videoGeneration || !widget.vaultStore.isUnlocked) {
+        if (session != null) {
+          unawaited(
+            widget.vaultStore.service
+                .disposeVaultVideo(session.textureId)
+                .catchError((Object _) => false),
+          );
+        }
+        return;
+      }
+      if (session == null) {
+        setState(() {
+          _videoLoading = false;
+          _videoItemId = null;
+        });
+        GlassToast.show(
+          context,
+          '当前环境暂不支持流式播放实况视频',
+          theme: _darkroomTheme,
+          icon: Icons.videocam_off_outlined,
+        );
+        return;
+      }
+      final started = await widget.vaultStore.service.playVaultVideo(
+        session.textureId,
+      );
+      if (!mounted || gen != _videoGeneration || !widget.vaultStore.isUnlocked) {
+        unawaited(
+          widget.vaultStore.service
+              .disposeVaultVideo(session.textureId)
+              .catchError((Object _) => false),
+        );
+        return;
+      }
+      setState(() {
+        _videoSession = session;
+        _videoItemId = item.id;
+        _videoLoading = false;
+        _videoPlaying = started;
+      });
+    } on VaultException catch (error) {
+      if (!mounted || gen != _videoGeneration) return;
+      setState(() {
+        _videoLoading = false;
+        _videoItemId = null;
+      });
+      GlassToast.show(
+        context,
+        DiagnosticLogService.describeStructuredError(error.code),
+        theme: _darkroomTheme,
+        icon: Icons.error_outline_rounded,
+      );
+    } catch (_) {
+      if (!mounted || gen != _videoGeneration) return;
+      setState(() {
+        _videoLoading = false;
+        _videoItemId = null;
+      });
+    }
+  }
+
+  Future<void> _toggleVideoMute() async {
+    V3HapticsBridge.trigger('light_tap');
+    final nextMuted = !_videoMuted;
+    setState(() => _videoMuted = nextMuted);
+    final session = _videoSession;
+    if (session != null) {
+      await widget.vaultStore.service.setVaultVideoMuted(
+        nextMuted,
+        textureId: session.textureId,
+      );
+    }
+  }
+
+  Future<void> _restoreSingleItem(VaultPhotoItem item) async {
+    if (_busy) return;
+    _disposeActiveVideo();
+    setState(() => _busy = true);
+    try {
+      final result = await widget.vaultStore.restorePhotosFromVaultDetailed(
+        libraryStore: widget.libraryStore,
+        interactionStore: widget.interactionStore,
+        vaultItemIds: <String>[item.id],
+      );
+      if (!mounted) return;
+      if (result.isCompleted) {
+        V3HapticsBridge.trigger('sparkle_charge');
+        GlassToast.show(
+          context,
+          '已移出并还原至公开相册',
+          theme: _darkroomTheme,
+          icon: Icons.unarchive_outlined,
+        );
+      } else if (result.isInProgress) {
+        V3HapticsBridge.trigger('glass_switch');
+        GlassToast.show(
+          context,
+          '迁移尚在处理，将在重新解锁或重启后自动完成',
+          theme: _darkroomTheme,
+          icon: Icons.schedule_rounded,
+        );
+      } else {
+        V3HapticsBridge.trigger('magnetic_snap');
+        GlassToast.show(
+          context,
+          _describeVaultRestoreFailure(result),
+          theme: _darkroomTheme,
+          icon: Icons.error_outline_rounded,
+        );
+        return;
+      }
+      final remaining = widget.vaultStore.items;
+      if (remaining.isEmpty) {
+        _popViewerOnce();
+      } else {
+        final nextIndex = _currentIndex.clamp(0, remaining.length - 1);
+        setState(() {
+          _currentIndex = nextIndex;
+          _isZoomed = false;
+        });
+        if (_pageController.hasClients) {
+          _pageController.jumpToPage(nextIndex);
+        }
+      }
+    } on VaultException catch (error) {
+      if (!mounted) return;
+      GlassToast.show(
+        context,
+        DiagnosticLogService.describeStructuredError(error.code),
+        theme: _darkroomTheme,
+        icon: Icons.error_outline_rounded,
+      );
+    } catch (_) {
+      if (!mounted) return;
+      GlassToast.show(
+        context,
+        '移出暗室失败，请稍后重试',
+        theme: _darkroomTheme,
+        icon: Icons.error_outline_rounded,
+      );
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _deleteSingleItem(VaultPhotoItem item) async {
+    if (_busy) return;
+    final theme = _darkroomTheme;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        key: const Key('vault_viewer_delete_confirm_dialog'),
+        backgroundColor: theme.surfaceSecondary,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(theme.cardRadius),
+          side: BorderSide(color: theme.cardBorderColor),
+        ),
+        title: Text(
+          '永久销毁这张照片？',
+          style: ThemeTypography.sectionHeadingStyle(
+            color: theme.textPrimary,
+            fontSize: 17,
+          ),
+        ),
+        content: SingleChildScrollView(
+          child: Text(
+            '销毁后将从暗室中彻底删除，不会进入回收站且无法找回。',
+            style: ThemeTypography.bodyStyle(
+              color: theme.textSecondary,
+              fontSize: 13.8,
+              height: 1.5,
+            ),
+          ),
+        ),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.of(dialogCtx).pop(false),
+            child: Text(
+              '取消',
+              style: ThemeTypography.bodyStyle(
+                color: theme.textSecondary,
+                fontSize: 14,
+              ),
+            ),
+          ),
+          TextButton(
+            key: const Key('vault_viewer_delete_confirm_btn'),
+            onPressed: () => Navigator.of(dialogCtx).pop(true),
+            child: Text(
+              '永久销毁',
+              style: ThemeTypography.bodyStyle(
+                color: theme.dangerColor,
+                fontSize: 14,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    _disposeActiveVideo();
+    setState(() => _busy = true);
+    try {
+      await widget.vaultStore.deleteVaultItems(<String>[item.id]);
+      if (!mounted) return;
+      V3HapticsBridge.trigger('magnetic_snap');
+      GlassToast.show(
+        context,
+        '已永久销毁该私密照片',
+        theme: theme,
+        icon: Icons.delete_forever_outlined,
+      );
+      final remaining = widget.vaultStore.items;
+      if (remaining.isEmpty) {
+        _popViewerOnce();
+      } else {
+        final nextIndex = _currentIndex.clamp(0, remaining.length - 1);
+        setState(() {
+          _currentIndex = nextIndex;
+          _isZoomed = false;
+        });
+        if (_pageController.hasClients) {
+          _pageController.jumpToPage(nextIndex);
+        }
+      }
+    } on VaultException catch (error) {
+      if (!mounted) return;
+      GlassToast.show(
+        context,
+        DiagnosticLogService.describeStructuredError(error.code),
+        theme: theme,
+        icon: Icons.error_outline_rounded,
+      );
+    } catch (_) {
+      if (!mounted) return;
+      GlassToast.show(
+        context,
+        '销毁照片失败，请稍后重试',
+        theme: theme,
+        icon: Icons.error_outline_rounded,
+      );
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _showWhispersSheet(
+    VaultPhotoItem item,
+    AdaptivePhotoTheme theme,
+  ) async {
+    final allWhispers = <WhisperNote>[...item.presetWhispers, ...item.whispers];
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (sheetCtx) {
+        final media = MediaQuery.of(sheetCtx);
+        final maxHeight = (media.size.height * 0.65).clamp(220.0, 520.0);
+        return SafeArea(
+          top: false,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: maxHeight),
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(theme.cardRadius + 4),
+                  color: theme.glassFillElevated,
+                  border: Border.all(color: theme.cardBorderColor),
+                ),
+                child: Material(
+                  type: MaterialType.transparency,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(18, 12, 18, 16),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        Center(
+                          child: Container(
+                            width: 34,
+                            height: 3.5,
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(99),
+                              color: theme.textSecondary.withValues(alpha: 0.35),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        Row(
+                          children: <Widget>[
+                            Expanded(
+                              child: Text(
+                                '私密悄悄话（${allWhispers.length}）',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ThemeTypography.sectionHeadingStyle(
+                                  color: theme.textPrimary,
+                                  fontSize: 16,
+                                ).copyWith(
+                                  fontFeatures: ThemeTypography.tabularFigures,
+                                ),
+                              ),
+                            ),
+                            IconButton(
+                              onPressed: () => Navigator.of(sheetCtx).pop(),
+                              icon: Icon(
+                                Icons.close_rounded,
+                                size: 18,
+                                color: theme.textSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
+                        Flexible(
+                          child: SingleChildScrollView(
+                            physics: const BouncingScrollPhysics(),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: <Widget>[
+                                for (final note in allWhispers)
+                                  Container(
+                                    margin: const EdgeInsets.only(bottom: 8),
+                                    padding: const EdgeInsets.all(12),
+                                    decoration: BoxDecoration(
+                                      borderRadius: BorderRadius.circular(14),
+                                      color: theme.cardSurfaceBg,
+                                      border: Border.all(
+                                        color: theme.cardBorderColor,
+                                      ),
+                                    ),
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: <Widget>[
+                                        Row(
+                                          children: <Widget>[
+                                            Expanded(
+                                              child: Text(
+                                                note.author,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style:
+                                                    ThemeTypography.metaStyle(
+                                                      color: theme.accent,
+                                                      fontSize: 12,
+                                                      fontWeight:
+                                                          FontWeight.w500,
+                                                    ),
+                                              ),
+                                            ),
+                                            if (note.timeLabel.isNotEmpty)
+                                              Text(
+                                                note.timeLabel,
+                                                style:
+                                                    ThemeTypography.metaStyle(
+                                                      color:
+                                                          theme.textSecondary,
+                                                      fontSize: 11,
+                                                    ),
+                                              ),
+                                          ],
+                                        ),
+                                        const SizedBox(height: 4),
+                                        Text(
+                                          note.text,
+                                          style: ThemeTypography.bodyStyle(
+                                            color: theme.textPrimary,
+                                            fontSize: 13.5,
+                                            height: 1.45,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildPhotoSlide(VaultPhotoItem item, AdaptivePhotoTheme theme) {
+    final zoomCtrl = _zoomControllerFor(item.id);
+    final provider = widget.vaultStore.imageProviderFor(
+      item,
+      maxDimension: 1600,
+      allowAnimated: item.isAnimatedImage,
+    );
+    final activeSession =
+        (_videoItemId == item.id && _videoSession != null)
+            ? _videoSession
+            : null;
+    final double videoAspect = activeSession?.aspectRatio ??
+        (item.width > 0 && item.height > 0
+            ? item.width / item.height
+            : 3 / 4);
+
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () => setState(() => _showChrome = !_showChrome),
+      onDoubleTap: () => _toggleDoubleTapZoom(item.id),
+      child: InteractiveViewer(
+        transformationController: zoomCtrl,
+        minScale: 1.0,
+        maxScale: 4.5,
+        onInteractionUpdate: (_) {
+          final zoomed = zoomCtrl.value.getMaxScaleOnAxis() > 1.04;
+          if (zoomed != _isZoomed) {
+            setState(() => _isZoomed = zoomed);
+          }
+        },
+        onInteractionEnd: (_) {
+          final zoomed = zoomCtrl.value.getMaxScaleOnAxis() > 1.04;
+          if (zoomed != _isZoomed) {
+            setState(() => _isZoomed = zoomed);
+          }
+        },
+        child: Center(
+          child: Stack(
+            alignment: Alignment.center,
+            children: <Widget>[
+              Image(
+                image: provider,
+                fit: BoxFit.contain,
+                gaplessPlayback: false,
+                frameBuilder: (context, child, frame, wasSync) {
+                  if (wasSync || frame != null) return child;
+                  return SizedBox(
+                    width: 28,
+                    height: 28,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: theme.accent,
+                    ),
+                  );
+                },
+                errorBuilder: (context, _, _) => Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Icon(
+                      Icons.broken_image_outlined,
+                      size: 36,
+                      color: theme.textSecondary,
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      '无法解密显示该照片',
+                      style: ThemeTypography.metaStyle(
+                        color: theme.textSecondary,
+                        fontSize: 12.5,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (activeSession != null && _videoPlaying)
+                Positioned.fill(
+                  child: Center(
+                    child: AspectRatio(
+                      aspectRatio: videoAspect.clamp(0.25, 4.0),
+                      child: Texture(textureId: activeSession.textureId),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = _darkroomTheme;
+    final store = widget.vaultStore;
+    if (!store.isUnlocked || store.items.isEmpty) {
+      return Scaffold(
+        key: const Key('vault_viewer_locked_shield'),
+        backgroundColor: theme.canvasBase,
+        body: const SizedBox.expand(),
+      );
+    }
+
+    final items = store.items;
+    final safeIndex = _currentIndex.clamp(0, items.length - 1);
+    final current = items[safeIndex];
+    final isHearted = current.isHearted || current.extraHearts > 0;
+    final heartCount = current.extraHearts > 0
+        ? current.extraHearts
+        : (current.isHearted ? 1 : 0);
+    final whisperCount =
+        current.whispers.length + current.presetWhispers.length;
+    final metaParts = <String>[
+      if (current.takenDate.trim().isNotEmpty) current.takenDate.trim(),
+      if (current.location.trim().isNotEmpty) current.location.trim(),
+      if (current.originalAlbumTitle.trim().isNotEmpty)
+        current.originalAlbumTitle.trim(),
+    ];
+    final isPlayingCurrent =
+        _videoSession != null && _videoItemId == current.id && _videoPlaying;
+
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: SystemUiOverlayStyle(
+        statusBarColor: Colors.transparent,
+        statusBarIconBrightness: Brightness.light,
+        systemNavigationBarColor: theme.canvasBase,
+        systemNavigationBarIconBrightness: Brightness.light,
+      ),
+      child: Scaffold(
+        key: const Key('vault_photo_viewer_page'),
+        backgroundColor: theme.canvasBase,
+        body: Stack(
+          fit: StackFit.expand,
+          children: <Widget>[
+            SurfaceTextureLayer(theme: theme),
+            PageView.builder(
+              controller: _pageController,
+              physics: _isZoomed
+                  ? const NeverScrollableScrollPhysics()
+                  : const BouncingScrollPhysics(),
+              itemCount: items.length,
+              onPageChanged: (nextIndex) {
+                final prevId = items[safeIndex].id;
+                _resetZoomFor(prevId);
+                _disposeActiveVideo();
+                setState(() => _currentIndex = nextIndex);
+              },
+              itemBuilder: (context, index) =>
+                  _buildPhotoSlide(items[index], theme),
+            ),
+            if (_showChrome)
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                child: SafeArea(
+                  bottom: false,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
+                    child: Row(
+                      children: <Widget>[
+                        Semantics(
+                          button: true,
+                          label: '关闭看图器',
+                          child: SpringPressable(
+                            key: const Key('vault_viewer_back_btn'),
+                            onTap: _popViewerOnce,
+                            borderRadius: 999,
+                            rippleColor: theme.accent,
+                            child: Container(
+                              width: 38,
+                              height: 38,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: theme.glassFillElevated,
+                                border: Border.all(
+                                  color: theme.cardBorderColor,
+                                ),
+                              ),
+                              child: Icon(
+                                Icons.arrow_back_ios_new_rounded,
+                                size: 16,
+                                color: theme.textPrimary,
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Center(
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 11,
+                                vertical: 5,
+                              ),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(999),
+                                color: theme.glassFillElevated,
+                                border: Border.all(
+                                  color: theme.cardBorderColor,
+                                ),
+                              ),
+                              child: Text(
+                                '${safeIndex + 1} / ${items.length}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ThemeTypography.metaStyle(
+                                  color: theme.textPrimary,
+                                  fontSize: 12.2,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        if (current.hasMotionVideo) ...<Widget>[
+                          Semantics(
+                            button: true,
+                            label: isPlayingCurrent ? '暂停实况' : '播放实况',
+                            child: SpringPressable(
+                              key: const Key('vault_viewer_live_btn'),
+                              onTap: _videoLoading
+                                  ? null
+                                  : () => unawaited(_toggleLiveVideo(current)),
+                              borderRadius: 999,
+                              rippleColor: theme.accent,
+                              child: Container(
+                                height: 36,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                ),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(999),
+                                  color: isPlayingCurrent
+                                      ? theme.accentSoft
+                                      : theme.glassFillElevated,
+                                  border: Border.all(
+                                    color: isPlayingCurrent
+                                        ? theme.accent
+                                        : theme.cardBorderColor,
+                                  ),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    if (_videoLoading)
+                                      SizedBox(
+                                        width: 13,
+                                        height: 13,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 1.8,
+                                          color: theme.accent,
+                                        ),
+                                      )
+                                    else
+                                      Icon(
+                                        isPlayingCurrent
+                                            ? Icons.pause_rounded
+                                            : Icons.motion_photos_on_rounded,
+                                        size: 15,
+                                        color: isPlayingCurrent
+                                            ? theme.accent
+                                            : theme.textPrimary,
+                                      ),
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      'LIVE',
+                                      style: ThemeTypography.metaStyle(
+                                        color: isPlayingCurrent
+                                            ? theme.accent
+                                            : theme.textPrimary,
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Semantics(
+                            button: true,
+                            label: _videoMuted ? '取消静音' : '静音',
+                            child: SpringPressable(
+                              key: const Key('vault_viewer_mute_btn'),
+                              onTap: () => unawaited(_toggleVideoMute()),
+                              borderRadius: 999,
+                              rippleColor: theme.accent,
+                              child: Container(
+                                width: 36,
+                                height: 36,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: theme.glassFillElevated,
+                                  border: Border.all(
+                                    color: theme.cardBorderColor,
+                                  ),
+                                ),
+                                child: Icon(
+                                  _videoMuted
+                                      ? Icons.volume_off_rounded
+                                      : Icons.volume_up_rounded,
+                                  size: 16,
+                                  color: theme.textPrimary,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ] else
+                          const SizedBox(width: 38),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            if (_showChrome)
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 0,
+                child: SafeArea(
+                  top: false,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                    child: Container(
+                      padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(theme.cardRadius),
+                        color: theme.glassFillElevated,
+                        border: Border.all(color: theme.cardBorderColor),
+                      ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: <Widget>[
+                          if (current.caption.trim().isNotEmpty) ...<Widget>[
+                            Text(
+                              current.caption.trim(),
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: ThemeTypography.sectionHeadingStyle(
+                                color: theme.textPrimary,
+                                fontSize: 14.5,
+                                height: 1.4,
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                          ],
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: <Widget>[
+                              if (metaParts.isNotEmpty)
+                                Text(
+                                  metaParts.join(' · '),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.metaStyle(
+                                    color: theme.textSecondary,
+                                    fontSize: 11.8,
+                                  ),
+                                ),
+                              if (isHearted)
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 7,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    borderRadius: BorderRadius.circular(999),
+                                    color: theme.accentSoft,
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: <Widget>[
+                                      Icon(
+                                        Icons.favorite_rounded,
+                                        size: 11,
+                                        color: theme.accent,
+                                      ),
+                                      const SizedBox(width: 3),
+                                      Text(
+                                        '$heartCount',
+                                        style: ThemeTypography.metaStyle(
+                                          color: theme.accent,
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w500,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              if (whisperCount > 0)
+                                SpringPressable(
+                                  key: const Key('vault_viewer_whispers_btn'),
+                                  onTap: () =>
+                                      unawaited(_showWhispersSheet(current, theme)),
+                                  borderRadius: 999,
+                                  rippleColor: theme.accent,
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 3,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      borderRadius: BorderRadius.circular(999),
+                                      color: theme.cardSurfaceBg,
+                                      border: Border.all(
+                                        color: theme.cardBorderColor,
+                                      ),
+                                    ),
+                                    child: Text(
+                                      '悄悄话 $whisperCount',
+                                      style: ThemeTypography.metaStyle(
+                                        color: theme.textPrimary,
+                                        fontSize: 11,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 10),
+                          Row(
+                            children: <Widget>[
+                              Expanded(
+                                child: Semantics(
+                                  button: true,
+                                  label: '移出暗室',
+                                  child: SpringPressable(
+                                    key: const Key('vault_viewer_restore_btn'),
+                                    onTap: _busy
+                                        ? null
+                                        : () => unawaited(
+                                            _restoreSingleItem(current),
+                                          ),
+                                    borderRadius: 12,
+                                    rippleColor: theme.accent,
+                                    child: Container(
+                                      constraints: const BoxConstraints(
+                                        minHeight: 42,
+                                      ),
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 10,
+                                        vertical: 8,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        borderRadius: BorderRadius.circular(12),
+                                        color: theme.controlActiveBg,
+                                      ),
+                                      child: Row(
+                                        mainAxisAlignment:
+                                            MainAxisAlignment.center,
+                                        children: <Widget>[
+                                          Icon(
+                                            Icons.unarchive_outlined,
+                                            size: 15,
+                                            color: theme.controlActiveFg,
+                                          ),
+                                          const SizedBox(width: 5),
+                                          Flexible(
+                                            child: Text(
+                                              '移出暗室',
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: ThemeTypography.bodyStyle(
+                                                color: theme.controlActiveFg,
+                                                fontSize: 13,
+                                                fontWeight: FontWeight.w500,
+                                                height: 1.2,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Semantics(
+                                  button: true,
+                                  label: '永久销毁',
+                                  child: SpringPressable(
+                                    key: const Key('vault_viewer_delete_btn'),
+                                    onTap: _busy
+                                        ? null
+                                        : () => unawaited(
+                                            _deleteSingleItem(current),
+                                          ),
+                                    borderRadius: 12,
+                                    rippleColor: theme.dangerColor,
+                                    child: Container(
+                                      constraints: const BoxConstraints(
+                                        minHeight: 42,
+                                      ),
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 10,
+                                        vertical: 8,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        borderRadius: BorderRadius.circular(12),
+                                        color: theme.dangerColor.withValues(
+                                          alpha: 0.2,
+                                        ),
+                                        border: Border.all(
+                                          color: theme.dangerColor.withValues(
+                                            alpha: 0.45,
+                                          ),
+                                        ),
+                                      ),
+                                      child: Row(
+                                        mainAxisAlignment:
+                                            MainAxisAlignment.center,
+                                        children: <Widget>[
+                                          Icon(
+                                            Icons.delete_forever_outlined,
+                                            size: 15,
+                                            color: theme.dangerColor,
+                                          ),
+                                          const SizedBox(width: 5),
+                                          Flexible(
+                                            child: Text(
+                                              '永久销毁',
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: ThemeTypography.bodyStyle(
+                                                color: theme.dangerColor,
+                                                fontSize: 13,
+                                                fontWeight: FontWeight.w500,
+                                                height: 1.2,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+String _describeVaultRestoreFailure(VaultTransferResult result) {
+  final code = result.errorCode?.trim();
+  if (code != null && code.isNotEmpty) {
+    return DiagnosticLogService.describeStructuredError(code);
+  }
+  final msg = result.message.trim();
+  if (msg.isNotEmpty) {
+    return msg;
+  }
+  return '移出暗室失败，请稍后重试';
+}

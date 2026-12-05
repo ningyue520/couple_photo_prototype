@@ -804,15 +804,34 @@ void main() {
             await _pumpFrames(tester, 180);
           }
 
-          // 进入多选模式并检查多选底栏
+          // 进入多选模式并检查方案二清爽 3 键多选底栏（移入相册 / 删除 / 更多）
           final selectBtn = find.text('选择');
           expect(selectBtn.hitTestable(), findsOneWidget);
           await tester.tap(selectBtn);
           await _pumpFrames(tester, 240);
 
-          expect(find.text('整理').hitTestable(), findsOneWidget);
-          expect(find.text('移入相册').hitTestable(), findsOneWidget);
-          expect(find.text('删除').hitTestable(), findsOneWidget);
+          expect(
+            find.byKey(const Key('timeline_selection_move_btn')).hitTestable(),
+            findsOneWidget,
+          );
+          expect(
+            find.byKey(const Key('timeline_selection_delete_btn')).hitTestable(),
+            findsOneWidget,
+          );
+          expect(
+            find.byKey(const Key('timeline_selection_more_btn')).hitTestable(),
+            findsOneWidget,
+          );
+          await tester.tap(find.byKey(const Key('timeline_selection_more_btn')));
+          await _pumpFrames(tester, 360);
+          expect(
+            find.byKey(const Key('timeline_batch_edit_tile')).hitTestable(),
+            findsOneWidget,
+          );
+          Navigator.of(
+            tester.element(find.byKey(const Key('timeline_selection_more_sheet'))),
+          ).pop();
+          await _pumpFrames(tester, 240);
 
           await tester.pumpWidget(const SizedBox.shrink());
           await tester.pump();
@@ -908,35 +927,30 @@ void main() {
             await tester.tap(manageBtn);
             await _pumpFrames(tester, 200);
 
-            // 点选第 1 张可见网格照片，触发「已选 1 帧」+ 4 按钮同屏（「设为封面/整理/移动/删除」）
+            // 点选第 1 张可见网格照片，触发「已选 1 帧」+ 方案二极净 3 键底栏（「移入相册 / 删除 / 更多」）
             final visibleCards = find.byType(GalleryPhotoCard).hitTestable();
             expect(visibleCards, findsWidgets);
             await tester.tap(visibleCards.first);
             await _pumpFrames(tester, 200);
             expect(find.text('已选 1 帧'), findsOneWidget);
             expect(
-              find.text('设为封面').hitTestable(),
+              find.byKey(const Key('album_selection_move_btn')).hitTestable(),
               findsOneWidget,
-              reason: '$label: 选中1张时「设为封面」必须可点击',
+              reason: '$label: 选中1张时「移入相册」必须可点击',
             );
             expect(
-              find.text('整理').hitTestable(),
-              findsOneWidget,
-              reason: '$label: 选中1张时「整理」必须可点击',
-            );
-            expect(
-              find.text('移动').hitTestable(),
-              findsOneWidget,
-              reason: '$label: 选中1张时「移动」必须可点击',
-            );
-            expect(
-              find.text('删除').hitTestable(),
+              find.byKey(const Key('album_selection_delete_btn')).hitTestable(),
               findsOneWidget,
               reason: '$label: 选中1张时「删除」必须可点击',
             );
+            expect(
+              find.byKey(const Key('album_selection_more_btn')).hitTestable(),
+              findsOneWidget,
+              reason: '$label: 选中1张时「更多」必须可点击',
+            );
 
             // 压测「移动到相册」底部弹窗（6本40字超长名候选相册）
-            await tester.tap(find.text('移动'));
+            await tester.tap(find.byKey(const Key('album_selection_move_btn')));
             await _pumpFrames(tester, 360);
             expect(find.text('移动到相册'), findsOneWidget);
             expect(
@@ -947,8 +961,30 @@ void main() {
             Navigator.of(tester.element(find.text('移动到相册'))).pop();
             await _pumpFrames(tester, 300);
 
-            // 压测「批量整理」弹窗在 320×568 @ 1.5x 下零溢出
-            await tester.tap(find.text('整理'));
+            // 打开方案二「更多」菜单，验证「设为封面 / 批量整理」可点击并压测「批量整理」弹窗零溢出
+            await tester.tap(find.byKey(const Key('album_selection_more_btn')));
+            await _pumpFrames(tester, 360);
+            await tester.ensureVisible(
+              find.byKey(const Key('album_selection_set_cover_tile')),
+            );
+            await _pumpFrames(tester, 120);
+            expect(
+              find.byKey(const Key('album_selection_set_cover_tile')).hitTestable(),
+              findsOneWidget,
+              reason: '$label: 选中1张时更多菜单「设为封面」必须可点击',
+            );
+            await tester.ensureVisible(
+              find.byKey(const Key('album_selection_batch_edit_tile')),
+            );
+            await _pumpFrames(tester, 120);
+            expect(
+              find.byKey(const Key('album_selection_batch_edit_tile')).hitTestable(),
+              findsOneWidget,
+              reason: '$label: 选中1张时更多菜单「批量整理」必须可点击',
+            );
+            await tester.tap(
+              find.byKey(const Key('album_selection_batch_edit_tile')),
+            );
             await _pumpFrames(tester, 360);
             expect(find.text('批量整理（1 张）'), findsOneWidget);
             expect(find.text('应用').hitTestable(), findsOneWidget);
@@ -1732,6 +1768,10 @@ void main() {
             );
             await tester.ensureVisible(exportBtn);
             await tester.tap(exportBtn);
+            await _pumpFrames(tester, 240);
+            await tester.tap(
+              find.byKey(const Key('backup_export_passphrase_confirm_btn')),
+            );
             await _pumpFrames(tester, 180);
             progressSink?.success(<String, dynamic>{
               'phase': 'export',

@@ -3,6 +3,9 @@ import 'package:flutter/services.dart';
 
 import 'diagnostic_log_service.dart';
 
+/// 兼容 V7 命名别名，指向统一的媒体导入记录模型。
+typedef ImportedMediaAsset = ImportedPhotoRecord;
+
 /// 从系统相册导入或系统相机拍摄并持久化到应用私有目录的照片元数据。
 class ImportedPhotoRecord {
   const ImportedPhotoRecord({
@@ -22,6 +25,12 @@ class ImportedPhotoRecord {
     this.hasMotionAudio,
     this.operationId,
     this.itemIndex,
+    this.sha256,
+    this.dHash,
+    this.fileSizeBytes,
+    this.motionWidth,
+    this.motionHeight,
+    this.motionRotation,
   });
 
   final String path;
@@ -40,6 +49,12 @@ class ImportedPhotoRecord {
   final bool? hasMotionAudio;
   final String? operationId;
   final int? itemIndex;
+  final String? sha256;
+  final String? dHash;
+  final int? fileSizeBytes;
+  final int? motionWidth;
+  final int? motionHeight;
+  final int? motionRotation;
 
   String? get stablePhotoId => operationId == null || itemIndex == null
       ? null
@@ -54,6 +69,12 @@ class ImportedPhotoRecord {
     final rawMotionVideoPath = map['motionVideoPath'];
     final rawMotionDurationMs = map['motionDurationMs'];
     final rawHasMotionAudio = map['hasMotionAudio'];
+    final rawSha256 = map['sha256'];
+    final rawDHash = map['dHash'];
+    final rawFileSizeBytes = map['fileSizeBytes'];
+    final rawMotionWidth = map['motionWidth'];
+    final rawMotionHeight = map['motionHeight'];
+    final rawMotionRotation = map['motionRotation'];
     return ImportedPhotoRecord(
       path: (map['path'] as String?) ?? '',
       width: (map['width'] as num?)?.toInt() ?? 1080,
@@ -81,7 +102,202 @@ class ImportedPhotoRecord {
       hasMotionAudio: rawHasMotionAudio is bool ? rawHasMotionAudio : null,
       operationId: operationId,
       itemIndex: itemIndex,
+      sha256: rawSha256 is String && rawSha256.trim().isNotEmpty
+          ? rawSha256.trim()
+          : null,
+      dHash: rawDHash is String && rawDHash.trim().isNotEmpty
+          ? rawDHash.trim()
+          : null,
+      fileSizeBytes:
+          rawFileSizeBytes is num &&
+              rawFileSizeBytes.isFinite &&
+              rawFileSizeBytes >= 0
+          ? rawFileSizeBytes.toInt()
+          : null,
+      motionWidth:
+          rawMotionWidth is num && rawMotionWidth.isFinite && rawMotionWidth > 0
+          ? rawMotionWidth.toInt()
+          : null,
+      motionHeight:
+          rawMotionHeight is num &&
+              rawMotionHeight.isFinite &&
+              rawMotionHeight > 0
+          ? rawMotionHeight.toInt()
+          : null,
+      motionRotation: rawMotionRotation is num && rawMotionRotation.isFinite
+          ? rawMotionRotation.toInt()
+          : null,
     );
+  }
+}
+
+/// 磁盘二级缩略图查询/构建结果。
+@immutable
+class MediaThumbnailResult {
+  const MediaThumbnailResult({
+    this.thumbPath,
+    this.dHash,
+    this.sha256,
+  });
+
+  final String? thumbPath;
+  final String? dHash;
+  final String? sha256;
+
+  static MediaThumbnailResult? fromRaw(Object? raw) {
+    if (raw is String && raw.trim().isNotEmpty) {
+      return MediaThumbnailResult(thumbPath: raw.trim());
+    }
+    if (raw is! Map) return null;
+    final rawThumb = raw['thumbPath'];
+    final rawDHash = raw['dHash'];
+    final rawSha = raw['sha256'];
+    final thumbPath = rawThumb is String && rawThumb.trim().isNotEmpty
+        ? rawThumb.trim()
+        : null;
+    final dHash = rawDHash is String && rawDHash.trim().isNotEmpty
+        ? rawDHash.trim()
+        : null;
+    final sha256 = rawSha is String && rawSha.trim().isNotEmpty
+        ? rawSha.trim()
+        : null;
+    if (thumbPath == null && dHash == null && sha256 == null) return null;
+    return MediaThumbnailResult(
+      thumbPath: thumbPath,
+      dHash: dHash,
+      sha256: sha256,
+    );
+  }
+}
+
+/// 临时文件导出至系统相册或系统分享面板的结果。
+@immutable
+class MediaFileActionResult {
+  const MediaFileActionResult({
+    required this.ok,
+    this.label,
+    this.errorCode,
+  });
+
+  final bool ok;
+  final String? label;
+  final String? errorCode;
+
+  static MediaFileActionResult fromRaw(Object? raw) {
+    if (raw is bool) {
+      return MediaFileActionResult(
+        ok: raw,
+        errorCode: raw ? null : 'io_error',
+      );
+    }
+    if (raw is! Map) {
+      return const MediaFileActionResult(ok: false, errorCode: 'io_error');
+    }
+    final ok = raw['ok'] == true;
+    final rawLabel = raw['label'];
+    final rawError = raw['errorCode'];
+    final label = rawLabel is String && rawLabel.trim().isNotEmpty
+        ? rawLabel.trim()
+        : null;
+    final errorCode = rawError is String && rawError.trim().isNotEmpty
+        ? DiagnosticLogService.sanitizeToken(rawError, fallback: 'io_error')
+        : (ok ? null : 'io_error');
+    return MediaFileActionResult(
+      ok: ok,
+      label: label,
+      errorCode: errorCode,
+    );
+  }
+}
+
+/// 存储空间健康体检与孤儿媒体 GC 结构化报告。
+@immutable
+class StorageHealthReport {
+  const StorageHealthReport({
+    this.orphanCount = 0,
+    this.orphanBytes = 0,
+    this.reclaimedBytes = 0,
+    this.photoCount = 0,
+    this.photoBytes = 0,
+    this.motionBytes = 0,
+    this.audioCount = 0,
+    this.audioBytes = 0,
+    this.thumbCacheBytes = 0,
+    this.vaultBytes = 0,
+  });
+
+  static const StorageHealthReport empty = StorageHealthReport();
+
+  final int orphanCount;
+  final int orphanBytes;
+  final int reclaimedBytes;
+  final int photoCount;
+  final int photoBytes;
+  final int motionBytes;
+  final int audioCount;
+  final int audioBytes;
+  final int thumbCacheBytes;
+  final int vaultBytes;
+
+  int get totalBytes =>
+      photoBytes + motionBytes + audioBytes + thumbCacheBytes + vaultBytes;
+
+  factory StorageHealthReport.fromMap(Map<Object?, Object?> raw) {
+    return StorageHealthReport(
+      orphanCount: _nonNegativeInt(raw['orphanCount']),
+      orphanBytes: _nonNegativeInt(raw['orphanBytes']),
+      reclaimedBytes: _nonNegativeInt(raw['reclaimedBytes']),
+      photoCount: _nonNegativeInt(raw['photoCount']),
+      photoBytes: _nonNegativeInt(raw['photoBytes']),
+      motionBytes: _nonNegativeInt(raw['motionBytes']),
+      audioCount: _nonNegativeInt(raw['audioCount']),
+      audioBytes: _nonNegativeInt(raw['audioBytes']),
+      thumbCacheBytes: _nonNegativeInt(raw['thumbCacheBytes']),
+      vaultBytes: _nonNegativeInt(raw['vaultBytes']),
+    );
+  }
+}
+
+/// 原生设备内存分档探测结果。
+@immutable
+class DeviceMemoryTierInfo {
+  const DeviceMemoryTierInfo({
+    required this.tier,
+    this.memoryClassMb = 256,
+    this.totalMemMb = 6144,
+    this.isLowRam = false,
+  });
+
+  static const DeviceMemoryTierInfo fallback = DeviceMemoryTierInfo(
+    tier: 'mid',
+  );
+
+  /// 规范化内存分档：`'low'` / `'mid'` / `'high'`。
+  final String tier;
+  final int memoryClassMb;
+  final int totalMemMb;
+  final bool isLowRam;
+
+  factory DeviceMemoryTierInfo.fromRaw(Object? raw) {
+    if (raw is String) {
+      return DeviceMemoryTierInfo(tier: _normalizeTier(raw));
+    }
+    if (raw is! Map) return fallback;
+    final rawTier = raw['tier'];
+    return DeviceMemoryTierInfo(
+      tier: _normalizeTier(rawTier is String ? rawTier : null),
+      memoryClassMb: _nonNegativeInt(raw['memoryClassMb'], fallback: 256),
+      totalMemMb: _nonNegativeInt(raw['totalMemMb'], fallback: 6144),
+      isLowRam: raw['isLowRam'] == true,
+    );
+  }
+
+  static String _normalizeTier(String? raw) {
+    return switch (raw?.trim().toLowerCase()) {
+      'low' => 'low',
+      'high' => 'high',
+      _ => 'mid',
+    };
   }
 }
 
@@ -175,7 +391,8 @@ class AudioPickResult {
       final title = rawTitle is String && rawTitle.trim().isNotEmpty
           ? rawTitle.trim()
           : '自定义配乐';
-      final durationMs = rawDuration is num && rawDuration.isFinite && rawDuration > 0
+      final durationMs =
+          rawDuration is num && rawDuration.isFinite && rawDuration > 0
           ? rawDuration.toInt()
           : null;
       return AudioPickResult(
@@ -212,14 +429,20 @@ class MediaImportResult {
   final List<String> failureReasons;
 }
 
-/// 媒体导入服务：通过原生通道调用系统照片选择器、系统相机并安全删除私有副本。
+/// 媒体导入服务：通过原生通道调用系统照片选择器、系统相机、缩略图缓存、空间体检与安全删除。
 class MediaImportService {
   MediaImportService._();
 
   static final MediaImportService instance = MediaImportService._();
 
+  /// V7.0 单批导入上限升级至 100 张。
+  static const int maxImportBatchSize = 100;
+
   static const MethodChannel _channel = MethodChannel(
     'couple_photo_prototype/media',
+  );
+  static const MethodChannel _storageChannel = MethodChannel(
+    'couple_photo_prototype/storage',
   );
   static const EventChannel _progressChannel = EventChannel(
     'couple_photo_prototype/media_progress',
@@ -246,13 +469,20 @@ class MediaImportService {
     failureCount: 0,
   );
 
-  Future<MediaImportResult> pickPhotosDetailed({bool spaceSaver = false}) =>
-      _importDetailed(
-        'pickPhotosDetailed',
-        arguments: spaceSaver
-            ? const <String, dynamic>{'spaceSaver': true}
-            : null,
-      );
+  Future<MediaImportResult> pickPhotosDetailed({
+    bool spaceSaver = false,
+    int? maxCount,
+  }) {
+    final args = <String, dynamic>{
+      if (spaceSaver) 'spaceSaver': true,
+      if (maxCount != null)
+        'maxCount': maxCount.clamp(1, maxImportBatchSize),
+    };
+    return _importDetailed(
+      'pickPhotosDetailed',
+      arguments: args.isEmpty ? null : args,
+    );
+  }
 
   Future<MediaImportResult> capturePhotoDetailed() =>
       _importDetailed('capturePhotoDetailed');
@@ -299,6 +529,270 @@ class MediaImportService {
       return false;
     } on TypeError {
       return false;
+    }
+  }
+
+  /// 获取或按需生成 480px WebP 磁盘二级缩略图（并可选返回 `dHash`/`sha256`）。
+  Future<MediaThumbnailResult?> getOrBuildThumbnail(
+    String filePath,
+    String sha256, {
+    int maxEdge = 480,
+  }) async {
+    if (filePath.trim().isEmpty || filePath.startsWith('assets/')) return null;
+    try {
+      final raw = await _channel.invokeMethod<Object?>(
+        'getOrBuildThumbnail',
+        <String, dynamic>{
+          'path': filePath,
+          if (sha256.trim().isNotEmpty) 'sha256': sha256.trim(),
+          'maxEdge': maxEdge > 0 ? maxEdge : 480,
+        },
+      );
+      return MediaThumbnailResult.fromRaw(raw);
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    } on TypeError {
+      return null;
+    }
+  }
+
+  /// 通过临时文件路径将大尺寸图片（如对比长卡/成就海报）保存至系统相册，规避 ByteArray 跨通道 OOM。
+  Future<MediaFileActionResult> saveFileToGallery(
+    String filePath, {
+    String? displayName,
+    String? mimeType,
+  }) async {
+    final trimmedPath = filePath.trim();
+    if (trimmedPath.isEmpty) {
+      return const MediaFileActionResult(
+        ok: false,
+        errorCode: 'invalid_argument',
+      );
+    }
+    final cleanName = displayName?.trim();
+    final cleanMime = mimeType?.trim();
+    try {
+      final raw = await _channel.invokeMethod<Object?>(
+        'saveFileToGallery',
+        <String, dynamic>{
+          'filePath': trimmedPath,
+          if (cleanName != null && cleanName.isNotEmpty) ...<String, dynamic>{
+            'displayName': cleanName,
+            'fileName': cleanName,
+          },
+          if (cleanMime != null && cleanMime.isNotEmpty) 'mimeType': cleanMime,
+        },
+      );
+      final result = MediaFileActionResult.fromRaw(raw);
+      if (!result.ok) {
+        DiagnosticLogService.instance.record(
+          module: 'media',
+          action: 'save_file',
+          code: result.errorCode ?? 'io_error',
+        );
+      }
+      return result;
+    } on MissingPluginException {
+      return const MediaFileActionResult(ok: false, errorCode: 'unsupported');
+    } on PlatformException catch (error) {
+      final code = DiagnosticLogService.sanitizeToken(
+        error.code,
+        fallback: 'io_error',
+      );
+      DiagnosticLogService.instance.record(
+        module: 'media',
+        action: 'save_file',
+        code: code,
+      );
+      return MediaFileActionResult(ok: false, errorCode: code);
+    } on TypeError {
+      return const MediaFileActionResult(ok: false, errorCode: 'io_error');
+    }
+  }
+
+  /// 通过临时文件路径调起系统原生分享面板（走 `cacheDir/shared_exports/` FileProvider）。
+  Future<MediaFileActionResult> shareFile(
+    String filePath, {
+    String? mimeType,
+    String? text,
+    String? fileName,
+  }) async {
+    final trimmedPath = filePath.trim();
+    if (trimmedPath.isEmpty) {
+      return const MediaFileActionResult(
+        ok: false,
+        errorCode: 'invalid_argument',
+      );
+    }
+    final cleanMime = mimeType?.trim();
+    final cleanName = fileName?.trim();
+    try {
+      final raw = await _channel.invokeMethod<Object?>(
+        'shareFile',
+        <String, dynamic>{
+          'filePath': trimmedPath,
+          if (cleanName != null && cleanName.isNotEmpty) 'fileName': cleanName,
+          if (cleanMime != null && cleanMime.isNotEmpty) 'mimeType': cleanMime,
+          if (text != null && text.isNotEmpty) 'text': text,
+        },
+      );
+      final result = MediaFileActionResult.fromRaw(raw);
+      if (!result.ok) {
+        DiagnosticLogService.instance.record(
+          module: 'media',
+          action: 'share_file',
+          code: result.errorCode ?? 'io_error',
+        );
+      }
+      return result;
+    } on MissingPluginException {
+      return const MediaFileActionResult(ok: false, errorCode: 'unsupported');
+    } on PlatformException catch (error) {
+      final code = DiagnosticLogService.sanitizeToken(
+        error.code,
+        fallback: 'io_error',
+      );
+      DiagnosticLogService.instance.record(
+        module: 'media',
+        action: 'share_file',
+        code: code,
+      );
+      return MediaFileActionResult(ok: false, errorCode: code);
+    } on TypeError {
+      return const MediaFileActionResult(ok: false, errorCode: 'io_error');
+    }
+  }
+
+  /// 执行存储空间健康体检，返回照片/动态/音频/缩略图/暗室占用与可回收孤儿统计。
+  Future<StorageHealthReport> runStorageHealthAudit({
+    Set<String>? activePaths,
+    List<String>? referencedPhotoNames,
+    List<String>? referencedAudioNames,
+    bool dryRun = true,
+  }) async {
+    final args = <String, dynamic>{
+      if (activePaths != null) 'activePaths': activePaths.toList(growable: false),
+      'referencedPhotoNames': ?referencedPhotoNames,
+      'referencedAudioNames': ?referencedAudioNames,
+      'dryRun': dryRun,
+    };
+    final raw = await _invokeWithStorageFallback(
+      'runStorageHealthAudit',
+      arguments: args,
+    );
+    if (raw is Map) {
+      return StorageHealthReport.fromMap(raw);
+    }
+    return StorageHealthReport.empty;
+  }
+
+  /// 执行 7 天宽限期孤儿媒体安全回收（严格避开 [activePaths] 与活跃导入 journal）。
+  Future<StorageHealthReport> purgeOrphanMedia(
+    Set<String> activePaths, {
+    bool dryRun = false,
+  }) async {
+    try {
+      final raw = await _channel.invokeMethod<Object?>(
+        'purgeOrphanMedia',
+        <String, dynamic>{
+          'activePaths': activePaths.toList(growable: false),
+          'dryRun': dryRun,
+        },
+      );
+      if (raw is Map) {
+        return StorageHealthReport.fromMap(raw);
+      }
+      return StorageHealthReport.empty;
+    } on MissingPluginException {
+      return StorageHealthReport.empty;
+    } on PlatformException {
+      return StorageHealthReport.empty;
+    } on TypeError {
+      return StorageHealthReport.empty;
+    }
+  }
+
+  /// 查询上次异常中断尚未确认认领的待恢复导入文件路径列表。
+  Future<List<String>> getPendingImportFiles() async {
+    try {
+      final raw = await _channel.invokeMethod<List<Object?>>(
+        'getPendingImportFiles',
+      );
+      if (raw == null) return const <String>[];
+      return List<String>.unmodifiable(
+        raw
+            .whereType<String>()
+            .map((path) => path.trim())
+            .where((path) => path.isNotEmpty),
+      );
+    } on MissingPluginException {
+      return const <String>[];
+    } on PlatformException {
+      return const <String>[];
+    } on TypeError {
+      return const <String>[];
+    }
+  }
+
+  /// 清理已处理或用户忽略的待恢复导入文件记录。
+  Future<bool> clearPendingImportFiles() async {
+    try {
+      return await _channel.invokeMethod<bool>('clearPendingImportFiles') ??
+          false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    } on TypeError {
+      return false;
+    }
+  }
+
+  /// 获取设备内存分档（`low` / `mid` / `high`），用于冷启动动态配置图片缓存上限。
+  Future<DeviceMemoryTierInfo> getDeviceMemoryTier() async {
+    final raw = await _invokeWithStorageFallback('getDeviceMemoryTier');
+    if (raw == null) return DeviceMemoryTierInfo.fallback;
+    return DeviceMemoryTierInfo.fromRaw(raw);
+  }
+
+  /// 通知原生 `StorageMaintenanceGate` 进入排他存储冻结态（用于离线恢复并发隔离）。
+  Future<bool> enterStorageFreeze() async {
+    final raw = await _invokeWithStorageFallback('enterStorageFreeze');
+    return raw == true;
+  }
+
+  /// 通知原生 `StorageMaintenanceGate` 释放排他存储冻结态。
+  Future<bool> exitStorageFreeze() async {
+    final raw = await _invokeWithStorageFallback('exitStorageFreeze');
+    return raw == true;
+  }
+
+  Future<Object?> _invokeWithStorageFallback(
+    String method, {
+    Map<String, dynamic>? arguments,
+  }) async {
+    try {
+      return arguments == null
+          ? await _storageChannel.invokeMethod<Object?>(method)
+          : await _storageChannel.invokeMethod<Object?>(method, arguments);
+    } on MissingPluginException {
+      try {
+        return arguments == null
+            ? await _channel.invokeMethod<Object?>(method)
+            : await _channel.invokeMethod<Object?>(method, arguments);
+      } on MissingPluginException {
+        return null;
+      } on PlatformException {
+        return null;
+      } on TypeError {
+        return null;
+      }
+    } on PlatformException {
+      return null;
+    } on TypeError {
+      return null;
     }
   }
 
@@ -376,14 +870,19 @@ class MediaImportService {
   }
 
   /// 调起系统相册多选，返回拷贝后的私有目录照片列表。
-  Future<List<ImportedPhotoRecord>> pickPhotos({bool spaceSaver = false}) async {
+  Future<List<ImportedPhotoRecord>> pickPhotos({
+    bool spaceSaver = false,
+    int? maxCount,
+  }) async {
     try {
-      final raw = spaceSaver
-          ? await _channel.invokeMethod<List<Object?>>(
-              'pickPhotos',
-              const <String, dynamic>{'spaceSaver': true},
-            )
-          : await _channel.invokeMethod<List<Object?>>('pickPhotos');
+      final args = <String, dynamic>{
+        if (spaceSaver) 'spaceSaver': true,
+        if (maxCount != null)
+          'maxCount': maxCount.clamp(1, maxImportBatchSize),
+      };
+      final raw = args.isEmpty
+          ? await _channel.invokeMethod<List<Object?>>('pickPhotos')
+          : await _channel.invokeMethod<List<Object?>>('pickPhotos', args);
       if (raw == null) return const <ImportedPhotoRecord>[];
       return raw
           .whereType<Map<Object?, Object?>>()
@@ -503,45 +1002,6 @@ class MediaImportService {
     }
   }
 
-  /// 将生成的明信片 PNG 写入系统相册（Pictures/WithYou），返回保存位置或结构化错误码。
-  Future<({String? label, String? errorCode})> savePostcardToGalleryDetailed(
-    Uint8List pngBytes, {
-    required String fileName,
-  }) async {
-    if (pngBytes.isEmpty) {
-      return (label: null, errorCode: 'invalid_image');
-    }
-    try {
-      final res = await _channel.invokeMethod<Map<Object?, Object?>>(
-        'saveImageToGallery',
-        <String, dynamic>{
-          'bytes': pngBytes,
-          'fileName': fileName,
-        },
-      );
-      if (res != null && res['ok'] == true) {
-        return (
-          label: (res['label'] as String?) ?? '系统相册 Pictures/WithYou',
-          errorCode: null,
-        );
-      }
-      final rawCode = res?['errorCode'] as String?;
-      return (
-        label: null,
-        errorCode: (rawCode != null && rawCode.trim().isNotEmpty)
-            ? rawCode.trim()
-            : 'save_failed',
-      );
-    } on MissingPluginException {
-      return (label: null, errorCode: 'unsupported');
-    } on PlatformException catch (e) {
-      return (
-        label: null,
-        errorCode: e.code.trim().isNotEmpty ? e.code.trim() : 'save_failed',
-      );
-    }
-  }
-
   /// 将生成的明信片 PNG 写入系统相册（Pictures/WithYou），返回保存位置描述，失败返回 null。
   Future<String?> savePostcardToGallery(
     Uint8List pngBytes, {
@@ -551,7 +1011,55 @@ class MediaImportService {
       pngBytes,
       fileName: fileName,
     );
-    return result.label;
+    return result.ok ? (result.label ?? '系统相册 Pictures/WithYou') : null;
+  }
+
+  /// 将生成的明信片 PNG 写入系统相册并透传结构化错误码。
+  Future<MediaFileActionResult> savePostcardToGalleryDetailed(
+    Uint8List pngBytes, {
+    required String fileName,
+  }) async {
+    if (pngBytes.isEmpty) {
+      return const MediaFileActionResult(
+        ok: false,
+        errorCode: 'invalid_argument',
+      );
+    }
+    try {
+      final res = await _channel.invokeMethod<Map<Object?, Object?>>(
+        'saveImageToGallery',
+        <String, dynamic>{
+          'bytes': pngBytes,
+          'fileName': fileName,
+        },
+      );
+      final parsed = MediaFileActionResult.fromRaw(res);
+      if (parsed.ok) {
+        return MediaFileActionResult(
+          ok: true,
+          label: parsed.label ?? '系统相册 Pictures/WithYou',
+        );
+      }
+      DiagnosticLogService.instance.record(
+        module: 'media',
+        action: 'save_postcard',
+        code: parsed.errorCode ?? 'io_error',
+      );
+      return parsed;
+    } on MissingPluginException {
+      return const MediaFileActionResult(ok: false, errorCode: 'unsupported');
+    } on PlatformException catch (error) {
+      final code = DiagnosticLogService.sanitizeToken(
+        error.code,
+        fallback: 'io_error',
+      );
+      DiagnosticLogService.instance.record(
+        module: 'media',
+        action: 'save_postcard',
+        code: code,
+      );
+      return MediaFileActionResult(ok: false, errorCode: code);
+    }
   }
 
   /// 调起系统原生分享面板分享生成的明信片 PNG。
@@ -577,4 +1085,10 @@ class MediaImportService {
       return false;
     }
   }
+}
+
+int _nonNegativeInt(Object? raw, {int fallback = 0}) {
+  if (raw is! num || !raw.isFinite) return fallback;
+  final value = raw.toInt();
+  return value < 0 ? 0 : value;
 }
