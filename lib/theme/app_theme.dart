@@ -291,6 +291,11 @@ class AdaptivePhotoTheme {
   bool get usesHardEditorialOutline => pack.usesHardEditorialOutline;
   double get shadowStrength => pack.shadowStrength;
   double get cardBorderWidth => pack.cardBorderWidth;
+  Color get topSpecularColor => pack.topSpecularColor;
+  List<BoxShadow> opticalCardShadows({
+    bool compact = false,
+    double elevation = 1.0,
+  }) => pack.opticalCardShadows(compact: compact, elevation: elevation);
   bool get showHeaderSeal => pack.showHeaderSeal;
   bool get showHeaderEditorialRule => pack.showHeaderEditorialRule;
   GalleryCategoryIndicatorStyle get categoryIndicatorStyle =>

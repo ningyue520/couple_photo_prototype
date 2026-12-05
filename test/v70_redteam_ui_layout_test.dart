@@ -738,8 +738,8 @@ void main() {
       }
     });
 
-    test('0.2 五维深度主题（warmPaper/seaSalt/teaHerb/eveningCinema/porcelain）对比度与极性完备性', () {
-      expect(GalleryThemeId.values.length, 5);
+    test('0.2 六套深度主题（warmPaper/seaSalt/teaHerb/eveningCinema/porcelain/graphiteSlate）对比度与极性完备性', () {
+      expect(GalleryThemeId.values.length, 6);
       for (final id in GalleryThemeId.values) {
         final pack = GalleryThemePack.of(id);
         final theme = AdaptivePhotoTheme.fromGalleryTheme(themeId: id);

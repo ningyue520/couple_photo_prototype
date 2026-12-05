@@ -4,12 +4,14 @@ import '../services/album_library_store.dart';
 import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
+import 'optical_surface_card.dart';
 import 'pure_switch.dart';
 import 'spring_pressable.dart';
 
-/// V7.2 首页快捷「纯色主题与柔光」实景微缩浮卡抽屉：
-/// 5 张样卡分别以极净纯色画布、顶部柔和色温柔光与纯白/暖炭微缩浮卡呈现，
-/// 内嵌「封面微光呼应」开关，支持单点平滑切换主题并在 320×568 @1.5x 极端小屏零溢出。
+/// V9.0-M2 首页快捷「纯色主题与昼夜随光」实景微缩浮卡抽屉：
+/// 6 张样卡分别以极净纯色画布、顶部柔和色温柔光与纯白/暖炭/哑灰微缩浮卡呈现，
+/// 内嵌「昼夜随光（手动 / 跟随系统 / 定时昼夜）」与「封面微光呼应」控制，
+/// 支持单点平滑切换主题并在 320×568 @1.5x 极端小屏零溢出。
 Future<void> showThemePaletteSheet(
   BuildContext context, {
   required AlbumLibraryStore libraryStore,
@@ -42,12 +44,22 @@ class _ThemePaletteSheetBody extends StatelessWidget {
   final AdaptivePhotoTheme fallbackTheme;
   final ValueChanged<GalleryThemeId>? onThemeSelected;
 
+  static int _stepHour(int minutes, int deltaHours) {
+    return ((minutes + deltaHours * 60) % 1440 + 1440) % 1440;
+  }
+
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
       animation: libraryStore,
       builder: (context, _) {
-        final activeId = libraryStore.galleryTheme;
+        final scheduleMode = libraryStore.themeScheduleMode;
+        final isAutoMode = scheduleMode != ThemeScheduleMode.manual;
+        final dayThemeId = libraryStore.dayThemeId;
+        final nightThemeId = libraryStore.nightThemeId;
+        final dayStartMinutes = libraryStore.dayStartMinutes;
+        final nightStartMinutes = libraryStore.nightStartMinutes;
+        final activeId = libraryStore.effectiveGalleryTheme();
         final ambientEnabled = libraryStore.ambientTintEnabled;
         final currentTheme = AdaptivePhotoTheme.fromGalleryTheme(
           themeId: activeId,
@@ -58,10 +70,7 @@ class _ThemePaletteSheetBody extends StatelessWidget {
         final double controlRadius = pack.controlPillRadius;
         final double tileRadius = (pack.cardRadius * 0.85).clamp(12.0, 18.0);
         final media = MediaQuery.of(context);
-        final maxH = (media.size.height * 0.80).clamp(240.0, 560.0);
-        final Color shadowInk = currentTheme.isLight
-            ? const Color(0xFF2F2A26)
-            : const Color(0xFF0E0D0C);
+        final maxH = (media.size.height * 0.82).clamp(240.0, 620.0);
 
         return SafeArea(
           top: false,
@@ -69,152 +78,45 @@ class _ThemePaletteSheetBody extends StatelessWidget {
             padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
             child: ConstrainedBox(
               constraints: BoxConstraints(maxHeight: maxH),
-              child: AnimatedContainer(
-                key: const Key('theme_palette_sheet'),
-                duration: pack.effectiveSwitchDuration(context),
-                curve: pack.switchCurve,
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(sheetRadius),
-                  color: currentTheme.glassFillElevated,
-                  border: Border.all(
-                    color: currentTheme.cardBorderColor,
-                    width: pack.cardBorderWidth,
+              child: OpticalRimOverlay(
+                theme: currentTheme,
+                borderRadius: sheetRadius,
+                child: AnimatedContainer(
+                  key: const Key('theme_palette_sheet'),
+                  duration: pack.effectiveSwitchDuration(context),
+                  curve: pack.switchCurve,
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(sheetRadius),
+                    color: currentTheme.glassFillElevated,
+                    border: Border.all(
+                      color: currentTheme.cardBorderColor,
+                      width: pack.cardBorderWidth,
+                    ),
+                    boxShadow: currentTheme.opticalCardShadows(),
                   ),
-                  boxShadow: pack.shadowStrength <= 0.01
-                      ? const <BoxShadow>[]
-                      : <BoxShadow>[
-                          BoxShadow(
-                            color: shadowInk.withValues(
-                              alpha: (pack.isDark ? 0.30 : 0.08) *
-                                  pack.shadowStrength,
-                            ),
-                            blurRadius: 24,
-                            offset: const Offset(0, 8),
-                          ),
-                        ],
-                ),
-                child: Material(
-                  type: MaterialType.transparency,
-                  child: SingleChildScrollView(
-                    physics: const BouncingScrollPhysics(),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: <Widget>[
-                        Center(
-                          child: Container(
-                            width: 36,
-                            height: 3.5,
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(99),
-                              color: currentTheme.textSecondary.withValues(
-                                alpha: 0.38,
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(height: 12),
-                        Row(
-                          children: <Widget>[
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                mainAxisSize: MainAxisSize.min,
-                                children: <Widget>[
-                                  Text(
-                                    '画廊纯色主题',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: ThemeTypography.sectionHeadingStyle(
-                                      color: currentTheme.textPrimary,
-                                      fontSize: 17.5,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 2),
-                                  Text(
-                                    '纯色画布与柔光浮卡即时切换',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: ThemeTypography.metaStyle(
-                                      color: currentTheme.textSecondary,
-                                      fontSize: 11.2,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            Semantics(
-                              button: true,
-                              label: '关闭主题画板',
-                              child: SpringPressable(
-                                key: const Key('theme_palette_close_btn'),
-                                onTap: () => Navigator.of(context).pop(),
-                                borderRadius: controlRadius,
-                                rippleColor: currentTheme.accent,
-                                child: Container(
-                                  width: 32,
-                                  height: 32,
-                                  decoration: BoxDecoration(
-                                    borderRadius: BorderRadius.circular(
-                                      controlRadius,
-                                    ),
-                                    color: currentTheme.paperFrameBg,
-                                    border: Border.all(
-                                      color: currentTheme.cardBorderColor,
-                                    ),
-                                  ),
-                                  child: Icon(
-                                    Icons.close_rounded,
-                                    size: 16,
-                                    color: currentTheme.textSecondary,
-                                  ),
+                  child: Material(
+                    type: MaterialType.transparency,
+                    child: SingleChildScrollView(
+                      physics: const BouncingScrollPhysics(),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: <Widget>[
+                          Center(
+                            child: Container(
+                              width: 36,
+                              height: 3.5,
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(99),
+                                color: currentTheme.textSecondary.withValues(
+                                  alpha: 0.38,
                                 ),
                               ),
                             ),
-                          ],
-                        ),
-                        const SizedBox(height: 14),
-                        SingleChildScrollView(
-                          scrollDirection: Axis.horizontal,
-                          physics: const BouncingScrollPhysics(),
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: <Widget>[
-                              for (int i = 0; i < GalleryThemePack.all.length; i++) ...<Widget>[
-                                if (i > 0) const SizedBox(width: 10),
-                                _ThemeSwatchCard(
-                                  pack: GalleryThemePack.all[i],
-                                  selected:
-                                      GalleryThemePack.all[i].id == activeId,
-                                  onTap: () {
-                                    V3HapticsBridge.trigger('glass_switch');
-                                    libraryStore.setGalleryTheme(
-                                      GalleryThemePack.all[i].id,
-                                    );
-                                    onThemeSelected?.call(
-                                      GalleryThemePack.all[i].id,
-                                    );
-                                  },
-                                ),
-                              ],
-                            ],
                           ),
-                        ),
-                        const SizedBox(height: 14),
-                        Container(
-                          padding: const EdgeInsets.fromLTRB(13, 9, 8, 9),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(tileRadius),
-                            color: currentTheme.paperFrameBg,
-                            border: Border.all(
-                              color: currentTheme.cardBorderColor,
-                              width: pack.cardBorderWidth,
-                            ),
-                          ),
-                          child: Row(
+                          const SizedBox(height: 12),
+                          Row(
                             children: <Widget>[
                               Expanded(
                                 child: Column(
@@ -222,42 +124,211 @@ class _ThemePaletteSheetBody extends StatelessWidget {
                                   mainAxisSize: MainAxisSize.min,
                                   children: <Widget>[
                                     Text(
-                                      '封面微光呼应',
+                                      '画廊纯色主题',
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
-                                      style: ThemeTypography.bodyStyle(
+                                      style: ThemeTypography.sectionHeadingStyle(
                                         color: currentTheme.textPrimary,
-                                        fontSize: 13.2,
-                                        fontWeight: FontWeight.w500,
+                                        fontSize: 17.5,
+                                        fontWeight: FontWeight.w600,
                                       ),
                                     ),
                                     const SizedBox(height: 2),
                                     Text(
-                                      '开启后画布轻柔呼应相册色调，关闭则保持纯净纸面',
-                                      maxLines: 2,
+                                      '纯色画布与柔光浮卡即时切换',
+                                      maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: ThemeTypography.metaStyle(
                                         color: currentTheme.textSecondary,
-                                        fontSize: 11.0,
+                                        fontSize: 11.2,
                                       ),
                                     ),
                                   ],
                                 ),
                               ),
                               const SizedBox(width: 8),
-                              PureSwitch(
-                                switchKey: const Key('theme_ambient_tint_switch'),
-                                value: ambientEnabled,
-                                theme: currentTheme,
-                                onChanged: (val) {
-                                  V3HapticsBridge.trigger('light_tap');
-                                  libraryStore.setAmbientTintEnabled(val);
-                                },
+                              Semantics(
+                                button: true,
+                                label: '关闭主题画板',
+                                child: SpringPressable(
+                                  key: const Key('theme_palette_close_btn'),
+                                  onTap: () => Navigator.of(context).pop(),
+                                  borderRadius: controlRadius,
+                                  rippleColor: currentTheme.accent,
+                                  child: Container(
+                                    width: 32,
+                                    height: 32,
+                                    decoration: BoxDecoration(
+                                      borderRadius: BorderRadius.circular(
+                                        controlRadius,
+                                      ),
+                                      color: currentTheme.paperFrameBg,
+                                      border: Border.all(
+                                        color: currentTheme.cardBorderColor,
+                                      ),
+                                    ),
+                                    child: Icon(
+                                      Icons.close_rounded,
+                                      size: 16,
+                                      color: currentTheme.textSecondary,
+                                    ),
+                                  ),
+                                ),
                               ),
                             ],
                           ),
-                        ),
-                      ],
+                          const SizedBox(height: 14),
+                          SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            physics: const BouncingScrollPhysics(),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: <Widget>[
+                                for (int i = 0; i < GalleryThemePack.all.length; i++) ...<Widget>[
+                                  if (i > 0) const SizedBox(width: 10),
+                                  Builder(
+                                    builder: (context) {
+                                      final itemPack = GalleryThemePack.all[i];
+                                      final bool isDayMatch =
+                                          !itemPack.isDark &&
+                                          itemPack.id == dayThemeId;
+                                      final bool isNightMatch =
+                                          itemPack.isDark &&
+                                          itemPack.id == nightThemeId;
+                                      final bool cardSelected = isAutoMode
+                                          ? (isDayMatch || isNightMatch)
+                                          : itemPack.id == activeId;
+                                      final String? roleBadge = isAutoMode
+                                          ? (isDayMatch
+                                                ? '日'
+                                                : (isNightMatch ? '夜' : null))
+                                          : null;
+                                      return _ThemeSwatchCard(
+                                        pack: itemPack,
+                                        selected: cardSelected,
+                                        roleBadge: roleBadge,
+                                        onTap: () {
+                                          V3HapticsBridge.trigger('glass_switch');
+                                          if (isAutoMode) {
+                                            if (itemPack.isDark) {
+                                              libraryStore.setNightThemeId(
+                                                itemPack.id,
+                                              );
+                                            } else {
+                                              libraryStore.setDayThemeId(
+                                                itemPack.id,
+                                              );
+                                            }
+                                            onThemeSelected?.call(
+                                              libraryStore.effectiveGalleryTheme(),
+                                            );
+                                          } else {
+                                            libraryStore.setGalleryTheme(
+                                              itemPack.id,
+                                            );
+                                            onThemeSelected?.call(itemPack.id);
+                                          }
+                                        },
+                                      );
+                                    },
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          _ThemeScheduleControlCard(
+                            theme: currentTheme,
+                            tileRadius: tileRadius,
+                            scheduleMode: scheduleMode,
+                            dayThemeId: dayThemeId,
+                            nightThemeId: nightThemeId,
+                            dayStartMinutes: dayStartMinutes,
+                            nightStartMinutes: nightStartMinutes,
+                            onModeChanged: (mode) {
+                              V3HapticsBridge.trigger('light_tap');
+                              libraryStore.setThemeScheduleMode(mode);
+                              onThemeSelected?.call(
+                                libraryStore.effectiveGalleryTheme(),
+                              );
+                            },
+                            onStepDayHour: (delta) {
+                              V3HapticsBridge.trigger('light_tap');
+                              libraryStore.setThemeScheduleMinutes(
+                                dayStartMinutes: _stepHour(
+                                  dayStartMinutes,
+                                  delta,
+                                ),
+                              );
+                            },
+                            onStepNightHour: (delta) {
+                              V3HapticsBridge.trigger('light_tap');
+                              libraryStore.setThemeScheduleMinutes(
+                                nightStartMinutes: _stepHour(
+                                  nightStartMinutes,
+                                  delta,
+                                ),
+                              );
+                            },
+                          ),
+                          const SizedBox(height: 10),
+                          Container(
+                            padding: const EdgeInsets.fromLTRB(13, 9, 8, 9),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(tileRadius),
+                              color: currentTheme.paperFrameBg,
+                              border: Border.all(
+                                color: currentTheme.cardBorderColor,
+                                width: pack.cardBorderWidth,
+                              ),
+                            ),
+                            child: Row(
+                              children: <Widget>[
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: <Widget>[
+                                      Text(
+                                        '封面微光呼应',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: ThemeTypography.bodyStyle(
+                                          color: currentTheme.textPrimary,
+                                          fontSize: 13.2,
+                                          fontWeight: FontWeight.w500,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        '开启后画布轻柔呼应相册色调，关闭则保持纯净纸面',
+                                        maxLines: 2,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: ThemeTypography.metaStyle(
+                                          color: currentTheme.textSecondary,
+                                          fontSize: 11.0,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                PureSwitch(
+                                  switchKey: const Key(
+                                    'theme_ambient_tint_switch',
+                                  ),
+                                  value: ambientEnabled,
+                                  theme: currentTheme,
+                                  onChanged: (val) {
+                                    V3HapticsBridge.trigger('light_tap');
+                                    libraryStore.setAmbientTintEnabled(val);
+                                  },
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ),
@@ -270,16 +341,389 @@ class _ThemePaletteSheetBody extends StatelessWidget {
   }
 }
 
+class _ThemeScheduleControlCard extends StatelessWidget {
+  const _ThemeScheduleControlCard({
+    required this.theme,
+    required this.tileRadius,
+    required this.scheduleMode,
+    required this.dayThemeId,
+    required this.nightThemeId,
+    required this.dayStartMinutes,
+    required this.nightStartMinutes,
+    required this.onModeChanged,
+    required this.onStepDayHour,
+    required this.onStepNightHour,
+  });
+
+  final AdaptivePhotoTheme theme;
+  final double tileRadius;
+  final ThemeScheduleMode scheduleMode;
+  final GalleryThemeId dayThemeId;
+  final GalleryThemeId nightThemeId;
+  final int dayStartMinutes;
+  final int nightStartMinutes;
+  final ValueChanged<ThemeScheduleMode> onModeChanged;
+  final ValueChanged<int> onStepDayHour;
+  final ValueChanged<int> onStepNightHour;
+
+  static const List<({ThemeScheduleMode mode, String label, Key key})>
+  _modeOptions = <({ThemeScheduleMode mode, String label, Key key})>[
+    (
+      mode: ThemeScheduleMode.manual,
+      label: '手动',
+      key: Key('theme_schedule_manual'),
+    ),
+    (
+      mode: ThemeScheduleMode.system,
+      label: '跟随系统',
+      key: Key('theme_schedule_system'),
+    ),
+    (
+      mode: ThemeScheduleMode.schedule,
+      label: '定时昼夜',
+      key: Key('theme_schedule_schedule'),
+    ),
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    final pack = theme.pack;
+    final bool isAutoMode = scheduleMode != ThemeScheduleMode.manual;
+    final bool isScheduleMode = scheduleMode == ThemeScheduleMode.schedule;
+    final Duration switchDuration = pack.effectiveSwitchDuration(context);
+
+    return Container(
+      key: const Key('theme_schedule_section'),
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(tileRadius),
+        color: theme.paperFrameBg,
+        border: Border.all(
+          color: theme.cardBorderColor,
+          width: pack.cardBorderWidth,
+        ),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Text(
+                '昼夜随光',
+                maxLines: 1,
+                softWrap: false,
+                style: ThemeTypography.bodyStyle(
+                  color: theme.textPrimary,
+                  fontSize: 13.2,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  scheduleMode.subtitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.right,
+                  style: ThemeTypography.metaStyle(
+                    color: theme.textSecondary,
+                    fontSize: 10.8,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Container(
+            padding: const EdgeInsets.all(2.5),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(999),
+              color: theme.surfaceSecondary.withValues(
+                alpha: theme.isLight ? 0.80 : 0.72,
+              ),
+              border: Border.all(
+                color: theme.cardBorderColor,
+                width: pack.cardBorderWidth,
+              ),
+            ),
+            child: Row(
+              children: <Widget>[
+                for (final option in _modeOptions)
+                  Expanded(
+                    child: Semantics(
+                      button: true,
+                      selected: scheduleMode == option.mode,
+                      label: option.label,
+                      child: SpringPressable(
+                        key: option.key,
+                        onTap: () => onModeChanged(option.mode),
+                        borderRadius: 999,
+                        pressedScale: 0.97,
+                        rippleColor: theme.accent,
+                        child: AnimatedContainer(
+                          duration: switchDuration,
+                          curve: pack.switchCurve,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 6,
+                          ),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
+                            color: scheduleMode == option.mode
+                                ? theme.controlActiveBg
+                                : Colors.transparent,
+                          ),
+                          alignment: Alignment.center,
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Text(
+                              option.label,
+                              maxLines: 1,
+                              softWrap: false,
+                              style: ThemeTypography.metaStyle(
+                                color: scheduleMode == option.mode
+                                    ? theme.controlActiveFg
+                                    : theme.textSecondary,
+                                fontSize: 11.6,
+                                fontWeight: scheduleMode == option.mode
+                                    ? FontWeight.w600
+                                    : FontWeight.w500,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          if (isAutoMode) ...<Widget>[
+            const SizedBox(height: 8),
+            Text(
+              '点击上方浅色/深色卡可分别设定昼夜主题',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: ThemeTypography.metaStyle(
+                color: theme.textSecondary,
+                fontSize: 10.8,
+              ),
+            ),
+            const SizedBox(height: 4),
+            Row(
+              children: <Widget>[
+                Flexible(
+                  child: Text(
+                    '日 · ${GalleryThemePack.of(dayThemeId).label}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.metaStyle(
+                      color: theme.textPrimary,
+                      fontSize: 11.0,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                  child: Text(
+                    '/',
+                    style: ThemeTypography.monoMetaStyle(
+                      color: theme.textSecondary,
+                      fontSize: 10.5,
+                    ),
+                  ),
+                ),
+                Flexible(
+                  child: Text(
+                    '夜 · ${GalleryThemePack.of(nightThemeId).label}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.metaStyle(
+                      color: theme.textPrimary,
+                      fontSize: 11.0,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+          if (isScheduleMode) ...<Widget>[
+            const SizedBox(height: 8),
+            _ScheduleTimeStepRow(
+              theme: theme,
+              icon: Icons.wb_sunny_outlined,
+              label: '${ThemeScheduleResolver.formatMinutes(dayStartMinutes)} 日间',
+              minusKey: const Key('theme_schedule_day_minus'),
+              plusKey: const Key('theme_schedule_day_plus'),
+              minusSemanticLabel: '日间开始时间提前一小时',
+              plusSemanticLabel: '日间开始时间延后一小时',
+              onMinus: () => onStepDayHour(-1),
+              onPlus: () => onStepDayHour(1),
+            ),
+            const SizedBox(height: 6),
+            _ScheduleTimeStepRow(
+              theme: theme,
+              icon: Icons.nightlight_outlined,
+              label:
+                  '${ThemeScheduleResolver.formatMinutes(nightStartMinutes)} 夜间',
+              minusKey: const Key('theme_schedule_night_minus'),
+              plusKey: const Key('theme_schedule_night_plus'),
+              minusSemanticLabel: '夜间开始时间提前一小时',
+              plusSemanticLabel: '夜间开始时间延后一小时',
+              onMinus: () => onStepNightHour(-1),
+              onPlus: () => onStepNightHour(1),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _ScheduleTimeStepRow extends StatelessWidget {
+  const _ScheduleTimeStepRow({
+    required this.theme,
+    required this.icon,
+    required this.label,
+    required this.minusKey,
+    required this.plusKey,
+    required this.minusSemanticLabel,
+    required this.plusSemanticLabel,
+    required this.onMinus,
+    required this.onPlus,
+  });
+
+  final AdaptivePhotoTheme theme;
+  final IconData icon;
+  final String label;
+  final Key minusKey;
+  final Key plusKey;
+  final String minusSemanticLabel;
+  final String plusSemanticLabel;
+  final VoidCallback onMinus;
+  final VoidCallback onPlus;
+
+  @override
+  Widget build(BuildContext context) {
+    final pack = theme.pack;
+    return Container(
+      padding: const EdgeInsets.fromLTRB(9, 5, 6, 5),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(11),
+        color: theme.surfaceSecondary.withValues(
+          alpha: theme.isLight ? 0.52 : 0.48,
+        ),
+        border: Border.all(
+          color: theme.cardBorderColor,
+          width: pack.cardBorderWidth,
+        ),
+      ),
+      child: Row(
+        children: <Widget>[
+          Icon(icon, size: 14, color: theme.accent),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  softWrap: false,
+                  style: ThemeTypography.monoMetaStyle(
+                    color: theme.textPrimary,
+                    fontSize: 12.0,
+                    letterSpacing: 0.3,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 6),
+          _ScheduleStepIconButton(
+            buttonKey: minusKey,
+            icon: Icons.remove_rounded,
+            semanticLabel: minusSemanticLabel,
+            theme: theme,
+            onTap: onMinus,
+          ),
+          const SizedBox(width: 4),
+          _ScheduleStepIconButton(
+            buttonKey: plusKey,
+            icon: Icons.add_rounded,
+            semanticLabel: plusSemanticLabel,
+            theme: theme,
+            onTap: onPlus,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ScheduleStepIconButton extends StatelessWidget {
+  const _ScheduleStepIconButton({
+    required this.buttonKey,
+    required this.icon,
+    required this.semanticLabel,
+    required this.theme,
+    required this.onTap,
+  });
+
+  final Key buttonKey;
+  final IconData icon;
+  final String semanticLabel;
+  final AdaptivePhotoTheme theme;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      button: true,
+      label: semanticLabel,
+      child: SpringPressable(
+        key: buttonKey,
+        onTap: onTap,
+        borderRadius: 8,
+        pressedScale: 0.92,
+        rippleColor: theme.accent,
+        child: Container(
+          width: 26,
+          height: 24,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(8),
+            color: theme.paperFrameBg,
+            border: Border.all(
+              color: theme.cardBorderColor,
+              width: theme.cardBorderWidth,
+            ),
+          ),
+          child: Icon(icon, size: 14, color: theme.textPrimary),
+        ),
+      ),
+    );
+  }
+}
+
 class _ThemeSwatchCard extends StatelessWidget {
   const _ThemeSwatchCard({
     required this.pack,
     required this.selected,
     required this.onTap,
+    this.roleBadge,
   });
 
   final GalleryThemePack pack;
   final bool selected;
   final VoidCallback onTap;
+  final String? roleBadge;
 
   double get _outerRadius => (pack.cardRadius * 0.72).clamp(12.0, 18.0);
 
@@ -288,13 +732,13 @@ class _ThemeSwatchCard extends StatelessWidget {
     final textScale = MediaQuery.textScalerOf(context).scale(1.0);
     final double cardWidth = textScale > 1.25 ? 124.0 : 114.0;
     final double outerRadius = _outerRadius;
-    final Color shadowInk =
-        pack.isDark ? const Color(0xFF0E0D0C) : const Color(0xFF2F2A26);
+    final Color shadowInk = pack.opticalShadowInk;
 
     return Semantics(
       button: true,
       selected: selected,
-      label: '${pack.label}，${pack.subtitle}',
+      label:
+          '${pack.label}，${pack.subtitle}${roleBadge != null ? '，当前$roleBadge间主题' : ''}',
       child: SpringPressable(
         key: Key('theme_option_${pack.id.storageValue}'),
         onTap: onTap,
@@ -345,7 +789,40 @@ class _ThemeSwatchCard extends StatelessWidget {
                         ),
                       ),
                     ),
-                    if (selected)
+                    if (roleBadge != null)
+                      Positioned(
+                        right: 4,
+                        top: 4,
+                        child: Container(
+                          key: Key(
+                            'theme_role_badge_${pack.id.storageValue}',
+                          ),
+                          constraints: const BoxConstraints(
+                            minWidth: 18,
+                            minHeight: 18,
+                          ),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 4.5,
+                            vertical: 1.5,
+                          ),
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(99.0),
+                            color: pack.accent,
+                          ),
+                          child: Text(
+                            roleBadge!,
+                            textScaler: TextScaler.noScaling,
+                            style: ThemeTypography.metaStyle(
+                              color: pack.onAccent,
+                              fontSize: 9.5,
+                              height: 1.05,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      )
+                    else if (selected)
                       Positioned(
                         right: 4,
                         top: 4,
@@ -463,6 +940,35 @@ class _MiniScenePreviewPainter extends CustomPainter {
         ..style = PaintingStyle.stroke
         ..strokeWidth = pack.cardBorderWidth,
     );
+
+    // 2b. 极微顶缘受光细边（V9.0-M2 微距光学层次）
+    final double rimY = frameRect.top + 0.7;
+    final double rimInset = (cardR * 0.55).clamp(4.0, 7.0);
+    final Rect rimRect = Rect.fromLTRB(
+      frameRect.left + rimInset,
+      rimY - 0.5,
+      frameRect.right - rimInset,
+      rimY + 0.5,
+    );
+    if (rimRect.width > 4) {
+      final Paint rimPaint = Paint()
+        ..shader = LinearGradient(
+          colors: <Color>[
+            pack.topSpecularColor.withValues(alpha: 0.0),
+            pack.topSpecularColor,
+            pack.topSpecularColor.withValues(alpha: 0.0),
+          ],
+          stops: const <double>[0.0, 0.5, 1.0],
+        ).createShader(rimRect)
+        ..strokeWidth = 0.75
+        ..strokeCap = StrokeCap.round
+        ..style = PaintingStyle.stroke;
+      canvas.drawLine(
+        Offset(rimRect.left, rimY),
+        Offset(rimRect.right, rimY),
+        rimPaint,
+      );
+    }
 
     // 3. 内部纯色留白画芯 + 克制 accent 点缀胶囊
     final double innerR = (pack.photoRadius * 0.45).clamp(5.0, 7.0);

@@ -16,7 +16,7 @@ import 'spring_pressable.dart';
 
 /// 展示「桌面杂志小组件」工坊半屏面板：
 /// - 2×2 / 4×2 / 4×4 三尺寸极净纯色实时预览；
-/// - 跟随主题或锁定 5 套阳光桌面纯色皮肤；
+/// - 跟随主题或锁定 6 套阳光桌面纯色皮肤；
 /// - 轮播图源选择（最近收录 / 全部公开相册 / 指定相册）；
 /// - 防偷窥纯文字模式与相伴天数开关（统一 `PureSwitch`）；
 /// - 一键添桌与不支持 ROM 时的图文手动指引。
@@ -830,6 +830,7 @@ class _WidgetLivePreviewCard extends StatelessWidget {
           color: pack.cardSurface,
           borderRadius: BorderRadius.circular(20),
           border: Border.all(color: pack.cardBorder, width: 0.6),
+          boxShadow: pack.opticalCardShadows(compact: true),
         ),
         child: pref.privacyTextOnly
             ? _buildTextOnlyLayout(couple, days, nearest, is2x2: is2x2)

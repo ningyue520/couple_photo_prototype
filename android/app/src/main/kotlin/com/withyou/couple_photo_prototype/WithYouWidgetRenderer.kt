@@ -1,14 +1,17 @@
 package com.withyou.couple_photo_prototype
 
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.LinearGradient
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
 import androidx.exifinterface.media.ExifInterface
 import org.json.JSONObject
@@ -16,17 +19,20 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.util.Calendar
 
 /**
  * 阳光桌面极净纯色杂志小组件渲染引擎。
  *
- * - 严格对齐 5 套纯色主题（warm_paper / sea_salt / tea_herb / evening_cinema / porcelain）
- * - 0 纹理 + 0.6px 细线框，支持防偷窥纯文字模式
+ * - 严格对齐 6 套纯色主题（warm_paper / sea_salt / tea_herb / evening_cinema / porcelain / graphite_slate）
+ * - 支持昼夜随光动态解析（manual / system / schedule + 覆盖优先）
+ * - 0 纹理 + 0.6px 细线框 + 底卡内侧顶缘极微受光细线，支持防偷窥纯文字模式
  * - 公开活跃照片下采样 `<= 720px` 缓存至 `filesDir/widget_thumbs/`，并随快照同步清理失效缓存
  * - 输出严格 `Bitmap.Config.RGB_565` 位图，单张载荷 `< 512KB` 严守 Binder 红线
  */
 object WithYouWidgetRenderer {
     private const val CARD_BORDER_STROKE_PX = 0.6f
+    private const val TOP_SPECULAR_STROKE_PX = 0.8f
     private const val THUMB_JPEG_QUALITY = 85
 
     data class RenderedWidget(
@@ -100,7 +106,17 @@ object WithYouWidgetRenderer {
         widgetId: Int,
         snapshot: WidgetSnapshotSupport.WidgetSnapshotData = readSnapshotFromDisk(context),
     ): RenderedWidget {
-        val palette = WidgetSnapshotSupport.paletteFor(snapshot.themeId)
+        val isSystemDark =
+            (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                Configuration.UI_MODE_NIGHT_YES
+        val cal = Calendar.getInstance()
+        val currentMinutesOfDay = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+        val effectiveThemeId = WidgetSnapshotSupport.resolveEffectiveThemeId(
+            snapshot = snapshot,
+            isSystemDark = isSystemDark,
+            currentMinutesOfDay = currentMinutesOfDay,
+        )
+        val palette = WidgetSnapshotSupport.paletteFor(effectiveThemeId)
         val selectedPhoto = selectCurrentPhoto(snapshot, widgetId)
         val photoBitmap = if (!snapshot.privacyTextOnly && selectedPhoto != null) {
             loadWidgetPhotoBitmap(context, selectedPhoto)
@@ -157,6 +173,9 @@ object WithYouWidgetRenderer {
                     draw4x4(canvas, cardRect, palette, snapshot, selectedPhoto, photoBitmap)
             }
 
+            // 纯色底卡内侧顶缘极微受光细线（浅色纯白 70% 柔光 / 深色纯白 10% 哑光微光，左右渐隐）
+            drawTopSpecularRim(canvas, cardRect, cardRadius, palette)
+
             // 再次补描最外层 0.6px 细线，确保边缘利落
             canvas.drawRoundRect(cardRect, cardRadius, cardRadius, borderPaint)
 
@@ -182,6 +201,48 @@ object WithYouWidgetRenderer {
             albumId = if (hasPhotoTarget) selectedPhoto.albumId else null,
             photoId = if (hasPhotoTarget) selectedPhoto.id else null,
         )
+    }
+
+    private fun drawTopSpecularRim(
+        canvas: Canvas,
+        cardRect: RectF,
+        cardRadius: Float,
+        palette: WidgetSnapshotSupport.WidgetThemePalette,
+    ) {
+        val inset = CARD_BORDER_STROKE_PX + TOP_SPECULAR_STROKE_PX * 0.5f
+        val innerRect = RectF(
+            cardRect.left + inset,
+            cardRect.top + inset,
+            cardRect.right - inset,
+            cardRect.bottom - inset,
+        )
+        if (innerRect.width() <= 2f || innerRect.height() <= 2f) return
+        val innerRadius = (cardRadius - inset).coerceAtLeast(1f)
+        val peakColor = if (palette.isDark) 0x1AFFFFFF else 0xB3FFFFFF.toInt()
+        val transparentWhite = 0x00FFFFFF
+        val specularPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = TOP_SPECULAR_STROKE_PX
+            strokeCap = Paint.Cap.ROUND
+            shader = LinearGradient(
+                innerRect.left,
+                innerRect.top,
+                innerRect.right,
+                innerRect.top,
+                intArrayOf(transparentWhite, peakColor, peakColor, transparentWhite),
+                floatArrayOf(0.06f, 0.24f, 0.76f, 0.94f),
+                Shader.TileMode.CLAMP,
+            )
+        }
+        val saveCount = canvas.save()
+        canvas.clipRect(
+            cardRect.left,
+            cardRect.top,
+            cardRect.right,
+            cardRect.top + (cardRadius * 0.55f).coerceAtLeast(4f),
+        )
+        canvas.drawRoundRect(innerRect, innerRadius, innerRadius, specularPaint)
+        canvas.restoreToCount(saveCount)
     }
 
     private fun draw2x2(

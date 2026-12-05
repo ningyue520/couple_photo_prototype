@@ -353,8 +353,10 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
                               '共 ${activeEntries.length} 帧温柔瞬间',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: AppTheme.secondaryMetaStyle.copyWith(
+                              style: ThemeTypography.monoMetaStyle(
                                 fontSize: 12,
+                                letterSpacing: 0.2,
+                                fontWeight: FontWeight.w400,
                                 color: theme.textSecondary,
                               ),
                             ),
@@ -794,9 +796,10 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
                                   children: <Widget>[
                                     Text(
                                       entry.photo.timeLabel,
-                                      style: ThemeTypography.metaStyle(
+                                      style: ThemeTypography.monoMetaStyle(
                                         color: theme.accent,
                                         fontSize: 10,
+                                        letterSpacing: 0.25,
                                         fontWeight: FontWeight.w500,
                                       ),
                                     ),
@@ -1058,9 +1061,11 @@ class _TimelineDateSectionHeader extends StatelessWidget {
                   '$yearPrefix$count 帧',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.metaStyle(
+                  style: ThemeTypography.monoMetaStyle(
                     color: theme.textSecondary,
                     fontSize: 11.5,
+                    letterSpacing: 0.25,
+                    fontWeight: FontWeight.w500,
                   ),
                 ),
               ),

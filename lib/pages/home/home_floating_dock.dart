@@ -7,6 +7,7 @@ import '../../theme/app_motion.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/theme_typography.dart';
 import '../../widgets/glass_toast.dart';
+import '../../widgets/optical_surface_card.dart';
 import '../../widgets/spring_pressable.dart';
 import 'home_types.dart';
 
@@ -128,27 +129,9 @@ class _HomeFloatingDockState extends State<HomeFloatingDock>
     final double outerRadius = pack.dockRadius;
     final double innerRadius = (outerRadius - 6.0).clamp(16.0, 24.0);
     final double plusRadius = (outerRadius - 9.0).clamp(14.0, 20.0);
-    final Color shadowInk =
-        theme.isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
-
     final List<BoxShadow> dockShadows = pack.shadowStrength <= 0.01
         ? const <BoxShadow>[]
-        : <BoxShadow>[
-            BoxShadow(
-              color: shadowInk.withValues(
-                alpha: (theme.isLight ? 0.06 : 0.28) * pack.shadowStrength,
-              ),
-              blurRadius: 10,
-              offset: const Offset(0, 3),
-            ),
-            BoxShadow(
-              color: shadowInk.withValues(
-                alpha: (theme.isLight ? 0.06 : 0.24) * pack.shadowStrength,
-              ),
-              blurRadius: 24,
-              offset: const Offset(0, 10),
-            ),
-          ];
+        : theme.opticalCardShadows(compact: true);
 
     final double tabGap = isNarrow ? 2.0 : 3.0;
     final double plusSize = isNarrow ? 36.0 : 38.0;
@@ -163,69 +146,73 @@ class _HomeFloatingDockState extends State<HomeFloatingDock>
           scale: widget.dimmed ? 0.93 : 1.0,
           child: FittedBox(
             fit: BoxFit.scaleDown,
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(outerRadius),
-                color: theme.glassFillElevated,
-                border: Border.all(
-                  color: theme.cardBorderColor,
-                  width: pack.cardBorderWidth,
+            child: OpticalRimOverlay(
+              theme: theme,
+              borderRadius: outerRadius,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(outerRadius),
+                  color: theme.glassFillElevated,
+                  border: Border.all(
+                    color: theme.cardBorderColor,
+                    width: pack.cardBorderWidth,
+                  ),
+                  boxShadow: dockShadows,
                 ),
-                boxShadow: dockShadows,
-              ),
-              child: Padding(
-                padding: EdgeInsets.symmetric(
-                  horizontal: isNarrow ? 4.5 : 6.0,
-                  vertical: isNarrow ? 4.5 : 5.0,
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    if (isNarrow)
-                      ..._buildNarrowTabs(
-                        theme: theme,
-                        innerRadius: innerRadius,
-                        tabGap: tabGap,
-                        switchDuration: switchDuration,
-                      )
-                    else
-                      _buildSlidingTabTrack(
-                        theme: theme,
-                        innerRadius: innerRadius,
-                        tabGap: tabGap,
+                child: Padding(
+                  padding: EdgeInsets.symmetric(
+                    horizontal: isNarrow ? 4.5 : 6.0,
+                    vertical: isNarrow ? 4.5 : 5.0,
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      if (isNarrow)
+                        ..._buildNarrowTabs(
+                          theme: theme,
+                          innerRadius: innerRadius,
+                          tabGap: tabGap,
+                          switchDuration: switchDuration,
+                        )
+                      else
+                        _buildSlidingTabTrack(
+                          theme: theme,
+                          innerRadius: innerRadius,
+                          tabGap: tabGap,
+                        ),
+                      Container(
+                        width: 0.7,
+                        height: 20,
+                        margin: EdgeInsets.symmetric(
+                          horizontal: isNarrow ? 4.5 : 6.0,
+                        ),
+                        color: theme.dividerColor,
                       ),
-                    Container(
-                      width: 0.7,
-                      height: 20,
-                      margin: EdgeInsets.symmetric(
-                        horizontal: isNarrow ? 4.5 : 6.0,
-                      ),
-                      color: theme.dividerColor,
-                    ),
-                    Semantics(
-                      button: true,
-                      label: '新建或导入',
-                      child: SpringPressable(
-                        key: const Key('dock_plus_btn'),
-                        onTap: widget.onPlusPressed,
-                        borderRadius: plusRadius,
-                        rippleColor: theme.accent,
-                        child: Container(
-                          width: plusSize,
-                          height: plusSize,
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(plusRadius),
-                            color: theme.controlActiveBg,
-                          ),
-                          child: Icon(
-                            Icons.add_rounded,
-                            size: 20,
-                            color: theme.controlActiveFg,
+                      Semantics(
+                        button: true,
+                        label: '新建或导入',
+                        child: SpringPressable(
+                          key: const Key('dock_plus_btn'),
+                          onTap: widget.onPlusPressed,
+                          borderRadius: plusRadius,
+                          rippleColor: theme.accent,
+                          child: Container(
+                            width: plusSize,
+                            height: plusSize,
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(plusRadius),
+                              color: theme.controlActiveBg,
+                            ),
+                            child: Icon(
+                              Icons.add_rounded,
+                              size: 20,
+                              color: theme.controlActiveFg,
+                            ),
                           ),
                         ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ),

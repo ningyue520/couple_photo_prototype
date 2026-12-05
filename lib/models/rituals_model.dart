@@ -29,7 +29,7 @@ class WidgetPreference {
   final String? specificAlbumId;
 
   /// 小组件皮肤覆盖：`null` 表示跟随 App 当前阳光桌面主题；
-  /// 否则为 `GalleryThemeId.storageValue`（`warm_paper` / `sea_salt` / `tea_herb` / `evening_cinema` / `porcelain`）。
+  /// 否则为 `GalleryThemeId.storageValue`（`warm_paper` / `sea_salt` / `tea_herb` / `evening_cinema` / `porcelain` / `graphite_slate`）。
   final String? themeOverride;
 
   /// 桌面自动刷新间隔（小时），默认 6 小时。

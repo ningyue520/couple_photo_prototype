@@ -170,10 +170,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
   }
 
   AdaptivePhotoTheme _currentTheme() {
-    final themeId =
-        widget.libraryStore.themeAtmosphere == ThemeAtmosphere.velvetDark
-        ? GalleryThemeId.eveningCinema
-        : widget.libraryStore.galleryTheme;
+    final themeId = widget.libraryStore.effectiveGalleryTheme();
     return AdaptivePhotoTheme.fromGalleryTheme(
       themeId: themeId,
       ambientTintEnabled: widget.libraryStore.ambientTintEnabled,

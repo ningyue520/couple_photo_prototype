@@ -14,6 +14,7 @@ import '../../../theme/theme_typography.dart';
 import '../../../utils/image_providers.dart';
 import '../../../widgets/card_swap_stack.dart';
 import '../../../widgets/framed_photo_shell.dart';
+import '../../../widgets/optical_surface_card.dart';
 import '../../../widgets/spring_pressable.dart';
 import '../home_album_cards.dart';
 
@@ -71,6 +72,7 @@ class _DeskSunlightPainter extends CustomPainter {
       GalleryThemeId.teaHerb => const Color(0xFFFAFCF8),
       GalleryThemeId.porcelain => const Color(0xFFFFFFFF),
       GalleryThemeId.eveningCinema => accent,
+      GalleryThemeId.graphiteSlate => const Color(0xFFE4E6EE),
     };
 
     final double peakAlpha = switch (themeId) {
@@ -79,6 +81,7 @@ class _DeskSunlightPainter extends CustomPainter {
       GalleryThemeId.teaHerb => isLight ? 0.18 : 0.08,
       GalleryThemeId.porcelain => isLight ? 0.16 : 0.07,
       GalleryThemeId.eveningCinema => 0.09,
+      GalleryThemeId.graphiteSlate => 0.08,
     };
 
     final Rect fullRect = Offset.zero & size;
@@ -890,26 +893,7 @@ class _DeskCategoryFolderStackCard extends StatelessWidget {
     final pack = theme.pack;
     final bool narrow = screenWidth <= 345;
     final double cardRadius = pack.cardRadius.clamp(18.0, 24.0);
-    final Color shadowInk =
-        theme.isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
-    final List<BoxShadow> shadows = pack.shadowStrength <= 0.01
-        ? const <BoxShadow>[]
-        : <BoxShadow>[
-            BoxShadow(
-              color: shadowInk.withValues(
-                alpha: (theme.isLight ? 0.05 : 0.22) * pack.shadowStrength,
-              ),
-              blurRadius: 8,
-              offset: const Offset(0, 2.5),
-            ),
-            BoxShadow(
-              color: shadowInk.withValues(
-                alpha: (theme.isLight ? 0.045 : 0.16) * pack.shadowStrength,
-              ),
-              blurRadius: 20,
-              offset: const Offset(0, 8),
-            ),
-          ];
+    final List<BoxShadow> shadows = theme.opticalCardShadows(compact: true);
 
     // 优先抽取最多 3 张不同相册的封面
     final List<PhotoItem> coverPhotos = <PhotoItem>[];
@@ -931,7 +915,10 @@ class _DeskCategoryFolderStackCard extends StatelessWidget {
         borderRadius: cardRadius,
         pressedScale: 0.985,
         rippleColor: theme.accent,
-        child: Container(
+        child: OpticalRimOverlay(
+          theme: theme,
+          borderRadius: cardRadius,
+          child: Container(
           padding: EdgeInsets.fromLTRB(
             narrow ? 12 : 14,
             narrow ? 12 : 14,
@@ -1021,6 +1008,7 @@ class _DeskCategoryFolderStackCard extends StatelessWidget {
               ),
             ],
           ),
+        ),
         ),
       ),
     );
@@ -1303,29 +1291,13 @@ class _DeskSubcategoryOverviewCardState
     final int safeIndex = featuredPhotos.isEmpty
         ? 0
         : _frontIndex.clamp(0, featuredPhotos.length - 1);
-    final Color shadowInk =
-        theme.isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
-    final List<BoxShadow> shadows = pack.shadowStrength <= 0.01
-        ? const <BoxShadow>[]
-        : <BoxShadow>[
-            BoxShadow(
-              color: shadowInk.withValues(
-                alpha: (theme.isLight ? 0.055 : 0.24) * pack.shadowStrength,
-              ),
-              blurRadius: 10,
-              offset: const Offset(0, 3),
-            ),
-            BoxShadow(
-              color: shadowInk.withValues(
-                alpha: (theme.isLight ? 0.045 : 0.18) * pack.shadowStrength,
-              ),
-              blurRadius: 24,
-              offset: const Offset(0, 10),
-            ),
-          ];
+    final List<BoxShadow> shadows = theme.opticalCardShadows();
 
-    return Container(
-      key: const Key('desk_subcategory_overview_card'),
+    return OpticalRimOverlay(
+      theme: theme,
+      borderRadius: pack.cardRadius,
+      child: Container(
+        key: const Key('desk_subcategory_overview_card'),
       padding: EdgeInsets.fromLTRB(
         narrow ? 12 : 16,
         narrow ? 14 : 16,
@@ -1501,6 +1473,7 @@ class _DeskSubcategoryOverviewCardState
             ),
           ),
         ],
+      ),
       ),
     );
   }
@@ -3120,28 +3093,9 @@ class DeskCalendarMemoCard extends StatelessWidget {
     final double targetHeight = compactHeight ? 90.0 : 112.0;
     final double effectiveWidth = screenWidth ?? MediaQuery.sizeOf(context).width;
     final bool ultraNarrow = effectiveWidth <= 340;
-    final Color shadowInk =
-        theme.isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
     final Color badgeBg = resolveBadgeBackground(theme);
 
-    final List<BoxShadow> cardShadows = pack.shadowStrength <= 0.01
-        ? const <BoxShadow>[]
-        : <BoxShadow>[
-            BoxShadow(
-              color: shadowInk.withValues(
-                alpha: (theme.isLight ? 0.055 : 0.22) * pack.shadowStrength,
-              ),
-              blurRadius: 8,
-              offset: const Offset(0, 2.5),
-            ),
-            BoxShadow(
-              color: shadowInk.withValues(
-                alpha: (theme.isLight ? 0.05 : 0.18) * pack.shadowStrength,
-              ),
-              blurRadius: 20,
-              offset: const Offset(0, 8),
-            ),
-          ];
+    final List<BoxShadow> cardShadows = theme.opticalCardShadows(compact: true);
 
     final nearest = nearestAnniversary;
     final double badgeWidth = ultraNarrow
@@ -3157,8 +3111,11 @@ class DeskCalendarMemoCard extends StatelessWidget {
       borderRadius: cardRadius,
       pressedScale: 0.985,
       rippleColor: theme.accent,
-      child: AnimatedContainer(
-        key: const Key('desk_calendar_memo_card'),
+      child: OpticalRimOverlay(
+        theme: theme,
+        borderRadius: cardRadius,
+        child: AnimatedContainer(
+          key: const Key('desk_calendar_memo_card'),
         duration: pack.effectiveSwitchDuration(context),
         curve: pack.switchCurve,
         constraints: BoxConstraints(
@@ -3215,11 +3172,11 @@ class DeskCalendarMemoCard extends StatelessWidget {
                               '${nearest.nextOccurrence.day}',
                               maxLines: 1,
                               softWrap: false,
-                              style: ThemeTypography.numeralStyle(
+                              style: ThemeTypography.displayNumeralStyle(
                                 color: theme.textPrimary,
-                                fontSize: compactHeight ? 19.0 : 23.0,
-                                height: 1.05,
-                                fontWeight: FontWeight.w700,
+                                fontSize: compactHeight ? 19.5 : 24.0,
+                                height: 1.04,
+                                fontWeight: FontWeight.w600,
                               ),
                             ),
                           ],
@@ -3332,6 +3289,7 @@ class DeskCalendarMemoCard extends StatelessWidget {
               ),
             ],
           ),
+        ),
         ),
       ),
     );

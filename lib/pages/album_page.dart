@@ -13,7 +13,6 @@ import '../services/photo_warmup_service.dart';
 import '../services/vault_service.dart';
 import '../services/vault_store.dart';
 import '../theme/app_theme.dart';
-import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
 import '../widgets/album_action_sheets.dart';
@@ -1302,10 +1301,7 @@ class _AlbumPageState extends State<AlbumPage> {
           );
         }
 
-        final effectiveThemeId =
-            widget.libraryStore.themeAtmosphere == ThemeAtmosphere.velvetDark
-            ? GalleryThemeId.eveningCinema
-            : widget.libraryStore.galleryTheme;
+        final effectiveThemeId = widget.libraryStore.effectiveGalleryTheme();
         final theme = AdaptivePhotoTheme.fromAlbumWithPack(
           album,
           themeId: effectiveThemeId,

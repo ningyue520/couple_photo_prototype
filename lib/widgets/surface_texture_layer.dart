@@ -55,6 +55,7 @@ class _PureAmbientWashPainter extends CustomPainter {
       GalleryThemeId.teaHerb => const Color(0xFFFFFFFF),
       GalleryThemeId.porcelain => const Color(0xFFFFFFFF),
       GalleryThemeId.eveningCinema => accentColor,
+      GalleryThemeId.graphiteSlate => const Color(0xFFE4E6EE),
     };
 
     final double primaryAlpha = switch (themeId) {
@@ -63,6 +64,7 @@ class _PureAmbientWashPainter extends CustomPainter {
       GalleryThemeId.teaHerb => 0.17,
       GalleryThemeId.porcelain => 0.15,
       GalleryThemeId.eveningCinema => 0.10,
+      GalleryThemeId.graphiteSlate => 0.08,
     };
 
     final double midAlpha = isLight ? 0.055 : 0.035;

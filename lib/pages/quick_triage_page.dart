@@ -817,9 +817,7 @@ class _QuickTriagePageState extends State<QuickTriagePage>
   AdaptivePhotoTheme _resolveTheme() {
     final album = widget.libraryStore.albumById(widget.albumId);
     final GalleryThemeId effectiveThemeId =
-        widget.libraryStore.themeAtmosphere == ThemeAtmosphere.velvetDark
-        ? GalleryThemeId.eveningCinema
-        : widget.libraryStore.galleryTheme;
+        widget.libraryStore.effectiveGalleryTheme();
     if (album != null) {
       return AdaptivePhotoTheme.fromAlbumWithPack(
         album,

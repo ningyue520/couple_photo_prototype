@@ -39,10 +39,7 @@ class _TrashBinPageState extends State<TrashBinPage> {
   final Set<String> _selectedIds = <String>{};
 
   GalleryThemeId _effectiveThemeId(AlbumLibraryStore store) {
-    if (store.themeAtmosphere == ThemeAtmosphere.velvetDark) {
-      return GalleryThemeId.eveningCinema;
-    }
-    return store.galleryTheme;
+    return store.effectiveGalleryTheme();
   }
 
   AdaptivePhotoTheme _resolveTheme(AlbumLibraryStore store) {

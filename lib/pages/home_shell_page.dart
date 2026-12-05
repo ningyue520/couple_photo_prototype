@@ -109,6 +109,9 @@ class _HomeShellPageState extends State<HomeShellPage>
   Timer? _dockRestoreTimer;
   Timer? _visionResumeTimer;
   Timer? _dueCapsuleTimer;
+  Timer? _themeScheduleTimer;
+  Brightness _currentPlatformBrightness = Brightness.light;
+  String _lastThemeSyncSignature = '';
   bool _visionPausedForScroll = false;
   List<String> _syncedTabs = const <String>['全部'];
 
@@ -116,12 +119,66 @@ class _HomeShellPageState extends State<HomeShellPage>
     return widget.ritualsStore ?? (_ownedRitualsStore ??= RitualsStore());
   }
 
+  Brightness _readPlatformBrightness() {
+    return WidgetsBinding.instance.platformDispatcher.platformBrightness;
+  }
+
+  String _themeSyncSignature(AlbumLibraryStore store) {
+    return '${store.galleryTheme.storageValue}|'
+        '${store.themeScheduleMode.storageValue}|'
+        '${store.dayThemeId.storageValue}|'
+        '${store.nightThemeId.storageValue}|'
+        '${store.dayStartMinutes}|'
+        '${store.nightStartMinutes}';
+  }
+
+  void _syncWidgetThemeIfReady() {
+    final rituals = widget.ritualsStore ?? _ownedRitualsStore;
+    if (rituals == null) return;
+    unawaited(rituals.syncFromLibrary(widget.libraryStore));
+  }
+
+  void _syncThemeScheduleTimer() {
+    _themeScheduleTimer?.cancel();
+    _themeScheduleTimer = null;
+    if (!mounted) return;
+    final store = widget.libraryStore;
+    if (store.themeScheduleMode != ThemeScheduleMode.schedule) {
+      return;
+    }
+    if (store.dayStartMinutes == store.nightStartMinutes) {
+      return;
+    }
+    final Duration untilNext = ThemeScheduleResolver.timeUntilNextBoundary(
+      now: DateTime.now(),
+      dayStartMinutes: store.dayStartMinutes,
+      nightStartMinutes: store.nightStartMinutes,
+    );
+    final Duration delay = untilNext < const Duration(seconds: 1)
+        ? const Duration(seconds: 1)
+        : untilNext + const Duration(milliseconds: 500);
+    _themeScheduleTimer = Timer(delay, () {
+      _themeScheduleTimer = null;
+      if (!mounted) return;
+      setState(() {});
+      _syncWidgetThemeIfReady();
+      _syncThemeScheduleTimer();
+    });
+  }
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _currentPlatformBrightness = _readPlatformBrightness();
+    widget.libraryStore.updatePlatformBrightness(
+      _currentPlatformBrightness,
+      notify: false,
+    );
+    _lastThemeSyncSignature = _themeSyncSignature(widget.libraryStore);
     _syncedTabs = _categoryTabs(widget.libraryStore);
     widget.libraryStore.addListener(_onLibraryStoreChanged);
+    _syncThemeScheduleTimer();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       unawaited(_runStartupEntryChecks());
@@ -211,8 +268,15 @@ class _HomeShellPageState extends State<HomeShellPage>
     super.didUpdateWidget(oldWidget);
     if (oldWidget.libraryStore != widget.libraryStore) {
       oldWidget.libraryStore.removeListener(_onLibraryStoreChanged);
+      _currentPlatformBrightness = _readPlatformBrightness();
+      widget.libraryStore.updatePlatformBrightness(
+        _currentPlatformBrightness,
+        notify: false,
+      );
+      _lastThemeSyncSignature = _themeSyncSignature(widget.libraryStore);
       _syncedTabs = _categoryTabs(widget.libraryStore);
       widget.libraryStore.addListener(_onLibraryStoreChanged);
+      _syncThemeScheduleTimer();
     }
     if (oldWidget.ritualsStore != widget.ritualsStore &&
         widget.ritualsStore != null &&
@@ -223,8 +287,45 @@ class _HomeShellPageState extends State<HomeShellPage>
   }
 
   @override
+  void didChangePlatformBrightness() {
+    final next = _readPlatformBrightness();
+    if (next == _currentPlatformBrightness) return;
+    _currentPlatformBrightness = next;
+    final store = widget.libraryStore;
+    final before = store.effectiveGalleryTheme();
+    store.updatePlatformBrightness(next, notify: true);
+    final after = store.effectiveGalleryTheme(platformBrightness: next);
+    if (mounted) {
+      setState(() {});
+    }
+    if (store.themeScheduleMode == ThemeScheduleMode.system &&
+        before != after) {
+      _syncWidgetThemeIfReady();
+    }
+  }
+
+  @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      final next = _readPlatformBrightness();
+      final store = widget.libraryStore;
+      final before = store.effectiveGalleryTheme(
+        platformBrightness: _currentPlatformBrightness,
+      );
+      final brightnessChanged = next != _currentPlatformBrightness;
+      _currentPlatformBrightness = next;
+      store.updatePlatformBrightness(next, notify: false);
+      final after = store.effectiveGalleryTheme(platformBrightness: next);
+      _syncThemeScheduleTimer();
+      if (mounted &&
+          (brightnessChanged ||
+              before != after ||
+              store.themeScheduleMode == ThemeScheduleMode.schedule)) {
+        setState(() {});
+      }
+      if (before != after) {
+        _syncWidgetThemeIfReady();
+      }
       unawaited(
         _runStartupEntryChecks(
           dueCapsuleDelay: const Duration(milliseconds: 300),
@@ -235,6 +336,12 @@ class _HomeShellPageState extends State<HomeShellPage>
 
   void _onLibraryStoreChanged() {
     if (!mounted) return;
+    final nextThemeSig = _themeSyncSignature(widget.libraryStore);
+    if (nextThemeSig != _lastThemeSyncSignature) {
+      _lastThemeSyncSignature = nextThemeSig;
+      _syncThemeScheduleTimer();
+      _syncWidgetThemeIfReady();
+    }
     final tabs = _categoryTabs(widget.libraryStore);
     if (!listEquals(tabs, _syncedTabs)) {
       _syncedTabs = tabs;
@@ -263,6 +370,8 @@ class _HomeShellPageState extends State<HomeShellPage>
     _dockRestoreTimer?.cancel();
     _visionResumeTimer?.cancel();
     _dueCapsuleTimer?.cancel();
+    _themeScheduleTimer?.cancel();
+    _themeScheduleTimer = null;
     if (_visionPausedForScroll) {
       _visionPausedForScroll = false;
       unawaited(OfflineVisionService.instance.resume());
@@ -342,10 +451,9 @@ class _HomeShellPageState extends State<HomeShellPage>
       '${entry.album.albumId}::${entry.photo.id}';
 
   GalleryThemeId _effectiveThemeId(AlbumLibraryStore store) {
-    if (store.themeAtmosphere == ThemeAtmosphere.velvetDark) {
-      return GalleryThemeId.eveningCinema;
-    }
-    return store.galleryTheme;
+    return store.effectiveGalleryTheme(
+      platformBrightness: _currentPlatformBrightness,
+    );
   }
 
   AdaptivePhotoTheme _resolveThemeForCategory(

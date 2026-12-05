@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
+import 'optical_surface_card.dart';
 
 /// V7.2 极净 Apple / Muji 浮卡相框：
 /// - 纯白（或 eveningCinema 暖炭）圆角外框 + 0.6px 极淡透光发丝描边 + 细腻双层弥散投影；
@@ -91,18 +92,24 @@ class FramedPhotoShell extends StatelessWidget {
       boxShadow: _resolveShadows(pack),
     );
 
-    if (!animateThemeTransition || switchDuration == Duration.zero) {
-      return Container(
-        decoration: shellDecoration,
-        child: bodyContent,
-      );
-    }
+    final Widget shell =
+        (!animateThemeTransition || switchDuration == Duration.zero)
+            ? Container(
+                decoration: shellDecoration,
+                child: bodyContent,
+              )
+            : AnimatedContainer(
+                duration: switchDuration,
+                curve: pack.switchCurve,
+                decoration: shellDecoration,
+                child: bodyContent,
+              );
 
-    return AnimatedContainer(
-      duration: switchDuration,
-      curve: pack.switchCurve,
-      decoration: shellDecoration,
-      child: bodyContent,
+    return OpticalRimOverlay(
+      theme: theme,
+      borderRadius: outerRadius,
+      enabled: !suppressShadow && animateThemeTransition,
+      child: shell,
     );
   }
 
@@ -110,26 +117,6 @@ class FramedPhotoShell extends StatelessWidget {
     if (suppressShadow || pack.shadowStrength <= 0.01) {
       return const <BoxShadow>[];
     }
-    final double s = pack.shadowStrength;
-    final Color shadowInk =
-        theme.isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
-    return <BoxShadow>[
-      BoxShadow(
-        color: shadowInk.withValues(
-          alpha: (theme.isLight ? (compact ? 0.055 : 0.07) : 0.24) * s,
-        ),
-        blurRadius: compact ? 6 : 10,
-        spreadRadius: -1,
-        offset: Offset(0, compact ? 2 : 3.5),
-      ),
-      BoxShadow(
-        color: shadowInk.withValues(
-          alpha: (theme.isLight ? (compact ? 0.045 : 0.065) : 0.20) * s,
-        ),
-        blurRadius: compact ? 16 : 28,
-        spreadRadius: -2,
-        offset: Offset(0, compact ? 6 : 12),
-      ),
-    ];
+    return pack.opticalCardShadows(compact: compact);
   }
 }

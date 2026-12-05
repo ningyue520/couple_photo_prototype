@@ -173,9 +173,7 @@ class _PhotoComparePageState extends State<PhotoComparePage> {
 
   AdaptivePhotoTheme _resolveTheme() {
     final GalleryThemeId effectiveThemeId =
-        widget.libraryStore.themeAtmosphere == ThemeAtmosphere.velvetDark
-        ? GalleryThemeId.eveningCinema
-        : widget.libraryStore.galleryTheme;
+        widget.libraryStore.effectiveGalleryTheme();
     return AdaptivePhotoTheme.fromGalleryTheme(
       themeId: effectiveThemeId,
       photo: widget.photoA,

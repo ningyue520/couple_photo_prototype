@@ -11,6 +11,7 @@ import '../../theme/app_theme.dart';
 import '../../theme/theme_typography.dart';
 import '../../utils/image_providers.dart';
 import '../../utils/lunar_calendar.dart';
+import '../../widgets/optical_surface_card.dart';
 import '../../widgets/spring_pressable.dart';
 
 /// V8.0-M2 「拾光」Tab（方案 B 轻相纸微格美学 × 方案 C 默认可折叠周/月双态）：
@@ -771,26 +772,17 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
         _selectedDate.month == now.month &&
         _selectedDate.day == now.day;
 
-    final Color shadowInk =
-        theme.isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
-    final List<BoxShadow> cardShadows = theme.shadowStrength <= 0.01
-        ? const <BoxShadow>[]
-        : <BoxShadow>[
-            BoxShadow(
-              color: shadowInk.withValues(
-                alpha: (theme.isLight ? 0.04 : 0.20) * theme.shadowStrength,
-              ),
-              blurRadius: 16,
-              offset: const Offset(0, 6),
-            ),
-          ];
+    final List<BoxShadow> cardShadows = theme.opticalCardShadows(compact: true);
 
     final String issueSubtitle = monthPhotoFrameCount > 0
         ? '本月 $monthPhotoFrameCount 帧'
         : '本月暂无照片';
 
-    return Container(
-      key: const Key('moments_calendar_card'),
+    return OpticalRimOverlay(
+      theme: theme,
+      borderRadius: theme.cardRadius,
+      child: Container(
+        key: const Key('moments_calendar_card'),
       padding: EdgeInsets.fromLTRB(
         compact ? 11 : 14,
         13,
@@ -836,14 +828,11 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
                                   key: const Key('moments_calendar_month_label'),
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
-                                  style: ThemeTypography.sectionHeadingStyle(
+                                  style: ThemeTypography.numeralStyle(
                                     color: theme.textPrimary,
                                     fontSize: compact ? 15.0 : 16.5,
                                     fontWeight: FontWeight.w600,
-                                  ).copyWith(
-                                    letterSpacing: 0.4,
-                                    fontFeatures:
-                                        ThemeTypography.tabularFigures,
+                                    letterSpacing: 0.3,
                                   ),
                                 ),
                               ),
@@ -1152,6 +1141,7 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
             dayCapsules: selectedDayCapsules,
           ),
         ],
+      ),
       ),
     );
   }
@@ -2211,76 +2201,82 @@ class _MomentsFeatureTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final double cardRadius = theme.cardRadius - 4;
     return SpringPressable(
       key: tileKey,
       onTap: onTap,
-      borderRadius: theme.cardRadius - 4,
+      borderRadius: cardRadius,
       pressedScale: 0.98,
       rippleColor: theme.accent,
-      child: Container(
-        padding: const EdgeInsets.fromLTRB(13, 12, 13, 12),
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(theme.cardRadius - 4),
-          color: theme.cardSurfaceBg,
-          border: Border.all(
-            color: theme.cardBorderColor,
-            width: theme.cardBorderWidth,
+      child: OpticalRimOverlay(
+        theme: theme,
+        borderRadius: cardRadius,
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(13, 12, 13, 12),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(cardRadius),
+            color: theme.cardSurfaceBg,
+            border: Border.all(
+              color: theme.cardBorderColor,
+              width: theme.cardBorderWidth,
+            ),
+            boxShadow: theme.opticalCardShadows(compact: true),
           ),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            Row(
-              children: <Widget>[
-                Container(
-                  width: 32,
-                  height: 32,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: theme.accent.withValues(
-                      alpha: isPreview
-                          ? (theme.isLight ? 0.08 : 0.14)
-                          : (theme.isLight ? 0.14 : 0.24),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Row(
+                children: <Widget>[
+                  Container(
+                    width: 32,
+                    height: 32,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: theme.accent.withValues(
+                        alpha: isPreview
+                            ? (theme.isLight ? 0.08 : 0.14)
+                            : (theme.isLight ? 0.14 : 0.24),
+                      ),
+                    ),
+                    child: Icon(
+                      icon,
+                      size: 17,
+                      color: isPreview ? theme.textSecondary : theme.accent,
                     ),
                   ),
-                  child: Icon(
-                    icon,
-                    size: 17,
-                    color: isPreview ? theme.textSecondary : theme.accent,
-                  ),
+                  const Spacer(),
+                  if (!isPreview)
+                    Icon(
+                      Icons.chevron_right_rounded,
+                      size: 17,
+                      color: theme.accent,
+                    ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: ThemeTypography.bodyStyle(
+                  color: theme.textPrimary,
+                  fontSize: 13.8,
+                  fontWeight: FontWeight.w600,
                 ),
-                const Spacer(),
-                if (!isPreview)
-                  Icon(
-                    Icons.chevron_right_rounded,
-                    size: 17,
-                    color: theme.accent,
-                  ),
-              ],
-            ),
-            const SizedBox(height: 10),
-            Text(
-              title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: ThemeTypography.bodyStyle(
-                color: theme.textPrimary,
-                fontSize: 13.8,
-                fontWeight: FontWeight.w600,
               ),
-            ),
-            const SizedBox(height: 2.5),
-            Text(
-              subtitle,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: ThemeTypography.metaStyle(
-                color: theme.textSecondary,
-                fontSize: 11.0,
+              const SizedBox(height: 2.5),
+              Text(
+                subtitle,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: ThemeTypography.metaStyle(
+                  color: theme.textSecondary,
+                  fontSize: 11.0,
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );

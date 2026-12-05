@@ -46,10 +46,7 @@ class _MomentsTheaterHubPageState extends State<MomentsTheaterHubPage> {
   }
 
   GalleryThemeId _effectiveThemeId(AlbumLibraryStore store) {
-    if (store.themeAtmosphere == ThemeAtmosphere.velvetDark) {
-      return GalleryThemeId.eveningCinema;
-    }
-    return store.galleryTheme;
+    return store.effectiveGalleryTheme();
   }
 
   String _normalizePhotoDateKey(PhotoItem photo, AlbumModel album) {

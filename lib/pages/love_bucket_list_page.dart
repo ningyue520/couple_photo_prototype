@@ -3165,23 +3165,26 @@ class _BucketAchievementCard extends StatelessWidget {
           ),
         ),
         alignment: Alignment.center,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            Icon(
-              Icons.add_photo_alternate_outlined,
-              size: 20,
-              color: theme.textSecondary.withValues(alpha: 0.65),
-            ),
-            const SizedBox(height: 4),
-            Text(
-              '点亮瞬间',
-              style: ThemeTypography.metaStyle(
-                color: theme.textSecondary.withValues(alpha: 0.72),
-                fontSize: 10.5,
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(
+                Icons.add_photo_alternate_outlined,
+                size: 20,
+                color: theme.textSecondary.withValues(alpha: 0.65),
               ),
-            ),
-          ],
+              const SizedBox(height: 4),
+              Text(
+                '点亮瞬间',
+                style: ThemeTypography.metaStyle(
+                  color: theme.textSecondary.withValues(alpha: 0.72),
+                  fontSize: 10.5,
+                ),
+              ),
+            ],
+          ),
         ),
       );
     }
@@ -3249,23 +3252,26 @@ class _BucketAchievementCard extends StatelessWidget {
         ),
       ),
       alignment: Alignment.center,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: <Widget>[
-          Icon(icon, size: 18, color: theme.accent),
-          const SizedBox(height: 5),
-          Text(
-            label,
-            maxLines: 2,
-            textAlign: TextAlign.center,
-            overflow: TextOverflow.ellipsis,
-            style: ThemeTypography.metaStyle(
-              color: theme.textPrimary,
-              fontSize: 10.6,
-              fontWeight: FontWeight.w500,
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(icon, size: 18, color: theme.accent),
+            const SizedBox(height: 5),
+            Text(
+              label,
+              maxLines: 2,
+              textAlign: TextAlign.center,
+              overflow: TextOverflow.ellipsis,
+              style: ThemeTypography.metaStyle(
+                color: theme.textPrimary,
+                fontSize: 10.6,
+                fontWeight: FontWeight.w500,
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

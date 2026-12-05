@@ -307,6 +307,12 @@ class AlbumLibraryStore extends ChangeNotifier {
   ThemeAtmosphere _themeAtmosphere = ThemeAtmosphere.adaptive;
   GalleryThemeId _galleryTheme = GalleryThemeId.warmPaper;
   GalleryThemeId _lastLightGalleryTheme = GalleryThemeId.warmPaper;
+  ThemeScheduleMode _themeScheduleMode = ThemeScheduleMode.manual;
+  GalleryThemeId _dayThemeId = GalleryThemeId.warmPaper;
+  GalleryThemeId _nightThemeId = GalleryThemeId.eveningCinema;
+  int _dayStartMinutes = ThemeScheduleResolver.defaultDayStartMinutes;
+  int _nightStartMinutes = ThemeScheduleResolver.defaultNightStartMinutes;
+  bool _lastPlatformIsDark = false;
   bool _ambientTintEnabled = true;
   bool _hasSeenIntro = false;
   bool _motionSoundEnabled = false;
@@ -408,7 +414,36 @@ class AlbumLibraryStore extends ChangeNotifier {
   String get coupleSignature => _coupleSignature;
   ThemeAtmosphere get themeAtmosphere => _themeAtmosphere;
   GalleryThemeId get galleryTheme => _galleryTheme;
-  GalleryThemePack get activeThemePack => GalleryThemePack.of(_galleryTheme);
+  ThemeScheduleMode get themeScheduleMode => _themeScheduleMode;
+  GalleryThemeId get dayThemeId => _dayThemeId;
+  GalleryThemeId get nightThemeId => _nightThemeId;
+  int get dayStartMinutes => _dayStartMinutes;
+  int get nightStartMinutes => _nightStartMinutes;
+
+  /// 解析当前有效主题：统一汇总手动、跟随系统与定时昼夜策略。
+  GalleryThemeId effectiveGalleryTheme({
+    Brightness? platformBrightness,
+    DateTime? now,
+  }) {
+    final isSystemDark = platformBrightness != null
+        ? platformBrightness == Brightness.dark
+        : _lastPlatformIsDark;
+    final currentTime = now ?? DateTime.now();
+    final currentMinutes = currentTime.hour * 60 + currentTime.minute;
+    return ThemeScheduleResolver.resolve(
+      mode: _themeScheduleMode,
+      manualThemeId: _galleryTheme,
+      dayThemeId: _dayThemeId,
+      nightThemeId: _nightThemeId,
+      isSystemDark: isSystemDark,
+      currentMinutesOfDay: currentMinutes,
+      dayStartMinutes: _dayStartMinutes,
+      nightStartMinutes: _nightStartMinutes,
+    );
+  }
+
+  GalleryThemePack get activeThemePack =>
+      GalleryThemePack.of(effectiveGalleryTheme());
   bool get ambientTintEnabled => _ambientTintEnabled;
   bool get hasSeenIntro => _hasSeenIntro;
   bool get motionSoundEnabled => _motionSoundEnabled;
@@ -1037,6 +1072,11 @@ class AlbumLibraryStore extends ChangeNotifier {
     _themeAtmosphere = ThemeAtmosphere.adaptive;
     _galleryTheme = GalleryThemeId.warmPaper;
     _lastLightGalleryTheme = GalleryThemeId.warmPaper;
+    _themeScheduleMode = ThemeScheduleMode.manual;
+    _dayThemeId = GalleryThemeId.warmPaper;
+    _nightThemeId = GalleryThemeId.eveningCinema;
+    _dayStartMinutes = ThemeScheduleResolver.defaultDayStartMinutes;
+    _nightStartMinutes = ThemeScheduleResolver.defaultNightStartMinutes;
     _ambientTintEnabled = true;
     _hasSeenIntro = false;
     _motionSoundEnabled = false;
@@ -1348,9 +1388,43 @@ class AlbumLibraryStore extends ChangeNotifier {
         _galleryTheme = GalleryThemeId.fromStorage(savedGalleryTheme);
         if (!_galleryTheme.isDark) {
           _lastLightGalleryTheme = _galleryTheme;
+          _dayThemeId = _galleryTheme;
+        } else {
+          _nightThemeId = _galleryTheme;
         }
       } else if (_themeAtmosphere == ThemeAtmosphere.velvetDark) {
         _galleryTheme = GalleryThemeId.eveningCinema;
+      }
+      final savedScheduleMode = decoded['themeScheduleMode'];
+      if (savedScheduleMode is String) {
+        _themeScheduleMode = ThemeScheduleMode.fromStorage(savedScheduleMode);
+      }
+      final savedDayTheme = decoded['dayThemeId'];
+      if (savedDayTheme is String) {
+        _dayThemeId = ThemeScheduleResolver.normalizeDayTheme(
+          GalleryThemeId.fromStorage(savedDayTheme),
+        );
+        _lastLightGalleryTheme = _dayThemeId;
+      }
+      final savedNightTheme = decoded['nightThemeId'];
+      if (savedNightTheme is String) {
+        _nightThemeId = ThemeScheduleResolver.normalizeNightTheme(
+          GalleryThemeId.fromStorage(savedNightTheme),
+        );
+      }
+      final savedDayStartMinutes = decoded['dayStartMinutes'];
+      if (savedDayStartMinutes is num && savedDayStartMinutes.isFinite) {
+        _dayStartMinutes = ThemeScheduleResolver.normalizeMinutesOfDay(
+          savedDayStartMinutes.toInt(),
+          fallback: ThemeScheduleResolver.defaultDayStartMinutes,
+        );
+      }
+      final savedNightStartMinutes = decoded['nightStartMinutes'];
+      if (savedNightStartMinutes is num && savedNightStartMinutes.isFinite) {
+        _nightStartMinutes = ThemeScheduleResolver.normalizeMinutesOfDay(
+          savedNightStartMinutes.toInt(),
+          fallback: ThemeScheduleResolver.defaultNightStartMinutes,
+        );
       }
       final savedAmbientTint = decoded['ambientTintEnabled'];
       if (savedAmbientTint is bool) {
@@ -2615,14 +2689,81 @@ class AlbumLibraryStore extends ChangeNotifier {
     return next;
   }
 
+  void updatePlatformBrightness(
+    Brightness brightness, {
+    bool notify = true,
+  }) {
+    final isDark = brightness == Brightness.dark;
+    if (_lastPlatformIsDark == isDark) return;
+    _lastPlatformIsDark = isDark;
+    if (notify && _themeScheduleMode == ThemeScheduleMode.system) {
+      _notifyPreferencesChanged();
+    }
+  }
+
+  void setThemeScheduleMode(ThemeScheduleMode mode) {
+    if (_themeScheduleMode == mode) return;
+    _themeScheduleMode = mode;
+    _notifyPreferencesChanged();
+    _scheduleWrite();
+  }
+
+  void setDayThemeId(GalleryThemeId id) {
+    final normalized = ThemeScheduleResolver.normalizeDayTheme(id);
+    if (_dayThemeId == normalized && _lastLightGalleryTheme == normalized) {
+      return;
+    }
+    _dayThemeId = normalized;
+    _lastLightGalleryTheme = normalized;
+    _notifyPreferencesChanged();
+    _scheduleWrite();
+  }
+
+  void setNightThemeId(GalleryThemeId id) {
+    final normalized = ThemeScheduleResolver.normalizeNightTheme(id);
+    if (_nightThemeId == normalized) return;
+    _nightThemeId = normalized;
+    _notifyPreferencesChanged();
+    _scheduleWrite();
+  }
+
+  void setThemeScheduleMinutes({
+    int? dayStartMinutes,
+    int? nightStartMinutes,
+  }) {
+    final nextDay = dayStartMinutes == null
+        ? _dayStartMinutes
+        : ThemeScheduleResolver.normalizeMinutesOfDay(
+            dayStartMinutes,
+            fallback: _dayStartMinutes,
+          );
+    final nextNight = nightStartMinutes == null
+        ? _nightStartMinutes
+        : ThemeScheduleResolver.normalizeMinutesOfDay(
+            nightStartMinutes,
+            fallback: _nightStartMinutes,
+          );
+    if (_dayStartMinutes == nextDay && _nightStartMinutes == nextNight) {
+      return;
+    }
+    _dayStartMinutes = nextDay;
+    _nightStartMinutes = nextNight;
+    _notifyPreferencesChanged();
+    _scheduleWrite();
+  }
+
   void setThemeAtmosphere(ThemeAtmosphere mode) {
-    if (_themeAtmosphere == mode) return;
+    if (_themeAtmosphere == mode &&
+        _themeScheduleMode == ThemeScheduleMode.manual) {
+      return;
+    }
     _themeAtmosphere = mode;
+    _themeScheduleMode = ThemeScheduleMode.manual;
     if (mode == ThemeAtmosphere.velvetDark) {
       if (!_galleryTheme.isDark) {
         _lastLightGalleryTheme = _galleryTheme;
+        _galleryTheme = _nightThemeId;
       }
-      _galleryTheme = GalleryThemeId.eveningCinema;
     } else if ((mode == ThemeAtmosphere.morningLight ||
             mode == ThemeAtmosphere.adaptive) &&
         _galleryTheme.isDark) {
@@ -2636,12 +2777,24 @@ class AlbumLibraryStore extends ChangeNotifier {
     final nextAtmosphere = id.isDark
         ? ThemeAtmosphere.velvetDark
         : ThemeAtmosphere.morningLight;
-    if (_galleryTheme == id && _themeAtmosphere == nextAtmosphere) return;
+    final nextDayTheme = id.isDark ? _dayThemeId : id;
+    final nextNightTheme = id.isDark ? id : _nightThemeId;
+    if (_galleryTheme == id &&
+        _themeAtmosphere == nextAtmosphere &&
+        _themeScheduleMode == ThemeScheduleMode.manual &&
+        _dayThemeId == nextDayTheme &&
+        _nightThemeId == nextNightTheme) {
+      return;
+    }
     _galleryTheme = id;
-    if (!id.isDark) {
+    if (id.isDark) {
+      _nightThemeId = id;
+    } else {
       _lastLightGalleryTheme = id;
+      _dayThemeId = id;
     }
     _themeAtmosphere = nextAtmosphere;
+    _themeScheduleMode = ThemeScheduleMode.manual;
     _notifyPreferencesChanged();
     _scheduleWrite();
   }
@@ -5254,6 +5407,11 @@ class AlbumLibraryStore extends ChangeNotifier {
       'coupleSignature': _coupleSignature,
       'themeAtmosphere': _themeAtmosphere.storageValue,
       'galleryTheme': _galleryTheme.storageValue,
+      'themeScheduleMode': _themeScheduleMode.storageValue,
+      'dayThemeId': _dayThemeId.storageValue,
+      'nightThemeId': _nightThemeId.storageValue,
+      'dayStartMinutes': _dayStartMinutes,
+      'nightStartMinutes': _nightStartMinutes,
       'ambientTintEnabled': _ambientTintEnabled,
       'hasSeenIntro': _hasSeenIntro,
       'motionSoundEnabled': _motionSoundEnabled,

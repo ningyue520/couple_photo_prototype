@@ -57,13 +57,14 @@ void main() {
     messenger.setMockMethodCallHandler(_storageChannel, null);
   });
 
-  test('五套极净纯色主题严格遵守低饱和、全色阶 WCAG AA >= 4.5:1 与现代无衬线规范', () {
-    expect(GalleryThemePack.all, hasLength(5));
+  test('六套极净纯色主题严格遵守低饱和、全色阶 WCAG AA >= 4.5:1 与现代无衬线规范', () {
+    expect(GalleryThemePack.all, hasLength(6));
     expect(GalleryThemeId.warmPaper.label, '晨光奶白');
     expect(GalleryThemeId.seaSalt.label, '海盐云白');
     expect(GalleryThemeId.teaHerb.label, '青瓷浅雾');
     expect(GalleryThemeId.porcelain.label, '月光冷灰');
     expect(GalleryThemeId.eveningCinema.label, '静夜暖炭');
+    expect(GalleryThemeId.graphiteSlate.label, '石墨深灰');
 
     double rgbDist(Color a, Color b) {
       final dr = (a.r - b.r) * 255.0;
@@ -233,7 +234,7 @@ void main() {
     expect(pureTheme.accent, GalleryThemePack.teaHerb.accent);
   });
 
-  testWidgets('ThemePaletteSheet 在 320x568 @1.5x 极端小屏零溢出并可切换 5 套主题', (
+  testWidgets('ThemePaletteSheet 在 320x568 @1.5x 极端小屏零溢出并可切换 6 套主题', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(320, 568);
@@ -280,7 +281,7 @@ void main() {
       expect(
         find.byKey(Key('theme_option_${id.storageValue}')),
         findsOneWidget,
-        reason: '全部 5 张主题实景微缩样卡必须同时挂载在树中可点选',
+        reason: '全部 6 张主题实景微缩样卡必须同时挂载在树中可点选',
       );
     }
 
@@ -565,7 +566,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('五套主题顶栏分类栏底栏相框与空态卡在 320x568 @1.5x 零溢出且锚点完整', (
+  testWidgets('六套主题顶栏分类栏底栏相框与空态卡在 320x568 @1.5x 零溢出且锚点完整', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(320, 568);

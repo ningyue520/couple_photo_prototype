@@ -997,8 +997,11 @@ class RitualsStore extends ChangeNotifier {
       }
     }
 
-    final effectiveThemeId =
-        pref.themeOverride ?? libraryStore.galleryTheme.storageValue;
+    final rawOverride = pref.themeOverride?.trim();
+    final hasThemeOverride = rawOverride != null && rawOverride.isNotEmpty;
+    final effectiveThemeId = hasThemeOverride
+        ? rawOverride
+        : libraryStore.effectiveGalleryTheme(now: currentNow).storageValue;
     final int? togetherDays = pref.showTogetherDays
         ? AlbumLibraryStore.civilDayCount(
             libraryStore.anniversaryDate,
@@ -1014,6 +1017,12 @@ class RitualsStore extends ChangeNotifier {
       'nearestAnniversaryDaysUntil': nearest?.daysUntil,
       'nearestAnniversaryDate': nearest?.item.displayDateLabel,
       'themeId': effectiveThemeId,
+      'hasThemeOverride': hasThemeOverride,
+      'themeScheduleMode': libraryStore.themeScheduleMode.storageValue,
+      'dayThemeId': libraryStore.dayThemeId.storageValue,
+      'nightThemeId': libraryStore.nightThemeId.storageValue,
+      'dayStartMinutes': libraryStore.dayStartMinutes,
+      'nightStartMinutes': libraryStore.nightStartMinutes,
       'refreshHours': pref.refreshHours,
       'privacyTextOnly': pref.privacyTextOnly,
       'showTogetherDays': pref.showTogetherDays,

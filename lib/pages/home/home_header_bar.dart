@@ -227,8 +227,10 @@ class HomeMagazineHeader extends StatelessWidget {
                       '$albumCount 本 · $totalPhotoCount 帧',
                       maxLines: 1,
                       softWrap: false,
-                      style: ThemeTypography.metaStyle(
+                      style: ThemeTypography.monoMetaStyle(
                         fontSize: 11.5,
+                        letterSpacing: 0.22,
+                        fontWeight: FontWeight.w500,
                         color: theme.textSecondary,
                       ),
                     ),

@@ -2,15 +2,16 @@ import 'package:material_ui/material_ui.dart';
 
 import 'app_motion.dart';
 
-/// 《与你同框》V7.2 五套极净 Apple/Muji 60-30-10 纯色主题标识：
-/// 覆盖晨光奶白、海盐云白、青瓷浅雾、静夜暖炭、月光冷灰五套低饱和纯色与柔光浮卡体系，
+/// 《与你同框》V9.0 六套极净 Apple/Muji 60-30-10 纯色主题标识：
+/// 覆盖晨光奶白、海盐云白、青瓷浅雾、静夜暖炭、月光冷灰、石墨深灰六套低饱和纯色与柔光浮卡体系，
 /// 保留原有枚举名与 storageValue 兼容旧版持久化数据。
 enum GalleryThemeId {
   warmPaper('warm_paper', '晨光奶白', '暖白纯色 · 柔光浮卡', isDark: false),
   seaSalt('sea_salt', '海盐云白', '冰雾纯色 · 轻盈清透', isDark: false),
   teaHerb('tea_herb', '青瓷浅雾', '浅竹纯色 · 淡雅静气', isDark: false),
   eveningCinema('evening_cinema', '静夜暖炭', '深炭纯色 · 静谧高光', isDark: true),
-  porcelain('porcelain', '月光冷灰', '美术馆灰 · 极简秩序', isDark: false);
+  porcelain('porcelain', '月光冷灰', '美术馆灰 · 极简秩序', isDark: false),
+  graphiteSlate('graphite_slate', '石墨深灰', '中性哑灰 · 暗房秩序', isDark: true);
 
   const GalleryThemeId(
     this.storageValue,
@@ -39,6 +40,7 @@ enum GallerySurfaceTexture {
   handmadeFiber,
   filmGrainDark,
   porcelainMatte,
+  graphiteMatte,
 }
 
 /// 维度二：照片装裱相框结构风格。
@@ -146,6 +148,60 @@ class GalleryThemePack {
   /// 胶囊/按钮辅助圆角：圆润主题保持大圆胶囊，书签/暗房主题呈温润方圆，建筑展墙风呈微直角。
   double get controlPillRadius =>
       dockRadius >= 24.0 ? 999.0 : (dockRadius * 0.75).clamp(3.0, 12.0);
+
+  /// 顶缘受光微距高光色（浅色柔白微光，深色极淡哑银微光）。
+  Color get topSpecularColor =>
+      isDark ? const Color(0x1CFFFFFF) : const Color(0xD6FFFFFF);
+
+  /// 随每套主题冷暖基调微调的阴影墨色，杜绝纯黑死阴影。
+  Color get opticalShadowInk => switch (id) {
+    GalleryThemeId.warmPaper => const Color(0xFF2F2A26),
+    GalleryThemeId.seaSalt => const Color(0xFF1F2B35),
+    GalleryThemeId.teaHerb => const Color(0xFF212D24),
+    GalleryThemeId.porcelain => const Color(0xFF222328),
+    GalleryThemeId.eveningCinema => const Color(0xFF0A0908),
+    GalleryThemeId.graphiteSlate => const Color(0xFF060608),
+  };
+
+  /// 双层柔光环境影：近距接触影建立实体着陆感，弥散环境影呈现微距浮卡空气感。
+  List<BoxShadow> opticalCardShadows({
+    bool compact = false,
+    double elevation = 1.0,
+  }) {
+    if (!elevation.isFinite || shadowStrength <= 0.01 || elevation <= 0.0) {
+      return const <BoxShadow>[];
+    }
+    final clampedElevation = elevation.clamp(0.4, 2.0);
+    final strengthScale = (shadowStrength * clampedElevation).clamp(0.0, 1.8);
+    final ink = opticalShadowInk;
+    final contactAlpha = ((isDark ? 0.24 : 0.055) * strengthScale).clamp(
+      0.0,
+      0.52,
+    );
+    final ambientAlpha = ((isDark ? 0.34 : 0.075) * strengthScale).clamp(
+      0.0,
+      0.62,
+    );
+    final geomScale = elevation.clamp(0.6, 1.6);
+    final contactBlur = (compact ? 4.5 : 7.0) * geomScale;
+    final contactY = (compact ? 1.5 : 2.5) * geomScale;
+    final ambientBlur = (compact ? 14.0 : 22.0) * geomScale;
+    final ambientY = (compact ? 6.0 : 10.0) * geomScale;
+    return <BoxShadow>[
+      BoxShadow(
+        color: ink.withValues(alpha: contactAlpha),
+        blurRadius: contactBlur,
+        spreadRadius: compact ? -0.5 : -1.0,
+        offset: Offset(0, contactY),
+      ),
+      BoxShadow(
+        color: ink.withValues(alpha: ambientAlpha),
+        blurRadius: ambientBlur,
+        spreadRadius: compact ? -2.0 : -4.0,
+        offset: Offset(0, ambientY),
+      ),
+    ];
+  }
 
   /// 尊重系统无障碍「减少动态效果」的主题形变过渡时长。
   Duration effectiveSwitchDuration(BuildContext context) =>
@@ -388,12 +444,50 @@ class GalleryThemePack {
     switchCurve: Curves.easeOutCubic,
   );
 
+  /// 石墨深灰：纯粹中性暗房哑灰画布 + 柔和深灰浮卡（全色阶 WCAG AA >= 5.1:1）。
+  static const GalleryThemePack graphiteSlate = GalleryThemePack(
+    id: GalleryThemeId.graphiteSlate,
+    isDark: true,
+    canvasBase: Color(0xFF151517),
+    paperSurface: Color(0xFF1F1F22),
+    cardSurface: Color(0xFF1F1F22),
+    surfaceSecondary: Color(0xFF2A2A2E),
+    textPrimary: Color(0xFFF2F2F4),
+    textSecondary: Color(0xFFA6A6AE),
+    accent: Color(0xFFC5C6CC),
+    onAccent: Color(0xFF18181B),
+    secondaryAccent: Color(0xFF74757C),
+    dangerColor: Color(0xFFE88D98),
+    controlActiveBg: Color(0xFFECECEF),
+    controlActiveFg: Color(0xFF18181B),
+    glassFill: Color(0xE01F1F22),
+    glassFillElevated: Color(0xF5242428),
+    cardBorder: Color(0x18F2F2F4),
+    cardRadius: 22.0,
+    photoRadius: 14.0,
+    dockRadius: 28.0,
+    usesHardEditorialOutline: false,
+    shadowStrength: 0.84,
+    cardBorderWidth: 0.6,
+    showHeaderSeal: false,
+    showHeaderEditorialRule: false,
+    surfaceTexture: GallerySurfaceTexture.graphiteMatte,
+    frameStyle: GalleryFrameStyle.cinema35mm,
+    tagStyle: GalleryTagStyle.cinemaTicket,
+    categoryIndicatorStyle: GalleryCategoryIndicatorStyle.cinemaGoldLine,
+    titleLetterSpacing: 0.4,
+    motionSpring: SpringDescription(mass: 1.0, stiffness: 250.0, damping: 26.0),
+    switchDuration: Duration(milliseconds: 280),
+    switchCurve: Curves.easeOutCubic,
+  );
+
   static const List<GalleryThemePack> all = <GalleryThemePack>[
     warmPaper,
     seaSalt,
     teaHerb,
     eveningCinema,
     porcelain,
+    graphiteSlate,
   ];
 
   static GalleryThemePack of(GalleryThemeId id) => switch (id) {
@@ -402,5 +496,138 @@ class GalleryThemePack {
     GalleryThemeId.teaHerb => teaHerb,
     GalleryThemeId.eveningCinema => eveningCinema,
     GalleryThemeId.porcelain => porcelain,
+    GalleryThemeId.graphiteSlate => graphiteSlate,
   };
+}
+
+/// 昼夜随光主题调度模式。
+enum ThemeScheduleMode {
+  manual('manual', '手动固定', '保持当前所选主题'),
+  system('system', '跟随系统', '随系统明暗自动切换'),
+  schedule('schedule', '定时昼夜', '按设定时段自动切换');
+
+  const ThemeScheduleMode(this.storageValue, this.label, this.subtitle);
+
+  final String storageValue;
+  final String label;
+  final String subtitle;
+
+  static ThemeScheduleMode fromStorage(String? raw) {
+    final trimmed = raw?.trim();
+    for (final value in ThemeScheduleMode.values) {
+      if (value.storageValue == trimmed) return value;
+    }
+    return ThemeScheduleMode.manual;
+  }
+}
+
+/// 昼夜随光纯函数解析器（零外部状态依赖，支持常规昼夜与跨午夜反转时段）。
+class ThemeScheduleResolver {
+  const ThemeScheduleResolver._();
+
+  static const int minutesPerDay = 24 * 60;
+  static const int defaultDayStartMinutes = 7 * 60;
+  static const int defaultNightStartMinutes = 21 * 60;
+
+  static int normalizeMinutesOfDay(int minutes, {required int fallback}) {
+    if (minutes >= 0 && minutes < minutesPerDay) {
+      return minutes;
+    }
+    if (fallback >= 0 && fallback < minutesPerDay) {
+      return fallback;
+    }
+    return defaultDayStartMinutes;
+  }
+
+  static GalleryThemeId normalizeDayTheme(GalleryThemeId id) =>
+      id.isDark ? GalleryThemeId.warmPaper : id;
+
+  static GalleryThemeId normalizeNightTheme(GalleryThemeId id) =>
+      id.isDark ? id : GalleryThemeId.eveningCinema;
+
+  static bool isNightAtMinutes({
+    required int currentMinutes,
+    required int dayStartMinutes,
+    required int nightStartMinutes,
+  }) {
+    final current =
+        ((currentMinutes % minutesPerDay) + minutesPerDay) % minutesPerDay;
+    final dayStart = normalizeMinutesOfDay(
+      dayStartMinutes,
+      fallback: defaultDayStartMinutes,
+    );
+    final nightStart = normalizeMinutesOfDay(
+      nightStartMinutes,
+      fallback: defaultNightStartMinutes,
+    );
+    if (dayStart == nightStart) {
+      return false;
+    }
+    if (dayStart < nightStart) {
+      return current < dayStart || current >= nightStart;
+    }
+    return current >= nightStart && current < dayStart;
+  }
+
+  static GalleryThemeId resolve({
+    required ThemeScheduleMode mode,
+    required GalleryThemeId manualThemeId,
+    required GalleryThemeId dayThemeId,
+    required GalleryThemeId nightThemeId,
+    required bool isSystemDark,
+    required int currentMinutesOfDay,
+    required int dayStartMinutes,
+    required int nightStartMinutes,
+  }) {
+    final safeDay = normalizeDayTheme(dayThemeId);
+    final safeNight = normalizeNightTheme(nightThemeId);
+    return switch (mode) {
+      ThemeScheduleMode.manual => manualThemeId,
+      ThemeScheduleMode.system => isSystemDark ? safeNight : safeDay,
+      ThemeScheduleMode.schedule =>
+        isNightAtMinutes(
+              currentMinutes: currentMinutesOfDay,
+              dayStartMinutes: dayStartMinutes,
+              nightStartMinutes: nightStartMinutes,
+            )
+            ? safeNight
+            : safeDay,
+    };
+  }
+
+  static String formatMinutes(int minutes) {
+    final normalized =
+        ((minutes % minutesPerDay) + minutesPerDay) % minutesPerDay;
+    final hour = (normalized ~/ 60).toString().padLeft(2, '0');
+    final minute = (normalized % 60).toString().padLeft(2, '0');
+    return '$hour:$minute';
+  }
+
+  static Duration timeUntilNextBoundary({
+    required DateTime now,
+    required int dayStartMinutes,
+    required int nightStartMinutes,
+  }) {
+    final dayStart = normalizeMinutesOfDay(
+      dayStartMinutes,
+      fallback: defaultDayStartMinutes,
+    );
+    final nightStart = normalizeMinutesOfDay(
+      nightStartMinutes,
+      fallback: defaultNightStartMinutes,
+    );
+    final candidates = <DateTime>[];
+    for (final boundaryMinutes in <int>[dayStart, nightStart]) {
+      final h = boundaryMinutes ~/ 60;
+      final m = boundaryMinutes % 60;
+      var target = DateTime(now.year, now.month, now.day, h, m);
+      if (!target.isAfter(now)) {
+        target = DateTime(now.year, now.month, now.day + 1, h, m);
+      }
+      candidates.add(target);
+    }
+    candidates.sort();
+    final diff = candidates.first.difference(now);
+    return diff > Duration.zero ? diff : const Duration(seconds: 1);
+  }
 }

@@ -11,7 +11,6 @@ import '../services/vault_service.dart';
 import '../services/vault_store.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
-import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
 import '../widgets/spring_pressable.dart';
 import '../widgets/surface_texture_layer.dart';
@@ -256,10 +255,7 @@ class _VaultGatePageState extends State<VaultGatePage>
   }
 
   AdaptivePhotoTheme _currentTheme() {
-    final themeId =
-        widget.libraryStore.themeAtmosphere == ThemeAtmosphere.velvetDark
-        ? GalleryThemeId.eveningCinema
-        : widget.libraryStore.galleryTheme;
+    final themeId = widget.libraryStore.effectiveGalleryTheme();
     return AdaptivePhotoTheme.fromGalleryTheme(
       themeId: themeId,
       ambientTintEnabled: widget.libraryStore.ambientTintEnabled,

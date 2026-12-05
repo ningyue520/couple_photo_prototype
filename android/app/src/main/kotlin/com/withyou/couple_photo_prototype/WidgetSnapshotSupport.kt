@@ -6,7 +6,8 @@ import org.json.JSONObject
 /**
  * 桌面杂志小组件纯逻辑与脱敏支撑层（零 Android UI 依赖，支持 JVM 独立单测）。
  *
- * - 严格对齐阳光桌面 5 套极净纯色主题（0 纹理 + 0.6px 细线框）
+ * - 严格对齐阳光桌面 6 套极净纯色主题（0 纹理 + 0.6px 细线框）
+ * - 支持昼夜随光动态解析（manual / system / schedule + 覆盖优先）
  * - 严格执行小组件快照脱敏：绝不含私密暗室与回收站照片，上限 30 张
  * - 严格约束小组件 RGB_565 位图载荷 < 512KB（远低于 Binder 1MB 限制）
  * - 提供公/农历离线纪念日提醒纯函数计算引擎
@@ -18,6 +19,11 @@ object WidgetSnapshotSupport {
     const val MAX_SNAPSHOT_PHOTOS = 30
     const val MAX_THUMB_LONG_EDGE = 720
     const val MAX_BINDER_BITMAP_BYTES = 512 * 1024
+    const val DEFAULT_DAY_THEME_ID = "warm_paper"
+    const val DEFAULT_NIGHT_THEME_ID = "evening_cinema"
+    const val DEFAULT_DAY_START_MINUTES = 420
+    const val DEFAULT_NIGHT_START_MINUTES = 1260
+    const val MINUTES_PER_DAY = 24 * 60
 
     data class WidgetThemePalette(
         val id: String,
@@ -75,6 +81,12 @@ object WidgetSnapshotSupport {
         val showTogetherDays: Boolean,
         val updatedAtMs: Long,
         val photos: List<WidgetPhotoEntry>,
+        val hasThemeOverride: Boolean = false,
+        val themeScheduleMode: String = "manual",
+        val dayThemeId: String = DEFAULT_DAY_THEME_ID,
+        val nightThemeId: String = DEFAULT_NIGHT_THEME_ID,
+        val dayStartMinutes: Int = DEFAULT_DAY_START_MINUTES,
+        val nightStartMinutes: Int = DEFAULT_NIGHT_START_MINUTES,
     )
 
     data class DueReminder(
@@ -87,7 +99,7 @@ object WidgetSnapshotSupport {
         val notificationBody: String,
     )
 
-    /** 严格对齐 `lib/theme/gallery_theme_pack.dart` 五套纯色高定主题色值。 */
+    /** 严格对齐 `lib/theme/gallery_theme_pack.dart` 六套纯色高定主题色值。 */
     private val PALETTES: Map<String, WidgetThemePalette> = mapOf(
         "warm_paper" to WidgetThemePalette(
             id = "warm_paper",
@@ -149,14 +161,99 @@ object WidgetSnapshotSupport {
             onAccent = 0xFFFFFFFF.toInt(),
             cardBorder = 0x1425262A,
         ),
+        "graphite_slate" to WidgetThemePalette(
+            id = "graphite_slate",
+            isDark = true,
+            canvasBase = 0xFF151517.toInt(),
+            cardSurface = 0xFF1F1F22.toInt(),
+            surfaceSecondary = 0xFF2A2A2E.toInt(),
+            textPrimary = 0xFFF2F2F4.toInt(),
+            textSecondary = 0xFFA6A6AE.toInt(),
+            accent = 0xFFC5C6CC.toInt(),
+            onAccent = 0xFF18181B.toInt(),
+            cardBorder = 0x18F2F2F4,
+        ),
     )
 
     fun paletteFor(themeId: String?): WidgetThemePalette =
-        PALETTES[normalizeThemeId(themeId)] ?: PALETTES.getValue("warm_paper")
+        PALETTES[normalizeThemeId(themeId)] ?: PALETTES.getValue(DEFAULT_DAY_THEME_ID)
 
     fun normalizeThemeId(raw: String?): String {
-        val key = raw?.trim()?.lowercase() ?: "warm_paper"
-        return if (PALETTES.containsKey(key)) key else "warm_paper"
+        val key = raw?.trim()?.lowercase() ?: DEFAULT_DAY_THEME_ID
+        return if (PALETTES.containsKey(key)) key else DEFAULT_DAY_THEME_ID
+    }
+
+    fun normalizeScheduleMode(raw: String?): String = when (raw?.trim()?.lowercase()) {
+        "system" -> "system"
+        "schedule" -> "schedule"
+        else -> "manual"
+    }
+
+    fun normalizeDayThemeId(raw: String?): String {
+        val key = raw?.trim()?.lowercase() ?: return DEFAULT_DAY_THEME_ID
+        val palette = PALETTES[key] ?: return DEFAULT_DAY_THEME_ID
+        return if (!palette.isDark) palette.id else DEFAULT_DAY_THEME_ID
+    }
+
+    fun normalizeNightThemeId(raw: String?): String {
+        val key = raw?.trim()?.lowercase() ?: return DEFAULT_NIGHT_THEME_ID
+        val palette = PALETTES[key] ?: return DEFAULT_NIGHT_THEME_ID
+        return if (palette.isDark) palette.id else DEFAULT_NIGHT_THEME_ID
+    }
+
+    /**
+     * 判断指定一天内分钟数 [currentMinutes] 是否处于夜间时段：
+     * - [dayStartMinutes] 与 [nightStartMinutes] 相等时视作日间（返回 false）；
+     * - 常规昼夜（day < night，如 07:00–21:00）：[day, night) 为日间，其余为夜间；
+     * - 跨午夜反转（day > night，如 20:00 入昼、06:00 入夜）：[night, day) 为夜间，其余为日间。
+     */
+    fun isNightAtMinutes(
+        currentMinutes: Int,
+        dayStartMinutes: Int,
+        nightStartMinutes: Int,
+    ): Boolean {
+        val now = Math.floorMod(currentMinutes, MINUTES_PER_DAY)
+        val day = dayStartMinutes.coerceIn(0, MINUTES_PER_DAY - 1)
+        val night = nightStartMinutes.coerceIn(0, MINUTES_PER_DAY - 1)
+        if (day == night) return false
+        return if (day < night) {
+            now < day || now >= night
+        } else {
+            now >= night && now < day
+        }
+    }
+
+    /**
+     * 解析小组件当前实际渲染主题 ID：
+     * - 若用户为小组件单独设定覆盖主题（`hasThemeOverride == true`），覆盖优先；
+     * - 否则按 `themeScheduleMode`（`manual` / `system` / `schedule`）动态选择日/夜或固定主题。
+     */
+    fun resolveEffectiveThemeId(
+        snapshot: WidgetSnapshotData,
+        isSystemDark: Boolean,
+        currentMinutesOfDay: Int,
+    ): String {
+        if (snapshot.hasThemeOverride) {
+            return normalizeThemeId(snapshot.themeId)
+        }
+        return when (normalizeScheduleMode(snapshot.themeScheduleMode)) {
+            "system" -> if (isSystemDark) {
+                normalizeNightThemeId(snapshot.nightThemeId)
+            } else {
+                normalizeDayThemeId(snapshot.dayThemeId)
+            }
+            "schedule" -> if (isNightAtMinutes(
+                    currentMinutes = currentMinutesOfDay,
+                    dayStartMinutes = snapshot.dayStartMinutes,
+                    nightStartMinutes = snapshot.nightStartMinutes,
+                )
+            ) {
+                normalizeNightThemeId(snapshot.nightThemeId)
+            } else {
+                normalizeDayThemeId(snapshot.dayThemeId)
+            }
+            else -> normalizeThemeId(snapshot.themeId)
+        }
     }
 
     /**
@@ -194,11 +291,17 @@ object WidgetSnapshotSupport {
      */
     fun sanitizeSnapshotJson(raw: JSONObject): JSONObject {
         val coupleLabel = raw.optString("coupleLabel", "").trim().ifEmpty { "与你同框" }
-        val themeId = normalizeThemeId(raw.optString("themeId", "warm_paper"))
+        val themeId = normalizeThemeId(raw.optString("themeId", DEFAULT_DAY_THEME_ID))
         val refreshHours = raw.optInt("refreshHours", 6).coerceIn(1, 24)
         val privacyTextOnly = optBooleanSafe(raw, "privacyTextOnly", false)
         val showTogetherDays = optBooleanSafe(raw, "showTogetherDays", true)
         val updatedAtMs = raw.optLong("updatedAtMs", System.currentTimeMillis())
+        val hasThemeOverride = optBooleanSafe(raw, "hasThemeOverride", false)
+        val themeScheduleMode = normalizeScheduleMode(raw.optString("themeScheduleMode", "manual"))
+        val dayThemeId = normalizeDayThemeId(raw.optString("dayThemeId", DEFAULT_DAY_THEME_ID))
+        val nightThemeId = normalizeNightThemeId(raw.optString("nightThemeId", DEFAULT_NIGHT_THEME_ID))
+        val dayStartMinutes = optClampedMinutesOfDay(raw, "dayStartMinutes", DEFAULT_DAY_START_MINUTES)
+        val nightStartMinutes = optClampedMinutesOfDay(raw, "nightStartMinutes", DEFAULT_NIGHT_START_MINUTES)
 
         val cleanPhotos = JSONArray()
         if (!privacyTextOnly) {
@@ -247,6 +350,12 @@ object WidgetSnapshotSupport {
             put("showTogetherDays", showTogetherDays)
             put("updatedAtMs", updatedAtMs)
             put("photos", cleanPhotos)
+            put("hasThemeOverride", hasThemeOverride)
+            put("themeScheduleMode", themeScheduleMode)
+            put("dayThemeId", dayThemeId)
+            put("nightThemeId", nightThemeId)
+            put("dayStartMinutes", dayStartMinutes)
+            put("nightStartMinutes", nightStartMinutes)
         }
     }
 
@@ -308,12 +417,18 @@ object WidgetSnapshotSupport {
                 null
             },
             nearestAnniversaryDate = sanitized.optString("nearestAnniversaryDate", "").trim().takeIf { it.isNotEmpty() },
-            themeId = normalizeThemeId(sanitized.optString("themeId", "warm_paper")),
+            themeId = normalizeThemeId(sanitized.optString("themeId", DEFAULT_DAY_THEME_ID)),
             refreshHours = sanitized.optInt("refreshHours", 6).coerceIn(1, 24),
             privacyTextOnly = optBooleanSafe(sanitized, "privacyTextOnly", false),
             showTogetherDays = optBooleanSafe(sanitized, "showTogetherDays", true),
             updatedAtMs = sanitized.optLong("updatedAtMs", 0L),
             photos = photos,
+            hasThemeOverride = optBooleanSafe(sanitized, "hasThemeOverride", false),
+            themeScheduleMode = normalizeScheduleMode(sanitized.optString("themeScheduleMode", "manual")),
+            dayThemeId = normalizeDayThemeId(sanitized.optString("dayThemeId", DEFAULT_DAY_THEME_ID)),
+            nightThemeId = normalizeNightThemeId(sanitized.optString("nightThemeId", DEFAULT_NIGHT_THEME_ID)),
+            dayStartMinutes = optClampedMinutesOfDay(sanitized, "dayStartMinutes", DEFAULT_DAY_START_MINUTES),
+            nightStartMinutes = optClampedMinutesOfDay(sanitized, "nightStartMinutes", DEFAULT_NIGHT_START_MINUTES),
         )
     }
 
@@ -421,6 +536,17 @@ object WidgetSnapshotSupport {
             }
         }
         return due.sortedBy { it.daysUntil }
+    }
+
+    private fun optClampedMinutesOfDay(obj: JSONObject, key: String, fallback: Int): Int {
+        if (!obj.has(key) || obj.isNull(key)) return fallback.coerceIn(0, MINUTES_PER_DAY - 1)
+        val sentinel = Int.MIN_VALUE
+        val parsed = obj.optInt(key, sentinel)
+        return if (parsed == sentinel) {
+            fallback.coerceIn(0, MINUTES_PER_DAY - 1)
+        } else {
+            parsed.coerceIn(0, MINUTES_PER_DAY - 1)
+        }
     }
 
     private fun optBooleanSafe(obj: JSONObject, key: String, fallback: Boolean): Boolean {
