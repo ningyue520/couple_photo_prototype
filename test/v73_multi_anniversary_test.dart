@@ -8,6 +8,7 @@ import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/memory_interaction_store.dart';
 import 'package:couple_photo_prototype/theme/app_theme.dart';
 import 'package:couple_photo_prototype/theme/gallery_theme_pack.dart';
+import 'package:couple_photo_prototype/widgets/couple_anniversary_sheet.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -402,11 +403,19 @@ void main() {
       expect(find.text('记录重要纪念日'), findsOneWidget);
       expect(find.text('添加专属日子 ›'), findsOneWidget);
 
-      // 2) 点击顶栏 ♥ 我 & 你 -> 打开瘦身版 B 面板并默认落「双人档案」Tab（无 + 添加按钮）
+      // 2) 点击顶栏 ♥ 我 & 你 -> 打开瘦身版 B 面板并默认落「双人档案」2.0 Tab（无 + 添加按钮）
       await tester.tap(find.text('我 & 你'));
       await _pumpFrames(tester, 350);
       expect(find.byKey(const Key('couple_anniversary_sheet')), findsOneWidget);
-      expect(find.byKey(const Key('couple_profile_label_input')), findsOneWidget);
+      expect(
+        find.byKey(const Key('couple_profile_bookplate_preview')),
+        findsOneWidget,
+      );
+      expect(find.byKey(const Key('couple_self_name_field')), findsOneWidget);
+      expect(find.byKey(const Key('couple_partner_name_field')), findsOneWidget);
+      expect(find.byKey(const Key('couple_connector_badge')), findsOneWidget);
+      expect(find.byKey(const Key('couple_swap_names_btn')), findsOneWidget);
+      expect(find.textContaining('使用 & 连接两位名字'), findsNothing);
       expect(find.byKey(const Key('anniversary_add_btn')), findsNothing);
       Navigator.of(
         tester.element(find.byKey(const Key('couple_anniversary_sheet'))),
@@ -815,6 +824,122 @@ void main() {
           reason: '二级纪念日编辑器弹 ${inset.round()}dp 软键盘 320×568 @1.5x 零溢出',
         );
       }
+    });
+
+    testWidgets('双人档案 2.0：实时藏书票双首字圆章、双槽输入、4 种连接符、互换、灵感短句与保存', (
+      tester,
+    ) async {
+      final errors = <FlutterErrorDetails>[];
+      final oldOnError = FlutterError.onError;
+      FlutterError.onError = (details) => errors.add(details);
+      addTearDown(() => FlutterError.onError = oldOnError);
+
+      tester.view.physicalSize = const Size(480, 852);
+      tester.view.devicePixelRatio = 1.5;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final store = AlbumLibraryStore();
+      addTearDown(store.dispose);
+      store.addAnniversary(
+        title: '在一起',
+        date: '2024.05.20',
+        isPrimary: true,
+        repeatYearly: true,
+      );
+
+      final theme = AdaptivePhotoTheme.fromGalleryTheme(
+        themeId: GalleryThemeId.warmPaper,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.buildTheme(),
+          builder: (ctx, child) => MediaQuery(
+            data: MediaQuery.of(ctx).copyWith(
+              textScaler: const TextScaler.linear(1.5),
+            ),
+            child: child!,
+          ),
+          home: Builder(
+            builder: (context) => Scaffold(
+              body: Center(
+                child: ElevatedButton(
+                  key: const Key('open_profile_v2_btn'),
+                  onPressed: () => showCoupleAnniversarySheet(
+                    context,
+                    libraryStore: store,
+                    theme: theme,
+                    initialTab: CoupleHubTab.profile,
+                  ),
+                  child: const Text('Open'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.byKey(const Key('open_profile_v2_btn')));
+      await _pumpFrames(tester, 350);
+
+      expect(
+        find.byKey(const Key('couple_profile_bookplate_preview')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('使用 & 连接两位名字'), findsNothing);
+      expect(find.textContaining('DAY '), findsOneWidget);
+
+      // 双槽输入 + 实时预览
+      await tester.enterText(
+        find.byKey(const Key('couple_self_name_field')),
+        '林晚',
+      );
+      await tester.enterText(
+        find.byKey(const Key('couple_partner_name_field')),
+        '陈屿',
+      );
+      await _pumpFrames(tester, 150);
+      expect(find.text('林晚 & 陈屿'), findsOneWidget);
+
+      // 点开连接符徽章切换为「·」再切换为「♡」
+      await tester.tap(find.byKey(const Key('couple_connector_badge')));
+      await _pumpFrames(tester, 150);
+      await tester.tap(find.byKey(const Key('couple_connector_option_1')));
+      await _pumpFrames(tester, 150);
+      expect(find.text('林晚 · 陈屿'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('couple_connector_badge')));
+      await _pumpFrames(tester, 150);
+      await tester.tap(find.byKey(const Key('couple_connector_option_3')));
+      await _pumpFrames(tester, 150);
+      expect(find.text('林晚 ♡ 陈屿'), findsOneWidget);
+
+      // 点击 ⇄ 互换左右称呼
+      await tester.tap(find.byKey(const Key('couple_swap_names_btn')));
+      await _pumpFrames(tester, 150);
+      expect(find.text('陈屿 ♡ 林晚'), findsOneWidget);
+
+      // 点灵感词条填入扉页签名
+      await tester.ensureVisible(
+        find.byKey(const Key('couple_signature_preset_1')),
+      );
+      await tester.tap(find.byKey(const Key('couple_signature_preset_1')));
+      await _pumpFrames(tester, 150);
+      expect(find.text('山海有期，岁岁同框'), findsAtLeastNWidgets(2));
+
+      // 保存档案并校验写入持久化状态
+      await tester.ensureVisible(
+        find.byKey(const Key('couple_profile_save_btn')),
+      );
+      await tester.tap(find.byKey(const Key('couple_profile_save_btn')));
+      await _pumpFrames(tester, 350);
+
+      expect(store.coupleLabel, '陈屿 ♡ 林晚');
+      expect(store.coupleSignature, '山海有期，岁岁同框');
+      expect(errors, isEmpty, reason: '双人档案 2.0 在 320×568 @1.5x 零溢出');
     });
   });
 }

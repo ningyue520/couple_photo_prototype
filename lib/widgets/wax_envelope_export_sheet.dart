@@ -11,6 +11,7 @@ import '../services/wax_envelope_service.dart';
 import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
+import '../utils/couple_label_parser.dart';
 import '../widgets/glass_toast.dart';
 import '../widgets/pure_switch.dart';
 import '../widgets/spring_pressable.dart';
@@ -78,9 +79,7 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
       text: '把《${widget.album.title}》这一册的温柔封好寄给你',
     );
     _senderController = TextEditingController(
-      text: widget.libraryStore.coupleLabel.trim().isEmpty
-          ? '与你同框'
-          : widget.libraryStore.coupleLabel.trim(),
+      text: CoupleLabelParser.primarySender(widget.libraryStore.coupleLabel),
     );
     _passphraseController = TextEditingController();
     _encryptWithPassphrase = widget.isVaultAlbum;

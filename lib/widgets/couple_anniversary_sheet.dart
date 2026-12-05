@@ -1,11 +1,13 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../services/album_library_store.dart';
 import '../services/rituals_store.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
+import '../utils/couple_label_parser.dart';
 import '../utils/lunar_calendar.dart';
 import 'anniversary_date_picker.dart';
 import 'glass_toast.dart';
@@ -56,9 +58,21 @@ class _CoupleAnniversarySheet extends StatefulWidget {
 }
 
 class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
+  static const List<String> _signaturePresets = <String>[
+    '把并肩看过的光影，都收进私人画册',
+    '山海有期，岁岁同框',
+    '慢一点，把日常过成电影',
+    '见字如面，与你同框',
+  ];
+
   late CoupleHubTab _activeTab;
-  late final TextEditingController _nameCtrl;
+  late final TextEditingController _selfCtrl;
+  late final TextEditingController _partnerCtrl;
   late final TextEditingController _sigCtrl;
+  late String _connector;
+  late final String _initialFormattedLabel;
+  late final String _initialSignature;
+  bool _connectorExpanded = false;
   bool _savingProfile = false;
   bool _editorOpen = false;
   bool _popped = false;
@@ -68,15 +82,77 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
   void initState() {
     super.initState();
     _activeTab = widget.initialTab;
-    _nameCtrl = TextEditingController(text: widget.libraryStore.coupleLabel);
+    final parsed = CoupleLabelParser.parse(widget.libraryStore.coupleLabel);
+    _selfCtrl = TextEditingController(text: parsed.selfName);
+    _partnerCtrl = TextEditingController(text: parsed.partnerName);
+    _connector = parsed.connector;
     _sigCtrl = TextEditingController(text: widget.libraryStore.coupleSignature);
+    _initialFormattedLabel = CoupleLabelParser.format(
+      selfName: parsed.selfName,
+      partnerName: parsed.partnerName,
+      connector: parsed.connector,
+    );
+    _initialSignature = widget.libraryStore.coupleSignature.trim();
+    _selfCtrl.addListener(_onProfileFieldChanged);
+    _partnerCtrl.addListener(_onProfileFieldChanged);
+    _sigCtrl.addListener(_onProfileFieldChanged);
   }
 
   @override
   void dispose() {
-    _nameCtrl.dispose();
+    _selfCtrl.removeListener(_onProfileFieldChanged);
+    _partnerCtrl.removeListener(_onProfileFieldChanged);
+    _sigCtrl.removeListener(_onProfileFieldChanged);
+    _selfCtrl.dispose();
+    _partnerCtrl.dispose();
     _sigCtrl.dispose();
     super.dispose();
+  }
+
+  void _onProfileFieldChanged() {
+    if (mounted) setState(() {});
+  }
+
+  String get _currentFormattedLabel => CoupleLabelParser.format(
+    selfName: _selfCtrl.text,
+    partnerName: _partnerCtrl.text,
+    connector: _connector,
+  );
+
+  bool get _hasProfileChanges =>
+      _currentFormattedLabel != _initialFormattedLabel ||
+      _sigCtrl.text.trim() != _initialSignature;
+
+  void _swapPartnerNames() {
+    HapticFeedback.selectionClick();
+    final oldSelf = _selfCtrl.text;
+    final oldPartner = _partnerCtrl.text;
+    _selfCtrl.value = TextEditingValue(
+      text: oldPartner,
+      selection: TextSelection.collapsed(offset: oldPartner.length),
+    );
+    _partnerCtrl.value = TextEditingValue(
+      text: oldSelf,
+      selection: TextSelection.collapsed(offset: oldSelf.length),
+    );
+    setState(() {});
+  }
+
+  void _selectConnector(String next) {
+    HapticFeedback.selectionClick();
+    setState(() {
+      _connector = next;
+      _connectorExpanded = false;
+    });
+  }
+
+  void _applySignaturePreset(String preset) {
+    HapticFeedback.selectionClick();
+    _sigCtrl.value = TextEditingValue(
+      text: preset,
+      selection: TextSelection.collapsed(offset: preset.length),
+    );
+    setState(() {});
   }
 
   void _safePop() {
@@ -131,10 +207,13 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
     try {
       final store = widget.libraryStore;
       store.updateCoupleProfile(
-        coupleLabel: _nameCtrl.text,
+        coupleLabel: _currentFormattedLabel,
         signature: _sigCtrl.text,
       );
       await store.flushChanges();
+      if (widget.ritualsStore != null) {
+        unawaited(widget.ritualsStore!.syncFromLibrary(store));
+      }
       if (!mounted) return;
       _safePop();
     } catch (_) {
@@ -177,8 +256,8 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
     final Color shadowInk =
         isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
     final double avail =
-        (screenSize.height - effectiveInset - safeTop).clamp(120.0, 560.0);
-    final double maxHeight = effectiveInset > 0 ? avail : (avail * 0.86);
+        (screenSize.height - effectiveInset - safeTop).clamp(120.0, 640.0);
+    final double maxHeight = effectiveInset > 0 ? avail : (avail * 0.90);
 
     return Padding(
       padding: EdgeInsets.only(bottom: effectiveInset),
@@ -457,111 +536,460 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
     );
   }
 
+  int? _resolvePrimaryElapsedDays() {
+    final resolvedList = widget.libraryStore.resolveAnniversariesOn(
+      DateTime.now(),
+    );
+    for (final entry in resolvedList) {
+      if (entry.item.isPrimary &&
+          entry.elapsedDays != null &&
+          entry.elapsedDays! > 0) {
+        return entry.elapsedDays;
+      }
+    }
+    for (final entry in resolvedList) {
+      if (entry.elapsedDays != null && entry.elapsedDays! > 0) {
+        return entry.elapsedDays;
+      }
+    }
+    return null;
+  }
+
   Widget _buildProfileTab(AdaptivePhotoTheme theme) {
-    final Color fieldBg = theme.isLight
-        ? theme.surfaceSecondary.withValues(alpha: 0.55)
-        : theme.surfaceSecondary.withValues(alpha: 0.85);
+    final bool isLight = theme.isLight;
+    final Color cardBg = isLight
+        ? theme.surfaceSecondary.withValues(alpha: 0.42)
+        : theme.surfaceSecondary.withValues(alpha: 0.72);
+    final Color boxBg = isLight ? theme.paperFrameBg : theme.canvasBase;
+    final Color hairline = theme.cardBorderColor;
+    final int? elapsedDays = _resolvePrimaryElapsedDays();
+    final String selfDisplay = _selfCtrl.text.trim().isEmpty
+        ? CoupleLabelParser.defaultSelfName
+        : _selfCtrl.text.trim();
+    final String partnerDisplay = _partnerCtrl.text.trim().isEmpty
+        ? CoupleLabelParser.defaultPartnerName
+        : _partnerCtrl.text.trim();
+    final String previewLabel = _currentFormattedLabel;
+    final String sigText = _sigCtrl.text.trim();
+    final String previewSig = sigText.isEmpty
+        ? _signaturePresets.first
+        : sigText;
+    final bool hasChanges = _hasProfileChanges;
+
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        Text(
-          '使用 & 连接两位名字，翻面写悄悄话会自动同步切换署名',
-          style: ThemeTypography.metaStyle(
-            color: theme.textSecondary,
-            fontSize: 12.0,
-            height: 1.45,
+        // 1. 实时双人扉页藏书票预览卡（方案 A：纯净微交叠双首字圆章）
+        Container(
+          key: const Key('couple_profile_bookplate_preview'),
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+          decoration: BoxDecoration(
+            color: cardBg,
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: hairline, width: 0.6),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: <Widget>[
+                  Text(
+                    elapsedDays != null ? 'DAY $elapsedDays' : 'WITH YOU',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.metaStyle(
+                      color: theme.textSecondary.withValues(alpha: 0.76),
+                      fontSize: 10.0,
+                      fontWeight: FontWeight.w500,
+                    ).copyWith(
+                      letterSpacing: 1.4,
+                      fontFeatures: const <FontFeature>[
+                        FontFeature.tabularFigures(),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 2),
+              _OverlappingMonogramSeals(
+                selfChar: CoupleLabelParser.monogramOf(selfDisplay),
+                partnerChar: CoupleLabelParser.monogramOf(
+                  partnerDisplay,
+                  fallback: CoupleLabelParser.defaultPartnerName,
+                ),
+                theme: theme,
+              ),
+              const SizedBox(height: 9),
+              Text(
+                previewLabel,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.center,
+                style: ThemeTypography.titleStyle(
+                  color: theme.textPrimary,
+                  fontSize: 18.0,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                previewSig,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.center,
+                style: ThemeTypography.metaStyle(
+                  color: theme.textSecondary,
+                  fontSize: 11.5,
+                  height: 1.35,
+                ),
+              ),
+            ],
           ),
         ),
-        const SizedBox(height: 14),
+        const SizedBox(height: 12),
+
+        // 2. 中部一体化「双人落款」精装卡盒 + ⇄ 互换
+        Row(
+          children: <Widget>[
+            Expanded(
+              child: Text(
+                '双人落款',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: ThemeTypography.metaStyle(
+                  color: theme.textSecondary,
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+            SpringPressable(
+              key: const Key('couple_swap_names_btn'),
+              onTap: _swapPartnerNames,
+              borderRadius: 999,
+              rippleColor: theme.accent,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                child: Text(
+                  '⇄ 互换',
+                  style: ThemeTypography.metaStyle(
+                    color: theme.accent,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        Container(
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+          decoration: BoxDecoration(
+            color: boxBg,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: hairline, width: 0.6),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: <Widget>[
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Text(
+                          '我 · 本机默认落款',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: ThemeTypography.metaStyle(
+                            color: theme.textSecondary,
+                            fontSize: 10.0,
+                          ),
+                        ),
+                        const SizedBox(height: 3),
+                        TextField(
+                          key: const Key('couple_self_name_field'),
+                          controller: _selfCtrl,
+                          maxLength: 12,
+                          style: ThemeTypography.bodyStyle(
+                            color: theme.textPrimary,
+                            fontSize: 14.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                          cursorColor: theme.accent,
+                          decoration: InputDecoration(
+                            isDense: true,
+                            counterText: '',
+                            hintText: '我的称呼',
+                            hintStyle: ThemeTypography.bodyStyle(
+                              color: theme.textSecondary.withValues(alpha: 0.6),
+                              fontSize: 13.5,
+                            ),
+                            border: InputBorder.none,
+                            contentPadding: const EdgeInsets.symmetric(
+                              vertical: 4,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  SpringPressable(
+                    key: const Key('couple_connector_badge'),
+                    onTap: () {
+                      HapticFeedback.selectionClick();
+                      setState(() => _connectorExpanded = !_connectorExpanded);
+                    },
+                    borderRadius: 10,
+                    rippleColor: theme.accent,
+                    child: Container(
+                      width: 34,
+                      height: 34,
+                      decoration: BoxDecoration(
+                        color: _connectorExpanded
+                            ? theme.accent.withValues(alpha: 0.14)
+                            : cardBg,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: _connectorExpanded ? theme.accent : hairline,
+                          width: 0.6,
+                        ),
+                      ),
+                      alignment: Alignment.center,
+                      child: Text(
+                        _connector,
+                        style: ThemeTypography.bodyStyle(
+                          color: _connectorExpanded
+                              ? theme.accent
+                              : theme.textPrimary,
+                          fontSize: 14.0,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Text(
+                          'TA',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: ThemeTypography.metaStyle(
+                            color: theme.textSecondary,
+                            fontSize: 10.0,
+                          ),
+                        ),
+                        const SizedBox(height: 3),
+                        TextField(
+                          key: const Key('couple_partner_name_field'),
+                          controller: _partnerCtrl,
+                          maxLength: 12,
+                          textAlign: TextAlign.end,
+                          style: ThemeTypography.bodyStyle(
+                            color: theme.textPrimary,
+                            fontSize: 14.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                          cursorColor: theme.accent,
+                          decoration: InputDecoration(
+                            isDense: true,
+                            counterText: '',
+                            hintText: 'TA 的称呼',
+                            hintStyle: ThemeTypography.bodyStyle(
+                              color: theme.textSecondary.withValues(alpha: 0.6),
+                              fontSize: 13.5,
+                            ),
+                            border: InputBorder.none,
+                            contentPadding: const EdgeInsets.symmetric(
+                              vertical: 4,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              if (_connectorExpanded) ...<Widget>[
+                const SizedBox(height: 10),
+                Container(height: 0.6, color: hairline),
+                const SizedBox(height: 9),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: <Widget>[
+                    for (int i = 0; i < CoupleLabelParser.connectors.length; i++)
+                      Expanded(
+                        child: Padding(
+                          padding: EdgeInsets.only(
+                            left: i == 0 ? 0 : 6,
+                          ),
+                          child: SpringPressable(
+                            key: Key('couple_connector_option_$i'),
+                            onTap: () => _selectConnector(
+                              CoupleLabelParser.connectors[i],
+                            ),
+                            borderRadius: 10,
+                            rippleColor: theme.accent,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(vertical: 7),
+                              decoration: BoxDecoration(
+                                color: _connector ==
+                                        CoupleLabelParser.connectors[i]
+                                    ? theme.accent.withValues(alpha: 0.14)
+                                    : cardBg,
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(
+                                  color: _connector ==
+                                          CoupleLabelParser.connectors[i]
+                                      ? theme.accent
+                                      : hairline,
+                                  width: 0.6,
+                                ),
+                              ),
+                              alignment: Alignment.center,
+                              child: Text(
+                                CoupleLabelParser.connectors[i],
+                                style: ThemeTypography.bodyStyle(
+                                  color: _connector ==
+                                          CoupleLabelParser.connectors[i]
+                                      ? theme.accent
+                                      : theme.textPrimary,
+                                  fontSize: 13.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+
+        // 3. 下方「扉页签名」轻卡盒 + 单行横滑灵感词条
         Text(
-          '情侣署名',
+          '扉页签名',
           style: ThemeTypography.metaStyle(
             color: theme.textSecondary,
-            fontSize: 12.0,
-            fontWeight: FontWeight.w500,
+            fontSize: 11.5,
+            fontWeight: FontWeight.w600,
           ),
         ),
         const SizedBox(height: 6),
-        TextField(
-          key: const Key('couple_profile_label_input'),
-          controller: _nameCtrl,
-          style: ThemeTypography.bodyStyle(
-            color: theme.textPrimary,
-            fontSize: 15.0,
+        Container(
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+          decoration: BoxDecoration(
+            color: boxBg,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: hairline, width: 0.6),
           ),
-          cursorColor: theme.accent,
-          decoration: InputDecoration(
-            hintText: '我 & 你',
-            hintStyle: ThemeTypography.bodyStyle(
-              color: theme.textSecondary,
-              fontSize: 14.5,
-            ),
-            filled: true,
-            fillColor: fieldBg,
-            isDense: true,
-            contentPadding: const EdgeInsets.symmetric(
-              horizontal: 14,
-              vertical: 12,
-            ),
-            border: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(14),
-              borderSide: BorderSide.none,
-            ),
-            focusedBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(14),
-              borderSide: BorderSide(color: theme.accent, width: 1.0),
-            ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              TextField(
+                key: const Key('couple_profile_signature_input'),
+                controller: _sigCtrl,
+                maxLength: 32,
+                maxLines: 2,
+                minLines: 1,
+                style: ThemeTypography.bodyStyle(
+                  color: theme.textPrimary,
+                  fontSize: 13.5,
+                  height: 1.35,
+                ),
+                cursorColor: theme.accent,
+                decoration: InputDecoration(
+                  isDense: true,
+                  counterText: '',
+                  hintText: _signaturePresets.first,
+                  hintStyle: ThemeTypography.bodyStyle(
+                    color: theme.textSecondary.withValues(alpha: 0.65),
+                    fontSize: 13.0,
+                  ),
+                  border: InputBorder.none,
+                  contentPadding: const EdgeInsets.symmetric(vertical: 2),
+                ),
+              ),
+              Align(
+                alignment: Alignment.centerRight,
+                child: Text(
+                  '${_sigCtrl.text.characters.length}/32',
+                  style: ThemeTypography.metaStyle(
+                    color: theme.textSecondary.withValues(alpha: 0.72),
+                    fontSize: 10.5,
+                  ).copyWith(
+                    fontFeatures: const <FontFeature>[
+                      FontFeature.tabularFigures(),
+                    ],
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
-        const SizedBox(height: 14),
-        Text(
-          '专属画册签名',
-          style: ThemeTypography.metaStyle(
-            color: theme.textSecondary,
-            fontSize: 12.0,
-            fontWeight: FontWeight.w500,
-          ),
-        ),
-        const SizedBox(height: 6),
-        TextField(
-          key: const Key('couple_profile_signature_input'),
-          controller: _sigCtrl,
-          maxLength: 32,
-          style: ThemeTypography.bodyStyle(
-            color: theme.textPrimary,
-            fontSize: 14.5,
-          ),
-          cursorColor: theme.accent,
-          decoration: InputDecoration(
-            hintText: '把并肩看过的光影，都收进私人画册',
-            hintStyle: ThemeTypography.bodyStyle(
-              color: theme.textSecondary,
-              fontSize: 13.5,
-            ),
-            counterStyle: ThemeTypography.metaStyle(
-              color: theme.textSecondary,
-              fontSize: 11.0,
-            ),
-            filled: true,
-            fillColor: fieldBg,
-            isDense: true,
-            contentPadding: const EdgeInsets.symmetric(
-              horizontal: 14,
-              vertical: 12,
-            ),
-            border: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(14),
-              borderSide: BorderSide.none,
-            ),
-            focusedBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(14),
-              borderSide: BorderSide(color: theme.accent, width: 1.0),
-            ),
+        const SizedBox(height: 8),
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          physics: const BouncingScrollPhysics(),
+          child: Row(
+            children: <Widget>[
+              for (int i = 0; i < _signaturePresets.length; i++) ...<Widget>[
+                if (i > 0) const SizedBox(width: 6),
+                SpringPressable(
+                  key: Key('couple_signature_preset_$i'),
+                  onTap: () => _applySignaturePreset(_signaturePresets[i]),
+                  borderRadius: 999,
+                  rippleColor: theme.accent,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: sigText == _signaturePresets[i]
+                          ? theme.accent.withValues(alpha: 0.12)
+                          : cardBg,
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: sigText == _signaturePresets[i]
+                            ? theme.accent
+                            : hairline,
+                        width: 0.6,
+                      ),
+                    ),
+                    child: Text(
+                      _signaturePresets[i],
+                      style: ThemeTypography.metaStyle(
+                        color: sigText == _signaturePresets[i]
+                            ? theme.accent
+                            : theme.textSecondary,
+                        fontSize: 11.0,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ],
           ),
         ),
         if (_profileError case final error?) ...<Widget>[
-          const SizedBox(height: 4),
+          const SizedBox(height: 6),
           Text(
             error,
             style: ThemeTypography.metaStyle(
@@ -572,50 +1000,60 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
           ),
         ],
         const SizedBox(height: 14),
+
+        // 4. 底部均衡双按钮（取消 + 保存档案）
         Row(
-          mainAxisAlignment: MainAxisAlignment.end,
           children: <Widget>[
-            TextButton(
-              onPressed: _savingProfile ? null : _safePop,
-              style: TextButton.styleFrom(
-                foregroundColor: theme.textSecondary,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 9,
-                ),
-                shape: const StadiumBorder(),
-              ),
-              child: Text(
-                '取消',
-                style: ThemeTypography.bodyStyle(
-                  color: theme.textSecondary,
-                  fontSize: 13.5,
-                  height: 1.15,
+            Expanded(
+              child: SpringPressable(
+                key: const Key('couple_profile_cancel_btn'),
+                onTap: _savingProfile ? null : _safePop,
+                borderRadius: 999,
+                rippleColor: theme.accent,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(vertical: 11),
+                  decoration: BoxDecoration(
+                    color: cardBg,
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(color: hairline, width: 0.6),
+                  ),
+                  alignment: Alignment.center,
+                  child: Text(
+                    '取消',
+                    style: ThemeTypography.bodyStyle(
+                      color: theme.textSecondary,
+                      fontSize: 13.5,
+                      height: 1.15,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
                 ),
               ),
             ),
-            const SizedBox(width: 8),
-            SpringPressable(
-              key: const Key('couple_profile_save_btn'),
-              onTap: _savingProfile ? null : _saveProfile,
-              borderRadius: 999,
-              rippleColor: theme.accent,
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 20,
-                  vertical: 10,
-                ),
-                decoration: BoxDecoration(
-                  color: theme.controlActiveBg,
-                  borderRadius: BorderRadius.circular(999),
-                ),
-                child: Text(
-                  _savingProfile ? '保存中…' : '保存档案',
-                  style: ThemeTypography.bodyStyle(
-                    color: theme.controlActiveFg,
-                    fontSize: 13.5,
-                    height: 1.15,
-                    fontWeight: FontWeight.w500,
+            const SizedBox(width: 10),
+            Expanded(
+              child: SpringPressable(
+                key: const Key('couple_profile_save_btn'),
+                onTap: _savingProfile ? null : _saveProfile,
+                borderRadius: 999,
+                rippleColor: theme.accent,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(vertical: 11),
+                  decoration: BoxDecoration(
+                    color: hasChanges
+                        ? theme.controlActiveBg
+                        : theme.controlActiveBg.withValues(alpha: 0.56),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  alignment: Alignment.center,
+                  child: Text(
+                    _savingProfile ? '保存中…' : '保存档案',
+                    style: ThemeTypography.bodyStyle(
+                      color: theme.controlActiveFg,
+                      fontSize: 13.5,
+                      height: 1.15,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
               ),
@@ -623,6 +1061,87 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
           ],
         ),
       ],
+    );
+  }
+}
+
+/// 方案 A：纯净微交叠双首字圆章（零花哨光效，极细 0.6px 纸面边框质感）。
+class _OverlappingMonogramSeals extends StatelessWidget {
+  const _OverlappingMonogramSeals({
+    required this.selfChar,
+    required this.partnerChar,
+    required this.theme,
+  });
+
+  final String selfChar;
+  final String partnerChar;
+  final AdaptivePhotoTheme theme;
+
+  @override
+  Widget build(BuildContext context) {
+    const double size = 36.0;
+    const double overlap = 10.0;
+    final Color leftBg = theme.accent.withValues(
+      alpha: theme.isLight ? 0.14 : 0.24,
+    );
+    final Color rightBg = theme.paperFrameBg;
+
+    return SizedBox(
+      width: size * 2 - overlap,
+      height: size,
+      child: Stack(
+        alignment: Alignment.center,
+        children: <Widget>[
+          Positioned(
+            left: 0,
+            child: Container(
+              width: size,
+              height: size,
+              decoration: BoxDecoration(
+                color: leftBg,
+                shape: BoxShape.circle,
+                border: Border.all(
+                  color: theme.accent.withValues(alpha: 0.48),
+                  width: 0.7,
+                ),
+              ),
+              alignment: Alignment.center,
+              child: Text(
+                selfChar,
+                style: ThemeTypography.titleStyle(
+                  color: theme.accent,
+                  fontSize: 14.0,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ),
+          Positioned(
+            right: 0,
+            child: Container(
+              width: size,
+              height: size,
+              decoration: BoxDecoration(
+                color: rightBg,
+                shape: BoxShape.circle,
+                border: Border.all(
+                  color: theme.cardBorderColor,
+                  width: 0.7,
+                ),
+              ),
+              alignment: Alignment.center,
+              child: Text(
+                partnerChar,
+                style: ThemeTypography.titleStyle(
+                  color: theme.textPrimary,
+                  fontSize: 14.0,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

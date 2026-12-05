@@ -7,6 +7,7 @@ import 'package:couple_photo_prototype/services/local_media_gallery_service.dart
 import 'package:couple_photo_prototype/services/rituals_store.dart';
 import 'package:couple_photo_prototype/theme/app_theme.dart';
 import 'package:couple_photo_prototype/theme/gallery_theme_pack.dart';
+import 'package:couple_photo_prototype/utils/couple_label_parser.dart';
 import 'package:couple_photo_prototype/utils/lunar_calendar.dart';
 import 'package:couple_photo_prototype/widgets/couple_anniversary_sheet.dart';
 import 'package:couple_photo_prototype/widgets/widget_studio_sheet.dart';
@@ -1008,6 +1009,59 @@ void main() {
       // 验证 openAppSettings 封装
       expect(await LocalMediaGalleryService.instance.openAppSettings(), isTrue);
       expect(openSettingsCalled, isTrue);
+    });
+  });
+
+  group('CoupleLabelParser 双人档案 2.0 落款解析契约', () {
+    test('完整支持 4 种连接符、姓名含「与」防误拆、单名/空串兜底与署名/发件人推导', () {
+      expect(CoupleLabelParser.connectors, const <String>['&', '·', '与', '♡']);
+
+      final empty = CoupleLabelParser.parse('   ');
+      expect(empty.selfName, '我');
+      expect(empty.partnerName, '你');
+      expect(empty.connector, '&');
+
+      final single = CoupleLabelParser.parse('林晚');
+      expect(single.selfName, '林晚');
+      expect(single.partnerName, '你');
+      expect(single.connector, '&');
+
+      final dot = CoupleLabelParser.parse('林晚 · 陈屿');
+      expect(dot.selfName, '林晚');
+      expect(dot.partnerName, '陈屿');
+      expect(dot.connector, '·');
+
+      final heart = CoupleLabelParser.parse('林晚♡陈屿');
+      expect(heart.selfName, '林晚');
+      expect(heart.partnerName, '陈屿');
+      expect(heart.connector, '♡');
+
+      final yu = CoupleLabelParser.parse('林晚 与 陈屿');
+      expect(yu.selfName, '林晚');
+      expect(yu.partnerName, '陈屿');
+      expect(yu.connector, '与');
+
+      // 姓名含「与」字但显式用 & 连接时，绝不误拆
+      final containsYu = CoupleLabelParser.parse('林与安 & 陈屿');
+      expect(containsYu.selfName, '林与安');
+      expect(containsYu.partnerName, '陈屿');
+      expect(containsYu.connector, '&');
+
+      expect(
+        CoupleLabelParser.format(
+          selfName: '林晚',
+          partnerName: '陈屿',
+          connector: '·',
+        ),
+        '林晚 · 陈屿',
+      );
+      expect(
+        CoupleLabelParser.authorOptions('林晚 ♡ 陈屿'),
+        const <String>['林晚', '陈屿'],
+      );
+      expect(CoupleLabelParser.primarySender('林晚 · 陈屿'), '林晚');
+      expect(CoupleLabelParser.monogramOf('林晚'), '林');
+      expect(CoupleLabelParser.monogramOf('alice'), 'A');
     });
   });
 }

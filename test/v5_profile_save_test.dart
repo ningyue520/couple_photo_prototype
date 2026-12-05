@@ -57,7 +57,7 @@ void main() {
     await tester.tap(find.text('Open profile'));
     await tester.pumpAndSettle();
     await tester.enterText(
-      find.byKey(const Key('couple_profile_label_input')),
+      find.byKey(const Key('couple_self_name_field')),
       'After',
     );
     await tester.ensureVisible(find.byKey(const Key('couple_profile_save_btn')));
@@ -71,7 +71,7 @@ void main() {
     await tester.tap(find.byKey(const Key('couple_profile_save_btn')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('couple_anniversary_sheet')), findsNothing);
-    expect(store.coupleLabel, 'After');
+    expect(store.coupleLabel, 'After & 你');
     expect(writes, 2);
   });
 }

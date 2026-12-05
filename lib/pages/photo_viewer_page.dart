@@ -22,6 +22,7 @@ import '../services/vault_service.dart';
 import '../services/vault_store.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
+import '../utils/couple_label_parser.dart';
 import '../utils/image_providers.dart';
 import '../widgets/glass_toast.dart';
 import '../widgets/liquid_glass.dart';
@@ -391,20 +392,18 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   }
 
   List<String> _authorOptions() {
-    final parts = widget.libraryStore.coupleLabel
-        .split('&')
-        .map((e) => e.trim())
-        .where((e) => e.isNotEmpty)
-        .toList();
-    if (parts.length >= 2) {
-      return <String>[parts[0], parts[1]];
-    }
-    return const <String>['我', '你'];
+    return CoupleLabelParser.authorOptions(widget.libraryStore.coupleLabel);
   }
 
   String _extractFirstAuthor(String coupleLabel) {
-    final opts = _authorOptions();
-    return opts.first;
+    return CoupleLabelParser.primarySender(coupleLabel);
+  }
+
+  String _resolvedActiveAuthor(List<String> options) {
+    if (options.contains(_activeAuthor)) {
+      return _activeAuthor;
+    }
+    return options.first;
   }
 
   void _scheduleFlipPeekIfNeeded() {
@@ -1488,9 +1487,11 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     if (text.isEmpty) return;
     V3HapticsBridge.trigger('light_tap');
     SoundService.instance.playSfx(AppSoundEffect.sparkle);
+    final options = _authorOptions();
+    final effectiveAuthor = _resolvedActiveAuthor(options);
     widget.interactionStore.addWhisper(
       photoId: currentPhoto.id,
-      author: _activeAuthor,
+      author: effectiveAuthor,
       text: text,
     );
     _whisperController.clear();
@@ -2072,6 +2073,8 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                   final double keyboardBottom = media.viewInsets.bottom;
                   // 始终保持固定不变的 MediaQuery -> Padding -> FloatingCrystalPostcard 树拓扑，
                   // 防止键盘拉起时根节点类型切换触发 TextField 销毁重建导致输入法秒关。
+                  final authorOptions = _authorOptions();
+                  final effectiveAuthor = _resolvedActiveAuthor(authorOptions);
                   return MediaQuery(
                     data: keyboardBottom > 0
                         ? media.removePadding(removeBottom: true)
@@ -2081,8 +2084,8 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                       child: FloatingCrystalPostcard(
                         photo: currentPhoto,
                         whispers: whispers,
-                        activeAuthor: _activeAuthor,
-                        authorOptions: _authorOptions(),
+                        activeAuthor: effectiveAuthor,
+                        authorOptions: authorOptions,
                         theme: theme,
                         tilt: Offset.zero,
                         textController: _whisperController,

@@ -17,6 +17,7 @@ import '../services/wax_envelope_service.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
+import '../utils/couple_label_parser.dart';
 import '../utils/image_providers.dart';
 import 'glass_toast.dart';
 import 'pure_switch.dart';
@@ -224,7 +225,9 @@ class _TimeCapsuleEditorSheetBodyState
     );
     _titleCtrl = TextEditingController();
     _bodyCtrl = TextEditingController();
-    _senderCtrl = TextEditingController(text: widget.libraryStore.coupleLabel);
+    _senderCtrl = TextEditingController(
+      text: CoupleLabelParser.primarySender(widget.libraryStore.coupleLabel),
+    );
     _passphraseCtrl = TextEditingController();
     _sealCtrl = AnimationController(vsync: this, duration: _sealHoldDuration)
       ..addStatusListener(_onSealStatus);
@@ -347,7 +350,10 @@ class _TimeCapsuleEditorSheetBodyState
     try {
       final title = _titleCtrl.text.trim();
       final body = _bodyCtrl.text.trim();
-      final sender = _senderCtrl.text.trim();
+      final rawSender = _senderCtrl.text.trim();
+      final sender = rawSender.isEmpty
+          ? CoupleLabelParser.primarySender(widget.libraryStore.coupleLabel)
+          : rawSender;
       final entry = await widget.ritualsStore.addTimeCapsule(
         title: title,
         body: body,
@@ -981,6 +987,7 @@ class _TimeCapsuleEditorSheetBodyState
                             _buildInputBox(
                               theme,
                               child: TextField(
+                                key: const Key('capsule_editor_sender_input'),
                                 controller: _senderCtrl,
                                 maxLength: 24,
                                 style: ThemeTypography.bodyStyle(

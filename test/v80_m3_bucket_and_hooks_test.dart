@@ -818,7 +818,39 @@ void main() {
         await tester.tap(find.byKey(const Key('viewer_whisper_submit_btn')));
         await _pumpFrames(tester, 240);
         expect(
-          stores.mem.userWhispersFor(livePhoto.id).any((w) => w.text == '今晚月色真美'),
+          stores.mem
+              .userWhispersFor(livePhoto.id)
+              .any((w) => w.text == '今晚月色真美' && w.author == '小满'),
+          isTrue,
+        );
+
+        // 6. #111 回归：双人档案切换「· / 与 / ♡」等连接符时，翻面悄悄话自动识别双署名并默认左侧「我」落款
+        viewInsetsNotifier.value = EdgeInsets.zero;
+        await _pumpFrames(tester, 160);
+        for (final sample in const <(String, String, String)>[
+          ('林晚 · 陈屿', '林晚', '陈屿'),
+          ('小安 与 小屿', '小安', '小屿'),
+          ('阿满 ♡ 阿泽', '阿满', '阿泽'),
+        ]) {
+          stores.lib.updateCoupleProfile(coupleLabel: sample.$1);
+          await _pumpFrames(tester, 160);
+          expect(find.text(sample.$2), findsOneWidget);
+          // 轻点署名胶囊可切到另一位称呼，再点回左侧「我」
+          await tester.tap(find.text(sample.$2));
+          await _pumpFrames(tester, 120);
+          expect(find.text(sample.$3), findsOneWidget);
+          await tester.tap(find.text(sample.$3));
+          await _pumpFrames(tester, 120);
+          expect(find.text(sample.$2), findsOneWidget);
+        }
+        await tester.enterText(inputFinder, '落款自动跟随左侧');
+        await _pumpFrames(tester, 120);
+        await tester.tap(find.byKey(const Key('viewer_whisper_submit_btn')));
+        await _pumpFrames(tester, 240);
+        expect(
+          stores.mem
+              .userWhispersFor(livePhoto.id)
+              .any((w) => w.text == '落款自动跟随左侧' && w.author == '阿满'),
           isTrue,
         );
         await tester.pumpWidget(const SizedBox.shrink());

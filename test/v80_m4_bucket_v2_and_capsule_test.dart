@@ -849,10 +849,15 @@ void main() {
             findsOneWidget,
           );
 
-          // 4) 写信面板精雕校验：正式版仅 3 快捷预设 + 合一日期时间铭牌 + 5 列机械滚轮 + 长按 0.8s 实体铜印压蜡（中途松手回退 & 满 0.8s 封存）
+          // 4) 写信面板精雕校验：双人档案左侧默认落款联动 + 正式版仅 3 快捷预设 + 合一日期时间铭牌 + 5 列机械滚轮 + 长按 0.8s 实体铜印压蜡（中途松手回退 & 满 0.8s 封存）
+          stores.lib.updateCoupleLabel('林晚 · 陈屿');
           await tester.tap(find.byKey(const Key('capsules_compose_btn')));
           await _pumpFrames(tester, 320);
           expect(find.byKey(const Key('time_capsule_editor_sheet')), findsOneWidget);
+          final senderField = tester.widget<TextField>(
+            find.byKey(const Key('capsule_editor_sender_input')),
+          );
+          expect(senderField.controller?.text, '林晚');
           expect(find.byKey(const ValueKey<String>('capsule_preset_30d')), findsOneWidget);
           expect(find.byKey(const ValueKey<String>('capsule_preset_6m')), findsOneWidget);
           expect(find.byKey(const ValueKey<String>('capsule_preset_1y')), findsOneWidget);
@@ -908,10 +913,10 @@ void main() {
           await fullHold.up();
           await _pumpFrames(tester, 450);
           expect(stores.rit.timeCapsules.length, countBefore + 1);
-          expect(
-            stores.rit.timeCapsules.any((c) => c.title == '铜印压蜡封存信'),
-            isTrue,
+          final sealed = stores.rit.timeCapsules.firstWhere(
+            (c) => c.title == '铜印压蜡封存信',
           );
+          expect(sealed.senderLabel, '林晚');
         });
       },
     );
