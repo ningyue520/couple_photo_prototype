@@ -1,0 +1,822 @@
+package com.withyou.couple_photo_prototype
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.os.Handler
+import android.os.Looper
+import android.system.Os
+import android.view.Surface
+import androidx.camera.core.Camera
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.Preview
+import androidx.camera.core.SurfaceOrientedMeteringPointFactory
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import androidx.exifinterface.media.ExifInterface
+import androidx.fragment.app.FragmentActivity
+import io.flutter.plugin.common.EventChannel
+import io.flutter.plugin.common.MethodCall
+import io.flutter.plugin.common.MethodChannel
+import io.flutter.view.TextureRegistry
+import java.io.BufferedInputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.security.MessageDigest
+import java.util.UUID
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * 「跨时空同框」CameraX 1.4.2 原生叠影相机与合成通道控制器。
+ *
+ * - 通道：`couple_photo_prototype/camera` + `couple_photo_prototype/camera_events`
+ * - Preview.SurfaceProvider -> Flutter TextureRegistry.SurfaceTextureEntry 零拷贝直出纹理
+ * - 监听 `setTransformationInfoListener` 实时推送旋转角与前摄镜像，杜绝横倒/拉伸
+ * - `onHostPaused()` 自动 `unbindAll()` 释放硬件防发热；退出自动清理 `cacheDir/camera_cache/`
+ */
+class OverlayCameraController(
+    private val activity: FragmentActivity,
+    private val storageGate: StorageMaintenanceGate,
+) {
+    companion object {
+        const val METHOD_CHANNEL = "couple_photo_prototype/camera"
+        const val EVENT_CHANNEL = "couple_photo_prototype/camera_events"
+        const val REQUEST_CAMERA_PERMISSION = 7612
+
+        private const val PREFS_NAME = "withyou_camera_prefs"
+        private const val KEY_PERMISSION_REQUESTED = "camera_permission_requested"
+        private const val SPACE_SAVER_TRIGGER_EDGE = 4096
+        private const val SPACE_SAVER_TARGET_EDGE = 3840
+        private const val COPY_BUFFER_SIZE = 32 * 1024
+        private const val SPACE_SAFETY_MARGIN_BYTES = 24L * 1024L * 1024L
+
+        private val PRESERVED_EXIF_TAGS = listOf(
+            ExifInterface.TAG_DATETIME_ORIGINAL,
+            ExifInterface.TAG_DATETIME_DIGITIZED,
+            ExifInterface.TAG_DATETIME,
+            ExifInterface.TAG_OFFSET_TIME_ORIGINAL,
+            ExifInterface.TAG_OFFSET_TIME,
+            ExifInterface.TAG_MAKE,
+            ExifInterface.TAG_MODEL,
+            ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM,
+            ExifInterface.TAG_FOCAL_LENGTH,
+            ExifInterface.TAG_F_NUMBER,
+            ExifInterface.TAG_EXPOSURE_TIME,
+            ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY,
+        )
+
+        private val ioExecutor = Executors.newSingleThreadExecutor()
+        private val composeExecutor = Executors.newSingleThreadExecutor()
+        private val mainHandler = Handler(Looper.getMainLooper())
+    }
+
+    private var textureRegistry: TextureRegistry? = null
+    @Volatile
+    private var eventSink: EventChannel.EventSink? = null
+    private var pendingPermissionResult: MethodChannel.Result? = null
+
+    private var cameraProvider: ProcessCameraProvider? = null
+    private var activeCamera: Camera? = null
+    private var activeImageCapture: ImageCapture? = null
+    private var activeTextureEntry: TextureRegistry.SurfaceTextureEntry? = null
+    private var activeSurface: Surface? = null
+    private var activeLensFacing: String = "back"
+    private var activeAspectRatio: String = "4_3"
+    private var activeFlashMode: Int = ImageCapture.FLASH_MODE_OFF
+    private var lastBufferWidth: Int = 1200
+    private var lastBufferHeight: Int = 1600
+    private var lastRotationDegrees: Int = 0
+
+    private val captureInFlight = AtomicBoolean(false)
+    @Volatile
+    private var disposed = false
+
+    fun attachTextureRegistry(registry: TextureRegistry) {
+        textureRegistry = registry
+    }
+
+    fun setEventSink(sink: EventChannel.EventSink?) {
+        eventSink = sink
+    }
+
+    fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
+        when (call.method) {
+            "checkPermission" -> result.success(permissionPayload())
+            "requestPermission" -> handleRequestPermission(result)
+            "openCamera" -> {
+                val lens = normalizeLensFacing(call.argument<String>("lensFacing"))
+                val aspect = normalizeAspectRatio(call.argument<String>("aspectRatio"))
+                handleOpenOrSwitchCamera(lens, aspect, result)
+            }
+            "switchLens" -> {
+                val lens = normalizeLensFacing(call.argument<String>("lensFacing"))
+                handleOpenOrSwitchCamera(lens, activeAspectRatio, result)
+            }
+            "setFlashMode" -> {
+                val mode = call.argument<String>("mode")?.trim()?.lowercase() ?: "off"
+                activeFlashMode = when (mode) {
+                    "auto" -> ImageCapture.FLASH_MODE_AUTO
+                    "on" -> ImageCapture.FLASH_MODE_ON
+                    else -> ImageCapture.FLASH_MODE_OFF
+                }
+                val capture = activeImageCapture
+                if (capture != null) {
+                    capture.flashMode = activeFlashMode
+                    result.success(mapOf("ok" to true))
+                } else {
+                    result.success(mapOf("ok" to false))
+                }
+            }
+            "setZoom" -> {
+                val ratio = call.argument<Number>("ratio")?.toFloat()
+                val camera = activeCamera
+                if (camera == null || ratio == null || !ratio.isFinite()) {
+                    result.success(mapOf("ok" to false))
+                    return
+                }
+                val zoomState = camera.cameraInfo.zoomState.value
+                val minZ = zoomState?.minZoomRatio ?: 1f
+                val maxZ = zoomState?.maxZoomRatio ?: 1f
+                val clamped = ratio.coerceIn(minZ, maxZ)
+                try {
+                    camera.cameraControl.setZoomRatio(clamped)
+                    result.success(mapOf("ok" to true))
+                } catch (_: Exception) {
+                    result.success(mapOf("ok" to false))
+                }
+            }
+            "focusAt" -> {
+                val x = call.argument<Number>("x")?.toFloat()
+                val y = call.argument<Number>("y")?.toFloat()
+                val camera = activeCamera
+                if (camera == null || x == null || y == null || !x.isFinite() || !y.isFinite()) {
+                    result.success(mapOf("ok" to false))
+                    return
+                }
+                try {
+                    val factory = SurfaceOrientedMeteringPointFactory(1f, 1f)
+                    val point = factory.createPoint(x.coerceIn(0f, 1f), y.coerceIn(0f, 1f))
+                    val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
+                        .setAutoCancelDuration(3L, TimeUnit.SECONDS)
+                        .build()
+                    camera.cameraControl.startFocusAndMetering(action)
+                    result.success(mapOf("ok" to true))
+                } catch (_: Exception) {
+                    result.success(mapOf("ok" to false))
+                }
+            }
+            "buildEdgeOutline" -> {
+                val sourcePath = call.argument<String>("sourcePath")?.trim().orEmpty()
+                val maxEdge = (call.argument<Number>("maxEdge")?.toInt()
+                    ?: OverlayComposeMath.DEFAULT_OUTLINE_MAX_EDGE).coerceIn(128, 1024)
+                handleBuildEdgeOutline(sourcePath, maxEdge, result)
+            }
+            "capturePhoto" -> {
+                val mirrorHorizontal = call.argument<Boolean>("mirrorHorizontal") ?: false
+                val spaceSaver = call.argument<Boolean>("spaceSaver") ?: false
+                handleCapturePhoto(mirrorHorizontal, spaceSaver, result)
+            }
+            "composeRemotePair" -> {
+                val leftPath = call.argument<String>("leftPath")?.trim().orEmpty()
+                val rightPath = call.argument<String>("rightPath")?.trim().orEmpty()
+                val mode = call.argument<String>("mode") ?: OverlayComposeMath.MODE_SPLIT
+                val featherWidthRatio = call.argument<Number>("featherWidthRatio")?.toDouble()
+                val leftLabel = call.argument<String>("leftLabel")
+                val rightLabel = call.argument<String>("rightLabel")
+                val saveToLibrary = call.argument<Boolean>("saveToLibrary") ?: true
+                handleComposeRemotePair(
+                    leftPath = leftPath,
+                    rightPath = rightPath,
+                    mode = mode,
+                    featherWidthRatio = featherWidthRatio,
+                    leftLabel = leftLabel,
+                    rightLabel = rightLabel,
+                    saveToLibrary = saveToLibrary,
+                    result = result,
+                )
+            }
+            "closeCamera" -> {
+                releaseCamera(clearCache = true)
+                result.success(mapOf("ok" to true))
+            }
+            else -> result.notImplemented()
+        }
+    }
+
+    fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ): Boolean {
+        if (requestCode != REQUEST_CAMERA_PERMISSION) return false
+        val pending = pendingPermissionResult ?: return true
+        pendingPermissionResult = null
+        pending.success(permissionPayload())
+        return true
+    }
+
+    /** 切后台或锁屏瞬间立刻解绑 CameraX 释放硬件，杜绝后台发热耗电。 */
+    fun onHostPaused() {
+        try {
+            cameraProvider?.unbindAll()
+        } catch (_: Exception) {
+        }
+        activeCamera = null
+        activeImageCapture = null
+    }
+
+    fun dispose() {
+        disposed = true
+        eventSink = null
+        pendingPermissionResult?.let {
+            try {
+                it.success(mapOf("granted" to false, "permanentlyDenied" to false))
+            } catch (_: Exception) {
+            }
+        }
+        pendingPermissionResult = null
+        releaseCamera(clearCache = true)
+    }
+
+    private fun prefs() = activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private fun hasCameraPermission(): Boolean =
+        ContextCompat.checkSelfPermission(activity, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+    private fun permissionPayload(): Map<String, Boolean> {
+        val granted = hasCameraPermission()
+        if (granted) {
+            return mapOf("granted" to true, "permanentlyDenied" to false)
+        }
+        val askedBefore = prefs().getBoolean(KEY_PERMISSION_REQUESTED, false)
+        val shouldShowRationale = ActivityCompat.shouldShowRequestPermissionRationale(
+            activity,
+            Manifest.permission.CAMERA,
+        )
+        return mapOf(
+            "granted" to false,
+            "permanentlyDenied" to (askedBefore && !shouldShowRationale),
+        )
+    }
+
+    private fun handleRequestPermission(result: MethodChannel.Result) {
+        if (hasCameraPermission()) {
+            result.success(mapOf("granted" to true, "permanentlyDenied" to false))
+            return
+        }
+        if (pendingPermissionResult != null) {
+            result.success(permissionPayload())
+            return
+        }
+        prefs().edit().putBoolean(KEY_PERMISSION_REQUESTED, true).apply()
+        pendingPermissionResult = result
+        try {
+            ActivityCompat.requestPermissions(
+                activity,
+                arrayOf(Manifest.permission.CAMERA),
+                REQUEST_CAMERA_PERMISSION,
+            )
+        } catch (_: Exception) {
+            pendingPermissionResult = null
+            result.success(permissionPayload())
+        }
+    }
+
+    private fun handleOpenOrSwitchCamera(
+        requestedLens: String,
+        requestedAspect: String,
+        result: MethodChannel.Result,
+    ) {
+        if (!hasCameraPermission()) {
+            result.error(ErrorClassifier.CODE_PERMISSION_DENIED, "Camera permission not granted", null)
+            return
+        }
+        val registry = textureRegistry
+        if (registry == null) {
+            result.error("camera_unavailable", "Texture registry unavailable", null)
+            return
+        }
+        val mainExecutor = ContextCompat.getMainExecutor(activity)
+        val providerFuture = try {
+            ProcessCameraProvider.getInstance(activity)
+        } catch (error: Throwable) {
+            val code = ErrorClassifier.classify(error, "camera_unavailable")
+            result.error(code, "Camera provider unavailable", null)
+            return
+        }
+
+        providerFuture.addListener(
+            {
+                if (disposed || activity.isFinishing || activity.isDestroyed) {
+                    return@addListener
+                }
+                try {
+                    val provider = providerFuture.get()
+                    cameraProvider = provider
+
+                    val hasBack = try { provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) } catch (_: Exception) { false }
+                    val hasFront = try { provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) } catch (_: Exception) { false }
+                    if (!hasBack && !hasFront) {
+                        result.error("camera_unavailable", "No camera available on this device", null)
+                        return@addListener
+                    }
+
+                    val resolvedLens = when {
+                        requestedLens == "front" && hasFront -> "front"
+                        requestedLens == "back" && hasBack -> "back"
+                        hasBack -> "back"
+                        else -> "front"
+                    }
+                    activeLensFacing = resolvedLens
+                    activeAspectRatio = requestedAspect
+
+                    val selector = if (resolvedLens == "front") {
+                        CameraSelector.DEFAULT_FRONT_CAMERA
+                    } else {
+                        CameraSelector.DEFAULT_BACK_CAMERA
+                    }
+
+                    val aspectStrategy = if (requestedAspect == "16_9") {
+                        AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY
+                    } else {
+                        AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY
+                    }
+                    val resolutionSelector = ResolutionSelector.Builder()
+                        .setAspectRatioStrategy(aspectStrategy)
+                        .build()
+
+                    val textureEntry = activeTextureEntry ?: registry.createSurfaceTexture().also {
+                        activeTextureEntry = it
+                    }
+
+                    val preview = Preview.Builder()
+                        .setResolutionSelector(resolutionSelector)
+                        .build()
+                    val imageCapture = ImageCapture.Builder()
+                        .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                        .setResolutionSelector(resolutionSelector)
+                        .setFlashMode(activeFlashMode)
+                        .build()
+
+                    preview.setSurfaceProvider(mainExecutor) { request ->
+                        val res = request.resolution
+                        lastBufferWidth = res.width
+                        lastBufferHeight = res.height
+
+                        request.setTransformationInfoListener(mainExecutor) { info ->
+                            lastRotationDegrees = info.rotationDegrees
+                            emitTransformEvent(
+                                rotationDegrees = info.rotationDegrees,
+                                isFrontMirror = activeLensFacing == "front",
+                                bufferWidth = res.width,
+                                bufferHeight = res.height,
+                            )
+                        }
+
+                        val st = textureEntry.surfaceTexture()
+                        st.setDefaultBufferSize(res.width, res.height)
+                        activeSurface?.release()
+                        val surface = Surface(st)
+                        activeSurface = surface
+                        request.provideSurface(surface, mainExecutor) {
+                            try {
+                                surface.release()
+                            } catch (_: Exception) {
+                            }
+                            if (activeSurface === surface) {
+                                activeSurface = null
+                            }
+                        }
+                    }
+
+                    provider.unbindAll()
+                    val boundCamera = provider.bindToLifecycle(activity, selector, preview, imageCapture)
+                    activeCamera = boundCamera
+                    activeImageCapture = imageCapture
+
+                    val resInfo = preview.resolutionInfo
+                    val previewWidth = resInfo?.resolution?.width ?: lastBufferWidth
+                    val previewHeight = resInfo?.resolution?.height ?: lastBufferHeight
+                    val rotationDegrees = resInfo?.rotationDegrees ?: boundCamera.cameraInfo.sensorRotationDegrees
+                    lastBufferWidth = previewWidth
+                    lastBufferHeight = previewHeight
+                    lastRotationDegrees = rotationDegrees
+
+                    val zoomState = boundCamera.cameraInfo.zoomState.value
+                    val minZoom = (zoomState?.minZoomRatio ?: 1.0f).toDouble()
+                    val maxZoom = (zoomState?.maxZoomRatio ?: 1.0f).toDouble().coerceAtLeast(minZoom)
+                    val hasFlash = boundCamera.cameraInfo.hasFlashUnit()
+
+                    emitTransformEvent(
+                        rotationDegrees = rotationDegrees,
+                        isFrontMirror = resolvedLens == "front",
+                        bufferWidth = previewWidth,
+                        bufferHeight = previewHeight,
+                    )
+
+                    result.success(
+                        mapOf(
+                            "textureId" to textureEntry.id(),
+                            "previewWidth" to previewWidth,
+                            "previewHeight" to previewHeight,
+                            "rotationDegrees" to rotationDegrees,
+                            "isFrontMirror" to (resolvedLens == "front"),
+                            "hasFront" to hasFront,
+                            "hasBack" to hasBack,
+                            "hasFlash" to hasFlash,
+                            "minZoom" to minZoom,
+                            "maxZoom" to maxZoom,
+                        ),
+                    )
+                } catch (error: Throwable) {
+                    val code = ErrorClassifier.classify(error, "camera_unavailable")
+                    ErrorClassifier.DiagnosticRing.record("overlay_camera", "open", code)
+                    result.error(code, "Could not bind camera", null)
+                }
+            },
+            mainExecutor,
+        )
+    }
+
+    private fun handleBuildEdgeOutline(
+        sourcePath: String,
+        maxEdge: Int,
+        result: MethodChannel.Result,
+    ) {
+        if (sourcePath.isEmpty()) {
+            result.success(mapOf("outlinePath" to null))
+            return
+        }
+        val appContext = activity.applicationContext
+        composeExecutor.execute {
+            val outlinePath = try {
+                OverlayComposeEngine.buildEdgeOutline(appContext, sourcePath, maxEdge)
+            } catch (_: Throwable) {
+                null
+            }
+            postResult(result, mapOf("outlinePath" to outlinePath))
+        }
+    }
+
+    private fun handleCapturePhoto(
+        mirrorHorizontal: Boolean,
+        spaceSaver: Boolean,
+        result: MethodChannel.Result,
+    ) {
+        if (storageGate.isExclusiveActive) {
+            result.success(mapOf("ok" to false, "errorCode" to ErrorClassifier.CODE_RESTORE_IN_PROGRESS))
+            return
+        }
+        val imageCapture = activeImageCapture
+        if (imageCapture == null) {
+            result.success(mapOf("ok" to false, "errorCode" to "camera_unavailable"))
+            return
+        }
+        if (!captureInFlight.compareAndSet(false, true)) {
+            result.success(mapOf("ok" to false, "errorCode" to ErrorClassifier.CODE_BUSY))
+            return
+        }
+
+        val appContext = activity.applicationContext
+        val cacheDir = OverlayComposeEngine.cameraCacheDir(appContext)
+        val rawCaptureFile = File(cacheDir, "cam_${UUID.randomUUID()}.part.jpg")
+        val outputOptions = ImageCapture.OutputFileOptions.Builder(rawCaptureFile).build()
+
+        try {
+            imageCapture.takePicture(
+                outputOptions,
+                ioExecutor,
+                object : ImageCapture.OnImageSavedCallback {
+                    override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                        val payload = try {
+                            commitCapturedPhoto(
+                                context = appContext,
+                                rawCaptureFile = rawCaptureFile,
+                                mirrorHorizontal = mirrorHorizontal,
+                                spaceSaver = spaceSaver,
+                            )
+                        } catch (error: Throwable) {
+                            val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
+                            ErrorClassifier.DiagnosticRing.record("overlay_camera", "capture_commit", code)
+                            mapOf("ok" to false, "errorCode" to code)
+                        } finally {
+                            rawCaptureFile.delete()
+                            captureInFlight.set(false)
+                        }
+                        postResult(result, payload)
+                    }
+
+                    override fun onError(exception: ImageCaptureException) {
+                        rawCaptureFile.delete()
+                        captureInFlight.set(false)
+                        val code = ErrorClassifier.classify(exception, "capture_failed")
+                        ErrorClassifier.DiagnosticRing.record("overlay_camera", "capture", code)
+                        postResult(result, mapOf("ok" to false, "errorCode" to code))
+                    }
+                },
+            )
+        } catch (error: Throwable) {
+            rawCaptureFile.delete()
+            captureInFlight.set(false)
+            val code = ErrorClassifier.classify(error, "capture_failed")
+            result.success(mapOf("ok" to false, "errorCode" to code))
+        }
+    }
+
+    private fun commitCapturedPhoto(
+        context: Context,
+        rawCaptureFile: File,
+        mirrorHorizontal: Boolean,
+        spaceSaver: Boolean,
+    ): Map<String, Any?> {
+        if (!rawCaptureFile.isFile || rawCaptureFile.length() <= 0L) {
+            return mapOf("ok" to false, "errorCode" to "invalid_image")
+        }
+        val photosDir = OverlayComposeEngine.userPhotosDir(context)
+        val usable = photosDir.usableSpace
+        if (usable > 0L && usable < SPACE_SAFETY_MARGIN_BYTES) {
+            return mapOf("ok" to false, "errorCode" to ErrorClassifier.CODE_DISK_FULL)
+        }
+
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(rawCaptureFile.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+            return mapOf("ok" to false, "errorCode" to "invalid_image")
+        }
+
+        val needsSpaceDownscale = spaceSaver && maxOf(bounds.outWidth, bounds.outHeight) > SPACE_SAVER_TRIGGER_EDGE
+        val opId = "cam_${UUID.randomUUID()}"
+        val partFile = File(photosDir, "$opId.part")
+        val finalFile = File(photosDir, "$opId.photo")
+        var committed = false
+
+        try {
+            var pixelsNormalized = false
+            var sha256: String
+            if (mirrorHorizontal || needsSpaceDownscale) {
+                val transformed = reencodeCaptureWithTransform(
+                    sourceFile = rawCaptureFile,
+                    destPartFile = partFile,
+                    mirrorHorizontal = mirrorHorizontal,
+                    maxLongEdge = if (needsSpaceDownscale) SPACE_SAVER_TARGET_EDGE else Int.MAX_VALUE,
+                )
+                if (!transformed) {
+                    sha256 = copyAndHashSynced(rawCaptureFile, partFile)
+                } else {
+                    pixelsNormalized = true
+                    sha256 = ""
+                }
+            } else {
+                sha256 = copyAndHashSynced(rawCaptureFile, partFile)
+            }
+
+            // 原图零损分支绝不覆写 EXIF 方向（resetOrientation = false），像素已转正分支才置 NORMAL
+            val exifModified = OverlayComposeEngine.stampCurrentExif(
+                jpegFile = partFile,
+                resetOrientation = pixelsNormalized,
+            )
+            // 若发生转正重编码或 EXIF 写回修改，须基于最终落盘字节计算 SHA-256 保证 100% 一致
+            if (sha256.isEmpty() || OverlayComposeMath.needsSha256RecomputeAfterExif(exifModified)) {
+                sha256 = MediaFingerprintMath.computeSha256(partFile)
+            }
+
+            storageGate.withSharedAccess {
+                Os.rename(partFile.absolutePath, finalFile.absolutePath)
+            }
+            committed = true
+
+            val record = OverlayComposeEngine.buildPhotoRecordForFile(
+                context = context,
+                file = finalFile,
+                precomputedSha256 = sha256,
+            ) ?: run {
+                finalFile.delete()
+                return mapOf("ok" to false, "errorCode" to "invalid_image")
+            }
+            return mapOf("ok" to true, "record" to record)
+        } finally {
+            if (!committed) partFile.delete()
+        }
+    }
+
+    private fun copyAndHashSynced(source: File, dest: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(COPY_BUFFER_SIZE)
+        BufferedInputStream(FileInputStream(source), COPY_BUFFER_SIZE).use { input ->
+            FileOutputStream(dest).use { out ->
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    out.write(buffer, 0, read)
+                    digest.update(buffer, 0, read)
+                }
+                out.flush()
+                try { out.fd.sync() } catch (_: Exception) {}
+            }
+        }
+        return MediaFingerprintMath.toHex(digest.digest())
+    }
+
+    private fun reencodeCaptureWithTransform(
+        sourceFile: File,
+        destPartFile: File,
+        mirrorHorizontal: Boolean,
+        maxLongEdge: Int,
+    ): Boolean {
+        var decoded: Bitmap? = null
+        var output: Bitmap? = null
+        return try {
+            val srcExif = try { ExifInterface(sourceFile.absolutePath) } catch (_: Exception) { null }
+            val orientation = srcExif?.getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL,
+            ) ?: ExifInterface.ORIENTATION_NORMAL
+            val preserved = linkedMapOf<String, String>()
+            if (srcExif != null) {
+                for (tag in PRESERVED_EXIF_TAGS) {
+                    srcExif.getAttribute(tag)?.trim()?.takeIf { it.isNotEmpty() }?.let { preserved[tag] = it }
+                }
+            }
+
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(sourceFile.absolutePath, bounds)
+            var inSampleSize = 1
+            if (maxLongEdge < Int.MAX_VALUE) {
+                val rawLong = maxOf(bounds.outWidth, bounds.outHeight)
+                while (rawLong / (inSampleSize * 2) >= maxLongEdge) {
+                    inSampleSize *= 2
+                }
+            }
+            decoded = BitmapFactory.decodeFile(
+                sourceFile.absolutePath,
+                BitmapFactory.Options().apply {
+                    this.inSampleSize = inSampleSize
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                },
+            ) ?: return false
+
+            val matrix = Matrix()
+            when (orientation) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+                ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+                ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+                ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+                ExifInterface.ORIENTATION_TRANSPOSE -> {
+                    matrix.postRotate(90f)
+                    matrix.postScale(-1f, 1f)
+                }
+                ExifInterface.ORIENTATION_TRANSVERSE -> {
+                    matrix.postRotate(270f)
+                    matrix.postScale(-1f, 1f)
+                }
+            }
+            if (mirrorHorizontal) {
+                matrix.postScale(-1f, 1f)
+            }
+            val curLong = maxOf(decoded.width, decoded.height)
+            if (maxLongEdge < Int.MAX_VALUE && curLong > maxLongEdge) {
+                val scale = maxLongEdge.toFloat() / curLong.toFloat()
+                matrix.postScale(scale, scale)
+            }
+
+            output = if (matrix.isIdentity) {
+                decoded
+            } else {
+                Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+            }
+            FileOutputStream(destPartFile).use { out ->
+                if (!output.compress(Bitmap.CompressFormat.JPEG, 93, out)) {
+                    destPartFile.delete()
+                    return false
+                }
+                out.flush()
+                try { out.fd.sync() } catch (_: Exception) {}
+            }
+            try {
+                val dstExif = ExifInterface(destPartFile.absolutePath)
+                for ((k, v) in preserved) dstExif.setAttribute(k, v)
+                dstExif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+                dstExif.saveAttributes()
+            } catch (_: Exception) {
+            }
+            true
+        } catch (_: Throwable) {
+            destPartFile.delete()
+            false
+        } finally {
+            try {
+                if (output != null && output !== decoded) output.recycle()
+            } catch (_: Exception) {
+            }
+            try {
+                decoded?.recycle()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun handleComposeRemotePair(
+        leftPath: String,
+        rightPath: String,
+        mode: String,
+        featherWidthRatio: Double?,
+        leftLabel: String?,
+        rightLabel: String?,
+        saveToLibrary: Boolean,
+        result: MethodChannel.Result,
+    ) {
+        val appContext = activity.applicationContext
+        composeExecutor.execute {
+            val outcome = OverlayComposeEngine.composeRemotePair(
+                context = appContext,
+                storageGate = storageGate,
+                leftPath = leftPath,
+                rightPath = rightPath,
+                mode = mode,
+                featherWidthRatio = featherWidthRatio,
+                leftLabel = leftLabel,
+                rightLabel = rightLabel,
+                saveToLibrary = saveToLibrary,
+            )
+            postResult(result, outcome.toMap())
+        }
+    }
+
+    private fun releaseCamera(clearCache: Boolean) {
+        try {
+            cameraProvider?.unbindAll()
+        } catch (_: Exception) {
+        }
+        activeCamera = null
+        activeImageCapture = null
+        try {
+            activeSurface?.release()
+        } catch (_: Exception) {
+        }
+        activeSurface = null
+        try {
+            activeTextureEntry?.release()
+        } catch (_: Exception) {
+        }
+        activeTextureEntry = null
+        if (clearCache) {
+            val appContext = activity.applicationContext
+            composeExecutor.execute {
+                OverlayComposeEngine.clearCameraCache(appContext)
+            }
+        }
+    }
+
+    private fun emitTransformEvent(
+        rotationDegrees: Int,
+        isFrontMirror: Boolean,
+        bufferWidth: Int,
+        bufferHeight: Int,
+    ) {
+        val payload = mapOf(
+            "type" to "transform",
+            "rotationDegrees" to rotationDegrees,
+            "isFrontMirror" to isFrontMirror,
+            "bufferWidth" to bufferWidth,
+            "bufferHeight" to bufferHeight,
+        )
+        mainHandler.post {
+            if (!disposed) {
+                try {
+                    eventSink?.success(payload)
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private fun normalizeLensFacing(raw: String?): String =
+        if (raw?.trim()?.lowercase() == "front") "front" else "back"
+
+    private fun normalizeAspectRatio(raw: String?): String =
+        if (raw?.trim()?.lowercase() == "16_9") "16_9" else "4_3"
+
+    private fun postResult(result: MethodChannel.Result, value: Any?) {
+        mainHandler.post {
+            if (!disposed) {
+                try {
+                    result.success(value)
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+}

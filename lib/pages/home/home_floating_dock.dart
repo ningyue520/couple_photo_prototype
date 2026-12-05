@@ -268,6 +268,7 @@ class HomeTimelineSelectionBar extends StatelessWidget {
     super.key,
     required this.theme,
     required this.selectedCount,
+    this.onCollagePressed,
     this.onBatchEditPressed,
     this.onComparePressed,
     this.onMoveToVaultPressed,
@@ -277,11 +278,15 @@ class HomeTimelineSelectionBar extends StatelessWidget {
 
   final AdaptivePhotoTheme theme;
   final int selectedCount;
+  final VoidCallback? onCollagePressed;
   final VoidCallback? onBatchEditPressed;
   final VoidCallback? onComparePressed;
   final VoidCallback? onMoveToVaultPressed;
   final VoidCallback onMovePressed;
   final VoidCallback onDeletePressed;
+
+  bool get _canCollage =>
+      onCollagePressed != null && selectedCount >= 2 && selectedCount <= 6;
 
   bool get _hasMoreMenu =>
       onComparePressed != null ||
@@ -535,6 +540,47 @@ class HomeTimelineSelectionBar extends StatelessWidget {
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: <Widget>[
+                        if (_canCollage) ...<Widget>[
+                          Semantics(
+                            button: true,
+                            label: '拼图',
+                            child: Tooltip(
+                              message: '高定出片拼图',
+                              child: SpringPressable(
+                                key: const Key('timeline_selection_collage_btn'),
+                                onTap: onCollagePressed!,
+                                borderRadius: btnRadius,
+                                rippleColor: theme.accent,
+                                child: Container(
+                                  padding: EdgeInsets.symmetric(
+                                    horizontal: compact ? 8.5 : 10.5,
+                                    vertical: 7,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    borderRadius:
+                                        BorderRadius.circular(btnRadius),
+                                    color: theme.accent.withValues(
+                                      alpha: theme.isLight ? 0.14 : 0.24,
+                                    ),
+                                    border: Border.all(
+                                      color: theme.accent.withValues(alpha: 0.4),
+                                      width: pack.cardBorderWidth,
+                                    ),
+                                  ),
+                                  child: Text(
+                                    '拼图',
+                                    style: TextStyle(
+                                      fontSize: buttonFontSize,
+                                      fontWeight: FontWeight.w600,
+                                      color: theme.accent,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                          SizedBox(width: buttonGap),
+                        ],
                         Semantics(
                           button: true,
                           label: '移入相册',

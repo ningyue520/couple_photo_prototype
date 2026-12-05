@@ -25,6 +25,15 @@
 -keep class com.withyou.couple_photo_prototype.WithYouWidget2x2Provider { *; }
 -keep class com.withyou.couple_photo_prototype.WithYouWidget4x2Provider { *; }
 -keep class com.withyou.couple_photo_prototype.WithYouWidget4x4Provider { *; }
+-keep class com.withyou.couple_photo_prototype.OverlayCameraController { *; }
+-keep class com.withyou.couple_photo_prototype.OverlayComposeEngine { *; }
+
+# AndroidX CameraX 1.4.2 反射入口与 Camera2 配置保活（严防 R8 Full Mode 裁删 DefaultProvider 构造器）
+-keep class androidx.camera.core.CameraXConfig$Provider { *; }
+-keep class * implements androidx.camera.core.CameraXConfig$Provider { *; }
+-keep class androidx.camera.camera2.Camera2Config$DefaultProvider { *; }
+-keep class androidx.camera.camera2.** { *; }
+-keep class androidx.camera.lifecycle.** { *; }
 
 # AndroidX Room / WorkManager / App Startup 保活（彻底防御 AGP 9.x R8 Full Mode 裁删反射构造器与 Worker/DAO 实现）
 -keep class * extends androidx.room.RoomDatabase { *; }

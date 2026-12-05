@@ -32,6 +32,7 @@ import '../widgets/surface_texture_layer.dart';
 import '../widgets/theme_palette_sheet.dart';
 import '../widgets/widget_studio_sheet.dart';
 import 'album_page.dart';
+import 'editorial_collage_studio_page.dart';
 import 'home/home_floating_dock.dart';
 import 'home/home_header_bar.dart';
 import 'home/home_memories_capsule.dart';
@@ -46,6 +47,7 @@ import 'motion_moments_page.dart';
 import 'photo_compare_page.dart';
 import 'photo_viewer_page.dart';
 import 'quick_triage_page.dart';
+import 'time_frame_camera_page.dart';
 import 'trash_bin_page.dart';
 import 'vault_gate_page.dart';
 
@@ -931,7 +933,7 @@ class _HomeShellPageState extends State<HomeShellPage>
           }
 
           final maxSheetHeight =
-              (MediaQuery.sizeOf(sheetCtx).height * 0.85).clamp(240.0, 520.0);
+              (MediaQuery.sizeOf(sheetCtx).height * 0.85).clamp(240.0, 580.0);
           return SafeArea(
             child: Padding(
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
@@ -1000,6 +1002,66 @@ class _HomeShellPageState extends State<HomeShellPage>
                               color: theme.accent,
                             ),
                             onTap: () => popChoice('import_photos'),
+                          ),
+                          Divider(height: 1, color: theme.dividerColor),
+                          ListTile(
+                            key: const Key('plus_action_time_frame_camera'),
+                            leading: Icon(
+                              Icons.camera_enhance_outlined,
+                              color: theme.accent,
+                            ),
+                            title: Text(
+                              '跨时空同框拍摄',
+                              style: AppTheme.bodyStyle.copyWith(
+                                color: theme.textPrimary,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            subtitle: Text(
+                              '叠影轮廓与情侣姿势，隔空或故地同框',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: AppTheme.secondaryMetaStyle.copyWith(
+                                fontSize: 12,
+                                color: theme.textSecondary,
+                              ),
+                            ),
+                            trailing: Icon(
+                              Icons.chevron_right_rounded,
+                              size: 18,
+                              color: theme.textSecondary,
+                            ),
+                            onTap: () => popChoice('time_frame_camera'),
+                          ),
+                          Divider(height: 1, color: theme.dividerColor),
+                          ListTile(
+                            key: const Key('plus_action_editorial_collage'),
+                            leading: Icon(
+                              Icons.auto_awesome_mosaic_outlined,
+                              color: theme.accent,
+                            ),
+                            title: Text(
+                              '高定出片拼图',
+                              style: AppTheme.bodyStyle.copyWith(
+                                color: theme.textPrimary,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            subtitle: Text(
+                              '极简杂志、35mm胶片、拍立得与旧照柔光同框',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: AppTheme.secondaryMetaStyle.copyWith(
+                                fontSize: 12,
+                                color: theme.textSecondary,
+                              ),
+                            ),
+                            trailing: Icon(
+                              Icons.chevron_right_rounded,
+                              size: 18,
+                              color: theme.textSecondary,
+                            ),
+                            onTap: () => popChoice('editorial_collage'),
                           ),
                           Divider(height: 1, color: theme.dividerColor),
                           ListTile(
@@ -1078,6 +1140,19 @@ class _HomeShellPageState extends State<HomeShellPage>
       if (!mounted) return;
       if (action == 'import_photos') {
         await _runLocalPickerImportFlow(theme);
+      } else if (action == 'time_frame_camera') {
+        await openTimeFrameCameraPage(
+          context,
+          theme: theme,
+          libraryStore: widget.libraryStore,
+          initialTargetAlbumId: _resolvePreferredImportAlbumId(),
+        );
+      } else if (action == 'editorial_collage') {
+        await openEditorialCollageStudioPage(
+          context,
+          theme: theme,
+          libraryStore: widget.libraryStore,
+        );
       } else if (action == 'capture_photo') {
         await _runQuickCaptureFlow(theme);
       } else if (action == 'new_album') {
@@ -1601,6 +1676,23 @@ class _HomeShellPageState extends State<HomeShellPage>
     );
   }
 
+  Future<void> _collageSelectedTimelinePhotos(
+    List<LibraryPhotoEntry> allEntries,
+    AdaptivePhotoTheme theme,
+  ) async {
+    final selectedEntries = allEntries
+        .where((e) => _selectedCompositeKeys.contains(_compositeKey(e)))
+        .toList(growable: false);
+    if (selectedEntries.length < 2 || selectedEntries.length > 6) return;
+    V3HapticsBridge.trigger('light_tap');
+    await openEditorialCollageStudioPage(
+      context,
+      theme: theme,
+      libraryStore: widget.libraryStore,
+      initialEntries: selectedEntries,
+    );
+  }
+
   Future<void> _compareSelectedTimelinePhotos(
     List<LibraryPhotoEntry> allEntries,
     AdaptivePhotoTheme theme,
@@ -2120,6 +2212,11 @@ class _HomeShellPageState extends State<HomeShellPage>
                         ? HomeTimelineSelectionBar(
                             theme: theme,
                             selectedCount: _selectedCompositeKeys.length,
+                            onCollagePressed: () =>
+                                _collageSelectedTimelinePhotos(
+                                  allEntries,
+                                  theme,
+                                ),
                             onComparePressed: () =>
                                 _compareSelectedTimelinePhotos(
                                   allEntries,

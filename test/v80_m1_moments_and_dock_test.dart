@@ -489,17 +489,49 @@ void main() {
       );
       await _pumpFrames(tester, 400);
 
-      // 切换至「拾光」Tab
+      // 切换至「拾光」Tab（默认进入方案 C 单行周日历，一屏全览且零黑底 +N 药丸）
       await tester.tap(find.byKey(const Key('dock_tab_moments')));
       await _pumpFrames(tester, 420);
       expect(find.byKey(const Key('moments_calendar_card')), findsOneWidget);
+      expect(find.byKey(const Key('moments_calendar_week_grid')), findsOneWidget);
+      expect(find.byKey(const Key('moments_calendar_month_grid')), findsNothing);
 
-      // 今天有 2 张照片：月历格子应呈现 +1 等宽角标，下方胶片横带展示 2 张照片与「放映这一天」
-      expect(find.text('+1'), findsOneWidget);
+      // 方案 B：今天有 2 张照片，不再出现黑底 +1 药丸，改为右上角 4.5dp 迷你温润白点
+      final now = DateTime.now();
+      final todayKey =
+          '${now.year.toString().padLeft(4, '0')}.'
+          '${now.month.toString().padLeft(2, '0')}.'
+          '${now.day.toString().padLeft(2, '0')}';
+      expect(find.text('+1'), findsNothing);
+      expect(
+        find.byKey(ValueKey<String>('moments_day_multi_dot_$todayKey')),
+        findsOneWidget,
+      );
       expect(find.byKey(const Key('moments_selected_day_strip')), findsOneWidget);
       expect(find.byKey(const Key('moments_play_day_btn')), findsOneWidget);
 
-      // 切换「仅看有照」筛选不报错
+      // 方案 C：点顶部月刊号展开完整月视图，再点底部微拉手收起回周日历
+      await tester.tap(find.byKey(const Key('moments_calendar_expand_toggle')));
+      await _pumpFrames(tester, 360);
+      expect(find.byKey(const Key('moments_calendar_month_grid')), findsOneWidget);
+      expect(find.byKey(const Key('moments_calendar_week_grid')), findsNothing);
+
+      // 月视图翻月与「今」快速回跳
+      await tester.tap(find.byKey(const Key('moments_calendar_prev_month')));
+      await _pumpFrames(tester, 240);
+      await tester.tap(find.byKey(const Key('moments_calendar_today_btn')));
+      await _pumpFrames(tester, 240);
+
+      // 点底部极细拉手收起月视图回周日历，再测翻周
+      await tester.tap(find.byKey(const Key('moments_calendar_drawer_handle')));
+      await _pumpFrames(tester, 360);
+      expect(find.byKey(const Key('moments_calendar_week_grid')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('moments_calendar_prev_month')));
+      await _pumpFrames(tester, 200);
+      await tester.tap(find.byKey(const Key('moments_calendar_today_btn')));
+      await _pumpFrames(tester, 200);
+
+      // 切换「有照」筛选不报错
       await tester.tap(
         find.byKey(const Key('moments_calendar_only_photos_toggle')),
       );

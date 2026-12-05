@@ -70,6 +70,7 @@ class MainActivity : FlutterFragmentActivity() {
     private val mediaImport by lazy { MediaImportController(this, storageGate) }
     private val localGallery by lazy { LocalMediaGalleryController(this) }
     private val ritualsWidget by lazy { RitualsWidgetController(this, storageGate) }
+    private val overlayCamera by lazy { OverlayCameraController(this, storageGate) }
     private val audioImport by lazy {
         AudioImportController(this) { block -> storageGate.withSharedAccess(block) }
     }
@@ -585,6 +586,18 @@ class MainActivity : FlutterFragmentActivity() {
         MethodChannel(messenger, RitualsWidgetController.METHOD_CHANNEL).setMethodCallHandler { call, result ->
             ritualsWidget.onMethodCall(call, result)
         }
+        overlayCamera.attachTextureRegistry(flutterEngine.renderer)
+        MethodChannel(messenger, OverlayCameraController.METHOD_CHANNEL).setMethodCallHandler { call, result ->
+            overlayCamera.onMethodCall(call, result)
+        }
+        EventChannel(messenger, OverlayCameraController.EVENT_CHANNEL).setStreamHandler(object : EventChannel.StreamHandler {
+            override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                overlayCamera.setEventSink(events)
+            }
+            override fun onCancel(arguments: Any?) {
+                overlayCamera.setEventSink(null)
+            }
+        })
     }
 
     private fun dispatchEnterStorageFreeze(result: MethodChannel.Result) {
@@ -761,6 +774,7 @@ class MainActivity : FlutterFragmentActivity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (localGallery.onRequestPermissionsResult(requestCode, permissions, grantResults)) return
         if (ritualsWidget.onRequestPermissionsResult(requestCode, permissions, grantResults)) return
+        if (overlayCamera.onRequestPermissionsResult(requestCode, permissions, grantResults)) return
         postcardExport.onRequestPermissionsResult(requestCode, grantResults)
     }
 
@@ -1129,6 +1143,7 @@ class MainActivity : FlutterFragmentActivity() {
         unregisterTilt()
         interruptPlayback()
         motionPlayer?.pauseActive()
+        overlayCamera.onHostPaused()
         mediaImport.onHostPaused()
         audioImport.onHostPaused()
         backupArchive.onHostPaused()
@@ -1151,6 +1166,7 @@ class MainActivity : FlutterFragmentActivity() {
         mediaImport.dispose()
         localGallery.dispose()
         ritualsWidget.dispose()
+        overlayCamera.dispose()
         audioImport.dispose()
         postcardExport.dispose()
         backupArchive.dispose()

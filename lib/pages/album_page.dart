@@ -26,6 +26,7 @@ import '../widgets/silk_shader_canvas.dart';
 import '../widgets/spring_pressable.dart';
 import '../widgets/surface_texture_layer.dart';
 import 'album/desk_album_layout.dart';
+import 'editorial_collage_studio_page.dart';
 import 'local_media_picker_page.dart';
 import 'memory_player_page.dart';
 import 'photo_compare_page.dart';
@@ -2257,11 +2258,31 @@ class _AlbumPageState extends State<AlbumPage> {
     }
   }
 
+  Future<void> _openCollageForSelected(
+    AlbumModel album,
+    AdaptivePhotoTheme theme,
+  ) async {
+    if (_selectedPhotoIds.length < 2 || _selectedPhotoIds.length > 6) return;
+    final entries = album.photos
+        .where((p) => _selectedPhotoIds.contains(p.id))
+        .map((p) => LibraryPhotoEntry(album: album, photo: p))
+        .toList(growable: false);
+    if (entries.length < 2) return;
+    V3HapticsBridge.trigger('light_tap');
+    await openEditorialCollageStudioPage(
+      context,
+      theme: theme,
+      libraryStore: widget.libraryStore,
+      initialEntries: entries,
+    );
+  }
+
   Widget _buildSelectionBottomBar(
     AlbumModel album,
     AdaptivePhotoTheme theme,
   ) {
     final count = _selectedPhotoIds.length;
+    final canCollage = count >= 2 && count <= 6;
     final compact = MediaQuery.sizeOf(context).width <= 350;
     final buttonHPad = compact ? 9.5 : 12.0;
     final buttonFontSize = compact ? 11.8 : 12.5;
@@ -2317,6 +2338,47 @@ class _AlbumPageState extends State<AlbumPage> {
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: <Widget>[
+                        if (canCollage) ...<Widget>[
+                          Semantics(
+                            button: true,
+                            label: '拼图',
+                            child: Tooltip(
+                              message: '高定出片拼图',
+                              child: SpringPressable(
+                                key: const Key('album_selection_collage_btn'),
+                                onTap: () =>
+                                    _openCollageForSelected(album, theme),
+                                borderRadius: 999,
+                                rippleColor: theme.accent,
+                                child: Container(
+                                  padding: EdgeInsets.symmetric(
+                                    horizontal: compact ? 8.5 : 10.5,
+                                    vertical: 7,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    borderRadius: BorderRadius.circular(999),
+                                    color: theme.accent.withValues(
+                                      alpha: theme.isLight ? 0.14 : 0.24,
+                                    ),
+                                    border: Border.all(
+                                      color: theme.accent.withValues(alpha: 0.4),
+                                      width: theme.cardBorderWidth,
+                                    ),
+                                  ),
+                                  child: Text(
+                                    '拼图',
+                                    style: TextStyle(
+                                      fontSize: buttonFontSize,
+                                      fontWeight: FontWeight.w600,
+                                      color: theme.accent,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                          SizedBox(width: buttonGap),
+                        ],
                         Semantics(
                           button: true,
                           label: '移入相册',

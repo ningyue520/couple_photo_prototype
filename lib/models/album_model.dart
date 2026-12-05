@@ -138,9 +138,13 @@ class PhotoItem {
     this.motionRotation,
     this.fileSizeBytes,
     this.capturedAtEpochMs,
+    this.pairedOriginPhotoId,
+    this.pairKind,
   });
 
   static const int currentPaletteVersion = 2;
+  static const String pairKindTimeRevisit = 'time_revisit';
+  static const String pairKindRemoteComposite = 'remote_composite';
 
   final String id;
   final String assetPath;
@@ -177,6 +181,11 @@ class PhotoItem {
   final int? motionRotation;
   final int? fileSizeBytes;
   final int? capturedAtEpochMs;
+  final String? pairedOriginPhotoId;
+  final String? pairKind;
+
+  bool get hasPairedOrigin =>
+      pairedOriginPhotoId != null && pairedOriginPhotoId!.trim().isNotEmpty;
 
   PhotoMediaType get resolvedMediaType => PhotoMediaType.fromStorage(mediaType);
 
@@ -266,6 +275,9 @@ class PhotoItem {
     int? motionRotation,
     int? fileSizeBytes,
     int? capturedAtEpochMs,
+    String? pairedOriginPhotoId,
+    String? pairKind,
+    bool clearPair = false,
   }) {
     return PhotoItem(
       id: id ?? this.id,
@@ -303,6 +315,10 @@ class PhotoItem {
       motionRotation: motionRotation ?? this.motionRotation,
       fileSizeBytes: fileSizeBytes ?? this.fileSizeBytes,
       capturedAtEpochMs: capturedAtEpochMs ?? this.capturedAtEpochMs,
+      pairedOriginPhotoId: clearPair
+          ? null
+          : (pairedOriginPhotoId ?? this.pairedOriginPhotoId),
+      pairKind: clearPair ? null : (pairKind ?? this.pairKind),
     );
   }
 
@@ -342,6 +358,10 @@ class PhotoItem {
     'motionRotation': ?motionRotation,
     'fileSizeBytes': ?fileSizeBytes,
     'capturedAtEpochMs': ?capturedAtEpochMs,
+    if (pairedOriginPhotoId != null && pairedOriginPhotoId!.trim().isNotEmpty)
+      'pairedOriginPhotoId': pairedOriginPhotoId!.trim(),
+    if (pairKind != null && pairKind!.trim().isNotEmpty)
+      'pairKind': pairKind!.trim(),
   };
 
   factory PhotoItem.fromJson(Map<String, dynamic> json) {
@@ -415,6 +435,16 @@ class PhotoItem {
           : null,
       capturedAtEpochMs: json['capturedAtEpochMs'] is num
           ? (json['capturedAtEpochMs'] as num).toInt()
+          : null,
+      pairedOriginPhotoId:
+          json['pairedOriginPhotoId'] is String &&
+              (json['pairedOriginPhotoId'] as String).trim().isNotEmpty
+          ? (json['pairedOriginPhotoId'] as String).trim()
+          : null,
+      pairKind:
+          json['pairKind'] is String &&
+              (json['pairKind'] as String).trim().isNotEmpty
+          ? (json['pairKind'] as String).trim()
           : null,
     );
   }

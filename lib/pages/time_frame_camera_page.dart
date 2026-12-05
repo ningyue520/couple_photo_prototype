@@ -1,0 +1,1581 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:material_ui/material_ui.dart';
+
+import '../data/couple_pose_guides.dart';
+import '../models/album_model.dart';
+import '../services/album_library_store.dart';
+import '../services/diagnostic_log_service.dart';
+import '../services/local_media_gallery_service.dart';
+import '../services/overlay_camera_service.dart';
+import '../services/tilt_sensor_service.dart';
+import '../theme/app_theme.dart';
+import '../theme/theme_typography.dart';
+import '../utils/image_providers.dart';
+import '../widgets/glass_toast.dart';
+import '../widgets/spring_pressable.dart';
+import '../widgets/time_frame_result_sheet.dart';
+
+/// 打开「跨时空同框」CameraX 叠影相机页；若本次拍摄并成功保存至少一张照片返回 `true`。
+Future<bool> openTimeFrameCameraPage(
+  BuildContext context, {
+  required AdaptivePhotoTheme theme,
+  required AlbumLibraryStore libraryStore,
+  PhotoItem? initialReferencePhoto,
+  String? initialTargetAlbumId,
+  OverlayCameraService? cameraService,
+}) async {
+  final saved = await Navigator.of(context).push<bool>(
+    MaterialPageRoute<bool>(
+      builder: (_) => TimeFrameCameraPage(
+        theme: theme,
+        libraryStore: libraryStore,
+        initialReferencePhoto: initialReferencePhoto,
+        initialTargetAlbumId: initialTargetAlbumId,
+        cameraService: cameraService,
+      ),
+    ),
+  );
+  return saved == true;
+}
+
+class TimeFrameCameraPage extends StatefulWidget {
+  const TimeFrameCameraPage({
+    super.key,
+    required this.theme,
+    required this.libraryStore,
+    this.initialReferencePhoto,
+    this.initialTargetAlbumId,
+    this.cameraService,
+  });
+
+  final AdaptivePhotoTheme theme;
+  final AlbumLibraryStore libraryStore;
+  final PhotoItem? initialReferencePhoto;
+  final String? initialTargetAlbumId;
+  final OverlayCameraService? cameraService;
+
+  @override
+  State<TimeFrameCameraPage> createState() => _TimeFrameCameraPageState();
+}
+
+class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
+    with WidgetsBindingObserver {
+  late final OverlayCameraService _camera;
+
+  CameraPermissionResult? _permission;
+  CameraPreviewSession? _session;
+  StreamSubscription<CameraTransformEvent>? _transformSub;
+  bool _initializing = true;
+  bool _capturing = false;
+  bool _buildingOutline = false;
+  bool _savedAny = false;
+  bool _awaitingSettings = false;
+  bool _cameraClosedForBackground = false;
+
+  String _lensFacing = OverlayCameraService.lensBack;
+  String _flashMode = OverlayCameraService.flashOff;
+  int _timerSeconds = 0; // 0 | 3 | 5
+  int _countdownRemaining = 0;
+  Timer? _countdownTimer;
+
+  // 叠影与轮廓控制状态
+  PhotoItem? _referencePhoto;
+  double _overlayOpacity = 0.42; // 15% - 75%
+  bool _useEdgeOutline = false;
+  bool _mirrorOverlay = false;
+  bool _comparingRaw = false;
+  double _overlayScale = 1.0;
+  Offset _overlayOffset = Offset.zero;
+  double _gestureStartScale = 1.0;
+  Offset _gestureStartOffset = Offset.zero;
+  Offset _gestureStartFocal = Offset.zero;
+  final Map<String, String> _outlineCache = <String, String>{};
+
+  // 24 套情侣姿势引导
+  bool _poseDrawerOpen = false;
+  CouplePoseCategory? _poseCategory;
+  CouplePoseGuide? _selectedPose;
+
+  // 对焦框反馈
+  Offset? _focusPoint;
+  Timer? _focusTimer;
+
+  // 水平仪（复用 TiltSensorService ±1.5° 微震吸附）
+  double _levelDegrees = 0.0;
+  bool _isLevelAligned = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _camera = widget.cameraService ?? OverlayCameraService.instance;
+    _referencePhoto = widget.initialReferencePhoto;
+    TiltSensorService.instance.attach();
+    TiltSensorService.instance.tilt.addListener(_onTiltUpdated);
+    unawaited(_bootstrapCamera());
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _countdownTimer?.cancel();
+    _focusTimer?.cancel();
+    _transformSub?.cancel();
+    TiltSensorService.instance.tilt.removeListener(_onTiltUpdated);
+    TiltSensorService.instance.detach();
+    unawaited(_camera.closeCamera());
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      _cancelCountdown();
+      if (_session != null) {
+        _cameraClosedForBackground = true;
+        _transformSub?.cancel();
+        _transformSub = null;
+        _outlineCache.clear();
+        setState(() {
+          _session = null;
+          _useEdgeOutline = false;
+        });
+        unawaited(_camera.closeCamera());
+      }
+    } else if (state == AppLifecycleState.resumed) {
+      if (_awaitingSettings) {
+        _awaitingSettings = false;
+        unawaited(_bootstrapCamera());
+      } else if (_cameraClosedForBackground && _permission?.granted == true) {
+        _cameraClosedForBackground = false;
+        unawaited(_openPreviewSession());
+      }
+    }
+  }
+
+  void _onTiltUpdated() {
+    if (!mounted) return;
+    final dx = TiltSensorService.instance.tilt.value.dx;
+    final deg = (dx * 30.0).clamp(-45.0, 45.0);
+    final aligned = deg.abs() <= 1.5;
+    if (aligned && !_isLevelAligned) {
+      V3HapticsBridge.trigger('light_tap');
+    }
+    if ((deg - _levelDegrees).abs() >= 0.2 || aligned != _isLevelAligned) {
+      setState(() {
+        _levelDegrees = deg;
+        _isLevelAligned = aligned;
+      });
+    }
+  }
+
+  Future<void> _bootstrapCamera() async {
+    setState(() => _initializing = true);
+    var perm = await _camera.checkPermission();
+    if (!mounted) return;
+    if (!perm.granted && !perm.permanentlyDenied) {
+      perm = await _camera.requestPermission();
+      if (!mounted) return;
+    }
+    setState(() => _permission = perm);
+    if (!perm.granted) {
+      setState(() => _initializing = false);
+      return;
+    }
+    await _openPreviewSession();
+  }
+
+  Future<void> _openPreviewSession() async {
+    setState(() => _initializing = true);
+    final session = await _camera.openCamera(lensFacing: _lensFacing);
+    if (!mounted) return;
+    _transformSub?.cancel();
+    if (session != null) {
+      _transformSub = _camera.watchTransformEvents().listen((event) {
+        if (!mounted || _session == null) return;
+        setState(() {
+          _session = _session!.copyWith(
+            rotationDegrees: event.rotationDegrees,
+            isFrontMirror: event.isFrontMirror,
+            previewWidth: event.bufferWidth > 0 ? event.bufferWidth : null,
+            previewHeight: event.bufferHeight > 0 ? event.bufferHeight : null,
+          );
+        });
+      });
+    }
+    setState(() {
+      _session = session;
+      _initializing = false;
+    });
+  }
+
+  Future<void> _retryPermissionOrSettings() async {
+    V3HapticsBridge.trigger('light_tap');
+    if (_permission?.permanentlyDenied == true) {
+      _awaitingSettings = true;
+      final opened = await LocalMediaGalleryService.instance.openAppSettings();
+      if (opened || !mounted) return;
+      _awaitingSettings = false;
+    }
+    await _bootstrapCamera();
+  }
+
+  Future<void> _switchLens() async {
+    if (_session == null || _capturing) return;
+    V3HapticsBridge.trigger('light_tap');
+    final next = _lensFacing == OverlayCameraService.lensBack
+        ? OverlayCameraService.lensFront
+        : OverlayCameraService.lensBack;
+    final switched = await _camera.switchLens(lensFacing: next);
+    if (!mounted || switched == null) return;
+    setState(() {
+      _lensFacing = next;
+      _session = switched;
+    });
+  }
+
+  Future<void> _cycleFlashMode() async {
+    if (_session == null || !_session!.hasFlash) return;
+    V3HapticsBridge.trigger('light_tap');
+    final next = switch (_flashMode) {
+      OverlayCameraService.flashOff => OverlayCameraService.flashAuto,
+      OverlayCameraService.flashAuto => OverlayCameraService.flashOn,
+      _ => OverlayCameraService.flashOff,
+    };
+    final ok = await _camera.setFlashMode(mode: next);
+    if (!mounted) return;
+    if (ok) {
+      setState(() => _flashMode = next);
+    }
+  }
+
+  void _cycleTimerSeconds() {
+    V3HapticsBridge.trigger('light_tap');
+    setState(() {
+      _timerSeconds = switch (_timerSeconds) {
+        0 => 3,
+        3 => 5,
+        _ => 0,
+      };
+    });
+  }
+
+  Future<String?> _resolveValidCachedOutlinePath(String sourcePath) async {
+    final cached = _outlineCache[sourcePath];
+    if (cached == null || cached.trim().isEmpty) return null;
+    if (!await File(cached).exists()) {
+      _outlineCache.remove(sourcePath);
+      return null;
+    }
+    return cached;
+  }
+
+  Future<void> _toggleEdgeOutline() async {
+    final ref = _referencePhoto;
+    if (ref == null) return;
+    V3HapticsBridge.trigger('light_tap');
+    if (_useEdgeOutline) {
+      setState(() => _useEdgeOutline = false);
+      return;
+    }
+    final existing = await _resolveValidCachedOutlinePath(ref.assetPath);
+    if (!mounted) return;
+    if (existing != null) {
+      setState(() => _useEdgeOutline = true);
+      return;
+    }
+    setState(() => _buildingOutline = true);
+    final outlinePath = await _camera.buildEdgeOutline(
+      sourcePath: ref.assetPath,
+      maxEdge: 640,
+    );
+    final outlineReady =
+        outlinePath != null &&
+        outlinePath.isNotEmpty &&
+        await File(outlinePath).exists();
+    if (!mounted) return;
+    setState(() {
+      _buildingOutline = false;
+      if (outlineReady) {
+        _outlineCache[ref.assetPath] = outlinePath;
+        _useEdgeOutline = true;
+      } else {
+        GlassToast.show(
+          context,
+          '暂未能提取轮廓线稿，已保持半透明叠影',
+          theme: widget.theme,
+          icon: Icons.info_outline_rounded,
+        );
+      }
+    });
+  }
+
+  void _resetOverlayTransform() {
+    V3HapticsBridge.trigger('light_tap');
+    setState(() {
+      _overlayScale = 1.0;
+      _overlayOffset = Offset.zero;
+      _mirrorOverlay = false;
+    });
+  }
+
+  void _onShutterPressed() {
+    if (_session == null || _capturing) return;
+    if (_countdownRemaining > 0) {
+      _cancelCountdown();
+      return;
+    }
+    if (_timerSeconds > 0) {
+      V3HapticsBridge.trigger('light_tap');
+      setState(() => _countdownRemaining = _timerSeconds);
+      _countdownTimer?.cancel();
+      _countdownTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+        if (!mounted) {
+          timer.cancel();
+          return;
+        }
+        if (_countdownRemaining <= 1) {
+          timer.cancel();
+          setState(() => _countdownRemaining = 0);
+          unawaited(_executeCapture());
+        } else {
+          V3HapticsBridge.trigger('light_tap');
+          setState(() => _countdownRemaining -= 1);
+        }
+      });
+      return;
+    }
+    unawaited(_executeCapture());
+  }
+
+  void _cancelCountdown() {
+    _countdownTimer?.cancel();
+    _countdownTimer = null;
+    if (mounted && _countdownRemaining > 0) {
+      setState(() => _countdownRemaining = 0);
+    }
+  }
+
+  Future<void> _executeCapture() async {
+    if (_capturing || _session == null) return;
+    V3HapticsBridge.trigger('glass_switch');
+    setState(() => _capturing = true);
+    try {
+      final result = await _camera.capturePhoto(
+        mirrorHorizontal:
+            _lensFacing == OverlayCameraService.lensFront && _mirrorOverlay,
+        spaceSaver: widget.libraryStore.spaceSaverEnabled,
+      );
+      if (!mounted) return;
+      if (!result.ok || result.record == null) {
+        GlassToast.show(
+          context,
+          DiagnosticLogService.describeStructuredError(result.errorCode),
+          theme: widget.theme,
+          icon: Icons.error_outline_rounded,
+        );
+        return;
+      }
+
+      final outcome = await showTimeFrameResultSheet(
+        context,
+        theme: widget.theme,
+        libraryStore: widget.libraryStore,
+        capturedRecord: result.record!,
+        referencePhoto: _referencePhoto,
+        initialTargetAlbumId: widget.initialTargetAlbumId,
+        cameraService: _camera,
+      );
+      if (!mounted) return;
+      if (outcome?.saved == true) {
+        _savedAny = true;
+        GlassToast.show(
+          context,
+          '已收录进相册',
+          theme: widget.theme,
+          icon: Icons.check_circle_outline_rounded,
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _capturing = false);
+      }
+    }
+  }
+
+  /// 打开公开相册参考底图选择面板（严格仅展示公开活跃照片，绝不露出暗室与回收站）。
+  Future<void> _openReferencePhotoPicker() async {
+    V3HapticsBridge.trigger('light_tap');
+    final trashedIds = widget.libraryStore.trashItems
+        .expand((item) => item.allPhotos)
+        .map((photo) => photo.id)
+        .toSet();
+    final publicEntries = widget.libraryStore.orderedPhotoEntries
+        .where((entry) {
+          final p = entry.photo;
+          if (trashedIds.contains(p.id)) return false;
+          final normalized = p.assetPath.replaceAll('\\', '/').toLowerCase();
+          if (normalized.contains('/private_vault/') ||
+              normalized.contains('/vault_media/') ||
+              normalized.endsWith('.wyv')) {
+            return false;
+          }
+          return true;
+        })
+        .toList(growable: false);
+
+    final chosen = await showModalBottomSheet<PhotoItem?>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      barrierColor: const Color(0x661C1917),
+      builder: (sheetCtx) => _PublicReferencePhotoSheet(
+        theme: widget.theme,
+        entries: publicEntries,
+        selectedPhotoId: _referencePhoto?.id,
+      ),
+    );
+    if (!mounted) return;
+    if (chosen == null) return;
+    if (chosen.id == '__clear_ref__') {
+      setState(() {
+        _referencePhoto = null;
+        _useEdgeOutline = false;
+        _overlayScale = 1.0;
+        _overlayOffset = Offset.zero;
+      });
+      return;
+    }
+    setState(() {
+      _referencePhoto = chosen;
+      _useEdgeOutline = false;
+      _overlayScale = 1.0;
+      _overlayOffset = Offset.zero;
+    });
+  }
+
+  void _handleTapFocus(TapUpDetails details, Size viewportSize) {
+    if (_session == null || viewportSize.width <= 0 || viewportSize.height <= 0) {
+      return;
+    }
+    final local = details.localPosition;
+    final nx = (local.dx / viewportSize.width).clamp(0.0, 1.0);
+    final ny = (local.dy / viewportSize.height).clamp(0.0, 1.0);
+    unawaited(_camera.focusAt(x: nx, y: ny));
+    setState(() => _focusPoint = local);
+    _focusTimer?.cancel();
+    _focusTimer = Timer(const Duration(milliseconds: 900), () {
+      if (mounted) setState(() => _focusPoint = null);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = widget.theme;
+    final hasCamera = _session != null;
+    final permissionDenied = _permission != null && !_permission!.granted;
+
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        Navigator.of(context).pop(_savedAny);
+      },
+      child: Scaffold(
+        key: const Key('time_frame_camera_page'),
+        backgroundColor: hasCamera ? const Color(0xFF0E0D0C) : theme.canvasBase,
+        body: SafeArea(
+          child: _initializing
+              ? Center(
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: theme.accent,
+                  ),
+                )
+              : (permissionDenied || !hasCamera)
+              ? _buildUnavailableState(theme, permissionDenied: permissionDenied)
+              : _buildLiveCameraStage(theme),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildUnavailableState(
+    AdaptivePhotoTheme theme, {
+    required bool permissionDenied,
+  }) {
+    final isPerm = _permission?.permanentlyDenied == true;
+    return Column(
+      children: <Widget>[
+        Align(
+          alignment: Alignment.centerLeft,
+          child: Padding(
+            padding: const EdgeInsets.all(8),
+            child: IconButton(
+              key: const Key('camera_close_btn'),
+              onPressed: () => Navigator.of(context).pop(_savedAny),
+              icon: Icon(Icons.close_rounded, color: theme.textPrimary),
+            ),
+          ),
+        ),
+        Expanded(
+          child: Center(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(24),
+              child: Container(
+                key: const Key('camera_unavailable_card'),
+                constraints: const BoxConstraints(maxWidth: 360),
+                padding: const EdgeInsets.all(22),
+                decoration: BoxDecoration(
+                  color: theme.paperFrameBg,
+                  borderRadius: BorderRadius.circular(22),
+                  border: Border.all(color: theme.cardBorderColor, width: 0.6),
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Container(
+                      width: 48,
+                      height: 48,
+                      decoration: BoxDecoration(
+                        color: theme.surfaceSecondary,
+                        shape: BoxShape.circle,
+                      ),
+                      child: Icon(
+                        Icons.camera_alt_outlined,
+                        size: 24,
+                        color: theme.accent,
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    Text(
+                      permissionDenied ? '需要相机权限以开启跨时空同框' : '当前设备暂未能打开相机',
+                      textAlign: TextAlign.center,
+                      style: ThemeTypography.sectionHeadingStyle(
+                        color: theme.textPrimary,
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      permissionDenied
+                          ? (isPerm
+                                ? '相机权限已被关闭，可前往系统设置开启后继续使用叠影重拍与 24 套情侣姿势引导。'
+                                : '授权后可使用实时半透明叠影、Sobel 白轮廓线稿与水平仪，100% 本地离线拍摄。')
+                          : '未检测到可用摄像头或硬件正被占用，请关闭其他相机应用后重试。',
+                      textAlign: TextAlign.center,
+                      style: ThemeTypography.bodyStyle(
+                        color: theme.textSecondary,
+                        fontSize: 13,
+                        height: 1.5,
+                      ),
+                    ),
+                    const SizedBox(height: 18),
+                    SizedBox(
+                      width: double.infinity,
+                      child: SpringPressable(
+                        key: const Key('camera_retry_permission_btn'),
+                        onTap: permissionDenied
+                            ? _retryPermissionOrSettings
+                            : _openPreviewSession,
+                        borderRadius: 999,
+                        rippleColor: theme.accent,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(vertical: 11),
+                          decoration: BoxDecoration(
+                            color: theme.controlActiveBg,
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          alignment: Alignment.center,
+                          child: Text(
+                            permissionDenied
+                                ? (isPerm ? '前往系统设置开启' : '授予相机权限')
+                                : '重试打开相机',
+                            style: ThemeTypography.bodyStyle(
+                              color: theme.controlActiveFg,
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    TextButton(
+                      onPressed: () => Navigator.of(context).pop(_savedAny),
+                      child: Text(
+                        '返回相册',
+                        style: ThemeTypography.metaStyle(
+                          color: theme.textSecondary,
+                          fontSize: 13,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildLiveCameraStage(AdaptivePhotoTheme theme) {
+    final session = _session!;
+    final ref = _referencePhoto;
+    final outlinePath = ref != null ? _outlineCache[ref.assetPath] : null;
+    final quarterTurns = ((session.rotationDegrees % 360) + 360) % 360 ~/ 90;
+    final isSwappedDims = quarterTurns.isOdd;
+    final displayW =
+        (isSwappedDims ? session.previewHeight : session.previewWidth)
+            .toDouble();
+    final displayH =
+        (isSwappedDims ? session.previewWidth : session.previewHeight)
+            .toDouble();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        // 顶栏极简操控条
+        _buildTopControls(theme, session),
+        // 中央取景画布
+        Expanded(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(20),
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final viewport = Size(
+                    constraints.maxWidth,
+                    constraints.maxHeight,
+                  );
+                  return GestureDetector(
+                    key: const Key('camera_viewport_gesture'),
+                    behavior: HitTestBehavior.opaque,
+                    onTapUp: (details) => _handleTapFocus(details, viewport),
+                    onLongPressStart: (_) =>
+                        setState(() => _comparingRaw = true),
+                    onLongPressEnd: (_) =>
+                        setState(() => _comparingRaw = false),
+                    onLongPressCancel: () =>
+                        setState(() => _comparingRaw = false),
+                    onScaleStart: (details) {
+                      _gestureStartScale = _overlayScale;
+                      _gestureStartOffset = _overlayOffset;
+                      _gestureStartFocal = details.localFocalPoint;
+                    },
+                    onScaleUpdate: (details) {
+                      if (_referencePhoto == null || _comparingRaw) return;
+                      setState(() {
+                        _overlayScale =
+                            (_gestureStartScale * details.scale).clamp(0.5, 2.5);
+                        _overlayOffset =
+                            _gestureStartOffset +
+                            (details.localFocalPoint - _gestureStartFocal);
+                      });
+                    },
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: <Widget>[
+                        // 1. CameraX 120Hz 零拷贝纹理 + 旋转与前摄镜像校正
+                        ColoredBox(
+                          color: const Color(0xFF141312),
+                          child: FittedBox(
+                            fit: BoxFit.cover,
+                            clipBehavior: Clip.hardEdge,
+                            child: SizedBox(
+                              width: displayW > 0 ? displayW : 1080,
+                              height: displayH > 0 ? displayH : 1440,
+                              child: Transform.flip(
+                                flipX: session.isFrontMirror,
+                                child: RotatedBox(
+                                  quarterTurns: quarterTurns,
+                                  child: Texture(textureId: session.textureId),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        // 2. 叠影旧照或 Sobel 白色轮廓层
+                        if (ref != null && !_comparingRaw)
+                          Positioned.fill(
+                            child: IgnorePointer(
+                              child: Transform.translate(
+                                offset: _overlayOffset,
+                                child: Transform.scale(
+                                  scale: _overlayScale,
+                                  child: Transform.flip(
+                                    flipX: _mirrorOverlay,
+                                    child: Opacity(
+                                      opacity: _useEdgeOutline
+                                          ? (_overlayOpacity + 0.2).clamp(
+                                              0.35,
+                                              0.95,
+                                            )
+                                          : _overlayOpacity,
+                                      child: Image(
+                                        key: ValueKey<String>(
+                                          _useEdgeOutline && outlinePath != null
+                                              ? 'camera_outline_layer'
+                                              : 'camera_ghost_layer',
+                                        ),
+                                        image: _useEdgeOutline &&
+                                                outlinePath != null
+                                            ? FileImage(File(outlinePath))
+                                            : PhotoImageProviders.cover(
+                                                ref.assetPath,
+                                                cacheWidth: 960,
+                                              ),
+                                        fit: BoxFit.cover,
+                                        errorBuilder: (_, _, _) =>
+                                            const SizedBox.shrink(),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        // 3. 24 套纯矢量情侣姿势线稿层
+                        if (_selectedPose != null && !_comparingRaw)
+                          Positioned.fill(
+                            child: IgnorePointer(
+                              child: CustomPaint(
+                                key: ValueKey<String>(
+                                  'camera_pose_canvas_${_selectedPose!.id}',
+                                ),
+                                painter: CouplePoseGuidePainter(
+                                  pose: _selectedPose!,
+                                  color: const Color(0xE0FFFFFF),
+                                  strokeWidth: 1.9,
+                                  showGuideGrid: true,
+                                ),
+                              ),
+                            ),
+                          ),
+                        // 4. ±1.5° 水平仪微震吸附提示条
+                        Positioned(
+                          top: 12,
+                          left: 0,
+                          right: 0,
+                          child: IgnorePointer(
+                            child: Center(
+                              child: _LevelIndicatorPill(
+                                key: const Key('camera_level_indicator'),
+                                degrees: _levelDegrees,
+                                aligned: _isLevelAligned,
+                                accent: theme.accent,
+                              ),
+                            ),
+                          ),
+                        ),
+                        // 5. 姿势提示或长按原画面对比状态提示
+                        if (_comparingRaw || _selectedPose != null)
+                          Positioned(
+                            bottom: 12,
+                            left: 14,
+                            right: 14,
+                            child: IgnorePointer(
+                              child: Center(
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 5,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xA6171615),
+                                    borderRadius: BorderRadius.circular(999),
+                                  ),
+                                  child: Text(
+                                    _comparingRaw
+                                        ? '正在对比纯实景 · 松手恢复叠影'
+                                        : _selectedPose!.tip,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: ThemeTypography.metaStyle(
+                                      color: const Color(0xFFFAF8F5),
+                                      fontSize: 11.5,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        // 6. 点按对焦框
+                        if (_focusPoint case final pt?)
+                          Positioned(
+                            left: (pt.dx - 28).clamp(0.0, viewport.width - 56),
+                            top: (pt.dy - 28).clamp(0.0, viewport.height - 56),
+                            child: IgnorePointer(
+                              child: Container(
+                                width: 56,
+                                height: 56,
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(
+                                    color: theme.accent,
+                                    width: 1.2,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        // 7. 3s/5s 倒计时大字
+                        if (_countdownRemaining > 0)
+                          Center(
+                            child: Container(
+                              key: const Key('camera_countdown_badge'),
+                              width: 84,
+                              height: 84,
+                              alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                color: const Color(0x99171615),
+                                shape: BoxShape.circle,
+                                border: Border.all(
+                                  color: const Color(0x55FFFFFF),
+                                  width: 1.0,
+                                ),
+                              ),
+                              child: Text(
+                                '$_countdownRemaining',
+                                style: ThemeTypography.numeralStyle(
+                                  color: const Color(0xFFFFFFFF),
+                                  fontSize: 38,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+        ),
+        // 叠影微调与透明度滑块栏（有参考图时自动呈现）
+        if (ref != null) _buildOverlayAdjustBar(theme),
+        // 可展开的 24 套纯矢量情侣姿势横滑抽屉
+        if (_poseDrawerOpen) _buildPoseDrawer(theme),
+        // 底部快门与功能栏
+        _buildBottomShutterBar(theme),
+      ],
+    );
+  }
+
+  Widget _buildTopControls(
+    AdaptivePhotoTheme theme,
+    CameraPreviewSession session,
+  ) {
+    final flashIcon = switch (_flashMode) {
+      OverlayCameraService.flashAuto => Icons.flash_auto_rounded,
+      OverlayCameraService.flashOn => Icons.flash_on_rounded,
+      _ => Icons.flash_off_rounded,
+    };
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(8, 6, 10, 6),
+      child: Row(
+        children: <Widget>[
+          IconButton(
+            key: const Key('camera_close_btn'),
+            tooltip: '关闭相机',
+            onPressed: _capturing
+                ? null
+                : () => Navigator.of(context).pop(_savedAny),
+            icon: const Icon(
+              Icons.close_rounded,
+              color: Color(0xFFFAF8F5),
+              size: 22,
+            ),
+          ),
+          Expanded(
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              reverse: true,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  if (session.hasFlash)
+                    _topPillButton(
+                      buttonKey: const Key('camera_flash_btn'),
+                      icon: flashIcon,
+                      label: switch (_flashMode) {
+                        OverlayCameraService.flashAuto => '自动',
+                        OverlayCameraService.flashOn => '常亮',
+                        _ => '关',
+                      },
+                      active: _flashMode != OverlayCameraService.flashOff,
+                      accent: theme.accent,
+                      onTap: _cycleFlashMode,
+                    ),
+                  const SizedBox(width: 6),
+                  _topPillButton(
+                    buttonKey: const Key('camera_timer_btn'),
+                    icon: Icons.timer_outlined,
+                    label: _timerSeconds > 0 ? '${_timerSeconds}s' : '定时',
+                    active: _timerSeconds > 0,
+                    accent: theme.accent,
+                    onTap: _cycleTimerSeconds,
+                  ),
+                  if (session.hasFront && session.hasBack) ...<Widget>[
+                    const SizedBox(width: 6),
+                    _topPillButton(
+                      buttonKey: const Key('camera_switch_lens_btn'),
+                      icon: Icons.cameraswitch_outlined,
+                      label: _lensFacing == OverlayCameraService.lensFront
+                          ? '前摄'
+                          : '后摄',
+                      active: false,
+                      accent: theme.accent,
+                      onTap: _switchLens,
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildOverlayAdjustBar(AdaptivePhotoTheme theme) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 8, 14, 2),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Text(
+                '叠影 ${(_overlayOpacity * 100).round()}%',
+                style: ThemeTypography.numeralStyle(
+                  color: const Color(0xCCFAF8F5),
+                  fontSize: 11.5,
+                ),
+              ),
+              Expanded(
+                child: Slider(
+                  key: const Key('camera_opacity_slider'),
+                  value: _overlayOpacity,
+                  min: 0.15,
+                  max: 0.75,
+                  activeColor: theme.accent,
+                  inactiveColor: const Color(0x40FFFFFF),
+                  onChanged: (v) => setState(() => _overlayOpacity = v),
+                ),
+              ),
+            ],
+          ),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: <Widget>[
+                _topPillButton(
+                  buttonKey: const Key('camera_outline_btn'),
+                  icon: Icons.auto_fix_high_outlined,
+                  label: _buildingOutline
+                      ? '提取中…'
+                      : (_useEdgeOutline ? '白轮廓已开' : '白轮廓线稿'),
+                  active: _useEdgeOutline,
+                  accent: theme.accent,
+                  onTap: _buildingOutline ? () {} : _toggleEdgeOutline,
+                ),
+                const SizedBox(width: 8),
+                _topPillButton(
+                  buttonKey: const Key('camera_mirror_btn'),
+                  icon: Icons.flip_rounded,
+                  label: '水平镜像',
+                  active: _mirrorOverlay,
+                  accent: theme.accent,
+                  onTap: () {
+                    V3HapticsBridge.trigger('light_tap');
+                    setState(() => _mirrorOverlay = !_mirrorOverlay);
+                  },
+                ),
+                const SizedBox(width: 8),
+                _topPillButton(
+                  buttonKey: const Key('camera_reset_overlay_btn'),
+                  icon: Icons.restart_alt_rounded,
+                  label: '复位',
+                  active: false,
+                  accent: theme.accent,
+                  onTap: _resetOverlayTransform,
+                ),
+                const SizedBox(width: 8),
+                _topPillButton(
+                  buttonKey: const Key('camera_clear_ref_btn'),
+                  icon: Icons.layers_clear_outlined,
+                  label: '移除底图',
+                  active: false,
+                  accent: theme.accent,
+                  onTap: () {
+                    V3HapticsBridge.trigger('light_tap');
+                    setState(() {
+                      _referencePhoto = null;
+                      _useEdgeOutline = false;
+                    });
+                  },
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPoseDrawer(AdaptivePhotoTheme theme) {
+    final poses = couplePosesForCategory(_poseCategory);
+    return Container(
+      key: const Key('camera_pose_drawer'),
+      margin: const EdgeInsets.fromLTRB(12, 8, 12, 2),
+      padding: const EdgeInsets.fromLTRB(10, 10, 10, 10),
+      decoration: BoxDecoration(
+        color: const Color(0xE61C1A18),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: const Color(0x28FFFFFF), width: 0.6),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: <Widget>[
+                _poseCatChip(
+                  label: '全部(24)',
+                  selected: _poseCategory == null,
+                  accent: theme.accent,
+                  onTap: () => setState(() => _poseCategory = null),
+                ),
+                const SizedBox(width: 6),
+                for (final cat in CouplePoseCategory.values) ...<Widget>[
+                  _poseCatChip(
+                    label: cat.label,
+                    selected: _poseCategory == cat,
+                    accent: theme.accent,
+                    onTap: () => setState(() => _poseCategory = cat),
+                  ),
+                  const SizedBox(width: 6),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
+          SizedBox(
+            height: 82,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              itemCount: poses.length + 1,
+              separatorBuilder: (_, _) => const SizedBox(width: 8),
+              itemBuilder: (context, index) {
+                if (index == 0) {
+                  final selected = _selectedPose == null;
+                  return GestureDetector(
+                    key: const Key('camera_pose_none'),
+                    onTap: () {
+                      V3HapticsBridge.trigger('light_tap');
+                      setState(() => _selectedPose = null);
+                    },
+                    child: Container(
+                      width: 62,
+                      decoration: BoxDecoration(
+                        color: selected
+                            ? theme.accent.withValues(alpha: 0.25)
+                            : const Color(0x22FFFFFF),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: selected
+                              ? theme.accent
+                              : const Color(0x28FFFFFF),
+                          width: selected ? 1.2 : 0.6,
+                        ),
+                      ),
+                      alignment: Alignment.center,
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          const Icon(
+                            Icons.block_rounded,
+                            size: 18,
+                            color: Color(0xCCFAF8F5),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            '无姿势',
+                            style: ThemeTypography.metaStyle(
+                              color: const Color(0xEEFAF8F5),
+                              fontSize: 10.5,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                }
+                final pose = poses[index - 1];
+                final selected = _selectedPose?.id == pose.id;
+                return GestureDetector(
+                  key: ValueKey<String>('camera_pose_item_${pose.id}'),
+                  onTap: () {
+                    V3HapticsBridge.trigger('light_tap');
+                    setState(() => _selectedPose = pose);
+                  },
+                  child: Container(
+                    width: 68,
+                    padding: const EdgeInsets.fromLTRB(4, 4, 4, 4),
+                    decoration: BoxDecoration(
+                      color: selected
+                          ? theme.accent.withValues(alpha: 0.26)
+                          : const Color(0x1EFFFFFF),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: selected
+                            ? theme.accent
+                            : const Color(0x28FFFFFF),
+                        width: selected ? 1.2 : 0.6,
+                      ),
+                    ),
+                    child: Column(
+                      children: <Widget>[
+                        Expanded(
+                          child: CustomPaint(
+                            size: Size.infinite,
+                            painter: CouplePoseGuidePainter(
+                              pose: pose,
+                              color: const Color(0xE0FAF8F5),
+                              strokeWidth: 1.2,
+                            ),
+                          ),
+                        ),
+                        Text(
+                          pose.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: ThemeTypography.metaStyle(
+                            color: const Color(0xEEFAF8F5),
+                            fontSize: 10,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBottomShutterBar(AdaptivePhotoTheme theme) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(18, 12, 18, 16),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: <Widget>[
+          // 选公开旧照作为叠影底图
+          Expanded(
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: _bottomActionTool(
+                buttonKey: const Key('camera_pick_ref_btn'),
+                icon: Icons.photo_library_outlined,
+                label: _referencePhoto != null ? '换旧照' : '选旧照',
+                active: _referencePhoto != null,
+                accent: theme.accent,
+                onTap: _openReferencePhotoPicker,
+              ),
+            ),
+          ),
+          // 中心高定快门按钮
+          SpringPressable(
+            key: const Key('camera_shutter_btn'),
+            onTap: _capturing ? null : _onShutterPressed,
+            borderRadius: 999,
+            rippleColor: theme.accent,
+            child: Container(
+              width: 70,
+              height: 70,
+              padding: const EdgeInsets.all(4),
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                border: Border.all(color: const Color(0xF0FAF8F5), width: 2.5),
+              ),
+              child: Container(
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: _capturing
+                      ? theme.accent.withValues(alpha: 0.7)
+                      : (_countdownRemaining > 0
+                            ? theme.dangerColor
+                            : const Color(0xFFFAF8F5)),
+                ),
+                alignment: Alignment.center,
+                child: _capturing
+                    ? const SizedBox(
+                        width: 22,
+                        height: 22,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Color(0xFF1A1816),
+                        ),
+                      )
+                    : (_countdownRemaining > 0
+                          ? const Icon(
+                              Icons.stop_rounded,
+                              color: Color(0xFFFFFFFF),
+                              size: 26,
+                            )
+                          : null),
+              ),
+            ),
+          ),
+          // 24 套姿势引导开关
+          Expanded(
+            child: Align(
+              alignment: Alignment.centerRight,
+              child: _bottomActionTool(
+                buttonKey: const Key('camera_pose_toggle_btn'),
+                icon: Icons.accessibility_new_rounded,
+                label: _selectedPose?.name ?? '24姿势',
+                active: _poseDrawerOpen || _selectedPose != null,
+                accent: theme.accent,
+                onTap: () {
+                  V3HapticsBridge.trigger('light_tap');
+                  setState(() => _poseDrawerOpen = !_poseDrawerOpen);
+                },
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _topPillButton({
+    required Key buttonKey,
+    required IconData icon,
+    required String label,
+    required bool active,
+    required Color accent,
+    required VoidCallback onTap,
+  }) {
+    return GestureDetector(
+      key: buttonKey,
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: active ? accent : const Color(0x28FFFFFF),
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(
+            color: active ? accent : const Color(0x30FFFFFF),
+            width: 0.6,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(icon, size: 15, color: const Color(0xFFFAF8F5)),
+            const SizedBox(width: 4),
+            Text(
+              label,
+              maxLines: 1,
+              softWrap: false,
+              style: ThemeTypography.metaStyle(
+                color: const Color(0xFFFAF8F5),
+                fontSize: 11.5,
+                fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _poseCatChip({
+    required String label,
+    required bool selected,
+    required Color accent,
+    required VoidCallback onTap,
+  }) {
+    return GestureDetector(
+      onTap: () {
+        V3HapticsBridge.trigger('light_tap');
+        onTap();
+      },
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4.5),
+        decoration: BoxDecoration(
+          color: selected ? accent : const Color(0x1EFFFFFF),
+          borderRadius: BorderRadius.circular(999),
+        ),
+        child: Text(
+          label,
+          style: ThemeTypography.metaStyle(
+            color: const Color(0xFFFAF8F5),
+            fontSize: 11,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _bottomActionTool({
+    required Key buttonKey,
+    required IconData icon,
+    required String label,
+    required bool active,
+    required Color accent,
+    required VoidCallback onTap,
+  }) {
+    return SpringPressable(
+      key: buttonKey,
+      onTap: onTap,
+      borderRadius: 14,
+      rippleColor: accent,
+      child: Container(
+        constraints: const BoxConstraints(minWidth: 64, maxWidth: 96),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        decoration: BoxDecoration(
+          color: active
+              ? accent.withValues(alpha: 0.28)
+              : const Color(0x22FFFFFF),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(
+            color: active ? accent : const Color(0x2EFFFFFF),
+            width: 0.6,
+          ),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(icon, size: 20, color: const Color(0xFFFAF8F5)),
+            const SizedBox(height: 3),
+            Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: ThemeTypography.metaStyle(
+                color: const Color(0xEEFAF8F5),
+                fontSize: 11,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _LevelIndicatorPill extends StatelessWidget {
+  const _LevelIndicatorPill({
+    super.key,
+    required this.degrees,
+    required this.aligned,
+    required this.accent,
+  });
+
+  final double degrees;
+  final bool aligned;
+  final Color accent;
+
+  @override
+  Widget build(BuildContext context) {
+    final text = aligned
+        ? '水平已对齐'
+        : '${degrees >= 0 ? '+' : ''}${degrees.toStringAsFixed(1)}°';
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3.5),
+      decoration: BoxDecoration(
+        color: aligned
+            ? accent.withValues(alpha: 0.85)
+            : const Color(0x88171615),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(
+          color: aligned ? accent : const Color(0x38FFFFFF),
+          width: 0.6,
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Icon(
+            aligned ? Icons.check_circle_outline_rounded : Icons.straighten_rounded,
+            size: 12.5,
+            color: const Color(0xFFFAF8F5),
+          ),
+          const SizedBox(width: 4),
+          Text(
+            text,
+            style: ThemeTypography.numeralStyle(
+              color: const Color(0xFFFAF8F5),
+              fontSize: 11,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _PublicReferencePhotoSheet extends StatelessWidget {
+  const _PublicReferencePhotoSheet({
+    required this.theme,
+    required this.entries,
+    required this.selectedPhotoId,
+  });
+
+  final AdaptivePhotoTheme theme;
+  final List<LibraryPhotoEntry> entries;
+  final String? selectedPhotoId;
+
+  @override
+  Widget build(BuildContext context) {
+    final screenH = MediaQuery.sizeOf(context).height;
+    return ConstrainedBox(
+      constraints: BoxConstraints(maxHeight: (screenH * 0.72).clamp(260, 560)),
+      child: Container(
+        key: const Key('camera_ref_photo_sheet'),
+        decoration: BoxDecoration(
+          color: theme.paperFrameBg,
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+          border: Border(
+            top: BorderSide(color: theme.cardBorderColor, width: 0.6),
+          ),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Padding(
+              padding: const EdgeInsets.only(top: 10, bottom: 10),
+              child: Center(
+                child: Container(
+                  width: 36,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: theme.textSecondary.withValues(alpha: 0.3),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 0, 14, 10),
+              child: Row(
+                children: <Widget>[
+                  Expanded(
+                    child: Text(
+                      '选择公开相册旧照作为叠影',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.sectionHeadingStyle(
+                        color: theme.textPrimary,
+                        fontSize: 15.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  if (selectedPhotoId != null)
+                    TextButton(
+                      onPressed: () => Navigator.of(context).pop(
+                        const PhotoItem(
+                          id: '__clear_ref__',
+                          assetPath: '',
+                          timeLabel: '',
+                          caption: '',
+                          aspectHint: 'square',
+                        ),
+                      ),
+                      child: Text(
+                        '清除底图',
+                        style: ThemeTypography.metaStyle(
+                          color: theme.accent,
+                          fontSize: 12.5,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            Divider(height: 0.6, thickness: 0.6, color: theme.dividerColor),
+            Flexible(
+              child: entries.isEmpty
+                  ? Padding(
+                      padding: const EdgeInsets.all(28),
+                      child: Text(
+                        '公开相册里还没有照片，可以直接使用 24 套情侣姿势线稿拍摄。',
+                        textAlign: TextAlign.center,
+                        style: ThemeTypography.metaStyle(
+                          color: theme.textSecondary,
+                          fontSize: 13,
+                        ),
+                      ),
+                    )
+                  : GridView.builder(
+                      padding: const EdgeInsets.all(12),
+                      gridDelegate:
+                          const SliverGridDelegateWithFixedCrossAxisCount(
+                            crossAxisCount: 3,
+                            crossAxisSpacing: 6,
+                            mainAxisSpacing: 6,
+                          ),
+                      itemCount: entries.length,
+                      itemBuilder: (context, index) {
+                        final photo = entries[index].photo;
+                        final selected = photo.id == selectedPhotoId;
+                        return GestureDetector(
+                          key: ValueKey<String>('camera_ref_item_${photo.id}'),
+                          onTap: () => Navigator.of(context).pop(photo),
+                          child: Container(
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(10),
+                              border: selected
+                                  ? Border.all(color: theme.accent, width: 2)
+                                  : Border.all(
+                                      color: theme.cardBorderColor,
+                                      width: 0.6,
+                                    ),
+                            ),
+                            clipBehavior: Clip.antiAlias,
+                            child: Image(
+                              image: PhotoImageProviders.thumbnail(
+                                photo.assetPath,
+                                cacheWidth: 320,
+                              ),
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, _, _) => ColoredBox(
+                                color: theme.surfaceSecondary,
+                                child: Icon(
+                                  Icons.photo_outlined,
+                                  color: theme.textSecondary,
+                                ),
+                              ),
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

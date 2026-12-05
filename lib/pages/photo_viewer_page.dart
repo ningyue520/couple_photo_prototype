@@ -28,6 +28,8 @@ import '../widgets/photo_zoom_route.dart';
 import '../widgets/postcard_export_sheet.dart';
 import '../widgets/silk_shader_canvas.dart';
 import '../widgets/sparkle_burst_overlay.dart';
+import 'time_curtain_compare_page.dart';
+import 'time_frame_camera_page.dart';
 import 'vault_gate_page.dart';
 import 'viewer/viewer_overlay_chrome.dart';
 import 'viewer/viewer_postcard_back.dart';
@@ -1554,6 +1556,29 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                     },
                   ),
                   ViewerSheetActionTile(
+                    key: const Key('viewer_time_frame_tile'),
+                    icon: Icons.camera_enhance_outlined,
+                    label: '以此图跨时空同框',
+                    theme: theme,
+                    onTap: () async {
+                      if (ModalRoute.of(sheetContext)?.isCurrent != true) {
+                        return;
+                      }
+                      Navigator.of(sheetContext).pop();
+                      _stopLivePhotoPlayback(
+                        clearAutoPlayMark: true,
+                        resetAnimatedImagePause: true,
+                      );
+                      await openTimeFrameCameraPage(
+                        context,
+                        theme: theme,
+                        libraryStore: widget.libraryStore,
+                        initialReferencePhoto: entry.photo,
+                        initialTargetAlbumId: entry.album.albumId,
+                      );
+                    },
+                  ),
+                  ViewerSheetActionTile(
                     icon: Icons.edit_note_rounded,
                     label: '编辑心情短句与地点',
                     theme: theme,
@@ -2332,7 +2357,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                         ),
                       ),
 
-                      // 极简正面底部：自适应背景过渡 + 短句地点 + 右下呼吸星芒 + 轻量级上滑提示
+                      // 极简正面底部：可选「拉开时光对比」轻胶囊 + 自适应背景过渡 + 短句地点 + 右下呼吸星芒 + 轻量级上滑提示
                       if (!_isFlipped)
                         Positioned(
                           left: 0,
@@ -2341,18 +2366,53 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                           child: ValueListenableBuilder<bool>(
                             valueListenable: _isPullingDownNotifier,
                             builder: (context, isPulling, _) {
-                              return ViewerBottomOverlayBar(
-                                visible: baseOverlayVisible && !isPulling,
-                                photo: currentPhoto,
-                                whisperCount: whispers.length,
-                                extraHeartListenable: widget.interactionStore
-                                    .extraHeartListenableFor(currentPhoto.id),
-                                heartButtonKey: _heartButtonKey,
-                                theme: theme,
-                                flipHintAnimation: _peekController,
-                                onHeartTap: () =>
-                                    _triggerHeartSparkle(currentPhoto),
-                                onFlipToBackTap: () => _snapFlipTo(true),
+                              final bool overlayVisible =
+                                  baseOverlayVisible && !isPulling;
+                              final PhotoItem? pairedOrigin =
+                                  _resolvePublicPairedOrigin(currentPhoto);
+                              return Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  if (pairedOrigin != null)
+                                    IgnorePointer(
+                                      ignoring: !overlayVisible,
+                                      child: AnimatedOpacity(
+                                        opacity: overlayVisible ? 1.0 : 0.0,
+                                        duration: reduceMotion
+                                            ? Duration.zero
+                                            : const Duration(milliseconds: 180),
+                                        child: Padding(
+                                          padding: const EdgeInsets.fromLTRB(
+                                            16,
+                                            0,
+                                            16,
+                                            8,
+                                          ),
+                                          child: _buildTimeCurtainPill(
+                                            theme: theme,
+                                            currentPhoto: currentPhoto,
+                                            originPhoto: pairedOrigin,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ViewerBottomOverlayBar(
+                                    visible: overlayVisible,
+                                    photo: currentPhoto,
+                                    whisperCount: whispers.length,
+                                    extraHeartListenable: widget
+                                        .interactionStore
+                                        .extraHeartListenableFor(
+                                          currentPhoto.id,
+                                        ),
+                                    heartButtonKey: _heartButtonKey,
+                                    theme: theme,
+                                    flipHintAnimation: _peekController,
+                                    onHeartTap: () =>
+                                        _triggerHeartSparkle(currentPhoto),
+                                    onFlipToBackTap: () => _snapFlipTo(true),
+                                  ),
+                                ],
                               );
                             },
                           ),
@@ -2370,6 +2430,102 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
             ],
           );
         },
+      ),
+    );
+  }
+
+  /// 仅在公开活跃相册中查找配对原图，天然排除已删除至回收站与隐私暗室的照片。
+  PhotoItem? _resolvePublicPairedOrigin(PhotoItem photo) {
+    final String? originId = photo.pairedOriginPhotoId?.trim();
+    if (originId == null || originId.isEmpty || originId == photo.id) {
+      return null;
+    }
+    for (final candidate in widget.libraryStore.allPhotoEntries()) {
+      if (candidate.photo.id == originId) {
+        return candidate.photo;
+      }
+    }
+    return null;
+  }
+
+  Widget _buildTimeCurtainPill({
+    required AdaptivePhotoTheme theme,
+    required PhotoItem currentPhoto,
+    required PhotoItem originPhoto,
+  }) {
+    final Color shadowInk = theme.isLight
+        ? const Color(0xFF2F2A26)
+        : const Color(0xFF0E0D0C);
+    return Semantics(
+      button: true,
+      label: '拉开时光对比',
+      child: GestureDetector(
+        key: const Key('viewer_time_curtain_pill'),
+        behavior: HitTestBehavior.opaque,
+        onTap: () async {
+          V3HapticsBridge.trigger('light_tap');
+          _stopLivePhotoPlayback(
+            clearAutoPlayMark: true,
+            resetAnimatedImagePause: true,
+          );
+          await openTimeCurtainComparePage(
+            context,
+            theme: theme,
+            currentPhoto: currentPhoto,
+            originPhoto: originPhoto,
+          );
+        },
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 7),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(999),
+            color: theme.paperFrameBg.withValues(
+              alpha: theme.isLight ? 0.94 : 0.90,
+            ),
+            border: Border.all(
+              color: theme.cardBorderColor,
+              width: theme.cardBorderWidth,
+            ),
+            boxShadow: <BoxShadow>[
+              BoxShadow(
+                color: shadowInk.withValues(
+                  alpha: theme.isLight ? 0.08 : 0.28,
+                ),
+                blurRadius: 14,
+                offset: const Offset(0, 4),
+              ),
+            ],
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(
+                Icons.compare_rounded,
+                size: 15,
+                color: theme.accent,
+              ),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  '拉开时光对比',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: AppTheme.captionLightStyle.copyWith(
+                    fontSize: 12.2,
+                    fontWeight: FontWeight.w600,
+                    color: theme.textPrimary,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 3),
+              Icon(
+                Icons.chevron_right_rounded,
+                size: 15,
+                color: theme.textSecondary,
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
