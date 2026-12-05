@@ -1,6 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
+import 'dart:ui' as ui;
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../config/test_lab_flags.dart';
@@ -15,17 +18,16 @@ import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
-import 'anniversary_date_picker.dart';
 import 'glass_toast.dart';
 import 'pure_switch.dart';
 import 'spring_pressable.dart';
 import 'wax_envelope_reveal_dialog.dart';
 
 /// 弹出「写一封火漆时光胶囊信」阳光桌面纯色面板：
-/// - 精确到分钟的「解封时间」选择（丰富快捷预设 + `YYYY.MM.DD` 与 `HH:mm` 双自定义胶囊 + 一键关联公农历纪念日）；
-/// - 挑选 4 种火漆蜡色与印章纹样；
-/// - 附选公开相册照片（严禁暗室与回收站）；
-/// - 长按 0.8 秒蓄力「按下火漆封印」；
+/// - 正式版 3 枚极净快捷预设（`30 天后` / `半年后` / `一年后`）+ 合一精装日期时间铭牌（点击拉起一体化 5 列精密机械滚轮）；
+/// - 内测版（`kWithYouTestLabEnabled`）额外提供短时快捷测试预设；
+/// - 挑选 4 种火漆蜡色与印章纹样（紧凑完整短语零截断）；
+/// - 长按 0.8 秒蓄力「按下火漆封印」伴真实 120Hz 实体铜印压蜡舞台 + 落印金环定格 260ms；
 /// - 可选勾选封存后立即导出 `.withyou-capsule` 寄给 TA。
 Future<TimeCapsuleEntry?> showTimeCapsuleEditorSheet(
   BuildContext context, {
@@ -113,69 +115,90 @@ class _TimeCapsuleEditorSheetBody extends StatefulWidget {
 
 class _TimeCapsuleEditorSheetBodyState
     extends State<_TimeCapsuleEditorSheetBody>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   static const Duration _sealHoldDuration = Duration(milliseconds: 800);
+  static const Duration _sealSettleBloomDuration = Duration(milliseconds: 260);
   static const int _maxAttachedPhotos = 4;
 
-  static final List<_UnlockPresetOption> _presets = <_UnlockPresetOption>[
-    if (kWithYouTestLabEnabled)
-      const _UnlockPresetOption(
-        id: '10s',
-        label: '10 秒后(测)',
-        relativeDuration: Duration(seconds: 10),
-      ),
-    const _UnlockPresetOption(
-      id: '1m',
-      label: '1 分钟后',
-      relativeDuration: Duration(minutes: 1),
-    ),
-    const _UnlockPresetOption(
-      id: '10m',
-      label: '10 分钟后',
-      relativeDuration: Duration(minutes: 10),
-    ),
-    const _UnlockPresetOption(
-      id: '1h',
-      label: '1 小时后',
-      relativeDuration: Duration(hours: 1),
-    ),
-    const _UnlockPresetOption(
-      id: '1d',
-      label: '明天此时',
-      relativeDuration: Duration(days: 1),
-    ),
-    const _UnlockPresetOption(
-      id: '7d',
-      label: '7 天后',
-      relativeDuration: Duration(days: 7),
-    ),
-    const _UnlockPresetOption(
-      id: '30d',
-      label: '30 天后',
-      relativeDuration: Duration(days: 30),
-    ),
-    const _UnlockPresetOption(
-      id: '100d',
-      label: '100 天后',
-      relativeDuration: Duration(days: 100),
-    ),
-    const _UnlockPresetOption(
-      id: '6m',
-      label: '半年后',
-      monthsOffset: 6,
-    ),
-    const _UnlockPresetOption(
-      id: '1y',
-      label: '一年后',
-      yearsOffset: 1,
-    ),
-  ];
+  /// 正式版严格仅展示 3 枚极净快捷预设；测试版展示全量短时测试预设。
+  static final List<_UnlockPresetOption> _presets = kWithYouTestLabEnabled
+      ? const <_UnlockPresetOption>[
+          _UnlockPresetOption(
+            id: '10s',
+            label: '10 秒后(测)',
+            relativeDuration: Duration(seconds: 10),
+          ),
+          _UnlockPresetOption(
+            id: '1m',
+            label: '1 分钟后',
+            relativeDuration: Duration(minutes: 1),
+          ),
+          _UnlockPresetOption(
+            id: '10m',
+            label: '10 分钟后',
+            relativeDuration: Duration(minutes: 10),
+          ),
+          _UnlockPresetOption(
+            id: '1h',
+            label: '1 小时后',
+            relativeDuration: Duration(hours: 1),
+          ),
+          _UnlockPresetOption(
+            id: '1d',
+            label: '明天此时',
+            relativeDuration: Duration(days: 1),
+          ),
+          _UnlockPresetOption(
+            id: '7d',
+            label: '7 天后',
+            relativeDuration: Duration(days: 7),
+          ),
+          _UnlockPresetOption(
+            id: '30d',
+            label: '30 天后',
+            relativeDuration: Duration(days: 30),
+          ),
+          _UnlockPresetOption(
+            id: '100d',
+            label: '100 天后',
+            relativeDuration: Duration(days: 100),
+          ),
+          _UnlockPresetOption(
+            id: '6m',
+            label: '半年后',
+            monthsOffset: 6,
+          ),
+          _UnlockPresetOption(
+            id: '1y',
+            label: '一年后',
+            yearsOffset: 1,
+          ),
+        ]
+      : const <_UnlockPresetOption>[
+          _UnlockPresetOption(
+            id: '30d',
+            label: '30 天后',
+            relativeDuration: Duration(days: 30),
+          ),
+          _UnlockPresetOption(
+            id: '6m',
+            label: '半年后',
+            monthsOffset: 6,
+          ),
+          _UnlockPresetOption(
+            id: '1y',
+            label: '一年后',
+            yearsOffset: 1,
+          ),
+        ];
 
   late final TextEditingController _titleCtrl;
   late final TextEditingController _bodyCtrl;
   late final TextEditingController _senderCtrl;
   late final TextEditingController _passphraseCtrl;
   late final AnimationController _sealCtrl;
+  late final AnimationController _sealBloomCtrl;
+  late final List<_PressDustParticle> _pressDust;
 
   late DateTime _unlockDateTime;
   String? _selectedPresetId = '1y';
@@ -186,6 +209,7 @@ class _TimeCapsuleEditorSheetBodyState
   bool _submitting = false;
   bool _sealedDone = false;
   Timer? _chargeHapticTimer;
+  Timer? _commitDelayTimer;
 
   @override
   void initState() {
@@ -204,13 +228,29 @@ class _TimeCapsuleEditorSheetBodyState
     _passphraseCtrl = TextEditingController();
     _sealCtrl = AnimationController(vsync: this, duration: _sealHoldDuration)
       ..addStatusListener(_onSealStatus);
+    _sealBloomCtrl = AnimationController(
+      vsync: this,
+      duration: _sealSettleBloomDuration,
+    );
+
+    final rng = math.Random(1314520);
+    _pressDust = List<_PressDustParticle>.generate(16, (i) {
+      final angle = (i / 16) * math.pi * 2 + (rng.nextDouble() - 0.5) * 0.3;
+      return _PressDustParticle(
+        angle: angle,
+        distance: 46.0 + rng.nextDouble() * 34.0,
+        radius: 1.6 + rng.nextDouble() * 2.2,
+      );
+    }, growable: false);
   }
 
   @override
   void dispose() {
     _chargeHapticTimer?.cancel();
+    _commitDelayTimer?.cancel();
     _sealCtrl.removeStatusListener(_onSealStatus);
     _sealCtrl.dispose();
+    _sealBloomCtrl.dispose();
     _titleCtrl.dispose();
     _bodyCtrl.dispose();
     _senderCtrl.dispose();
@@ -254,7 +294,6 @@ class _TimeCapsuleEditorSheetBodyState
   DateTime _resolveEffectiveUnlockDateTime(DateTime now) {
     final preset = _findPreset(_selectedPresetId);
     if (preset != null && preset.relativeDuration != null) {
-      // 短时相对预设按按下封印的此刻实时计算，避免写信耗时导致刚封存就过期
       return preset.resolveFrom(now);
     }
     return _unlockDateTime;
@@ -266,7 +305,22 @@ class _TimeCapsuleEditorSheetBodyState
       _chargeHapticTimer?.cancel();
       unawaited(HapticsService.instance.trigger(HapticCue.magneticSnap));
       unawaited(SoundService.instance.playSfx(AppSoundEffect.sparkle));
-      unawaited(_commitCapsule());
+      final reduceMotion = mounted && AppMotion.reduceMotionOf(context);
+      if (mounted) {
+        setState(() {});
+      }
+      if (reduceMotion) {
+        unawaited(_commitCapsule());
+      } else {
+        // 满 0.8s 绽放暖金光环与 16 枚金尘定格 260ms 后优雅完成提交
+        _sealBloomCtrl.forward(from: 0.0);
+        _commitDelayTimer?.cancel();
+        _commitDelayTimer = Timer(_sealSettleBloomDuration, () {
+          if (mounted) {
+            unawaited(_commitCapsule());
+          }
+        });
+      }
     }
   }
 
@@ -277,6 +331,7 @@ class _TimeCapsuleEditorSheetBodyState
     if (!targetUnlock.isAfter(now)) {
       _sealedDone = false;
       _sealCtrl.reset();
+      _sealBloomCtrl.reset();
       if (mounted) {
         GlassToast.show(
           context,
@@ -326,6 +381,7 @@ class _TimeCapsuleEditorSheetBodyState
     } catch (_) {
       _sealedDone = false;
       _sealCtrl.reset();
+      _sealBloomCtrl.reset();
       if (mounted) {
         GlassToast.show(
           context,
@@ -374,13 +430,13 @@ class _TimeCapsuleEditorSheetBodyState
       return;
     }
 
-    unawaited(HapticsService.instance.trigger(HapticCue.sparkleCharge));
+    unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
     _chargeHapticTimer?.cancel();
     _chargeHapticTimer = Timer.periodic(
       const Duration(milliseconds: 220),
       (_) {
         if (!_sealedDone && _sealCtrl.isAnimating) {
-          unawaited(HapticsService.instance.trigger(HapticCue.sparkleCharge));
+          unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
         }
       },
     );
@@ -391,82 +447,41 @@ class _TimeCapsuleEditorSheetBodyState
     _chargeHapticTimer?.cancel();
     if (_sealedDone || _submitting) return;
     if (_sealCtrl.value > 0 && _sealCtrl.value < 1.0) {
-      _sealCtrl.reverse();
+      _sealCtrl.animateBack(
+        0.0,
+        duration: const Duration(milliseconds: 240),
+        curve: Curves.easeOutCubic,
+      );
     }
   }
 
-  Future<void> _pickCustomUnlockDate() async {
-    final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
-    final picked = await showAnniversaryDatePickerDialog(
-      context,
-      initialDate: _unlockDateTime.isBefore(today) ? today : _unlockDateTime,
-      firstDate: today,
-      lastDate: DateTime(now.year + 25, 12, 31),
-      theme: widget.theme,
-      headerTitle: '选择解封日期',
-    );
-    if (!mounted || picked == null) return;
-    var candidate = DateTime(
-      picked.year,
-      picked.month,
-      picked.day,
-      _unlockDateTime.hour,
-      _unlockDateTime.minute,
-    );
-    // 若选了今天且原时分已过去，自动顺延到 10 分钟后方便直接微调
-    final freshNow = DateTime.now();
-    if (!candidate.isAfter(freshNow)) {
-      final bump = freshNow.add(const Duration(minutes: 10));
-      if (bump.year == picked.year &&
-          bump.month == picked.month &&
-          bump.day == picked.day) {
-        candidate = DateTime(
-          bump.year,
-          bump.month,
-          bump.day,
-          bump.hour,
-          bump.minute,
-        );
-      }
-    }
-    setState(() {
-      _unlockDateTime = candidate;
-      _selectedPresetId = null;
-      _linkedAnniversaryTitle = null;
-    });
-  }
-
-  Future<void> _pickCustomUnlockTime() async {
+  /// 弹出一体化阳光桌面极净纯色「日期 + 时:分」精密机械滚轮面板。
+  Future<void> _openUnifiedWheelDateTimePicker() async {
     V3HapticsBridge.trigger('light_tap');
-    final picked = await showDialog<({int hour, int minute})>(
+    final picked = await showModalBottomSheet<DateTime>(
       context: context,
-      builder: (dCtx) => _SunlitHourMinutePickerDialog(
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      barrierColor: const Color(0x661C1917),
+      builder: (sheetCtx) => _UnifiedMechanicalDateTimeWheelSheet(
         theme: widget.theme,
-        initialHour: _unlockDateTime.hour,
-        initialMinute: _unlockDateTime.minute,
+        initialDateTime: _unlockDateTime,
       ),
     );
     if (!mounted || picked == null) return;
-    final candidate = DateTime(
-      _unlockDateTime.year,
-      _unlockDateTime.month,
-      _unlockDateTime.day,
-      picked.hour,
-      picked.minute,
-    );
-    if (!candidate.isAfter(DateTime.now())) {
+    if (!picked.isAfter(DateTime.now())) {
       GlassToast.show(
         context,
-        '该时刻已经过去啦，请挑选一个未来分钟或改选明天',
+        '该时刻已经过去啦，请挑选一个未来时刻',
         theme: widget.theme,
         icon: Icons.schedule_rounded,
       );
       return;
     }
     setState(() {
-      _unlockDateTime = candidate;
+      _unlockDateTime = picked;
       _selectedPresetId = null;
+      _linkedAnniversaryTitle = null;
     });
   }
 
@@ -572,649 +587,534 @@ class _TimeCapsuleEditorSheetBodyState
                   ],
                 ),
                 const SizedBox(height: 12),
+
+                // 中央内容区 + 实体铜印压蜡舞台叠加层（IgnorePointer 绝不遮挡底部手指按压区域）
                 Flexible(
-                  child: SingleChildScrollView(
-                    physics: const BouncingScrollPhysics(),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: <Widget>[
-                        // 标题
-                        _buildInputBox(
-                          theme,
-                          child: TextField(
-                            key: const Key('capsule_editor_title_input'),
-                            controller: _titleCtrl,
-                            maxLength: 36,
-                            style: AppTheme.bodyStyle.copyWith(
-                              color: theme.textPrimary,
-                              fontSize: 14.5,
-                              fontWeight: FontWeight.w600,
-                            ),
-                            cursorColor: theme.accent,
-                            decoration: InputDecoration(
-                              isDense: true,
-                              counterText: '',
-                              border: InputBorder.none,
-                              hintText: '给未来的信起一个标题，如「致一年后的我们」',
-                              hintStyle: ThemeTypography.metaStyle(
-                                color: theme.textSecondary.withValues(
-                                  alpha: 0.7,
-                                ),
-                                fontSize: 12.8,
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(height: 10),
-
-                        // 正文
-                        _buildInputBox(
-                          theme,
-                          child: TextField(
-                            key: const Key('capsule_editor_body_input'),
-                            controller: _bodyCtrl,
-                            minLines: 4,
-                            maxLines: 8,
-                            maxLength: 1500,
-                            style: AppTheme.bodyStyle.copyWith(
-                              color: theme.textPrimary,
-                              fontSize: 13.8,
-                              height: 1.6,
-                            ),
-                            cursorColor: theme.accent,
-                            decoration: InputDecoration(
-                              isDense: true,
-                              counterText: '',
-                              border: InputBorder.none,
-                              hintText: '写下此刻最想封存的心事、悄悄话或对未来的约定…',
-                              hintStyle: ThemeTypography.metaStyle(
-                                color: theme.textSecondary.withValues(
-                                  alpha: 0.7,
-                                ),
-                                fontSize: 12.6,
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(height: 12),
-
-                        // 解封时间（精确到分钟 YYYY.MM.DD HH:mm）
-                        Row(
+                  child: Stack(
+                    alignment: Alignment.center,
+                    children: <Widget>[
+                      SingleChildScrollView(
+                        physics: const BouncingScrollPhysics(),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: <Widget>[
-                            Expanded(
-                              child: Text(
-                                '解封时间',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: ThemeTypography.metaStyle(
-                                  color: theme.textSecondary,
-                                  fontSize: 11.8,
+                            // 标题
+                            _buildInputBox(
+                              theme,
+                              child: TextField(
+                                key: const Key('capsule_editor_title_input'),
+                                controller: _titleCtrl,
+                                maxLength: 36,
+                                style: AppTheme.bodyStyle.copyWith(
+                                  color: theme.textPrimary,
+                                  fontSize: 14.5,
                                   fontWeight: FontWeight.w600,
                                 ),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            Flexible(
-                              child: Text(
-                                TimeCapsuleEntry.formatDotDateTime(
-                                  _unlockDateTime.millisecondsSinceEpoch,
-                                ),
-                                key: const Key('capsule_editor_unlock_preview'),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: ThemeTypography.metaStyle(
-                                  color: theme.accent,
-                                  fontSize: 11.2,
-                                  fontWeight: FontWeight.w600,
-                                ).copyWith(
-                                  fontFeatures: ThemeTypography.tabularFigures,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 6),
-                        Wrap(
-                          spacing: 6,
-                          runSpacing: 6,
-                          children: _presets.map((preset) {
-                            final selected =
-                                _linkedAnniversaryTitle == null &&
-                                _selectedPresetId == preset.id;
-                            return GestureDetector(
-                              key: ValueKey<String>(
-                                'capsule_preset_${preset.id}',
-                              ),
-                              onTap: () {
-                                V3HapticsBridge.trigger('light_tap');
-                                final freshNow = DateTime.now();
-                                setState(() {
-                                  _selectedPresetId = preset.id;
-                                  _linkedAnniversaryTitle = null;
-                                  _unlockDateTime = preset.resolveFrom(freshNow);
-                                });
-                              },
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 10,
-                                  vertical: 6,
-                                ),
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(999),
-                                  color: selected
-                                      ? theme.controlActiveBg
-                                      : theme.surfaceSecondary,
-                                  border: Border.all(
-                                    color: selected
-                                        ? theme.controlActiveBg
-                                        : theme.cardBorderColor,
-                                    width: theme.cardBorderWidth,
-                                  ),
-                                ),
-                                child: Text(
-                                  preset.label,
-                                  style: ThemeTypography.metaStyle(
-                                    color: selected
-                                        ? theme.controlActiveFg
-                                        : theme.textPrimary,
-                                    fontSize: 11.2,
-                                    fontWeight: selected
-                                        ? FontWeight.w600
-                                        : FontWeight.w500,
+                                cursorColor: theme.accent,
+                                decoration: InputDecoration(
+                                  isDense: true,
+                                  counterText: '',
+                                  border: InputBorder.none,
+                                  hintText: '给未来的信起一个标题，如「致一年后的我们」',
+                                  hintStyle: ThemeTypography.metaStyle(
+                                    color: theme.textSecondary.withValues(
+                                      alpha: 0.7,
+                                    ),
+                                    fontSize: 12.8,
                                   ),
                                 ),
                               ),
-                            );
-                          }).toList(growable: false),
-                        ),
-                        const SizedBox(height: 8),
+                            ),
+                            const SizedBox(height: 10),
 
-                        // 双自定义胶囊：日期 YYYY.MM.DD + 时间 HH:mm
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 6,
-                          children: <Widget>[
-                            GestureDetector(
-                              key: const Key('capsule_editor_custom_date_btn'),
-                              onTap: _pickCustomUnlockDate,
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 11,
-                                  vertical: 6.5,
+                            // 正文
+                            _buildInputBox(
+                              theme,
+                              child: TextField(
+                                key: const Key('capsule_editor_body_input'),
+                                controller: _bodyCtrl,
+                                minLines: 4,
+                                maxLines: 8,
+                                maxLength: 1500,
+                                style: AppTheme.bodyStyle.copyWith(
+                                  color: theme.textPrimary,
+                                  fontSize: 13.8,
+                                  height: 1.6,
                                 ),
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(999),
-                                  color: theme.cardSurfaceBg,
-                                  border: Border.all(
-                                    color: theme.accent.withValues(alpha: 0.38),
-                                    width: theme.cardBorderWidth,
+                                cursorColor: theme.accent,
+                                decoration: InputDecoration(
+                                  isDense: true,
+                                  counterText: '',
+                                  border: InputBorder.none,
+                                  hintText: '写下此刻最想封存的心事、悄悄话或对未来的约定…',
+                                  hintStyle: ThemeTypography.metaStyle(
+                                    color: theme.textSecondary.withValues(
+                                      alpha: 0.7,
+                                    ),
+                                    fontSize: 12.6,
                                   ),
-                                ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: <Widget>[
-                                    Icon(
-                                      Icons.calendar_today_outlined,
-                                      size: 12.5,
-                                      color: theme.accent,
-                                    ),
-                                    const SizedBox(width: 5),
-                                    Text(
-                                      TimeCapsuleEntry.formatDotDate(
-                                        _unlockDateTime.millisecondsSinceEpoch,
-                                      ),
-                                      style: ThemeTypography.metaStyle(
-                                        color: theme.accent,
-                                        fontSize: 11.4,
-                                        fontWeight: FontWeight.w600,
-                                      ).copyWith(
-                                        fontFeatures:
-                                            ThemeTypography.tabularFigures,
-                                      ),
-                                    ),
-                                  ],
                                 ),
                               ),
                             ),
-                            GestureDetector(
-                              key: const Key('capsule_editor_custom_time_btn'),
-                              onTap: _pickCustomUnlockTime,
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 11,
-                                  vertical: 6.5,
-                                ),
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(999),
-                                  color: theme.cardSurfaceBg,
-                                  border: Border.all(
-                                    color: theme.accent.withValues(alpha: 0.38),
-                                    width: theme.cardBorderWidth,
-                                  ),
-                                ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: <Widget>[
-                                    Icon(
-                                      Icons.schedule_rounded,
-                                      size: 13,
-                                      color: theme.accent,
-                                    ),
-                                    const SizedBox(width: 5),
-                                    Text(
-                                      TimeCapsuleEntry.formatHourMinute(
-                                        _unlockDateTime,
-                                      ),
-                                      style: ThemeTypography.metaStyle(
-                                        color: theme.accent,
-                                        fontSize: 11.4,
-                                        fontWeight: FontWeight.w600,
-                                      ).copyWith(
-                                        fontFeatures:
-                                            ThemeTypography.tabularFigures,
-                                      ),
-                                    ),
-                                  ],
-                                ),
+                            const SizedBox(height: 12),
+
+                            // 解封时间（正式版 3 枚快捷预设 + 一体成型精装日期时间铭牌）
+                            Text(
+                              '解封时间',
+                              style: ThemeTypography.metaStyle(
+                                color: theme.textSecondary,
+                                fontSize: 11.8,
+                                fontWeight: FontWeight.w600,
                               ),
                             ),
-                          ],
-                        ),
-                        if (upcomingAnniversaries.isNotEmpty) ...<Widget>[
-                          const SizedBox(height: 8),
-                          Wrap(
-                            spacing: 6,
-                            runSpacing: 6,
-                            children: upcomingAnniversaries.map((res) {
-                              final selected =
-                                  _linkedAnniversaryTitle == res.item.title;
-                              return GestureDetector(
-                                key: ValueKey<String>(
-                                  'capsule_link_anniv_${res.item.id}',
-                                ),
-                                onTap: () {
-                                  V3HapticsBridge.trigger('light_tap');
-                                  final freshNow = DateTime.now();
-                                  var target = DateTime(
-                                    res.nextOccurrence.year,
-                                    res.nextOccurrence.month,
-                                    res.nextOccurrence.day,
-                                    9,
-                                    0,
+                            const SizedBox(height: 7),
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 7,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: <Widget>[
+                                for (final preset in _presets)
+                                  _buildPresetChip(preset, theme),
+                                _buildUnifiedDateTimePill(theme),
+                              ],
+                            ),
+                            if (upcomingAnniversaries.isNotEmpty) ...<Widget>[
+                              const SizedBox(height: 8),
+                              Wrap(
+                                spacing: 6,
+                                runSpacing: 6,
+                                children: upcomingAnniversaries.map((res) {
+                                  final selected =
+                                      _linkedAnniversaryTitle == res.item.title;
+                                  return GestureDetector(
+                                    key: ValueKey<String>(
+                                      'capsule_link_anniv_${res.item.id}',
+                                    ),
+                                    onTap: () {
+                                      V3HapticsBridge.trigger('light_tap');
+                                      final freshNow = DateTime.now();
+                                      var target = DateTime(
+                                        res.nextOccurrence.year,
+                                        res.nextOccurrence.month,
+                                        res.nextOccurrence.day,
+                                        9,
+                                        0,
+                                      );
+                                      if (!target.isAfter(freshNow)) {
+                                        target = freshNow.add(
+                                          const Duration(minutes: 10),
+                                        );
+                                      }
+                                      setState(() {
+                                        _unlockDateTime = target;
+                                        _selectedPresetId = null;
+                                        _linkedAnniversaryTitle =
+                                            res.item.title;
+                                      });
+                                    },
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 9,
+                                        vertical: 5,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        borderRadius: BorderRadius.circular(10),
+                                        color: selected
+                                            ? theme.accent.withValues(
+                                                alpha: theme.isLight
+                                                    ? 0.14
+                                                    : 0.24,
+                                              )
+                                            : theme.cardSurfaceBg,
+                                        border: Border.all(
+                                          color: selected
+                                              ? theme.accent
+                                              : theme.cardBorderColor,
+                                          width: theme.cardBorderWidth,
+                                        ),
+                                      ),
+                                      child: Text(
+                                        '关联 ${res.item.isLunar ? '农历 ' : ''}${res.item.title} (${res.nextOccurrence.month}.${res.nextOccurrence.day})',
+                                        style: ThemeTypography.metaStyle(
+                                          color: selected
+                                              ? theme.accent
+                                              : theme.textSecondary,
+                                          fontSize: 10.8,
+                                          fontWeight: selected
+                                              ? FontWeight.w600
+                                              : FontWeight.w500,
+                                        ),
+                                      ),
+                                    ),
                                   );
-                                  if (!target.isAfter(freshNow)) {
-                                    target = freshNow.add(
-                                      const Duration(minutes: 10),
-                                    );
-                                  }
-                                  setState(() {
-                                    _unlockDateTime = target;
-                                    _selectedPresetId = null;
-                                    _linkedAnniversaryTitle = res.item.title;
-                                  });
-                                },
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 9,
-                                    vertical: 5,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    borderRadius: BorderRadius.circular(10),
-                                    color: selected
-                                        ? theme.accent.withValues(
-                                            alpha: theme.isLight ? 0.14 : 0.24,
-                                          )
-                                        : theme.cardSurfaceBg,
-                                    border: Border.all(
-                                      color: selected
-                                          ? theme.accent
-                                          : theme.cardBorderColor,
-                                      width: theme.cardBorderWidth,
-                                    ),
-                                  ),
-                                  child: Text(
-                                    '关联 ${res.item.isLunar ? '农历 ' : ''}${res.item.title} (${res.nextOccurrence.month}.${res.nextOccurrence.day})',
-                                    style: ThemeTypography.metaStyle(
-                                      color: selected
-                                          ? theme.accent
-                                          : theme.textSecondary,
-                                      fontSize: 10.8,
-                                      fontWeight: selected
-                                          ? FontWeight.w600
-                                          : FontWeight.w500,
-                                    ),
-                                  ),
-                                ),
-                              );
-                            }).toList(growable: false),
-                          ),
-                        ],
-                        const SizedBox(height: 14),
-
-                        // 4 种火漆蜡色纹样选择
-                        Text(
-                          '挑选火漆蜡色与印章纹样',
-                          style: ThemeTypography.metaStyle(
-                            color: theme.textSecondary,
-                            fontSize: 11.8,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        const SizedBox(height: 8),
-                        GridView.count(
-                          crossAxisCount: 2,
-                          shrinkWrap: true,
-                          physics: const NeverScrollableScrollPhysics(),
-                          crossAxisSpacing: 8,
-                          mainAxisSpacing: 8,
-                          childAspectRatio: compact ? 2.15 : 2.55,
-                          children: WaxSealStyle.values.map((style) {
-                            final active = _sealStyle == style;
-                            return GestureDetector(
-                              key: ValueKey<String>(
-                                'capsule_seal_style_${style.storageKey}',
-                              ),
-                              onTap: () {
-                                V3HapticsBridge.trigger('light_tap');
-                                setState(() => _sealStyle = style);
-                              },
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 10,
-                                  vertical: 7,
-                                ),
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(14),
-                                  color: active
-                                      ? style.waxColor.withValues(
-                                          alpha: theme.isLight ? 0.10 : 0.22,
-                                        )
-                                      : theme.cardSurfaceBg,
-                                  border: Border.all(
-                                    color: active
-                                        ? style.waxColor
-                                        : theme.cardBorderColor,
-                                    width: active ? 1.1 : theme.cardBorderWidth,
-                                  ),
-                                ),
-                                child: Row(
-                                  children: <Widget>[
-                                    WaxSealMedallionWidget(
-                                      style: style,
-                                      size: 30,
-                                    ),
-                                    const SizedBox(width: 8),
-                                    Expanded(
-                                      child: Column(
-                                        mainAxisAlignment:
-                                            MainAxisAlignment.center,
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
-                                        children: <Widget>[
-                                          Text(
-                                            style.label,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: ThemeTypography.metaStyle(
-                                              color: theme.textPrimary,
-                                              fontSize: 11.8,
-                                              fontWeight: FontWeight.w600,
-                                            ),
-                                          ),
-                                          Text(
-                                            style.subtitle,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: ThemeTypography.metaStyle(
-                                              color: theme.textSecondary,
-                                              fontSize: 9.6,
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            );
-                          }).toList(growable: false),
-                        ),
-                        const SizedBox(height: 14),
-
-                        // 附选公开相册照片
-                        if (publicPhotos.isNotEmpty) ...<Widget>[
-                          Row(
-                            children: <Widget>[
-                              Expanded(
-                                child: Text(
-                                  '随信夹入公开拍立得照片（最多 $_maxAttachedPhotos 张）',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: ThemeTypography.metaStyle(
-                                    color: theme.textSecondary,
-                                    fontSize: 11.4,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              Text(
-                                '${_selectedPhotoPaths.length}/$_maxAttachedPhotos',
-                                style: ThemeTypography.metaStyle(
-                                  color: theme.accent,
-                                  fontSize: 11.2,
-                                ).copyWith(
-                                  fontFeatures: ThemeTypography.tabularFigures,
-                                ),
+                                }).toList(growable: false),
                               ),
                             ],
-                          ),
-                          const SizedBox(height: 8),
-                          SizedBox(
-                            height: 70,
-                            child: ListView.separated(
-                              scrollDirection: Axis.horizontal,
-                              physics: const BouncingScrollPhysics(),
-                              itemCount: publicPhotos.length,
-                              separatorBuilder: (_, _) =>
-                                  const SizedBox(width: 8),
-                              itemBuilder: (context, idx) {
-                                final entry = publicPhotos[idx];
-                                final path = entry.photo.assetPath;
-                                final selected = _selectedPhotoPaths.contains(
-                                  path,
-                                );
+                            const SizedBox(height: 14),
+
+                            // 4 种火漆蜡色纹样选择（精简副标零截断）
+                            Text(
+                              '挑选火漆蜡色与印章纹样',
+                              style: ThemeTypography.metaStyle(
+                                color: theme.textSecondary,
+                                fontSize: 11.8,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            GridView.count(
+                              crossAxisCount: 2,
+                              shrinkWrap: true,
+                              physics: const NeverScrollableScrollPhysics(),
+                              crossAxisSpacing: 8,
+                              mainAxisSpacing: 8,
+                              childAspectRatio: compact ? 2.0 : 2.38,
+                              children: WaxSealStyle.values.map((style) {
+                                final active = _sealStyle == style;
                                 return GestureDetector(
                                   key: ValueKey<String>(
-                                    'capsule_attach_photo_${entry.photo.id}',
+                                    'capsule_seal_style_${style.storageKey}',
                                   ),
                                   onTap: () {
                                     V3HapticsBridge.trigger('light_tap');
-                                    setState(() {
-                                      if (selected) {
-                                        _selectedPhotoPaths.remove(path);
-                                      } else if (_selectedPhotoPaths.length <
-                                          _maxAttachedPhotos) {
-                                        _selectedPhotoPaths.add(path);
-                                      } else {
-                                        GlassToast.show(
-                                          context,
-                                          '每封信最多夹入 $_maxAttachedPhotos 张拍立得照片',
-                                          theme: theme,
-                                          icon: Icons.photo_outlined,
-                                        );
-                                      }
-                                    });
+                                    setState(() => _sealStyle = style);
                                   },
                                   child: Container(
-                                    width: 66,
-                                    height: 66,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 6,
+                                    ),
                                     decoration: BoxDecoration(
-                                      borderRadius: BorderRadius.circular(11),
+                                      borderRadius: BorderRadius.circular(14),
+                                      color: active
+                                          ? style.waxColor.withValues(
+                                              alpha: theme.isLight
+                                                  ? 0.10
+                                                  : 0.22,
+                                            )
+                                          : theme.cardSurfaceBg,
                                       border: Border.all(
-                                        color: selected
-                                            ? theme.accent
+                                        color: active
+                                            ? style.waxColor
                                             : theme.cardBorderColor,
-                                        width: selected
-                                            ? 2.0
+                                        width: active
+                                            ? 1.1
                                             : theme.cardBorderWidth,
                                       ),
                                     ),
-                                    clipBehavior: Clip.antiAlias,
-                                    child: Stack(
-                                      fit: StackFit.expand,
+                                    child: Row(
                                       children: <Widget>[
-                                        Image(
-                                          image:
-                                              PhotoImageProviders.stillForTier(
-                                            path,
-                                            tier: PhotoDecodeTier.microGrid,
-                                            logicalScreenWidth:
-                                                screenWidth * 0.25,
-                                            devicePixelRatio: dpr,
-                                            isAnimated:
-                                                entry.photo.isAnimatedImage,
-                                          ),
-                                          fit: BoxFit.cover,
-                                          errorBuilder: (_, _, _) => ColoredBox(
-                                            color: theme.surfaceSecondary,
+                                        WaxSealMedallionWidget(
+                                          style: style,
+                                          size: 28,
+                                        ),
+                                        const SizedBox(width: 6),
+                                        Expanded(
+                                          child: Column(
+                                            mainAxisAlignment:
+                                                MainAxisAlignment.center,
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            children: <Widget>[
+                                              Text(
+                                                style.label,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: ThemeTypography.metaStyle(
+                                                  color: theme.textPrimary,
+                                                  fontSize: 11.6,
+                                                  fontWeight: FontWeight.w600,
+                                                ),
+                                              ),
+                                              const SizedBox(height: 1),
+                                              Text(
+                                                style.subtitle,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: ThemeTypography.metaStyle(
+                                                  color: theme.textSecondary,
+                                                  fontSize: 9.8,
+                                                ),
+                                              ),
+                                            ],
                                           ),
                                         ),
-                                        if (selected)
-                                          Positioned(
-                                            top: 4,
-                                            right: 4,
-                                            child: Container(
-                                              width: 18,
-                                              height: 18,
-                                              decoration: BoxDecoration(
-                                                shape: BoxShape.circle,
-                                                color: theme.accent,
-                                              ),
-                                              child: Icon(
-                                                Icons.check_rounded,
-                                                size: 12,
-                                                color: theme.onAccent,
-                                              ),
-                                            ),
-                                          ),
                                       ],
                                     ),
                                   ),
                                 );
-                              },
+                              }).toList(growable: false),
                             ),
-                          ),
-                          const SizedBox(height: 12),
-                        ],
+                            const SizedBox(height: 14),
 
-                        // 署名与可选寄给 TA
-                        _buildInputBox(
-                          theme,
-                          child: TextField(
-                            controller: _senderCtrl,
-                            maxLength: 24,
-                            style: ThemeTypography.bodyStyle(
-                              color: theme.textPrimary,
-                              fontSize: 13.2,
-                            ),
-                            decoration: InputDecoration(
-                              isDense: true,
-                              counterText: '',
-                              border: InputBorder.none,
-                              prefixText: '署名：',
-                              prefixStyle: ThemeTypography.metaStyle(
-                                color: theme.textSecondary,
-                                fontSize: 12.6,
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(height: 10),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 10,
-                          ),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(14),
-                            color: theme.cardSurfaceBg,
-                            border: Border.all(
-                              color: theme.cardBorderColor,
-                              width: theme.cardBorderWidth,
-                            ),
-                          ),
-                          child: Column(
-                            children: <Widget>[
+                            // 附选公开相册照片
+                            if (publicPhotos.isNotEmpty) ...<Widget>[
                               Row(
                                 children: <Widget>[
                                   Expanded(
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: <Widget>[
-                                        Text(
-                                          '封存后立即导出 .withyou-capsule 寄给 TA',
-                                          style: ThemeTypography.bodyStyle(
-                                            color: theme.textPrimary,
-                                            fontSize: 12.6,
-                                            fontWeight: FontWeight.w500,
-                                          ),
-                                        ),
-                                        Text(
-                                          '对方导入后同样火漆封印，等待解封时刻共同拆开',
-                                          style: ThemeTypography.metaStyle(
-                                            color: theme.textSecondary,
-                                            fontSize: 10.6,
-                                          ),
-                                        ),
-                                      ],
+                                    child: Text(
+                                      '随信夹入公开拍立得照片（最多 $_maxAttachedPhotos 张）',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: ThemeTypography.metaStyle(
+                                        color: theme.textSecondary,
+                                        fontSize: 11.4,
+                                        fontWeight: FontWeight.w600,
+                                      ),
                                     ),
                                   ),
                                   const SizedBox(width: 8),
-                                  PureSwitch(
-                                    key: const Key(
-                                      'capsule_editor_export_partner_switch',
+                                  Text(
+                                    '${_selectedPhotoPaths.length}/$_maxAttachedPhotos',
+                                    style: ThemeTypography.metaStyle(
+                                      color: theme.accent,
+                                      fontSize: 11.2,
+                                    ).copyWith(
+                                      fontFeatures:
+                                          ThemeTypography.tabularFigures,
                                     ),
-                                    value: _exportForPartner,
-                                    onChanged: (v) =>
-                                        setState(() => _exportForPartner = v),
-                                    theme: theme,
                                   ),
                                 ],
                               ),
-                              if (_exportForPartner) ...<Widget>[
-                                const SizedBox(height: 8),
-                                TextField(
-                                  controller: _passphraseCtrl,
-                                  maxLength: 16,
-                                  style: TextStyle(
-                                    color: theme.textPrimary,
-                                    fontSize: 13,
-                                  ),
-                                  decoration: InputDecoration(
-                                    isDense: true,
-                                    counterText: '',
-                                    hintText: '可选 6 位拆信口令（留空则明文封缄）',
-                                    hintStyle: ThemeTypography.metaStyle(
-                                      color: theme.textSecondary.withValues(
-                                        alpha: 0.72,
+                              const SizedBox(height: 8),
+                              SizedBox(
+                                height: 70,
+                                child: ListView.separated(
+                                  scrollDirection: Axis.horizontal,
+                                  physics: const BouncingScrollPhysics(),
+                                  itemCount: publicPhotos.length,
+                                  separatorBuilder: (_, _) =>
+                                      const SizedBox(width: 8),
+                                  itemBuilder: (context, idx) {
+                                    final entry = publicPhotos[idx];
+                                    final path = entry.photo.assetPath;
+                                    final selected = _selectedPhotoPaths
+                                        .contains(path);
+                                    return GestureDetector(
+                                      key: ValueKey<String>(
+                                        'capsule_attach_photo_${entry.photo.id}',
                                       ),
-                                      fontSize: 12,
-                                    ),
+                                      onTap: () {
+                                        V3HapticsBridge.trigger('light_tap');
+                                        setState(() {
+                                          if (selected) {
+                                            _selectedPhotoPaths.remove(path);
+                                          } else if (_selectedPhotoPaths
+                                                  .length <
+                                              _maxAttachedPhotos) {
+                                            _selectedPhotoPaths.add(path);
+                                          } else {
+                                            GlassToast.show(
+                                              context,
+                                              '每封信最多夹入 $_maxAttachedPhotos 张拍立得照片',
+                                              theme: theme,
+                                              icon: Icons.photo_outlined,
+                                            );
+                                          }
+                                        });
+                                      },
+                                      child: Container(
+                                        width: 66,
+                                        height: 66,
+                                        decoration: BoxDecoration(
+                                          borderRadius:
+                                              BorderRadius.circular(11),
+                                          border: Border.all(
+                                            color: selected
+                                                ? theme.accent
+                                                : theme.cardBorderColor,
+                                            width: selected
+                                                ? 2.0
+                                                : theme.cardBorderWidth,
+                                          ),
+                                        ),
+                                        clipBehavior: Clip.antiAlias,
+                                        child: Stack(
+                                          fit: StackFit.expand,
+                                          children: <Widget>[
+                                            Image(
+                                              image: PhotoImageProviders
+                                                  .stillForTier(
+                                                path,
+                                                tier: PhotoDecodeTier.microGrid,
+                                                logicalScreenWidth:
+                                                    screenWidth * 0.25,
+                                                devicePixelRatio: dpr,
+                                                isAnimated:
+                                                    entry.photo.isAnimatedImage,
+                                              ),
+                                              fit: BoxFit.cover,
+                                              errorBuilder: (_, _, _) =>
+                                                  ColoredBox(
+                                                color: theme.surfaceSecondary,
+                                              ),
+                                            ),
+                                            if (selected)
+                                              Positioned(
+                                                top: 4,
+                                                right: 4,
+                                                child: Container(
+                                                  width: 18,
+                                                  height: 18,
+                                                  decoration: BoxDecoration(
+                                                    shape: BoxShape.circle,
+                                                    color: theme.accent,
+                                                  ),
+                                                  child: Icon(
+                                                    Icons.check_rounded,
+                                                    size: 12,
+                                                    color: theme.onAccent,
+                                                  ),
+                                                ),
+                                              ),
+                                          ],
+                                        ),
+                                      ),
+                                    );
+                                  },
+                                ),
+                              ),
+                              const SizedBox(height: 12),
+                            ],
+
+                            // 署名与可选寄给 TA
+                            _buildInputBox(
+                              theme,
+                              child: TextField(
+                                controller: _senderCtrl,
+                                maxLength: 24,
+                                style: ThemeTypography.bodyStyle(
+                                  color: theme.textPrimary,
+                                  fontSize: 13.2,
+                                ),
+                                decoration: InputDecoration(
+                                  isDense: true,
+                                  counterText: '',
+                                  border: InputBorder.none,
+                                  prefixText: '署名：',
+                                  prefixStyle: ThemeTypography.metaStyle(
+                                    color: theme.textSecondary,
+                                    fontSize: 12.6,
                                   ),
                                 ),
-                              ],
-                            ],
-                          ),
+                              ),
+                            ),
+                            const SizedBox(height: 10),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 10,
+                              ),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(14),
+                                color: theme.cardSurfaceBg,
+                                border: Border.all(
+                                  color: theme.cardBorderColor,
+                                  width: theme.cardBorderWidth,
+                                ),
+                              ),
+                              child: Column(
+                                children: <Widget>[
+                                  Row(
+                                    children: <Widget>[
+                                      Expanded(
+                                        child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: <Widget>[
+                                            Text(
+                                              '封存后立即导出 .withyou-capsule 寄给 TA',
+                                              style: ThemeTypography.bodyStyle(
+                                                color: theme.textPrimary,
+                                                fontSize: 12.6,
+                                                fontWeight: FontWeight.w500,
+                                              ),
+                                            ),
+                                            Text(
+                                              '对方导入后同样火漆封印，等待解封时刻共同拆开',
+                                              style: ThemeTypography.metaStyle(
+                                                color: theme.textSecondary,
+                                                fontSize: 10.6,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      PureSwitch(
+                                        key: const Key(
+                                          'capsule_editor_export_partner_switch',
+                                        ),
+                                        value: _exportForPartner,
+                                        onChanged: (v) => setState(
+                                          () => _exportForPartner = v,
+                                        ),
+                                        theme: theme,
+                                      ),
+                                    ],
+                                  ),
+                                  if (_exportForPartner) ...<Widget>[
+                                    const SizedBox(height: 8),
+                                    TextField(
+                                      controller: _passphraseCtrl,
+                                      maxLength: 16,
+                                      style: TextStyle(
+                                        color: theme.textPrimary,
+                                        fontSize: 13,
+                                      ),
+                                      decoration: InputDecoration(
+                                        isDense: true,
+                                        counterText: '',
+                                        hintText: '可选 6 位拆信口令（留空则明文封缄）',
+                                        hintStyle: ThemeTypography.metaStyle(
+                                          color: theme.textSecondary.withValues(
+                                            alpha: 0.72,
+                                          ),
+                                          fontSize: 12,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ),
+                          ],
                         ),
-                      ],
-                    ),
+                      ),
+
+                      // 核心高光：长按期间柔和浮现「实体铜印压蜡舞台」（IgnorePointer 不抢手势、不挡按钮）
+                      if (!reduceMotion)
+                        AnimatedBuilder(
+                          animation: Listenable.merge(<Listenable>[
+                            _sealCtrl,
+                            _sealBloomCtrl,
+                          ]),
+                          builder: (context, _) {
+                            final p = _sealCtrl.value;
+                            final bloom = _sealBloomCtrl.value;
+                            if (p <= 0.01 && bloom <= 0.01 && !_sealedDone) {
+                              return const SizedBox.shrink();
+                            }
+                            return Positioned.fill(
+                              child: IgnorePointer(
+                                child: _BrassWaxPressStage(
+                                  key: const Key('capsule_brass_press_stage'),
+                                  theme: theme,
+                                  style: _sealStyle,
+                                  pressProgress: p,
+                                  bloomProgress: bloom,
+                                  dust: _pressDust,
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                    ],
                   ),
                 ),
                 const SizedBox(height: 12),
 
-                // 长按 0.8 秒蓄力「按下火漆封印」
+                // 长按 0.8 秒蓄力「按下火漆封印」高定实体按钮
                 GestureDetector(
                   key: const Key('capsule_editor_hold_seal_btn'),
                   behavior: HitTestBehavior.opaque,
@@ -1222,34 +1122,63 @@ class _TimeCapsuleEditorSheetBodyState
                   onTapUp: (_) => _onHoldCancel(),
                   onTapCancel: _onHoldCancel,
                   child: AnimatedBuilder(
-                    animation: _sealCtrl,
+                    animation: Listenable.merge(<Listenable>[
+                      _sealCtrl,
+                      _sealBloomCtrl,
+                    ]),
                     builder: (context, _) {
                       final p = _sealCtrl.value.clamp(0.0, 1.0);
+                      final scale = reduceMotion
+                          ? 1.0
+                          : (_sealedDone ? 1.0 : ui.lerpDouble(1.0, 0.97, p)!);
+                      final String label;
+                      if (_sealedDone || _submitting) {
+                        label = '火漆已封印';
+                      } else if (p > 0.02) {
+                        label = '正在压印火漆… ${(p * 100).round()}%';
+                      } else {
+                        label = '长按 0.8 秒 · 按下火漆封印';
+                      }
                       return Transform.scale(
-                        scale: reduceMotion ? 1.0 : (1.0 - 0.02 * p),
+                        scale: scale,
                         child: ClipRRect(
                           borderRadius: BorderRadius.circular(999),
                           child: Stack(
                             alignment: Alignment.center,
                             children: <Widget>[
                               Container(
-                                height: 46,
+                                height: 48,
                                 decoration: BoxDecoration(
                                   color: theme.surfaceSecondary,
                                   borderRadius: BorderRadius.circular(999),
                                   border: Border.all(
                                     color: _sealStyle.waxColor.withValues(
-                                      alpha: 0.55,
+                                      alpha: _sealedDone ? 0.85 : 0.50,
                                     ),
-                                    width: 0.9,
+                                    width: 0.85,
                                   ),
                                 ),
                               ),
+                              // 涌动温润蜡液光泽填充 + 柔和热光前沿边
                               Positioned.fill(
                                 child: FractionallySizedBox(
                                   alignment: Alignment.centerLeft,
-                                  widthFactor: p,
-                                  child: ColoredBox(color: _sealStyle.waxColor),
+                                  widthFactor: _sealedDone ? 1.0 : p,
+                                  child: DecoratedBox(
+                                    decoration: BoxDecoration(
+                                      gradient: LinearGradient(
+                                        begin: Alignment.centerLeft,
+                                        end: Alignment.centerRight,
+                                        colors: <Color>[
+                                          _sealStyle.waxShadow
+                                              .withValues(alpha: 0.92),
+                                          _sealStyle.waxColor,
+                                          _sealStyle.waxHighlight,
+                                        ],
+                                        stops: const <double>[0.0, 0.78, 1.0],
+                                      ),
+                                    ),
+                                  ),
                                 ),
                               ),
                               Padding(
@@ -1259,31 +1188,28 @@ class _TimeCapsuleEditorSheetBodyState
                                 child: Row(
                                   mainAxisSize: MainAxisSize.min,
                                   children: <Widget>[
-                                    Icon(
-                                      _submitting
-                                          ? Icons.hourglass_top_rounded
-                                          : Icons.local_post_office_outlined,
-                                      size: 16,
-                                      color: p > 0.45
-                                          ? _sealStyle.emblemColor
-                                          : _sealStyle.waxColor,
+                                    WaxSealMedallionWidget(
+                                      key: const Key(
+                                        'capsule_seal_btn_mini_medallion',
+                                      ),
+                                      style: _sealStyle,
+                                      size: 22,
                                     ),
-                                    const SizedBox(width: 6),
+                                    const SizedBox(width: 7),
                                     Flexible(
                                       child: Text(
-                                        _submitting
-                                            ? '正在滴蜡封印…'
-                                            : (p > 0.02
-                                                  ? '继续按住压印火漆 ${(p * 100).round()}%'
-                                                  : '长按 0.8 秒 · 按下火漆封印'),
+                                        label,
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
                                         style: ThemeTypography.bodyStyle(
-                                          color: p > 0.45
+                                          color: (_sealedDone || p > 0.44)
                                               ? _sealStyle.emblemColor
                                               : theme.textPrimary,
                                           fontSize: 13.6,
                                           fontWeight: FontWeight.w600,
+                                        ).copyWith(
+                                          fontFeatures:
+                                              ThemeTypography.tabularFigures,
                                         ),
                                       ),
                                     ),
@@ -1299,6 +1225,117 @@ class _TimeCapsuleEditorSheetBodyState
                 ),
               ],
             ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPresetChip(_UnlockPresetOption preset, AdaptivePhotoTheme theme) {
+    final selected =
+        _linkedAnniversaryTitle == null && _selectedPresetId == preset.id;
+    return GestureDetector(
+      key: ValueKey<String>('capsule_preset_${preset.id}'),
+      onTap: () {
+        V3HapticsBridge.trigger('light_tap');
+        final freshNow = DateTime.now();
+        setState(() {
+          _selectedPresetId = preset.id;
+          _linkedAnniversaryTitle = null;
+          _unlockDateTime = preset.resolveFrom(freshNow);
+        });
+      },
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10.5, vertical: 6.5),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(999),
+          color: selected ? theme.controlActiveBg : theme.surfaceSecondary,
+          border: Border.all(
+            color: selected ? theme.controlActiveBg : theme.cardBorderColor,
+            width: theme.cardBorderWidth,
+          ),
+        ),
+        child: Text(
+          preset.label,
+          style: ThemeTypography.metaStyle(
+            color: selected ? theme.controlActiveFg : theme.textPrimary,
+            fontSize: 11.4,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 一体成型的高定精装日期时间铭牌胶囊（纯纸面层次 + 0.6px 细线 + 零花哨光效）。
+  Widget _buildUnifiedDateTimePill(AdaptivePhotoTheme theme) {
+    final isCustomActive =
+        _selectedPresetId == null && _linkedAnniversaryTitle == null;
+    final dateStr = TimeCapsuleEntry.formatDotDate(
+      _unlockDateTime.millisecondsSinceEpoch,
+    );
+    final timeStr = TimeCapsuleEntry.formatHourMinute(_unlockDateTime);
+    return SpringPressable(
+      key: const Key('capsule_custom_datetime_pill'),
+      onTap: _openUnifiedWheelDateTimePicker,
+      borderRadius: 999,
+      pressedScale: 0.975,
+      rippleColor: theme.accent,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6.5),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(999),
+          color: isCustomActive
+              ? theme.cardSurfaceBg
+              : theme.surfaceSecondary.withValues(alpha: 0.72),
+          border: Border.all(
+            color: isCustomActive
+                ? theme.accent.withValues(alpha: 0.55)
+                : theme.cardBorderColor,
+            width: 0.6,
+          ),
+        ),
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          alignment: Alignment.centerLeft,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(
+                Icons.calendar_today_outlined,
+                size: 12,
+                color: isCustomActive ? theme.accent : theme.textSecondary,
+              ),
+              const SizedBox(width: 5),
+              Text(
+                dateStr,
+                style: ThemeTypography.metaStyle(
+                  color: theme.textPrimary,
+                  fontSize: 11.4,
+                  fontWeight: FontWeight.w600,
+                ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+              ),
+              Container(
+                width: 0.6,
+                height: 11,
+                margin: const EdgeInsets.symmetric(horizontal: 7),
+                color: theme.dividerColor,
+              ),
+              Text(
+                timeStr,
+                style: ThemeTypography.metaStyle(
+                  color: isCustomActive ? theme.accent : theme.textPrimary,
+                  fontSize: 11.4,
+                  fontWeight: FontWeight.w600,
+                ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+              ),
+              const SizedBox(width: 2),
+              Icon(
+                Icons.keyboard_arrow_down_rounded,
+                size: 14,
+                color: theme.textSecondary.withValues(alpha: 0.7),
+              ),
+            ],
           ),
         ),
       ),
@@ -1321,251 +1358,785 @@ class _TimeCapsuleEditorSheetBodyState
   }
 }
 
-/// 阳光桌面极净纯色时分选择器（精确到分钟 `HH:mm`，320×568 @1.5x 严守零溢出）。
-class _SunlitHourMinutePickerDialog extends StatefulWidget {
-  const _SunlitHourMinutePickerDialog({
+/// 一体化阳光桌面极净纯色「日期 + 时:分」5 列精密机械滚轮面板（Apple/Muji 腕表刻度质感，零光效）。
+class _UnifiedMechanicalDateTimeWheelSheet extends StatefulWidget {
+  const _UnifiedMechanicalDateTimeWheelSheet({
     required this.theme,
-    required this.initialHour,
-    required this.initialMinute,
+    required this.initialDateTime,
   });
 
   final AdaptivePhotoTheme theme;
-  final int initialHour;
-  final int initialMinute;
+  final DateTime initialDateTime;
 
   @override
-  State<_SunlitHourMinutePickerDialog> createState() =>
-      _SunlitHourMinutePickerDialogState();
+  State<_UnifiedMechanicalDateTimeWheelSheet> createState() =>
+      _UnifiedMechanicalDateTimeWheelSheetState();
 }
 
-class _SunlitHourMinutePickerDialogState
-    extends State<_SunlitHourMinutePickerDialog> {
+class _UnifiedMechanicalDateTimeWheelSheetState
+    extends State<_UnifiedMechanicalDateTimeWheelSheet> {
+  static const int _yearSpan = 26; // 当年起未来 25 年
+
+  late final int _baseYear;
+  late int _year;
+  late int _month;
+  late int _day;
   late int _hour;
   late int _minute;
+
+  late FixedExtentScrollController _yearCtrl;
+  late FixedExtentScrollController _monthCtrl;
+  late FixedExtentScrollController _dayCtrl;
+  late FixedExtentScrollController _hourCtrl;
+  late FixedExtentScrollController _minuteCtrl;
 
   @override
   void initState() {
     super.initState();
-    _hour = widget.initialHour.clamp(0, 23);
-    _minute = widget.initialMinute.clamp(0, 59);
+    final now = DateTime.now();
+    _baseYear = now.year;
+    final init = widget.initialDateTime.isBefore(now)
+        ? now.add(const Duration(minutes: 10))
+        : widget.initialDateTime;
+    _year = init.year.clamp(_baseYear, _baseYear + _yearSpan - 1);
+    _month = init.month.clamp(1, 12);
+    _day = init.day.clamp(1, _daysInMonth(_year, _month));
+    _hour = init.hour.clamp(0, 23);
+    _minute = init.minute.clamp(0, 59);
+
+    _yearCtrl = FixedExtentScrollController(initialItem: _year - _baseYear);
+    _monthCtrl = FixedExtentScrollController(initialItem: _month - 1);
+    _dayCtrl = FixedExtentScrollController(initialItem: _day - 1);
+    _hourCtrl = FixedExtentScrollController(initialItem: _hour);
+    _minuteCtrl = FixedExtentScrollController(initialItem: _minute);
   }
 
-  void _stepHour(int delta) {
-    V3HapticsBridge.trigger('light_tap');
-    setState(() => _hour = (_hour + delta) % 24);
+  @override
+  void dispose() {
+    _yearCtrl.dispose();
+    _monthCtrl.dispose();
+    _dayCtrl.dispose();
+    _hourCtrl.dispose();
+    _minuteCtrl.dispose();
+    super.dispose();
   }
 
-  void _stepMinute(int delta) {
-    V3HapticsBridge.trigger('light_tap');
-    setState(() => _minute = (_minute + delta) % 60);
+  static int _daysInMonth(int year, int month) => DateTime(year, month + 1, 0).day;
+
+  void _clampDayIfNeeded() {
+    final maxDay = _daysInMonth(_year, _month);
+    if (_day > maxDay) {
+      _day = maxDay;
+      if (_dayCtrl.hasClients) {
+        _dayCtrl.jumpToItem(_day - 1);
+      }
+    }
+  }
+
+  DateTime get _currentSelection => DateTime(_year, _month, _day, _hour, _minute);
+
+  void _confirm() {
+    final candidate = _currentSelection;
+    if (!candidate.isAfter(DateTime.now())) {
+      V3HapticsBridge.trigger('light_tap');
+      GlassToast.show(
+        context,
+        '请选择一个未来的解封时刻',
+        theme: widget.theme,
+        icon: Icons.schedule_rounded,
+      );
+      return;
+    }
+    unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
+    Navigator.of(context).pop(candidate);
   }
 
   @override
   Widget build(BuildContext context) {
     final theme = widget.theme;
-    return AlertDialog(
-      key: const Key('capsule_custom_time_picker_dialog'),
-      backgroundColor: theme.paperFrameBg,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(24),
-        side: BorderSide(
-          color: theme.cardBorderColor,
-          width: theme.cardBorderWidth,
-        ),
-      ),
-      title: Text(
-        '选择解封时刻',
-        style: ThemeTypography.sectionHeadingStyle(
-          color: theme.textPrimary,
-          fontSize: 16,
-          fontWeight: FontWeight.w600,
-        ),
-      ),
-      content: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
+    final compact = MediaQuery.sizeOf(context).width <= 345;
+    final daysCount = _daysInMonth(_year, _month);
+    final preview =
+        '${_year.toString().padLeft(4, '0')}.${_month.toString().padLeft(2, '0')}.${_day.toString().padLeft(2, '0')} · '
+        '${_hour.toString().padLeft(2, '0')}:${_minute.toString().padLeft(2, '0')}';
+
+    return SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
+        child: Container(
+          key: const Key('capsule_wheel_datetime_sheet'),
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+          decoration: BoxDecoration(
+            color: theme.paperFrameBg,
+            borderRadius: BorderRadius.circular(24),
+            border: Border.all(
+              color: theme.cardBorderColor,
+              width: 0.6,
+            ),
+          ),
+          child: Material(
+            type: MaterialType.transparency,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
-                _buildUnitColumn(
-                  theme: theme,
-                  label: '时',
-                  value: _hour.toString().padLeft(2, '0'),
-                  incKey: const Key('capsule_time_hour_inc'),
-                  decKey: const Key('capsule_time_hour_dec'),
-                  onInc: () => _stepHour(1),
-                  onDec: () => _stepHour(23),
-                ),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 10),
-                  child: Text(
-                    ':',
-                    style: ThemeTypography.titleStyle(
-                      color: theme.textPrimary,
-                      fontSize: 24,
+                Center(
+                  child: Container(
+                    width: 34,
+                    height: 3.2,
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(99),
+                      color: theme.textSecondary.withValues(alpha: 0.28),
                     ),
                   ),
                 ),
-                _buildUnitColumn(
-                  theme: theme,
-                  label: '分',
-                  value: _minute.toString().padLeft(2, '0'),
-                  incKey: const Key('capsule_time_minute_inc'),
-                  decKey: const Key('capsule_time_minute_dec'),
-                  onInc: () => _stepMinute(1),
-                  onDec: () => _stepMinute(59),
+                const SizedBox(height: 10),
+                Row(
+                  children: <Widget>[
+                    TextButton(
+                      onPressed: () => Navigator.of(context).pop(),
+                      style: TextButton.styleFrom(
+                        minimumSize: const Size(44, 34),
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                      ),
+                      child: Text(
+                        '取消',
+                        style: ThemeTypography.metaStyle(
+                          color: theme.textSecondary,
+                          fontSize: 13,
+                        ),
+                      ),
+                    ),
+                    Expanded(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Text(
+                            '选择解封时间',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.sectionHeadingStyle(
+                              color: theme.textPrimary,
+                              fontSize: 14.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(height: 1),
+                          Text(
+                            preview,
+                            key: const Key('capsule_wheel_preview_label'),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.metaStyle(
+                              color: theme.accent,
+                              fontSize: 11.4,
+                              fontWeight: FontWeight.w600,
+                            ).copyWith(
+                              fontFeatures: ThemeTypography.tabularFigures,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    TextButton(
+                      key: const Key('capsule_wheel_confirm_btn'),
+                      onPressed: _confirm,
+                      style: TextButton.styleFrom(
+                        minimumSize: const Size(44, 34),
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                      ),
+                      child: Text(
+                        '确定',
+                        style: ThemeTypography.metaStyle(
+                          color: theme.accent,
+                          fontSize: 13.2,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+
+                // 列头单位标
+                Row(
+                  children: <Widget>[
+                    _buildColHeader('年', flex: 26, theme: theme),
+                    _buildColHeader('月', flex: 18, theme: theme),
+                    _buildColHeader('日', flex: 18, theme: theme),
+                    const SizedBox(width: 8),
+                    _buildColHeader('时', flex: 18, theme: theme),
+                    _buildColHeader('分', flex: 18, theme: theme),
+                  ],
+                ),
+                const SizedBox(height: 4),
+
+                // 5 列腕表精密机械刻度滚轮（纯哑光中轴选中槽 + 上下 0.6px 细线 + 自然柔淡渐隐）
+                SizedBox(
+                  height: 184,
+                  child: Stack(
+                    alignment: Alignment.center,
+                    children: <Widget>[
+                      // 中轴哑光选中槽（上下 0.6px 细线，严禁花里胡哨光效）
+                      Container(
+                        height: 38,
+                        decoration: BoxDecoration(
+                          color: theme.surfaceSecondary.withValues(alpha: 0.65),
+                          border: Border.symmetric(
+                            horizontal: BorderSide(
+                              color: theme.cardBorderColor,
+                              width: 0.6,
+                            ),
+                          ),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                      ),
+                      ShaderMask(
+                        shaderCallback: (rect) => const LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: <Color>[
+                            Color(0x00000000),
+                            Color(0xFF000000),
+                            Color(0xFF000000),
+                            Color(0x00000000),
+                          ],
+                          stops: <double>[0.0, 0.24, 0.76, 1.0],
+                        ).createShader(rect),
+                        blendMode: BlendMode.dstIn,
+                        child: Row(
+                          children: <Widget>[
+                            Expanded(
+                              flex: 26,
+                              child: _buildWheelColumn(
+                                key: const Key('capsule_wheel_year'),
+                                controller: _yearCtrl,
+                                count: _yearSpan,
+                                selectedIndex: _year - _baseYear,
+                                compact: compact,
+                                labelBuilder: (i) => '${_baseYear + i}',
+                                onChanged: (i) {
+                                  HapticFeedback.selectionClick();
+                                  setState(() {
+                                    _year = _baseYear + i;
+                                    _clampDayIfNeeded();
+                                  });
+                                },
+                              ),
+                            ),
+                            Expanded(
+                              flex: 18,
+                              child: _buildWheelColumn(
+                                key: const Key('capsule_wheel_month'),
+                                controller: _monthCtrl,
+                                count: 12,
+                                selectedIndex: _month - 1,
+                                compact: compact,
+                                labelBuilder: (i) =>
+                                    (i + 1).toString().padLeft(2, '0'),
+                                onChanged: (i) {
+                                  HapticFeedback.selectionClick();
+                                  setState(() {
+                                    _month = i + 1;
+                                    _clampDayIfNeeded();
+                                  });
+                                },
+                              ),
+                            ),
+                            Expanded(
+                              flex: 18,
+                              child: _buildWheelColumn(
+                                key: const Key('capsule_wheel_day'),
+                                controller: _dayCtrl,
+                                count: daysCount,
+                                selectedIndex: _day - 1,
+                                compact: compact,
+                                labelBuilder: (i) =>
+                                    (i + 1).toString().padLeft(2, '0'),
+                                onChanged: (i) {
+                                  HapticFeedback.selectionClick();
+                                  setState(() => _day = i + 1);
+                                },
+                              ),
+                            ),
+                            Container(
+                              width: 0.6,
+                              height: 92,
+                              margin: const EdgeInsets.symmetric(horizontal: 3),
+                              color: theme.dividerColor,
+                            ),
+                            Expanded(
+                              flex: 18,
+                              child: _buildWheelColumn(
+                                key: const Key('capsule_wheel_hour'),
+                                controller: _hourCtrl,
+                                count: 24,
+                                selectedIndex: _hour,
+                                compact: compact,
+                                labelBuilder: (i) =>
+                                    i.toString().padLeft(2, '0'),
+                                onChanged: (i) {
+                                  HapticFeedback.selectionClick();
+                                  setState(() => _hour = i);
+                                },
+                              ),
+                            ),
+                            Expanded(
+                              flex: 18,
+                              child: _buildWheelColumn(
+                                key: const Key('capsule_wheel_minute'),
+                                controller: _minuteCtrl,
+                                count: 60,
+                                selectedIndex: _minute,
+                                compact: compact,
+                                labelBuilder: (i) =>
+                                    i.toString().padLeft(2, '0'),
+                                onChanged: (i) {
+                                  HapticFeedback.selectionClick();
+                                  setState(() => _minute = i);
+                                },
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ],
             ),
-            const SizedBox(height: 12),
-            Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              alignment: WrapAlignment.center,
-              children: const <(String, int, int)>[
-                ('09:00', 9, 0),
-                ('13:14', 13, 14),
-                ('20:00', 20, 0),
-                ('23:59', 23, 59),
-              ].map((preset) {
-                final active = _hour == preset.$2 && _minute == preset.$3;
-                return GestureDetector(
-                  onTap: () {
-                    V3HapticsBridge.trigger('light_tap');
-                    setState(() {
-                      _hour = preset.$2;
-                      _minute = preset.$3;
-                    });
-                  },
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 9,
-                      vertical: 5,
-                    ),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(999),
-                      color: active
-                          ? theme.controlActiveBg
-                          : theme.surfaceSecondary,
-                    ),
-                    child: Text(
-                      preset.$1,
-                      style: ThemeTypography.metaStyle(
-                        color: active
-                            ? theme.controlActiveFg
-                            : theme.textPrimary,
-                        fontSize: 11.2,
-                        fontWeight: FontWeight.w600,
-                      ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
-                    ),
-                  ),
-                );
-              }).toList(growable: false),
-            ),
-          ],
-        ),
-      ),
-      actions: <Widget>[
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: Text('取消', style: TextStyle(color: theme.textSecondary)),
-        ),
-        TextButton(
-          key: const Key('capsule_time_picker_confirm_btn'),
-          onPressed: () =>
-              Navigator.of(context).pop((hour: _hour, minute: _minute)),
-          child: Text(
-            '确定',
-            style: TextStyle(
-              color: theme.accent,
-              fontWeight: FontWeight.w600,
-            ),
           ),
         ),
-      ],
+      ),
     );
   }
 
-  Widget _buildUnitColumn({
+  Widget _buildColHeader(
+    String text, {
+    required int flex,
     required AdaptivePhotoTheme theme,
-    required String label,
-    required String value,
-    required Key incKey,
-    required Key decKey,
-    required VoidCallback onInc,
-    required VoidCallback onDec,
   }) {
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: <Widget>[
-        Text(
-          label,
-          style: ThemeTypography.metaStyle(
-            color: theme.textSecondary,
-            fontSize: 11,
-          ),
+    return Expanded(
+      flex: flex,
+      child: Text(
+        text,
+        textAlign: TextAlign.center,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: ThemeTypography.metaStyle(
+          color: theme.textSecondary.withValues(alpha: 0.72),
+          fontSize: 10.6,
         ),
-        const SizedBox(height: 4),
-        GestureDetector(
-          key: incKey,
-          onTap: onInc,
-          child: Container(
-            width: 56,
-            height: 30,
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(10),
-              color: theme.surfaceSecondary,
-            ),
-            child: Icon(
-              Icons.keyboard_arrow_up_rounded,
-              size: 18,
-              color: theme.textPrimary,
-            ),
-          ),
-        ),
-        const SizedBox(height: 6),
-        Container(
-          width: 56,
-          height: 42,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(12),
-            color: theme.cardSurfaceBg,
-            border: Border.all(
-              color: theme.cardBorderColor,
-              width: theme.cardBorderWidth,
-            ),
-          ),
-          child: Text(
-            value,
-            style: ThemeTypography.titleStyle(
-              color: theme.textPrimary,
-              fontSize: 20,
-            ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
-          ),
-        ),
-        const SizedBox(height: 6),
-        GestureDetector(
-          key: decKey,
-          onTap: onDec,
-          child: Container(
-            width: 56,
-            height: 30,
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(10),
-              color: theme.surfaceSecondary,
-            ),
-            child: Icon(
-              Icons.keyboard_arrow_down_rounded,
-              size: 18,
-              color: theme.textPrimary,
-            ),
-          ),
-        ),
-      ],
+      ),
     );
+  }
+
+  Widget _buildWheelColumn({
+    required Key key,
+    required FixedExtentScrollController controller,
+    required int count,
+    required int selectedIndex,
+    required bool compact,
+    required String Function(int) labelBuilder,
+    required ValueChanged<int> onChanged,
+  }) {
+    final theme = widget.theme;
+    return ListWheelScrollView.useDelegate(
+      key: key,
+      controller: controller,
+      itemExtent: 36,
+      diameterRatio: 1.45,
+      perspective: 0.0028,
+      physics: const FixedExtentScrollPhysics(),
+      onSelectedItemChanged: onChanged,
+      childDelegate: ListWheelChildBuilderDelegate(
+        childCount: count,
+        builder: (context, index) {
+          final isSelected = index == selectedIndex;
+          return Center(
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                labelBuilder(index),
+                maxLines: 1,
+                style: ThemeTypography.bodyStyle(
+                  color: isSelected
+                      ? theme.textPrimary
+                      : theme.textSecondary.withValues(alpha: 0.65),
+                  fontSize: compact
+                      ? (isSelected ? 14.5 : 12.2)
+                      : (isSelected ? 16.5 : 13.5),
+                  fontWeight: isSelected ? FontWeight.w700 : FontWeight.w400,
+                ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _PressDustParticle {
+  const _PressDustParticle({
+    required this.angle,
+    required this.distance,
+    required this.radius,
+  });
+
+  final double angle;
+  final double distance;
+  final double radius;
+}
+
+/// 长按 0.8 秒期间柔和浮现的「实体铜印压蜡舞台」：
+/// - 0.00 -> 0.55：热蜡粘稠流淌摊开 + 黄铜印章头由高处缩放下压（1.42 -> 1.02），软影收紧为实影；
+/// - 0.55 -> 0.88：吃力压实微停（1.02 -> 0.95）+ 厚唇高光蜡沿涌出 + 浮雕纹样由虚渐实；
+/// - 0.88 -> 1.00 & bloom 0..1：黄铜印头抬起淡出 + 落印暖金光晕环与 16 枚金尘粒子绽放定格成型立体火漆！
+class _BrassWaxPressStage extends StatelessWidget {
+  const _BrassWaxPressStage({
+    super.key,
+    required this.theme,
+    required this.style,
+    required this.pressProgress,
+    required this.bloomProgress,
+    required this.dust,
+  });
+
+  final AdaptivePhotoTheme theme;
+  final WaxSealStyle style;
+  final double pressProgress;
+  final double bloomProgress;
+  final List<_PressDustParticle> dust;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = pressProgress.clamp(0.0, 1.0);
+    final stageOpacity = (p / 0.14).clamp(0.0, 1.0);
+
+    // 阶段 1 (0.00..0.55)：滴蜡摊开 + 铜印下压 (1.42 -> 1.02)
+    final spreadT = Curves.easeOutCubic.transform((p / 0.55).clamp(0.0, 1.0));
+    // 阶段 2 (0.55..0.88)：吃力压实 (1.02 -> 0.95) + 浮雕显形
+    final embossT = Curves.easeInOut.transform(
+      ((p - 0.55) / 0.33).clamp(0.0, 1.0),
+    );
+    // 阶段 3 (0.88..1.00 + bloom)：印章抬起淡出，成型火漆绽放金环
+    final liftT = Curves.easeOutCubic.transform(
+      (((p - 0.88) / 0.12).clamp(0.0, 1.0) * 0.55 + bloomProgress * 0.45)
+          .clamp(0.0, 1.0),
+    );
+
+    final double stampScale;
+    final double stampOffsetY;
+    final double stampOpacity;
+    if (p < 0.55) {
+      stampScale = ui.lerpDouble(1.42, 1.02, spreadT)!;
+      stampOffsetY = ui.lerpDouble(-44.0, -4.0, spreadT)!;
+      stampOpacity = (spreadT * 1.4).clamp(0.0, 1.0);
+    } else if (p < 0.88) {
+      stampScale = ui.lerpDouble(1.02, 0.95, embossT)!;
+      stampOffsetY = ui.lerpDouble(-4.0, 1.0, embossT)!;
+      stampOpacity = 1.0;
+    } else {
+      stampScale = ui.lerpDouble(0.95, 1.32, liftT)!;
+      stampOffsetY = ui.lerpDouble(1.0, -46.0, liftT)!;
+      stampOpacity = (1.0 - liftT).clamp(0.0, 1.0);
+    }
+
+    final shadowBlur = ui.lerpDouble(18.0, 3.0, spreadT)!;
+    final shadowAlpha = ui.lerpDouble(0.14, 0.34, spreadT)! * (1.0 - liftT);
+    final medallionOpacity =
+        (embossT * 0.82 + liftT * 0.18).clamp(0.0, 1.0);
+
+    return Opacity(
+      opacity: stageOpacity,
+      child: Center(
+        child: Container(
+          width: 192,
+          height: 192,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: theme.paperFrameBg.withValues(
+              alpha: theme.isLight ? 0.92 : 0.90,
+            ),
+            border: Border.all(
+              color: style.waxHighlight.withValues(alpha: 0.38),
+              width: 0.7,
+            ),
+            boxShadow: <BoxShadow>[
+              BoxShadow(
+                color: Colors.black.withValues(alpha: theme.isLight ? 0.10 : 0.36),
+                blurRadius: 26,
+                offset: const Offset(0, 10),
+              ),
+            ],
+          ),
+          child: Stack(
+            alignment: Alignment.center,
+            children: <Widget>[
+              // 1) 粘稠流淌展开的热蜡液底盘
+              CustomPaint(
+                size: const Size(156, 156),
+                painter: _MoltenWaxPoolPainter(
+                  style: style,
+                  spreadT: spreadT,
+                  rimGlowT: embossT,
+                ),
+              ),
+
+              // 2) 由虚渐实显形的真实立体火漆浮雕印章
+              if (medallionOpacity > 0.02)
+                Opacity(
+                  opacity: medallionOpacity,
+                  child: Transform.scale(
+                    scale: 0.94 + 0.06 * liftT,
+                    child: WaxSealMedallionWidget(
+                      style: style,
+                      size: 86,
+                      shimmerPhase: bloomProgress > 0.01 ? bloomProgress : -1.0,
+                    ),
+                  ),
+                ),
+
+              // 3) 铜印底部软影（大而虚 -> 贴面实影）
+              if (shadowAlpha > 0.01)
+                Container(
+                  width: ui.lerpDouble(96.0, 74.0, spreadT),
+                  height: ui.lerpDouble(96.0, 74.0, spreadT),
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    boxShadow: <BoxShadow>[
+                      BoxShadow(
+                        color: Colors.black.withValues(alpha: shadowAlpha),
+                        blurRadius: shadowBlur,
+                        spreadRadius: 1,
+                      ),
+                    ],
+                  ),
+                ),
+
+              // 4) 精致黄铜金属印章头剪影（下压 -> 压实微停 -> 抬起淡出）
+              if (stampOpacity > 0.01)
+                Transform.translate(
+                  offset: Offset(0, stampOffsetY),
+                  child: Transform.scale(
+                    scale: stampScale,
+                    child: Opacity(
+                      opacity: stampOpacity,
+                      child: const CustomPaint(
+                        size: Size(92, 92),
+                        painter: _BrassStampHeadPainter(),
+                      ),
+                    ),
+                  ),
+                ),
+
+              // 5) 满 0.8s 咔哒落印：暖金光晕冲击环 + 16 枚闪烁金尘粒子
+              if (bloomProgress > 0.01)
+                CustomPaint(
+                  size: const Size(184, 184),
+                  painter: _PressBloomRingPainter(
+                    progress: bloomProgress,
+                    style: style,
+                    dust: dust,
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _MoltenWaxPoolPainter extends CustomPainter {
+  const _MoltenWaxPoolPainter({
+    required this.style,
+    required this.spreadT,
+    required this.rimGlowT,
+  });
+
+  final WaxSealStyle style;
+  final double spreadT;
+  final double rimGlowT;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = Offset(size.width / 2, size.height / 2);
+    final baseR = ui.lerpDouble(14.0, 39.0, spreadT)! + rimGlowT * 3.0;
+    const n = 20;
+    final pts = <Offset>[];
+    for (var i = 0; i < n; i++) {
+      final theta = (i / n) * math.pi * 2;
+      final wave = 1.0 +
+          (0.05 * spreadT) * math.sin(theta * 3 + 0.5) +
+          (0.035 * spreadT) * math.cos(theta * 5 - 0.7);
+      final r = baseR * wave;
+      pts.add(
+        Offset(center.dx + math.cos(theta) * r, center.dy + math.sin(theta) * r),
+      );
+    }
+    final path = Path();
+    final startMid = Offset(
+      (pts.last.dx + pts.first.dx) / 2,
+      (pts.last.dy + pts.first.dy) / 2,
+    );
+    path.moveTo(startMid.dx, startMid.dy);
+    for (var i = 0; i < n; i++) {
+      final cur = pts[i];
+      final next = pts[(i + 1) % n];
+      path.quadraticBezierTo(
+        cur.dx,
+        cur.dy,
+        (cur.dx + next.dx) / 2,
+        (cur.dy + next.dy) / 2,
+      );
+    }
+    path.close();
+
+    canvas.drawPath(
+      path,
+      Paint()
+        ..shader = RadialGradient(
+          center: const Alignment(-0.32, -0.32),
+          radius: 1.0,
+          colors: <Color>[
+            style.waxHighlight,
+            style.waxColor,
+            style.waxShadow,
+          ],
+          stops: const <double>[0.0, 0.62, 1.0],
+        ).createShader(Rect.fromCircle(center: center, radius: baseR * 1.15)),
+    );
+    if (rimGlowT > 0.02) {
+      canvas.drawPath(
+        path,
+        Paint()
+          ..color = style.emblemColor.withValues(alpha: 0.48 * rimGlowT)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2.0,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _MoltenWaxPoolPainter oldDelegate) {
+    return oldDelegate.spreadT != spreadT ||
+        oldDelegate.rimGlowT != rimGlowT ||
+        oldDelegate.style != style;
+  }
+}
+
+/// 精致黄铜金属印章头（拉丝金属同心环 + 顶部手柄立柱投影）。
+class _BrassStampHeadPainter extends CustomPainter {
+  const _BrassStampHeadPainter();
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = Offset(size.width / 2, size.height / 2);
+    final r = size.shortestSide * 0.42;
+
+    // 铜印外盘（拉丝黄铜金属光泽）
+    canvas.drawCircle(
+      center,
+      r,
+      Paint()
+        ..shader = const LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: <Color>[
+            Color(0xFFF3DCA4),
+            Color(0xFFC59648),
+            Color(0xFF7C5620),
+          ],
+        ).createShader(Rect.fromCircle(center: center, radius: r)),
+    );
+    // 金属车削斜角亮环
+    canvas.drawCircle(
+      center,
+      r * 0.84,
+      Paint()
+        ..color = const Color(0x99FFF3D1)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.2,
+    );
+    // 中央胡桃木/黄铜立柱手柄俯视投影
+    canvas.drawCircle(
+      center + const Offset(2, 3),
+      r * 0.44,
+      Paint()
+        ..color = const Color(0x452A1B0B)
+        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 4),
+    );
+    canvas.drawCircle(
+      center,
+      r * 0.42,
+      Paint()
+        ..shader = const RadialGradient(
+          center: Alignment(-0.35, -0.35),
+          colors: <Color>[
+            Color(0xFF8C5B38),
+            Color(0xFF4F2E19),
+            Color(0xFF2E180B),
+          ],
+        ).createShader(Rect.fromCircle(center: center, radius: r * 0.44)),
+    );
+    canvas.drawCircle(
+      center,
+      r * 0.16,
+      Paint()
+        ..shader = const RadialGradient(
+          colors: <Color>[Color(0xFFF7E4B6), Color(0xFFB5863C)],
+        ).createShader(Rect.fromCircle(center: center, radius: r * 0.16)),
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _BrassStampHeadPainter oldDelegate) => false;
+}
+
+class _PressBloomRingPainter extends CustomPainter {
+  const _PressBloomRingPainter({
+    required this.progress,
+    required this.style,
+    required this.dust,
+  });
+
+  final double progress;
+  final WaxSealStyle style;
+  final List<_PressDustParticle> dust;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = Offset(size.width / 2, size.height / 2);
+    final t = Curves.easeOutCubic.transform(progress.clamp(0.0, 1.0));
+    final fade = (1.0 - t).clamp(0.0, 1.0);
+    if (fade <= 0.01) return;
+
+    canvas.drawCircle(
+      center,
+      40.0 + t * 44.0,
+      Paint()
+        ..color = style.waxHighlight.withValues(alpha: 0.72 * fade)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = (2.4 * fade).clamp(0.5, 2.4),
+    );
+    for (final d in dust) {
+      final pos = center +
+          Offset(
+            math.cos(d.angle) * d.distance * (0.55 + 0.45 * t),
+            math.sin(d.angle) * d.distance * (0.55 + 0.45 * t),
+          );
+      canvas.drawCircle(
+        pos,
+        d.radius * (1.0 - 0.3 * t),
+        Paint()..color = style.emblemColor.withValues(alpha: fade * 0.95),
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _PressBloomRingPainter oldDelegate) {
+    return oldDelegate.progress != progress;
   }
 }

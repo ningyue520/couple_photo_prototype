@@ -20,13 +20,14 @@ import '../utils/image_providers.dart';
 import 'glass_toast.dart';
 import 'spring_pressable.dart';
 
-/// 展示「火漆时光胶囊信 · 4 阶段实体信封开封动效与阅读画布」：
-/// - 0–450ms：点击破蜡（双段触感 + 脆裂轻音 + 火漆裂纹蔓延 + 立体蜡屑星尘粒子迸散）；
-/// - 450–950ms：顶部三角封口绕上折痕轴 `Matrix4` 3D 旋转 `0° → -175°` 翻开 + 动态内衬阴影与折痕光；
-/// - 950–1550ms：高定折纸夹拍立得附图优雅上滑抽出，信封沉隐，信纸展开阅读画布；
-/// - 1550ms+：阅读画布（封存/启封/跨越天数信头、实体相纸附图看大图与一键收录进公开相册、导出纪念长信图至 `shared_postcards/`、纸角永久淡雅「已破蜡火漆残印」）；
-/// - `AppMotion.reduceMotionOf(context)` 下优雅淡入直接展开；
-/// - 返回 `true` 表示完成破蜡启封，返回 `false` 表示点击「稍后在拾光启封」或提前退出。
+/// 展示「火漆时光胶囊信 · 奢侈品实体开箱级 2150ms 五拍 120Hz 动效与阅读画布」：
+/// - 待拆态：信封 ±3px 呼吸微悬浮 + 45° 纸面丝绸斜光 + 有机融蜡火漆 45° 镜面高光扫光；
+/// - 0–280ms：受压微缩（1.0 -> 0.92 -> 1.04）+ 树枝状发光裂纹极速蔓延；
+/// - 280–650ms：双 `ClipPath` 沿锯齿裂口物理一分为二旋转弹飞 + 暖金双层光晕冲击波 + 42 枚分层立体粒子（带影蜡片 / 四角星芒 / 微光金尘）；
+/// - 650–1200ms：顶部 3D 三角封口绕上折痕轴 `0° -> -178°` 翻开 + 实时角度投影软阴影 + 烫金几何菱格定制内衬与开口暖光；
+/// - 1200–1850ms：高定信纸与斜插拍立得完全独立（`opacity = 1.0` 绝不随信封淡出）从信封口真实抽出展开，空信封独立向下方沉隐淡出；
+/// - 1850–2150ms+：无缝定格为完整阅读画布 + 45° 纸面收尾微光 + 纸角有机融蜡破蜡残印；
+/// - `AppMotion.reduceMotionOf(context)` 下优雅淡入直达阅读画布。
 Future<bool> showTimeCapsuleRevealExperience(
   BuildContext context, {
   required AdaptivePhotoTheme theme,
@@ -44,7 +45,7 @@ Future<bool> showTimeCapsuleRevealExperience(
     context: context,
     barrierDismissible: isReplay || skipEnvelopeToLetter,
     barrierLabel: '时光胶囊信',
-    barrierColor: const Color(0x99161412),
+    barrierColor: const Color(0xA6141210),
     transitionDuration: Duration(milliseconds: reduceMotion ? 140 : 280),
     pageBuilder: (dialogCtx, _, _) {
       return _WaxEnvelopeRevealOverlay(
@@ -69,7 +70,12 @@ Future<bool> showTimeCapsuleRevealExperience(
   return result == true;
 }
 
-/// 可复用的高定立体火漆印章组件（支持 4 套蜡色纹样 + 裂纹/残印态）。
+/// 立体火漆锯齿劈裂裁剪模式。
+enum WaxSealSplitHalf { whole, left, right }
+
+/// 可复用的「真实融蜡立体火漆印章」组件：
+/// - 多谐波二次贝塞尔有机融蜡溢边 + 立体厚唇高光/暗影 + 内凹印盘双细线环 + 精致双层浮雕纹样；
+/// - 支持 45° 镜面高光扫光（[shimmerPhase]）、树枝状发光裂纹（[crackProgress]）与半透明破蜡残印（[brokenRemnant]）。
 class WaxSealMedallionWidget extends StatelessWidget {
   const WaxSealMedallionWidget({
     super.key,
@@ -77,6 +83,8 @@ class WaxSealMedallionWidget extends StatelessWidget {
     this.size = 64,
     this.crackProgress = 0.0,
     this.brokenRemnant = false,
+    this.shimmerPhase = -1.0,
+    this.splitHalf = WaxSealSplitHalf.whole,
   });
 
   final WaxSealStyle style;
@@ -84,9 +92,13 @@ class WaxSealMedallionWidget extends StatelessWidget {
   final double crackProgress;
   final bool brokenRemnant;
 
+  /// `0.0..1.0` 时在蜡面掠过一道 45° 镜面扫光；负值关闭。
+  final double shimmerPhase;
+  final WaxSealSplitHalf splitHalf;
+
   @override
   Widget build(BuildContext context) {
-    return SizedBox(
+    final core = SizedBox(
       width: size,
       height: size,
       child: CustomPaint(
@@ -94,9 +106,254 @@ class WaxSealMedallionWidget extends StatelessWidget {
           style: style,
           crackProgress: crackProgress,
           brokenRemnant: brokenRemnant,
+          shimmerPhase: shimmerPhase,
+          showSplitEdgeGlow: splitHalf != WaxSealSplitHalf.whole,
         ),
       ),
     );
+    if (splitHalf == WaxSealSplitHalf.whole) return core;
+    return ClipPath(
+      clipper: _WaxJaggedSplitClipper(isLeft: splitHalf == WaxSealSplitHalf.left),
+      child: core,
+    );
+  }
+}
+
+/// 可复用的「物理受压 -> 树枝裂纹 -> 一分为二锯齿劈裂弹飞 + 暖金光晕冲击波 + 42 枚分层立体粒子」动效组件。
+/// 供时光胶囊开封与百事志满百启封共享顶级实体破蜡质感。
+class WaxBreakAnimationStage extends StatelessWidget {
+  const WaxBreakAnimationStage({
+    super.key,
+    required this.style,
+    required this.sealSize,
+    required this.pressAndCrackT,
+    required this.splitAndBurstT,
+    required this.ambientPulse,
+    required this.shimmerPhase,
+    required this.particles,
+    this.sealTapKey,
+    this.onTap,
+    this.onLongPress,
+  });
+
+  final WaxSealStyle style;
+  final double sealSize;
+
+  /// `0..1`：蓄压微缩（0..0.45）+ 回弹与树枝状发光裂纹蔓延（0.25..1.0）。
+  final double pressAndCrackT;
+
+  /// `0..1`：一分为二锯齿劈裂旋转弹飞 + 暖金光晕冲击波 + 42 枚分层立体粒子迸散。
+  final double splitAndBurstT;
+
+  final double ambientPulse;
+  final double shimmerPhase;
+  final List<WaxBurstParticle> particles;
+  final Key? sealTapKey;
+  final VoidCallback? onTap;
+  final VoidCallback? onLongPress;
+
+  @override
+  Widget build(BuildContext context) {
+    final bool isSplit = splitAndBurstT > 0.001;
+    final bool isActive = pressAndCrackT > 0.001 || isSplit;
+
+    // 0..0.42 受压微缩至 0.92，随后回弹至 1.04
+    final double pressScale;
+    if (!isActive) {
+      pressScale = 1.0 + ambientPulse * 0.018;
+    } else if (pressAndCrackT < 0.45) {
+      final p = Curves.easeOut.transform(pressAndCrackT / 0.45);
+      pressScale = ui.lerpDouble(1.0, 0.92, p)!;
+    } else {
+      final p = Curves.easeOutBack.transform(
+        ((pressAndCrackT - 0.45) / 0.55).clamp(0.0, 1.0),
+      );
+      pressScale = ui.lerpDouble(0.92, 1.04, p)!;
+    }
+
+    final crackValue = ((pressAndCrackT - 0.12) / 0.88).clamp(0.0, 1.0);
+    final splitEase = Curves.easeOutCubic.transform(splitAndBurstT);
+    final splitFade = (1.0 - Curves.easeIn.transform(
+      ((splitAndBurstT - 0.25) / 0.75).clamp(0.0, 1.0),
+    )).clamp(0.0, 1.0);
+
+    // 物理分离向量（左右两半向两侧偏下方旋转弹飞）
+    final leftOffset = Offset(
+      -splitEase * (sealSize * 0.92),
+      splitEase * (sealSize * 0.34) + splitAndBurstT * splitAndBurstT * 18.0,
+    );
+    final rightOffset = Offset(
+      splitEase * (sealSize * 0.98),
+      splitEase * (sealSize * 0.42) + splitAndBurstT * splitAndBurstT * 22.0,
+    );
+    final leftAngle = -splitEase * 0.68;
+    final rightAngle = splitEase * 0.76;
+
+    return Stack(
+      alignment: Alignment.center,
+      clipBehavior: Clip.none,
+      children: <Widget>[
+        // 未破蜡态呼吸暖光环
+        if (!isActive)
+          Container(
+            width: sealSize + 10 + ambientPulse * 16,
+            height: sealSize + 10 + ambientPulse * 16,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              gradient: RadialGradient(
+                colors: <Color>[
+                  style.waxHighlight.withValues(alpha: 0.28 + ambientPulse * 0.16),
+                  style.waxColor.withValues(alpha: 0.0),
+                ],
+              ),
+            ),
+          ),
+
+        // 破蜡瞬间：暖金双层径向光晕冲击波 + 42 枚分层立体粒子
+        if (isSplit)
+          Positioned.fill(
+            child: IgnorePointer(
+              child: CustomPaint(
+                painter: _WaxShockwaveAndParticlePainter(
+                  particles: particles,
+                  progress: splitAndBurstT,
+                  waxColor: style.waxColor,
+                  highlightColor: style.waxHighlight,
+                  shadowColor: style.waxShadow,
+                  emblemColor: style.emblemColor,
+                ),
+              ),
+            ),
+          ),
+
+        // 未劈裂前：完整有机立体火漆（蓄压 + 树枝状裂纹 + 镜面扫光）
+        if (!isSplit)
+          Transform.scale(
+            scale: pressScale,
+            child: GestureDetector(
+              key: sealTapKey,
+              onTap: onTap,
+              onLongPress: onLongPress,
+              child: WaxSealMedallionWidget(
+                style: style,
+                size: sealSize,
+                crackProgress: crackValue,
+                shimmerPhase: isActive ? -1.0 : shimmerPhase,
+              ),
+            ),
+          )
+        else if (splitFade > 0.01) ...<Widget>[
+          // 物理劈裂左半片
+          Transform.translate(
+            offset: leftOffset,
+            child: Transform.rotate(
+              angle: leftAngle,
+              child: Transform.scale(
+                scale: (1.02 - 0.22 * splitEase).clamp(0.5, 1.1),
+                child: Opacity(
+                  opacity: splitFade,
+                  child: WaxSealMedallionWidget(
+                    style: style,
+                    size: sealSize,
+                    crackProgress: 1.0,
+                    splitHalf: WaxSealSplitHalf.left,
+                  ),
+                ),
+              ),
+            ),
+          ),
+          // 物理劈裂右半片
+          Transform.translate(
+            offset: rightOffset,
+            child: Transform.rotate(
+              angle: rightAngle,
+              child: Transform.scale(
+                scale: (1.02 - 0.22 * splitEase).clamp(0.5, 1.1),
+                child: Opacity(
+                  opacity: splitFade,
+                  child: WaxSealMedallionWidget(
+                    style: style,
+                    size: sealSize,
+                    crackProgress: 1.0,
+                    splitHalf: WaxSealSplitHalf.right,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+/// 分层粒子种类：立体多边形蜡片 / 闪烁四角星芒 / 微光金尘。
+enum WaxParticleKind { waxChip, fourPointStar, goldDust }
+
+class WaxBurstParticle {
+  const WaxBurstParticle({
+    required this.angle,
+    required this.speed,
+    required this.radius,
+    required this.spin,
+    required this.gravity,
+    required this.drag,
+    required this.kind,
+    required this.twinklePhase,
+    required this.shadeMix,
+  });
+
+  final double angle;
+  final double speed;
+  final double radius;
+  final double spin;
+  final double gravity;
+  final double drag;
+  final WaxParticleKind kind;
+  final double twinklePhase;
+  final double shadeMix;
+
+  static List<WaxBurstParticle> generate(int seed, {int count = 42}) {
+    final rng = math.Random(seed);
+    return List<WaxBurstParticle>.generate(count, (i) {
+      final WaxParticleKind kind;
+      if (i < 14) {
+        kind = WaxParticleKind.waxChip;
+      } else if (i < 26) {
+        kind = WaxParticleKind.fourPointStar;
+      } else {
+        kind = WaxParticleKind.goldDust;
+      }
+      final baseAngle = (i / count) * math.pi * 2;
+      final jitter = (rng.nextDouble() - 0.5) * 0.45;
+      return WaxBurstParticle(
+        angle: baseAngle + jitter,
+        speed: switch (kind) {
+          WaxParticleKind.waxChip => 76.0 + rng.nextDouble() * 98.0,
+          WaxParticleKind.fourPointStar => 64.0 + rng.nextDouble() * 116.0,
+          WaxParticleKind.goldDust => 40.0 + rng.nextDouble() * 92.0,
+        },
+        radius: switch (kind) {
+          WaxParticleKind.waxChip => 3.6 + rng.nextDouble() * 4.4,
+          WaxParticleKind.fourPointStar => 4.2 + rng.nextDouble() * 4.2,
+          WaxParticleKind.goldDust => 1.4 + rng.nextDouble() * 2.2,
+        },
+        spin: (rng.nextDouble() - 0.5) * 9.0,
+        gravity: switch (kind) {
+          WaxParticleKind.waxChip => 190.0 + rng.nextDouble() * 80.0,
+          WaxParticleKind.fourPointStar => 36.0 + rng.nextDouble() * 24.0,
+          WaxParticleKind.goldDust => 14.0 + rng.nextDouble() * 18.0,
+        },
+        drag: switch (kind) {
+          WaxParticleKind.waxChip => 0.85,
+          WaxParticleKind.fourPointStar => 0.72,
+          WaxParticleKind.goldDust => 0.62,
+        },
+        kind: kind,
+        twinklePhase: rng.nextDouble() * math.pi * 2,
+        shadeMix: rng.nextDouble(),
+      );
+    }, growable: false);
   }
 }
 
@@ -130,20 +387,27 @@ class _WaxEnvelopeRevealOverlay extends StatefulWidget {
 
 class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
     with TickerProviderStateMixin {
-  static const Duration _totalRevealDuration = Duration(milliseconds: 1550);
+  /// 电影五拍总时长 2150ms：
+  /// - 0..280ms   (0.000..0.130): 蓄压微缩 + 树枝状发光裂纹
+  /// - 280..650ms (0.130..0.302): 物理双半劈裂弹飞 + 暖金光晕冲击波 + 42 枚分层立体粒子
+  /// - 650..1200ms (0.302..0.558): 顶部 3D 封口 0° -> -178° 翻开 + 实时软阴影 + 烫金菱格内衬
+  /// - 1200..1850ms (0.558..0.860): 独立信纸与斜插拍立得真实抽出展开，空信封沉退淡出
+  /// - 1850..2150ms (0.860..1.000): 无缝定格为阅读画布 + 45° 纸面收尾微光
+  static const Duration _totalRevealDuration = Duration(milliseconds: 2150);
 
   late final AnimationController _revealCtrl;
-  late final AnimationController _pulseCtrl;
+  late final AnimationController _ambientCtrl;
   final GlobalKey _letterBoundaryKey = GlobalKey();
 
   bool _startedReveal = false;
-  bool _showLetterCanvas = false;
+  bool _interactiveReadingReady = false;
   bool _hasNotifiedOpen = false;
   bool _exportingLetter = false;
   bool _importingPhotos = false;
-  Timer? _secondHapticTimer;
+  Timer? _crackHapticTimer;
+  Timer? _flapHapticTimer;
 
-  late final List<_WaxDebrisParticle> _particles;
+  late final List<WaxBurstParticle> _particles;
 
   @override
   void initState() {
@@ -152,29 +416,18 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
       vsync: this,
       duration: _totalRevealDuration,
     )..addStatusListener(_onRevealStatus);
-    _pulseCtrl = AnimationController(
+    _ambientCtrl = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 1800),
+      duration: const Duration(milliseconds: 3400),
     );
-
-    final rng = math.Random(widget.capsule.id.hashCode ^ 0x5A17);
-    _particles = List<_WaxDebrisParticle>.generate(24, (i) {
-      final angle = (i / 24) * math.pi * 2 + (rng.nextDouble() - 0.5) * 0.32;
-      final speed = 58.0 + rng.nextDouble() * 98.0;
-      final isStardust = i % 3 == 0;
-      return _WaxDebrisParticle(
-        angle: angle,
-        speed: speed,
-        radius: isStardust ? (1.8 + rng.nextDouble() * 2.4) : (3.2 + rng.nextDouble() * 4.5),
-        spin: (rng.nextDouble() - 0.5) * 7.5,
-        isStardust: isStardust,
-        gravity: isStardust ? 30.0 : 145.0,
-      );
-    }, growable: false);
+    _particles = WaxBurstParticle.generate(
+      widget.capsule.id.hashCode ^ 0x5A17,
+      count: 42,
+    );
 
     if (widget.skipEnvelopeToLetter) {
       _startedReveal = true;
-      _showLetterCanvas = true;
+      _interactiveReadingReady = true;
       _revealCtrl.value = 1.0;
     }
   }
@@ -183,25 +436,26 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
   void didChangeDependencies() {
     super.didChangeDependencies();
     final reduceMotion = AppMotion.reduceMotionOf(context);
-    if (!reduceMotion && !_startedReveal && !_pulseCtrl.isAnimating) {
-      _pulseCtrl.repeat(reverse: true);
-    } else if (reduceMotion && _pulseCtrl.isAnimating) {
-      _pulseCtrl.stop();
+    if (!reduceMotion && !_startedReveal && !_ambientCtrl.isAnimating) {
+      _ambientCtrl.repeat();
+    } else if (reduceMotion && _ambientCtrl.isAnimating) {
+      _ambientCtrl.stop();
     }
   }
 
   @override
   void dispose() {
-    _secondHapticTimer?.cancel();
+    _crackHapticTimer?.cancel();
+    _flapHapticTimer?.cancel();
     _revealCtrl.removeStatusListener(_onRevealStatus);
     _revealCtrl.dispose();
-    _pulseCtrl.dispose();
+    _ambientCtrl.dispose();
     super.dispose();
   }
 
   void _onRevealStatus(AnimationStatus status) {
     if (status == AnimationStatus.completed && mounted) {
-      setState(() => _showLetterCanvas = true);
+      setState(() => _interactiveReadingReady = true);
       _notifyOpenedOnce();
     }
   }
@@ -212,24 +466,33 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
     widget.onOpened?.call();
   }
 
+  void _scheduleThreeStageHaptics() {
+    _crackHapticTimer?.cancel();
+    _flapHapticTimer?.cancel();
+    // 1) 0ms 受压轻震
+    unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
+    // 2) 280ms 脆裂主震 + 脆裂轻音
+    _crackHapticTimer = Timer(const Duration(milliseconds: 280), () {
+      unawaited(HapticsService.instance.trigger(HapticCue.magneticSnap));
+      unawaited(SoundService.instance.playSfx(AppSoundEffect.glassTap));
+    });
+    // 3) 650ms 掀盖微震 + 星光轻音
+    _flapHapticTimer = Timer(const Duration(milliseconds: 650), () {
+      unawaited(HapticsService.instance.trigger(HapticCue.polaroidDrop));
+      unawaited(SoundService.instance.playSfx(AppSoundEffect.sparkle));
+    });
+  }
+
   void _triggerUnseal() {
     if (_startedReveal) return;
     final reduceMotion = AppMotion.reduceMotionOf(context);
     setState(() => _startedReveal = true);
-    _pulseCtrl.stop();
-
-    // 阶段 1：双段触感 + 脆裂轻音
-    unawaited(HapticsService.instance.trigger(HapticCue.magneticSnap));
-    unawaited(SoundService.instance.playSfx(AppSoundEffect.glassTap));
-    _secondHapticTimer?.cancel();
-    _secondHapticTimer = Timer(const Duration(milliseconds: 150), () {
-      unawaited(HapticsService.instance.trigger(HapticCue.polaroidDrop));
-      unawaited(SoundService.instance.playSfx(AppSoundEffect.sparkle));
-    });
+    _ambientCtrl.stop();
+    _scheduleThreeStageHaptics();
 
     if (reduceMotion) {
       _revealCtrl.value = 1.0;
-      setState(() => _showLetterCanvas = true);
+      setState(() => _interactiveReadingReady = true);
       _notifyOpenedOnce();
       return;
     }
@@ -240,14 +503,13 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
   void _replayAnimation() {
     final reduceMotion = AppMotion.reduceMotionOf(context);
     setState(() {
-      _showLetterCanvas = false;
+      _interactiveReadingReady = false;
       _startedReveal = true;
     });
-    unawaited(HapticsService.instance.trigger(HapticCue.magneticSnap));
-    unawaited(SoundService.instance.playSfx(AppSoundEffect.glassTap));
+    _scheduleThreeStageHaptics();
     if (reduceMotion) {
       _revealCtrl.value = 1.0;
-      setState(() => _showLetterCanvas = true);
+      setState(() => _interactiveReadingReady = true);
       return;
     }
     _revealCtrl.forward(from: 0.0);
@@ -261,7 +523,8 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
               !lower.contains('/private_vault/') &&
               !lower.contains('/vault_media/') &&
               !lower.contains('/vault_thumbs/') &&
-              !lower.endsWith('.wyv');
+              !lower.endsWith('.wyv') &&
+              !lower.endsWith('.wyvm');
         })
         .toList(growable: false);
   }
@@ -527,20 +790,70 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
         children: <Widget>[
           if (!reduceMotion)
             BackdropFilter(
-              filter: ui.ImageFilter.blur(sigmaX: 8, sigmaY: 8),
+              filter: ui.ImageFilter.blur(sigmaX: 10, sigmaY: 10),
               child: const SizedBox.expand(),
             ),
           SafeArea(
-            child: AnimatedSwitcher(
-              duration: Duration(milliseconds: reduceMotion ? 160 : 320),
-              switchInCurve: Curves.easeOutCubic,
-              switchOutCurve: Curves.easeInCubic,
-              child: _showLetterCanvas
-                  ? _buildReadingCanvas(theme, compact)
-                  : _buildEnvelopeStage(theme, compact),
+            child: AnimatedBuilder(
+              animation: Listenable.merge(<Listenable>[
+                _revealCtrl,
+                _ambientCtrl,
+              ]),
+              builder: (context, _) {
+                final t = _revealCtrl.value; // 0..1 -> 0..2150ms
+                // 1850ms (t=0.860) 后阅读画布开始无缝融合就位，带 45° 纸面收尾微光
+                final letterSettleT =
+                    ((t - 0.80) / 0.20).clamp(0.0, 1.0);
+                final letterSheenT =
+                    ((t - 0.86) / 0.14).clamp(0.0, 1.0);
+                final showFullCanvas =
+                    _interactiveReadingReady || t >= 0.80;
+
+                return Stack(
+                  fit: StackFit.expand,
+                  children: <Widget>[
+                    // 舞台层：待拆信封 + 物理破蜡 + 3D 掀封口 + 独立不透明信纸抽出 + 空信封沉退淡出
+                    if (!_interactiveReadingReady)
+                      _buildUnifiedUnboxingStage(
+                        theme: theme,
+                        compact: compact,
+                        t: t,
+                        ambientPhase: _ambientCtrl.value,
+                      ),
+
+                    // 阅读画布层：在 1720ms..2150ms 无缝衔接承接已完全展开的信纸，零断层跳切！
+                    if (showFullCanvas)
+                      Opacity(
+                        opacity: _interactiveReadingReady
+                            ? 1.0
+                            : Curves.easeOutCubic.transform(letterSettleT),
+                        child: Transform.translate(
+                          offset: Offset(
+                            0,
+                            _interactiveReadingReady
+                                ? 0.0
+                                : (1.0 -
+                                        Curves.easeOutCubic.transform(
+                                          letterSettleT,
+                                        )) *
+                                    16.0,
+                          ),
+                          child: _buildReadingCanvas(
+                            theme,
+                            compact,
+                            sheenProgress: _interactiveReadingReady
+                                ? 0.0
+                                : letterSheenT,
+                          ),
+                        ),
+                      ),
+                  ],
+                );
+              },
             ),
           ),
-          // 未破蜡态右下角「稍后在拾光启封」不挡路
+
+          // 未破蜡态右下角「稍后在拾光启封」绝不挡路
           if (!_startedReveal && !widget.skipEnvelopeToLetter)
             Positioned(
               right: 16,
@@ -594,26 +907,80 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
     );
   }
 
-  /// 阶段 0–3：立体火漆信封 + 450ms 破蜡裂纹与粒子迸散 + 450–950ms 3D 掀封口 + 950–1550ms 信纸拍立得抽出
-  Widget _buildEnvelopeStage(AdaptivePhotoTheme theme, bool compact) {
+  /// 统一五拍实体开箱舞台（关键解耦：信封沉退透明度绝不包裹信纸！）
+  Widget _buildUnifiedUnboxingStage({
+    required AdaptivePhotoTheme theme,
+    required bool compact,
+    required double t,
+    required double ambientPhase,
+  }) {
     final style = widget.capsule.sealStyle;
     final media = MediaQuery.of(context);
-    final envWidth = (media.size.width - (compact ? 36.0 : 56.0)).clamp(
-      260.0,
-      360.0,
+    final envWidth = (media.size.width - (compact ? 34.0 : 52.0)).clamp(
+      256.0,
+      364.0,
     );
-    final envHeight = envWidth * 0.66;
+    final envHeight = envWidth * 0.65;
     final daysSpanned = widget.capsule.daysSpannedAt();
     final safePhotos = _safePhotoPaths;
+    final reduceMotion = AppMotion.reduceMotionOf(context);
+
+    // 呼吸微悬浮 ±3px 与 45° 丝绸斜光（未破蜡时极轻呼吸）
+    final double floatY = (!_startedReveal && !reduceMotion)
+        ? math.sin(ambientPhase * math.pi * 2) * 3.0
+        : 0.0;
+    final double ambientPulse = (!_startedReveal && !reduceMotion)
+        ? 0.5 + 0.5 * math.sin(ambientPhase * math.pi * 2)
+        : 0.0;
+    final double paperSilkPhase = (!_startedReveal && !reduceMotion)
+        ? ((ambientPhase - 0.15) / 0.45).clamp(-1.0, 1.0)
+        : -1.0;
+    final double sealShimmerPhase = (!_startedReveal && !reduceMotion)
+        ? ((ambientPhase - 0.35) / 0.42).clamp(-1.0, 1.0)
+        : -1.0;
+
+    // 5 拍归一化进度（0..1 -> 0..2150ms）
+    // Beat 1 (0..280ms): 0.000..0.1302 -> 蓄压微缩 + 树枝裂纹
+    final pressCrackT = (t / 0.1302).clamp(0.0, 1.0);
+    // Beat 2 (280..650ms): 0.1302..0.3023 -> 双半劈裂弹飞 + 光环 + 42 粒子
+    final splitBurstT = ((t - 0.1302) / 0.25).clamp(0.0, 1.0);
+    // Beat 3 (650..1200ms): 0.3023..0.5581 -> 3D 掀封口 0° -> -178°
+    final flapRaw = ((t - 0.3023) / 0.2558).clamp(0.0, 1.0);
+    final flapT = Curves.easeInOutCubic.transform(flapRaw);
+    // Beat 4 (1200..1850ms): 0.5581..0.8605 -> 信纸独立抽出展开 + 空信封独立沉退
+    final pullRaw = ((t - 0.5581) / 0.3023).clamp(0.0, 1.0);
+    final pullT = Curves.easeOutCubic.transform(pullRaw);
+    // Beat 5 (1850..2150ms): 0.8605..1.000 -> 信纸预览平滑淡交完整画布
+    final handoffFadeOut = (1.0 - ((t - 0.80) / 0.14).clamp(0.0, 1.0))
+        .clamp(0.0, 1.0);
+
+    // 仅空信封沉退淡出（信纸绝不受此透明度影响！）
+    final envelopeSinkY = pullT * 84.0;
+    final envelopeOpacity =
+        (1.0 - Curves.easeInCubic.transform(pullRaw)).clamp(0.0, 1.0);
+
+    // 3D 封口旋转角 0° -> -178°
+    final flapAngleRad = -flapT * (178.0 * math.pi / 180.0);
+    final flapPast90 = flapT > 0.5;
+    final flapHeight = envHeight * 0.57;
+
+    // 独立信纸的抽出位姿（始终 opacity = 1.0，只在进入完整画布交接时平滑交棒）
+    final bool letterVisible = flapT > 0.32;
+    final double letterIntroLift = ((flapT - 0.32) / 0.68).clamp(0.0, 1.0);
+    // 抽出前藏在信封内部（+22px），随掀盖微露（0px），再从开口垂直抽出向上居中展开（-envHeight * 0.42）
+    final double letterOffsetY =
+        22.0 * (1.0 - letterIntroLift) - pullT * (envHeight * 0.36);
+    final double letterScale = 0.90 + 0.04 * letterIntroLift + 0.12 * pullT;
+    // 抽出前半段（pullT < 0.42）裁切底边于信封开口处，抽出后完全释放裁切实现真正“抽离信封”
+    final bool clipLetterInsidePocket = pullT < 0.42;
 
     return Center(
-      key: const ValueKey<String>('envelope_stage'),
       child: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(16, 20, 16, 72),
+        padding: const EdgeInsets.fromLTRB(16, 18, 16, 72),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
-            // 顶部胶囊信提示头
+            // 顶部胶囊信提示头（点击破蜡后柔和退场）
             AnimatedOpacity(
               duration: const Duration(milliseconds: 240),
               opacity: _startedReveal ? 0.0 : 1.0,
@@ -671,50 +1038,22 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
                 ],
               ),
             ),
-            const SizedBox(height: 26),
+            const SizedBox(height: 22),
 
-            // 实体 3D 信封舞台
-            AnimatedBuilder(
-              animation: Listenable.merge(<Listenable>[_revealCtrl, _pulseCtrl]),
-              builder: (context, _) {
-                final t = _revealCtrl.value; // 0..1 对应 0..1550ms
-                // 阶段 1: 0–450ms -> 0.0..0.2903
-                final crackT = (t / 0.2903).clamp(0.0, 1.0);
-                // 阶段 2: 450–950ms -> 0.2903..0.6129
-                final flapRaw = ((t - 0.2903) / 0.3226).clamp(0.0, 1.0);
-                final flapT = Curves.easeInOutCubic.transform(flapRaw);
-                // 阶段 3: 950–1550ms -> 0.6129..1.0
-                final pullRaw = ((t - 0.6129) / 0.3871).clamp(0.0, 1.0);
-                final pullT = Curves.easeOutCubic.transform(pullRaw);
-
-                // 信封在阶段 3 轻缓下沉并淡出
-                final envelopeSinkY = pullT * 52.0;
-                final envelopeOpacity = (1.0 - pullT * 0.85).clamp(0.0, 1.0);
-                // 信封封口旋转角度 0° -> -175°
-                final flapAngleRad = -flapT * (175.0 * math.pi / 180.0);
-                final flapFlippedPast90 = flapT > 0.5;
-                // 呼吸泛光
-                final pulse = _startedReveal ? 0.0 : _pulseCtrl.value;
-                // 阶段 1 火漆微震
-                final sealShake = crackT > 0.0 && crackT < 0.85
-                    ? math.sin(crackT * math.pi * 8) * (1.0 - crackT) * 2.4
-                    : 0.0;
-                // 阶段 3 折纸与拍立得上滑抽出
-                final letterRiseY = -pullT * (envHeight * 0.68);
-                final letterOpacity = flapT > 0.4
-                    ? ((flapT - 0.4) / 0.6).clamp(0.0, 1.0)
-                    : 0.0;
-
-                return SizedBox(
-                  width: envWidth + 32,
-                  height: envHeight + 110,
-                  child: Stack(
-                    alignment: Alignment.center,
-                    clipBehavior: Clip.none,
-                    children: <Widget>[
-                      // 信封本体（后层 + 内衬 + 信纸抽出 + 前三角口袋）
+            // 实体 3D 舞台（信封层与独立信纸层严格分离，零穿帮）
+            Transform.translate(
+              offset: Offset(0, floatY),
+              child: SizedBox(
+                width: envWidth + 32,
+                height: envHeight + 136,
+                child: Stack(
+                  alignment: Alignment.center,
+                  clipBehavior: Clip.none,
+                  children: <Widget>[
+                    // === LAYER 1：空信封背板 + 定制烫金菱格内衬 + 开口暖光（独立受 envelopeOpacity 控制）===
+                    if (envelopeOpacity > 0.01)
                       Transform.translate(
-                        offset: Offset(0, envelopeSinkY + 12),
+                        offset: Offset(0, envelopeSinkY + 14),
                         child: Opacity(
                           opacity: envelopeOpacity,
                           child: SizedBox(
@@ -723,159 +1062,47 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
                             child: Stack(
                               clipBehavior: Clip.none,
                               children: <Widget>[
-                                // 1) 信封背板与柔和阴影
                                 Positioned.fill(
                                   child: DecoratedBox(
                                     decoration: BoxDecoration(
                                       borderRadius: BorderRadius.circular(14),
-                                      color: style.linerColor,
                                       boxShadow: <BoxShadow>[
                                         BoxShadow(
                                           color: Colors.black.withValues(
-                                            alpha: 0.34,
+                                            alpha: 0.36,
                                           ),
-                                          blurRadius: 28,
-                                          offset: const Offset(0, 14),
+                                          blurRadius: 30,
+                                          offset: const Offset(0, 16),
                                         ),
                                       ],
                                     ),
+                                    child: ClipRRect(
+                                      borderRadius: BorderRadius.circular(14),
+                                      child: CustomPaint(
+                                        painter: _EnvelopeInnerLinerPainter(
+                                          linerColor: style.linerColor,
+                                          goldColor: style.waxHighlight,
+                                          warmGlowStrength:
+                                              flapT * (1.0 - pullT * 0.4),
+                                        ),
+                                      ),
+                                    ),
                                   ),
                                 ),
-
-                                // 2) 翻过 90° 后的顶部三角盖（位于信纸背后）
-                                if (flapFlippedPast90)
+                                // LAYER 2：翻过 90° 后的顶部三角封口内衬面（位于信纸背后）
+                                if (flapPast90)
                                   Positioned(
                                     top: 0,
                                     left: 0,
                                     right: 0,
-                                    height: envHeight * 0.56,
+                                    height: flapHeight,
                                     child: _build3DFlap(
                                       width: envWidth,
-                                      height: envHeight * 0.56,
+                                      height: flapHeight,
                                       angleRad: flapAngleRad,
                                       flapT: flapT,
                                       style: style,
                                       showingInnerLiner: true,
-                                    ),
-                                  ),
-
-                                // 3) 阶段 3 抽出的高定折纸与拍立得附图卡
-                                Positioned(
-                                  left: 14,
-                                  right: 14,
-                                  top: 10,
-                                  bottom: 12,
-                                  child: Transform.translate(
-                                    offset: Offset(0, letterRiseY),
-                                    child: Transform.scale(
-                                      scale: 0.94 + 0.08 * pullT,
-                                      child: Opacity(
-                                        opacity: letterOpacity,
-                                        child: _buildSlidingPaperPreview(
-                                          theme: theme,
-                                          style: style,
-                                          firstPhotoPath: safePhotos.firstOrNull,
-                                          pullT: pullT,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-
-                                // 4) 信封前侧左右与底部折翼口袋
-                                Positioned.fill(
-                                  child: IgnorePointer(
-                                    child: CustomPaint(
-                                      painter: _EnvelopeFrontPocketPainter(
-                                        paperColor: style.envelopeTint,
-                                        borderColor: style.waxShadow.withValues(
-                                          alpha: 0.16,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-
-                                // 5) 未翻过 90° 的顶部三角封口盖（位于最前层）
-                                if (!flapFlippedPast90)
-                                  Positioned(
-                                    top: 0,
-                                    left: 0,
-                                    right: 0,
-                                    height: envHeight * 0.56,
-                                    child: _build3DFlap(
-                                      width: envWidth,
-                                      height: envHeight * 0.56,
-                                      angleRad: flapAngleRad,
-                                      flapT: flapT,
-                                      style: style,
-                                      showingInnerLiner: false,
-                                    ),
-                                  ),
-
-                                // 6) 中央立体火漆印章（点击破蜡触发）
-                                if (flapT < 0.25)
-                                  Positioned(
-                                    left: (envWidth - 76) / 2 + sealShake,
-                                    top: envHeight * 0.52 - 38,
-                                    child: Opacity(
-                                      opacity: (1.0 - flapT * 4.0).clamp(
-                                        0.0,
-                                        1.0,
-                                      ),
-                                      child: GestureDetector(
-                                        key: const Key(
-                                          'wax_envelope_seal_tap_target',
-                                        ),
-                                        onTap: _triggerUnseal,
-                                        child: Stack(
-                                          alignment: Alignment.center,
-                                          children: <Widget>[
-                                            if (!_startedReveal)
-                                              Container(
-                                                width: 76 + pulse * 14,
-                                                height: 76 + pulse * 14,
-                                                decoration: BoxDecoration(
-                                                  shape: BoxShape.circle,
-                                                  color: style.waxHighlight
-                                                      .withValues(
-                                                        alpha:
-                                                            0.14 + pulse * 0.16,
-                                                      ),
-                                                ),
-                                              ),
-                                            WaxSealMedallionWidget(
-                                              style: style,
-                                              size: 72,
-                                              crackProgress: crackT,
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-
-                                // 7) 阶段 1 立体蜡屑与星尘迸散粒子层
-                                if (crackT > 0.04 && pullT < 0.5)
-                                  Positioned.fill(
-                                    child: IgnorePointer(
-                                      child: CustomPaint(
-                                        painter: _WaxDebrisParticlePainter(
-                                          particles: _particles,
-                                          origin: Offset(
-                                            envWidth / 2,
-                                            envHeight * 0.52,
-                                          ),
-                                          progress:
-                                              ((t - 0.02) / 0.55).clamp(
-                                                0.0,
-                                                1.0,
-                                              ),
-                                          waxColor: style.waxColor,
-                                          highlightColor: style.waxHighlight,
-                                          emblemColor: style.emblemColor,
-                                        ),
-                                      ),
                                     ),
                                   ),
                               ],
@@ -883,14 +1110,130 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
                           ),
                         ),
                       ),
-                    ],
-                  ),
-                );
-              },
-            ),
-            const SizedBox(height: 14),
 
-            // 底部破蜡行动提示
+                    // === LAYER 3：完全独立的高定信纸 + 斜插拍立得（绝不随信封淡出！）===
+                    if (letterVisible && handoffFadeOut > 0.01)
+                      Transform.translate(
+                        offset: Offset(0, 14),
+                        child: SizedBox(
+                          width: envWidth,
+                          height: envHeight,
+                          child: clipLetterInsidePocket
+                              ? ClipRect(
+                                  clipper: _EnvelopeMouthClipper(
+                                    extraTop: 180,
+                                    bottomInset: 10,
+                                  ),
+                                  child: _buildIndependentExtractedLetter(
+                                    theme: theme,
+                                    style: style,
+                                    firstPhotoPath: safePhotos.firstOrNull,
+                                    offsetY: letterOffsetY,
+                                    scale: letterScale,
+                                    pullT: pullT,
+                                    handoffOpacity: handoffFadeOut,
+                                  ),
+                                )
+                              : _buildIndependentExtractedLetter(
+                                  theme: theme,
+                                  style: style,
+                                  firstPhotoPath: safePhotos.firstOrNull,
+                                  offsetY: letterOffsetY,
+                                  scale: letterScale,
+                                  pullT: pullT,
+                                  handoffOpacity: handoffFadeOut,
+                                ),
+                        ),
+                      ),
+
+                    // === LAYER 4：空信封前侧左右/底折翼口袋 + 双线压凹工艺框 + 封口实时软阴影（随空信封独立沉退）===
+                    if (envelopeOpacity > 0.01)
+                      Transform.translate(
+                        offset: Offset(0, envelopeSinkY + 14),
+                        child: Opacity(
+                          opacity: envelopeOpacity,
+                          child: SizedBox(
+                            width: envWidth,
+                            height: envHeight,
+                            child: IgnorePointer(
+                              child: CustomPaint(
+                                painter: _EnvelopeFrontPocketPainter(
+                                  paperColor: style.envelopeTint,
+                                  borderColor: style.waxShadow.withValues(
+                                    alpha: 0.18,
+                                  ),
+                                  goldTrimColor: style.waxHighlight.withValues(
+                                    alpha: 0.28,
+                                  ),
+                                  flapOpenProgress: flapT,
+                                  silkSheenPhase: paperSilkPhase,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+
+                    // === LAYER 5：未翻过 90° 的顶部 3D 三角封口正面（随空信封沉退）===
+                    if (envelopeOpacity > 0.01 && !flapPast90)
+                      Transform.translate(
+                        offset: Offset(0, envelopeSinkY + 14),
+                        child: Opacity(
+                          opacity: envelopeOpacity,
+                          child: SizedBox(
+                            width: envWidth,
+                            height: envHeight,
+                            child: Stack(
+                              clipBehavior: Clip.none,
+                              children: <Widget>[
+                                Positioned(
+                                  top: 0,
+                                  left: 0,
+                                  right: 0,
+                                  height: flapHeight,
+                                  child: _build3DFlap(
+                                    width: envWidth,
+                                    height: flapHeight,
+                                    angleRad: flapAngleRad,
+                                    flapT: flapT,
+                                    style: style,
+                                    showingInnerLiner: false,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+
+                    // === LAYER 6：中央真实融蜡火漆 + 锯齿双半劈裂弹飞 + 暖金光晕冲击波 + 42 枚分层立体粒子 ===
+                    if (flapT < 0.35)
+                      Positioned(
+                        left: 0,
+                        right: 0,
+                        top: (envHeight + 136) / 2 - envHeight / 2 + 14 +
+                            envHeight * 0.53 - 92,
+                        height: 184,
+                        child: WaxBreakAnimationStage(
+                          style: style,
+                          sealSize: 76,
+                          pressAndCrackT: pressCrackT,
+                          splitAndBurstT: splitBurstT,
+                          ambientPulse: ambientPulse,
+                          shimmerPhase: sealShimmerPhase,
+                          particles: _particles,
+                          sealTapKey: const Key('wax_envelope_seal_tap_target'),
+                          onTap: _triggerUnseal,
+                          onLongPress: _triggerUnseal,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+
+            // 底部破蜡行动按钮
             AnimatedOpacity(
               duration: const Duration(milliseconds: 220),
               opacity: _startedReveal ? 0.0 : 1.0,
@@ -908,7 +1251,7 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
                     borderRadius: BorderRadius.circular(999),
                     color: style.waxColor,
                     border: Border.all(
-                      color: style.waxHighlight.withValues(alpha: 0.6),
+                      color: style.waxHighlight.withValues(alpha: 0.65),
                       width: 0.8,
                     ),
                   ),
@@ -940,6 +1283,152 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
     );
   }
 
+  Widget _buildIndependentExtractedLetter({
+    required AdaptivePhotoTheme theme,
+    required WaxSealStyle style,
+    required String? firstPhotoPath,
+    required double offsetY,
+    required double scale,
+    required double pullT,
+    required double handoffOpacity,
+  }) {
+    final screenWidth = MediaQuery.sizeOf(context).width;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final openedMs = widget.capsule.openedAtMs ??
+        (widget.openedAtOverride ?? DateTime.now()).millisecondsSinceEpoch;
+    final createdDot = TimeCapsuleEntry.formatDotDate(widget.capsule.createdAtMs);
+    final openedDot = TimeCapsuleEntry.formatDotDate(openedMs);
+    final daysSpanned = widget.capsule.daysSpannedAt(
+      DateTime.fromMillisecondsSinceEpoch(openedMs),
+    );
+    // 拍立得伴随抽出从微斜 0.14 rad 舒展至 0.05 rad
+    final polaroidAngle = ui.lerpDouble(0.14, 0.05, pullT)!;
+    final polaroidSlideX = ui.lerpDouble(4.0, 14.0, pullT)!;
+    final polaroidLiftY = ui.lerpDouble(-6.0, -18.0, pullT)!;
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      child: Transform.translate(
+        offset: Offset(0, offsetY),
+        child: Transform.scale(
+          scale: scale,
+          child: Opacity(
+            opacity: handoffOpacity,
+            child: Stack(
+              clipBehavior: Clip.none,
+              children: <Widget>[
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(18),
+                    color: theme.paperFrameBg,
+                    border: Border.all(
+                      color: theme.cardBorderColor,
+                      width: theme.cardBorderWidth,
+                    ),
+                    boxShadow: <BoxShadow>[
+                      BoxShadow(
+                        color: Colors.black.withValues(alpha: 0.18),
+                        blurRadius: 22,
+                        offset: const Offset(0, 10),
+                      ),
+                    ],
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Text(
+                        '封存于 $createdDot · 启封于 $openedDot · 跨越 $daysSpanned 天',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: ThemeTypography.metaStyle(
+                          color: theme.accent,
+                          fontSize: 10.2,
+                          fontWeight: FontWeight.w600,
+                        ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        widget.capsule.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: AppTheme.albumTitleStyle.copyWith(
+                          fontSize: 16.5,
+                          color: theme.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Divider(height: 1, color: theme.dividerColor),
+                      const SizedBox(height: 7),
+                      Text(
+                        widget.capsule.body.trim().isNotEmpty
+                            ? widget.capsule.body.trim()
+                            : '把这一刻的温柔稳稳封存，待时光替我们拆开。',
+                        maxLines: 4,
+                        overflow: TextOverflow.ellipsis,
+                        style: AppTheme.bodyStyle.copyWith(
+                          fontSize: 12.2,
+                          color: theme.textSecondary,
+                          height: 1.5,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+
+                // 斜插在信纸一角的实体拍立得相纸（露白边一角，随抽出微微展开角度）
+                if (firstPhotoPath != null)
+                  Positioned(
+                    right: -polaroidSlideX,
+                    top: polaroidLiftY,
+                    child: Transform.rotate(
+                      angle: polaroidAngle,
+                      child: Container(
+                        width: 64,
+                        height: 76,
+                        padding: const EdgeInsets.fromLTRB(5, 5, 5, 14),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFFCFBF8),
+                          borderRadius: BorderRadius.circular(5),
+                          border: Border.all(
+                            color: const Color(0x221C1917),
+                            width: 0.6,
+                          ),
+                          boxShadow: <BoxShadow>[
+                            BoxShadow(
+                              color: Colors.black.withValues(alpha: 0.22),
+                              blurRadius: 12,
+                              offset: const Offset(0, 5),
+                            ),
+                          ],
+                        ),
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(2),
+                          child: Image(
+                            image: PhotoImageProviders.stillForTier(
+                              firstPhotoPath,
+                              tier: PhotoDecodeTier.microGrid,
+                              logicalScreenWidth: screenWidth * 0.22,
+                              devicePixelRatio: dpr,
+                            ),
+                            fit: BoxFit.cover,
+                            errorBuilder: (_, _, _) =>
+                                ColoredBox(color: style.linerColor),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _build3DFlap({
     required double width,
     required double height,
@@ -958,110 +1447,21 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
         size: Size(width, height),
         painter: _EnvelopeTopFlapPainter(
           paperColor: showingInnerLiner ? style.linerColor : style.envelopeTint,
+          goldTrimColor: style.waxHighlight,
           sheenProgress: flapT,
           isInner: showingInnerLiner,
-          borderColor: style.waxShadow.withValues(alpha: 0.18),
+          borderColor: style.waxShadow.withValues(alpha: 0.20),
         ),
       ),
     );
   }
 
-  Widget _buildSlidingPaperPreview({
-    required AdaptivePhotoTheme theme,
-    required WaxSealStyle style,
-    required String? firstPhotoPath,
-    required double pullT,
+  /// 第 5 拍：完整阅读画布（含 45° 收尾纸面微光 + 右下角有机融蜡破蜡残印 + 实体相纸大图与长信图导出）
+  Widget _buildReadingCanvas(
+    AdaptivePhotoTheme theme,
+    bool compact, {
+    double sheenProgress = 0.0,
   }) {
-    final screenWidth = MediaQuery.sizeOf(context).width;
-    final dpr = MediaQuery.devicePixelRatioOf(context);
-    return Container(
-      padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(14),
-        color: theme.paperFrameBg,
-        border: Border.all(
-          color: theme.cardBorderColor,
-          width: theme.cardBorderWidth,
-        ),
-        boxShadow: <BoxShadow>[
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.14),
-            blurRadius: 16,
-            offset: const Offset(0, 6),
-          ),
-        ],
-      ),
-      child: Stack(
-        clipBehavior: Clip.none,
-        children: <Widget>[
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              Text(
-                widget.capsule.title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: AppTheme.albumTitleStyle.copyWith(
-                  fontSize: 15,
-                  color: theme.textPrimary,
-                ),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                widget.capsule.body,
-                maxLines: 3,
-                overflow: TextOverflow.ellipsis,
-                style: AppTheme.bodyStyle.copyWith(
-                  fontSize: 11.8,
-                  color: theme.textSecondary,
-                  height: 1.45,
-                ),
-              ),
-            ],
-          ),
-          if (firstPhotoPath != null)
-            Positioned(
-              right: -4,
-              top: -10 - pullT * 6,
-              child: Transform.rotate(
-                angle: 0.08,
-                child: Container(
-                  width: 58,
-                  height: 68,
-                  padding: const EdgeInsets.fromLTRB(4, 4, 4, 12),
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    borderRadius: BorderRadius.circular(4),
-                    boxShadow: <BoxShadow>[
-                      BoxShadow(
-                        color: Colors.black.withValues(alpha: 0.16),
-                        blurRadius: 8,
-                        offset: const Offset(0, 3),
-                      ),
-                    ],
-                  ),
-                  child: Image(
-                    image: PhotoImageProviders.stillForTier(
-                      firstPhotoPath,
-                      tier: PhotoDecodeTier.microGrid,
-                      logicalScreenWidth: screenWidth * 0.2,
-                      devicePixelRatio: dpr,
-                    ),
-                    fit: BoxFit.cover,
-                    errorBuilder: (_, _, _) =>
-                        ColoredBox(color: style.linerColor),
-                  ),
-                ),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-
-  /// 阶段 4（1550ms+）：高定阅读画布（信头日期与跨越天数 + 实体相纸附图 + 纸角永久淡雅已破蜡火漆残印 + 导出长信图）
-  Widget _buildReadingCanvas(AdaptivePhotoTheme theme, bool compact) {
     final capsule = widget.capsule;
     final style = capsule.sealStyle;
     final safePhotos = _safePhotoPaths;
@@ -1151,210 +1551,243 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
           ),
         ),
 
-        // 可滚动高定信纸（同时包裹 RepaintBoundary 用于导出纪念长信图）
+        // 可滚动高定信纸（包裹 RepaintBoundary 供导出纪念长信图，就位瞬间轻掠 45° 纸面微光）
         Expanded(
           child: SingleChildScrollView(
             physics: const BouncingScrollPhysics(),
             padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
-            child: RepaintBoundary(
-              key: _letterBoundaryKey,
-              child: Container(
-                padding: EdgeInsets.fromLTRB(
-                  compact ? 18 : 22,
-                  20,
-                  compact ? 18 : 22,
-                  22,
-                ),
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(22),
-                  color: theme.paperFrameBg,
-                  border: Border.all(
-                    color: theme.cardBorderColor,
-                    width: theme.cardBorderWidth,
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(22),
+              child: Stack(
+                children: <Widget>[
+                  RepaintBoundary(
+                    key: _letterBoundaryKey,
+                    child: Container(
+                      padding: EdgeInsets.fromLTRB(
+                        compact ? 18 : 22,
+                        20,
+                        compact ? 18 : 22,
+                        22,
+                      ),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(22),
+                        color: theme.paperFrameBg,
+                        border: Border.all(
+                          color: theme.cardBorderColor,
+                          width: theme.cardBorderWidth,
+                        ),
+                      ),
+                      child: Stack(
+                        children: <Widget>[
+                          // 右下角永久淡雅「有机融蜡已破蜡火漆残印」
+                          Positioned(
+                            right: 0,
+                            bottom: 0,
+                            child: Opacity(
+                              opacity: 0.26,
+                              child: WaxSealMedallionWidget(
+                                key: const Key('capsule_broken_wax_remnant'),
+                                style: style,
+                                size: 58,
+                                brokenRemnant: true,
+                              ),
+                            ),
+                          ),
+                          Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: <Widget>[
+                              Text(
+                                '封存于 $createdDot · 启封于 $openedDot · 跨越 $daysSpanned 天',
+                                key: const Key('capsule_letter_header_meta'),
+                                style: ThemeTypography.metaStyle(
+                                  color: theme.accent,
+                                  fontSize: 11.2,
+                                  fontWeight: FontWeight.w600,
+                                ).copyWith(
+                                  fontFeatures: ThemeTypography.tabularFigures,
+                                ),
+                              ),
+                              const SizedBox(height: 8),
+                              Wrap(
+                                spacing: 6,
+                                runSpacing: 6,
+                                children: <Widget>[
+                                  if (capsule.linkedAnniversaryTitle != null)
+                                    _buildMetaBadge(
+                                      theme,
+                                      '关联纪念日 · ${capsule.linkedAnniversaryTitle}',
+                                    ),
+                                  if (capsule.isFromPartner)
+                                    _buildMetaBadge(theme, '来自 TA 的火漆信'),
+                                  if (capsule.isOpenedEarly)
+                                    _buildMetaBadge(
+                                      theme,
+                                      '已刻录 · 提前启封印记',
+                                      isAccent: true,
+                                    ),
+                                ],
+                              ),
+                              const SizedBox(height: 12),
+                              Text(
+                                capsule.title,
+                                style: AppTheme.albumTitleStyle.copyWith(
+                                  fontSize: compact ? 20 : 23,
+                                  color: theme.textPrimary,
+                                  height: 1.3,
+                                ),
+                              ),
+                              const SizedBox(height: 12),
+                              Divider(height: 1, color: theme.dividerColor),
+                              const SizedBox(height: 14),
+                              Text(
+                                capsule.body.trim().isNotEmpty
+                                    ? capsule.body.trim()
+                                    : '这封跨越时光的信没有多言，只想提醒你：当时按下火漆的那一刻，心里装满了对我们的笃定与偏爱。',
+                                style: AppTheme.bodyStyle.copyWith(
+                                  color: theme.textPrimary,
+                                  fontSize: 14.8,
+                                  height: 1.75,
+                                ),
+                              ),
+                              if (safePhotos.isNotEmpty) ...<Widget>[
+                                const SizedBox(height: 18),
+                                Text(
+                                  '随信装裱的实体相纸（轻点看大图）',
+                                  style: ThemeTypography.metaStyle(
+                                    color: theme.textSecondary,
+                                    fontSize: 11.2,
+                                  ),
+                                ),
+                                const SizedBox(height: 10),
+                                Wrap(
+                                  spacing: 10,
+                                  runSpacing: 10,
+                                  children: List<Widget>.generate(
+                                    safePhotos.length,
+                                    (idx) {
+                                      final p = safePhotos[idx];
+                                      final tileW = safePhotos.length == 1
+                                          ? (screenWidth - 90).clamp(
+                                              160.0,
+                                              260.0,
+                                            )
+                                          : ((screenWidth - 102) / 2).clamp(
+                                              100.0,
+                                              150.0,
+                                            );
+                                      return GestureDetector(
+                                        key: ValueKey<String>(
+                                          'capsule_letter_photo_$idx',
+                                        ),
+                                        onTap: () => _openFullImagePreview(p),
+                                        child: Container(
+                                          width: tileW,
+                                          padding: const EdgeInsets.fromLTRB(
+                                            6,
+                                            6,
+                                            6,
+                                            16,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: theme.cardSurfaceBg,
+                                            borderRadius: BorderRadius.circular(
+                                              8,
+                                            ),
+                                            border: Border.all(
+                                              color: theme.cardBorderColor,
+                                              width: theme.cardBorderWidth,
+                                            ),
+                                          ),
+                                          child: AspectRatio(
+                                            aspectRatio: 4 / 3,
+                                            child: ClipRRect(
+                                              borderRadius:
+                                                  BorderRadius.circular(4),
+                                              child: Image(
+                                                image: PhotoImageProviders
+                                                    .stillForTier(
+                                                  p,
+                                                  tier: PhotoDecodeTier
+                                                      .editorialCard,
+                                                  logicalScreenWidth: tileW,
+                                                  devicePixelRatio: dpr,
+                                                ),
+                                                fit: BoxFit.cover,
+                                                gaplessPlayback: true,
+                                                errorBuilder: (_, _, _) =>
+                                                    ColoredBox(
+                                                  color: theme.surfaceSecondary,
+                                                  child: Icon(
+                                                    Icons.photo_outlined,
+                                                    color: theme.textSecondary,
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      );
+                                    },
+                                  ),
+                                ),
+                              ],
+                              const SizedBox(height: 22),
+                              Row(
+                                children: <Widget>[
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: <Widget>[
+                                        Text(
+                                          capsule.senderLabel.isNotEmpty
+                                              ? '署名 · ${capsule.senderLabel}'
+                                              : '署名 · ${widget.libraryStore.coupleLabel}',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: ThemeTypography.metaStyle(
+                                            color: theme.textPrimary,
+                                            fontSize: 12.2,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          '与你同框 · ${style.label}火漆珍藏',
+                                          style: ThemeTypography.metaStyle(
+                                            color: theme.textSecondary,
+                                            fontSize: 10.8,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  const SizedBox(width: 58),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
                   ),
-                ),
-                child: Stack(
-                  children: <Widget>[
-                    // 右下角永久淡雅「已破蜡火漆残印」
-                    Positioned(
-                      right: 0,
-                      bottom: 0,
-                      child: Opacity(
-                        opacity: 0.24,
-                        child: WaxSealMedallionWidget(
-                          key: const Key('capsule_broken_wax_remnant'),
-                          style: style,
-                          size: 56,
-                          brokenRemnant: true,
+
+                  // 第 5 拍收尾 45° 纸面轻掠柔光
+                  if (sheenProgress > 0.01 && sheenProgress < 0.99)
+                    Positioned.fill(
+                      child: IgnorePointer(
+                        child: CustomPaint(
+                          painter: _DiagonalSilkSheenPainter(
+                            progress: sheenProgress,
+                            tintColor: theme.isLight
+                                ? Colors.white
+                                : style.waxHighlight,
+                            peakAlpha: theme.isLight ? 0.24 : 0.14,
+                          ),
                         ),
                       ),
                     ),
-                    Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: <Widget>[
-                        // 信头元数据：封存于 · 启封于 · 跨越 N 天
-                        Text(
-                          '封存于 $createdDot · 启封于 $openedDot · 跨越 $daysSpanned 天',
-                          key: const Key('capsule_letter_header_meta'),
-                          style: ThemeTypography.metaStyle(
-                            color: theme.accent,
-                            fontSize: 11.2,
-                            fontWeight: FontWeight.w600,
-                          ).copyWith(
-                            fontFeatures: ThemeTypography.tabularFigures,
-                          ),
-                        ),
-                        const SizedBox(height: 8),
-                        Wrap(
-                          spacing: 6,
-                          runSpacing: 6,
-                          children: <Widget>[
-                            if (capsule.linkedAnniversaryTitle != null)
-                              _buildMetaBadge(
-                                theme,
-                                '关联纪念日 · ${capsule.linkedAnniversaryTitle}',
-                              ),
-                            if (capsule.isFromPartner)
-                              _buildMetaBadge(theme, '来自 TA 的火漆信'),
-                            if (capsule.isOpenedEarly)
-                              _buildMetaBadge(
-                                theme,
-                                '已刻录 · 提前启封印记',
-                                isAccent: true,
-                              ),
-                          ],
-                        ),
-                        const SizedBox(height: 12),
-                        Text(
-                          capsule.title,
-                          style: AppTheme.albumTitleStyle.copyWith(
-                            fontSize: compact ? 20 : 23,
-                            color: theme.textPrimary,
-                            height: 1.3,
-                          ),
-                        ),
-                        const SizedBox(height: 12),
-                        Divider(height: 1, color: theme.dividerColor),
-                        const SizedBox(height: 14),
-                        Text(
-                          capsule.body.trim().isNotEmpty
-                              ? capsule.body.trim()
-                              : '这封跨越时光的信没有多言，只想提醒你：当时按下火漆的那一刻，心里装满了对我们的笃定与偏爱。',
-                          style: AppTheme.bodyStyle.copyWith(
-                            color: theme.textPrimary,
-                            fontSize: 14.8,
-                            height: 1.75,
-                          ),
-                        ),
-                        if (safePhotos.isNotEmpty) ...<Widget>[
-                          const SizedBox(height: 18),
-                          Text(
-                            '随信装裱的实体相纸（轻点看大图）',
-                            style: ThemeTypography.metaStyle(
-                              color: theme.textSecondary,
-                              fontSize: 11.2,
-                            ),
-                          ),
-                          const SizedBox(height: 10),
-                          Wrap(
-                            spacing: 10,
-                            runSpacing: 10,
-                            children: List<Widget>.generate(safePhotos.length, (
-                              idx,
-                            ) {
-                              final p = safePhotos[idx];
-                              final tileW = safePhotos.length == 1
-                                  ? (screenWidth - 90).clamp(160.0, 260.0)
-                                  : ((screenWidth - 102) / 2).clamp(
-                                      100.0,
-                                      150.0,
-                                    );
-                              return GestureDetector(
-                                key: ValueKey<String>(
-                                  'capsule_letter_photo_$idx',
-                                ),
-                                onTap: () => _openFullImagePreview(p),
-                                child: Container(
-                                  width: tileW,
-                                  padding: const EdgeInsets.fromLTRB(
-                                    6,
-                                    6,
-                                    6,
-                                    16,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: theme.cardSurfaceBg,
-                                    borderRadius: BorderRadius.circular(8),
-                                    border: Border.all(
-                                      color: theme.cardBorderColor,
-                                      width: theme.cardBorderWidth,
-                                    ),
-                                  ),
-                                  child: AspectRatio(
-                                    aspectRatio: 4 / 3,
-                                    child: ClipRRect(
-                                      borderRadius: BorderRadius.circular(4),
-                                      child: Image(
-                                        image: PhotoImageProviders.stillForTier(
-                                          p,
-                                          tier: PhotoDecodeTier.editorialCard,
-                                          logicalScreenWidth: tileW,
-                                          devicePixelRatio: dpr,
-                                        ),
-                                        fit: BoxFit.cover,
-                                        gaplessPlayback: true,
-                                        errorBuilder: (_, _, _) => ColoredBox(
-                                          color: theme.surfaceSecondary,
-                                          child: Icon(
-                                            Icons.photo_outlined,
-                                            color: theme.textSecondary,
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              );
-                            }),
-                          ),
-                        ],
-                        const SizedBox(height: 22),
-                        Row(
-                          children: <Widget>[
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: <Widget>[
-                                  Text(
-                                    capsule.senderLabel.isNotEmpty
-                                        ? '署名 · ${capsule.senderLabel}'
-                                        : '署名 · ${widget.libraryStore.coupleLabel}',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: ThemeTypography.metaStyle(
-                                      color: theme.textPrimary,
-                                      fontSize: 12.2,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 2),
-                                  Text(
-                                    '与你同框 · ${style.label}火漆珍藏',
-                                    style: ThemeTypography.metaStyle(
-                                      color: theme.textSecondary,
-                                      fontSize: 10.8,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            const SizedBox(width: 58),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
+                ],
               ),
             ),
           ),
@@ -1526,91 +1959,298 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
   }
 }
 
-class _WaxDebrisParticle {
-  const _WaxDebrisParticle({
-    required this.angle,
-    required this.speed,
-    required this.radius,
-    required this.spin,
-    required this.isStardust,
-    required this.gravity,
+/// 抽出前半段裁切器：允许信纸向上方自由伸出信封口，但绝不穿透信封底边。
+class _EnvelopeMouthClipper extends CustomClipper<Rect> {
+  const _EnvelopeMouthClipper({
+    required this.extraTop,
+    required this.bottomInset,
   });
 
-  final double angle;
-  final double speed;
-  final double radius;
-  final double spin;
-  final bool isStardust;
-  final double gravity;
+  final double extraTop;
+  final double bottomInset;
+
+  @override
+  Rect getClip(Size size) {
+    return Rect.fromLTRB(
+      -36,
+      -extraTop,
+      size.width + 36,
+      size.height - bottomInset,
+    );
+  }
+
+  @override
+  bool shouldReclip(covariant _EnvelopeMouthClipper oldClipper) {
+    return oldClipper.extraTop != extraTop ||
+        oldClipper.bottomInset != bottomInset;
+  }
 }
 
-class _WaxDebrisParticlePainter extends CustomPainter {
-  const _WaxDebrisParticlePainter({
+/// 沿中心锯齿裂口将火漆印章物理一分为二。
+class _WaxJaggedSplitClipper extends CustomClipper<Path> {
+  const _WaxJaggedSplitClipper({required this.isLeft});
+
+  final bool isLeft;
+
+  @override
+  Path getClip(Size size) {
+    final w = size.width;
+    final h = size.height;
+    final seam = <Offset>[
+      Offset(w * 0.54, 0),
+      Offset(w * 0.44, h * 0.24),
+      Offset(w * 0.56, h * 0.48),
+      Offset(w * 0.45, h * 0.72),
+      Offset(w * 0.53, h),
+    ];
+    final path = Path();
+    if (isLeft) {
+      path.moveTo(0, 0);
+      for (final p in seam) {
+        path.lineTo(p.dx, p.dy);
+      }
+      path.lineTo(0, h);
+    } else {
+      path.moveTo(w, 0);
+      for (final p in seam) {
+        path.lineTo(p.dx, p.dy);
+      }
+      path.lineTo(w, h);
+    }
+    path.close();
+    return path;
+  }
+
+  @override
+  bool shouldReclip(covariant _WaxJaggedSplitClipper oldClipper) =>
+      oldClipper.isLeft != isLeft;
+}
+
+/// 暖金双层光晕冲击波 + 42 枚分层立体粒子（带阴影多边形蜡片 / 闪烁四角星芒 / 微光金尘）。
+class _WaxShockwaveAndParticlePainter extends CustomPainter {
+  const _WaxShockwaveAndParticlePainter({
     required this.particles,
-    required this.origin,
     required this.progress,
     required this.waxColor,
     required this.highlightColor,
+    required this.shadowColor,
     required this.emblemColor,
   });
 
-  final List<_WaxDebrisParticle> particles;
-  final Offset origin;
+  final List<WaxBurstParticle> particles;
   final double progress;
   final Color waxColor;
   final Color highlightColor;
+  final Color shadowColor;
   final Color emblemColor;
 
   @override
   void paint(Canvas canvas, Size size) {
     if (progress <= 0.0 || progress >= 1.0) return;
-    final fade = (1.0 - Curves.easeIn.transform(progress)).clamp(0.0, 1.0);
-    final t = Curves.easeOutCubic.transform(progress);
+    final center = Offset(size.width / 2, size.height / 2);
+
+    // 1) 暖金双层径向光晕冲击波
+    final ringT = Curves.easeOutCubic.transform(
+      (progress / 0.72).clamp(0.0, 1.0),
+    );
+    final ringFade = (1.0 - ringT).clamp(0.0, 1.0);
+    if (ringFade > 0.01) {
+      final glowRadius = 24.0 + ringT * 88.0;
+      canvas.drawCircle(
+        center,
+        glowRadius,
+        Paint()
+          ..shader = RadialGradient(
+            colors: <Color>[
+              emblemColor.withValues(alpha: 0.34 * ringFade),
+              highlightColor.withValues(alpha: 0.16 * ringFade),
+              highlightColor.withValues(alpha: 0.0),
+            ],
+            stops: const <double>[0.0, 0.55, 1.0],
+          ).createShader(Rect.fromCircle(center: center, radius: glowRadius)),
+      );
+      canvas.drawCircle(
+        center,
+        22.0 + ringT * 74.0,
+        Paint()
+          ..color = emblemColor.withValues(alpha: 0.58 * ringFade)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = (2.6 * ringFade).clamp(0.5, 2.6),
+      );
+      canvas.drawCircle(
+        center,
+        14.0 + ringT * 48.0,
+        Paint()
+          ..color = highlightColor.withValues(alpha: 0.42 * ringFade)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = (1.4 * ringFade).clamp(0.4, 1.4),
+      );
+    }
+
+    // 2) 42 枚分层立体粒子
+    final fade = (1.0 - Curves.easeIn.transform(
+      ((progress - 0.18) / 0.82).clamp(0.0, 1.0),
+    )).clamp(0.0, 1.0);
 
     for (final p in particles) {
-      final dx = math.cos(p.angle) * p.speed * t;
-      final dy = math.sin(p.angle) * p.speed * t + 0.5 * p.gravity * t * t;
-      final center = origin + Offset(dx, dy);
+      final tDrag = 1.0 - math.pow(1.0 - progress, 2.0 + p.drag).toDouble();
+      final dx = math.cos(p.angle) * p.speed * tDrag;
+      final dy = math.sin(p.angle) * p.speed * tDrag +
+          0.5 * p.gravity * progress * progress;
+      final pos = center + Offset(dx, dy);
 
       canvas.save();
-      canvas.translate(center.dx, center.dy);
-      canvas.rotate(p.spin * t);
-      if (p.isStardust) {
-        final paint = Paint()
-          ..color = emblemColor.withValues(alpha: fade * 0.92);
-        canvas.drawCircle(Offset.zero, p.radius * (1.0 - 0.3 * t), paint);
-      } else {
-        final paint = Paint()
-          ..color = Color.lerp(waxColor, highlightColor, 0.35)!.withValues(
-            alpha: fade,
+      canvas.translate(pos.dx, pos.dy);
+
+      switch (p.kind) {
+        case WaxParticleKind.waxChip:
+          canvas.rotate(p.spin * progress);
+          final r = p.radius * (1.0 - 0.15 * progress);
+          final poly = Path()
+            ..moveTo(-r, -r * 0.45)
+            ..lineTo(r * 0.65, -r * 0.92)
+            ..lineTo(r * 1.05, r * 0.35)
+            ..lineTo(r * 0.12, r * 0.96)
+            ..lineTo(-r * 0.84, r * 0.52)
+            ..close();
+          // 微阴影增加立体厚度
+          canvas.save();
+          canvas.translate(1.2, 2.0);
+          canvas.drawPath(
+            poly,
+            Paint()..color = shadowColor.withValues(alpha: 0.34 * fade),
           );
-        final r = p.radius;
-        final path = Path()
-          ..moveTo(-r, -r * 0.5)
-          ..lineTo(r * 0.8, -r * 0.9)
-          ..lineTo(r, r * 0.6)
-          ..lineTo(-r * 0.6, r * 0.8)
-          ..close();
-        canvas.drawPath(path, paint);
+          canvas.restore();
+          final chipColor = Color.lerp(waxColor, highlightColor, p.shadeMix * 0.6)!;
+          canvas.drawPath(
+            poly,
+            Paint()..color = chipColor.withValues(alpha: fade),
+          );
+        case WaxParticleKind.fourPointStar:
+          final twinkle =
+              0.55 + 0.45 * math.sin(progress * math.pi * 6 + p.twinklePhase);
+          canvas.rotate(p.spin * 0.35 * progress);
+          final r = p.radius * (0.75 + 0.35 * twinkle);
+          final inner = r * 0.26;
+          final star = Path()
+            ..moveTo(0, -r)
+            ..quadraticBezierTo(inner, -inner, r, 0)
+            ..quadraticBezierTo(inner, inner, 0, r)
+            ..quadraticBezierTo(-inner, inner, -r, 0)
+            ..quadraticBezierTo(-inner, -inner, 0, -r)
+            ..close();
+          canvas.drawPath(
+            star,
+            Paint()
+              ..color = Color.lerp(emblemColor, highlightColor, 0.35)!
+                  .withValues(alpha: fade * twinkle),
+          );
+        case WaxParticleKind.goldDust:
+          final twinkle =
+              0.6 + 0.4 * math.cos(progress * math.pi * 5 + p.twinklePhase);
+          canvas.drawCircle(
+            Offset.zero,
+            p.radius * (1.0 - 0.3 * progress),
+            Paint()
+              ..color = emblemColor.withValues(alpha: fade * twinkle * 0.9),
+          );
       }
       canvas.restore();
     }
   }
 
   @override
-  bool shouldRepaint(covariant _WaxDebrisParticlePainter oldDelegate) {
-    return oldDelegate.progress != progress || oldDelegate.origin != origin;
+  bool shouldRepaint(covariant _WaxShockwaveAndParticlePainter oldDelegate) {
+    return oldDelegate.progress != progress;
   }
 }
 
+/// 信封定制内衬（几何菱格烫金细纹 + 掀开后由暗渐亮的开口暖光）。
+class _EnvelopeInnerLinerPainter extends CustomPainter {
+  const _EnvelopeInnerLinerPainter({
+    required this.linerColor,
+    required this.goldColor,
+    required this.warmGlowStrength,
+  });
+
+  final Color linerColor;
+  final Color goldColor;
+  final double warmGlowStrength;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.drawRect(
+      Offset.zero & size,
+      Paint()
+        ..shader = LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: <Color>[
+            Color.lerp(linerColor, Colors.black, 0.08)!,
+            linerColor,
+          ],
+        ).createShader(Offset.zero & size),
+    );
+
+    // 极淡几何菱格烫金暗纹
+    final patternPaint = Paint()
+      ..color = goldColor.withValues(alpha: 0.16)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 0.65;
+    const step = 18.0;
+    for (double x = -size.height; x < size.width + size.height; x += step) {
+      canvas.drawLine(
+        Offset(x, 0),
+        Offset(x + size.height, size.height),
+        patternPaint,
+      );
+      canvas.drawLine(
+        Offset(x + size.height, 0),
+        Offset(x, size.height),
+        patternPaint,
+      );
+    }
+
+    // 掀盖后开口内部透出的暖金信纸光晕
+    if (warmGlowStrength > 0.02) {
+      canvas.drawRect(
+        Offset.zero & size,
+        Paint()
+          ..shader = RadialGradient(
+            center: const Alignment(0.0, -0.55),
+            radius: 0.85,
+            colors: <Color>[
+              goldColor.withValues(alpha: 0.28 * warmGlowStrength),
+              Colors.white.withValues(alpha: 0.14 * warmGlowStrength),
+              Colors.transparent,
+            ],
+          ).createShader(Offset.zero & size),
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _EnvelopeInnerLinerPainter oldDelegate) {
+    return oldDelegate.warmGlowStrength != warmGlowStrength ||
+        oldDelegate.linerColor != linerColor;
+  }
+}
+
+/// 高定信封前侧口袋：左右/底折翼 + 实时角度驱动的顶部封口投影软阴影 + 极细双线压凹工艺框 + 45° 丝绸斜光。
 class _EnvelopeFrontPocketPainter extends CustomPainter {
   const _EnvelopeFrontPocketPainter({
     required this.paperColor,
     required this.borderColor,
+    required this.goldTrimColor,
+    required this.flapOpenProgress,
+    required this.silkSheenPhase,
   });
 
   final Color paperColor;
   final Color borderColor;
+  final Color goldTrimColor;
+  final double flapOpenProgress;
+  final double silkSheenPhase;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -1624,7 +2264,7 @@ class _EnvelopeFrontPocketPainter extends CustomPainter {
     canvas.clipRRect(rrect);
 
     // 左右折翼
-    final sideColor = Color.lerp(paperColor, Colors.black, 0.03)!;
+    final sideColor = Color.lerp(paperColor, Colors.black, 0.032)!;
     final sidePaint = Paint()..color = sideColor;
     final leftFlap = Path()
       ..moveTo(0, 0)
@@ -1639,48 +2279,109 @@ class _EnvelopeFrontPocketPainter extends CustomPainter {
     canvas.drawPath(leftFlap, sidePaint);
     canvas.drawPath(rightFlap, sidePaint);
 
-    // 底部大三角折翼
+    // 底部大三角折翼（柔和渐变纸感）
     final bottomFlap = Path()
       ..moveTo(0, h)
       ..lineTo(w * 0.5, h * 0.45)
       ..lineTo(w, h)
       ..close();
-    canvas.drawPath(bottomFlap, Paint()..color = paperColor);
+    canvas.drawPath(
+      bottomFlap,
+      Paint()
+        ..shader = LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: <Color>[
+            Color.lerp(paperColor, Colors.white, 0.14)!,
+            paperColor,
+          ],
+        ).createShader(Rect.fromLTWH(0, h * 0.45, w, h * 0.55)),
+    );
 
-    // 极细腻折痕线
+    // 实时角度驱动的顶部封口投射软阴影（随掀开抬升、扩散并渐淡）
+    final shadowAlpha = (1.0 - flapOpenProgress * 1.45).clamp(0.0, 1.0);
+    if (shadowAlpha > 0.01) {
+      final dropOffset = 5.0 + flapOpenProgress * 18.0;
+      final shadowPath = Path()
+        ..moveTo(0, 0)
+        ..lineTo(w, 0)
+        ..lineTo(w * 0.5, h * 0.56 + dropOffset)
+        ..close();
+      canvas.drawPath(
+        shadowPath,
+        Paint()
+          ..color = Colors.black.withValues(alpha: 0.14 * shadowAlpha)
+          ..maskFilter = MaskFilter.blur(
+            BlurStyle.normal,
+            6.0 + flapOpenProgress * 10.0,
+          ),
+      );
+    }
+
+    // 细腻折痕线
     final creasePaint = Paint()
       ..color = borderColor
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 0.8;
+      ..strokeWidth = 0.75;
     canvas.drawLine(Offset(0, h), Offset(w * 0.5, h * 0.45), creasePaint);
     canvas.drawLine(Offset(w, h), Offset(w * 0.5, h * 0.45), creasePaint);
+
+    // 极细内压凹双线工艺边框
+    final innerInset = RRect.fromRectAndRadius(
+      Rect.fromLTWH(6, 6, w - 12, h - 12),
+      const Radius.circular(10),
+    );
+    canvas.drawRRect(
+      innerInset,
+      Paint()
+        ..color = goldTrimColor
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 0.6,
+    );
+
+    // 未破蜡态 45° 纸面丝绸斜光慢掠
+    if (silkSheenPhase >= 0.0 && silkSheenPhase <= 1.0) {
+      _paintDiagonalSheen(
+        canvas,
+        size,
+        progress: silkSheenPhase,
+        tintColor: Colors.white,
+        peakAlpha: 0.18,
+      );
+    }
+
     canvas.restore();
 
+    // 外描边与顶部微高光
     canvas.drawRRect(
       rrect,
       Paint()
         ..color = borderColor
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 0.8,
+        ..strokeWidth = 0.85,
     );
   }
 
   @override
   bool shouldRepaint(covariant _EnvelopeFrontPocketPainter oldDelegate) {
-    return oldDelegate.paperColor != paperColor ||
-        oldDelegate.borderColor != borderColor;
+    return oldDelegate.flapOpenProgress != flapOpenProgress ||
+        oldDelegate.silkSheenPhase != silkSheenPhase ||
+        oldDelegate.paperColor != paperColor;
   }
 }
 
+/// 顶部 3D 三角封口（正面纸面压凹细线 + 内面几何烫金菱格纹 + 动态折痕光）。
 class _EnvelopeTopFlapPainter extends CustomPainter {
   const _EnvelopeTopFlapPainter({
     required this.paperColor,
+    required this.goldTrimColor,
     required this.sheenProgress,
     required this.isInner,
     required this.borderColor,
   });
 
   final Color paperColor;
+  final Color goldTrimColor;
   final double sheenProgress;
   final bool isInner;
   final Color borderColor;
@@ -1694,33 +2395,73 @@ class _EnvelopeTopFlapPainter extends CustomPainter {
       ..quadraticBezierTo(0, 0, 12, 0)
       ..lineTo(w - 12, 0)
       ..quadraticBezierTo(w, 0, w, 12)
-      ..lineTo(w * 0.53, h * 0.94)
-      ..quadraticBezierTo(w * 0.5, h, w * 0.47, h * 0.94)
+      ..lineTo(w * 0.535, h * 0.93)
+      ..quadraticBezierTo(w * 0.5, h, w * 0.465, h * 0.93)
       ..close();
 
-    // 柔和投影
     if (!isInner) {
-      canvas.drawShadow(path, Colors.black.withValues(alpha: 0.25), 8, false);
+      canvas.drawShadow(path, Colors.black.withValues(alpha: 0.24), 7, false);
     }
 
-    final basePaint = Paint()..color = paperColor;
-    canvas.drawPath(path, basePaint);
-
-    // 纸面折痕动态高光
-    if (sheenProgress > 0.02 && sheenProgress < 0.98) {
-      final sheenAlpha = math.sin(sheenProgress * math.pi) * 0.22;
-      final sheenPaint = Paint()
+    canvas.save();
+    canvas.clipPath(path);
+    canvas.drawPath(
+      path,
+      Paint()
         ..shader = LinearGradient(
           begin: Alignment.topCenter,
           end: Alignment.bottomCenter,
           colors: <Color>[
-            Colors.white.withValues(alpha: sheenAlpha),
-            Colors.transparent,
-            Colors.black.withValues(alpha: sheenAlpha * 0.4),
+            Color.lerp(paperColor, Colors.white, isInner ? 0.04 : 0.16)!,
+            paperColor,
           ],
-        ).createShader(Offset.zero & size);
-      canvas.drawPath(path, sheenPaint);
+        ).createShader(Offset.zero & size),
+    );
+
+    // 翻过 90° 后在内面绘制精致烫金斜纹内衬
+    if (isInner) {
+      final linePaint = Paint()
+        ..color = goldTrimColor.withValues(alpha: 0.22)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 0.65;
+      for (double x = -h; x < w + h; x += 16) {
+        canvas.drawLine(Offset(x, 0), Offset(x + h, h), linePaint);
+        canvas.drawLine(Offset(x + h, 0), Offset(x, h), linePaint);
+      }
+    } else {
+      // 正面极细 V 形工艺压线
+      final trim = Path()
+        ..moveTo(10, 6)
+        ..lineTo(w - 10, 6)
+        ..lineTo(w * 0.5, h * 0.87)
+        ..close();
+      canvas.drawPath(
+        trim,
+        Paint()
+          ..color = goldTrimColor.withValues(alpha: 0.30)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 0.6,
+      );
     }
+
+    // 翻盖过程折痕流光
+    if (sheenProgress > 0.02 && sheenProgress < 0.98) {
+      final sheenAlpha = math.sin(sheenProgress * math.pi) * 0.26;
+      canvas.drawPath(
+        path,
+        Paint()
+          ..shader = LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: <Color>[
+              Colors.white.withValues(alpha: sheenAlpha),
+              Colors.transparent,
+              Colors.black.withValues(alpha: sheenAlpha * 0.35),
+            ],
+          ).createShader(Offset.zero & size),
+      );
+    }
+    canvas.restore();
 
     canvas.drawPath(
       path,
@@ -1739,144 +2480,320 @@ class _EnvelopeTopFlapPainter extends CustomPainter {
   }
 }
 
+void _paintDiagonalSheen(
+  Canvas canvas,
+  Size size, {
+  required double progress,
+  required Color tintColor,
+  required double peakAlpha,
+}) {
+  final bandCenter = ui.lerpDouble(-0.5, 1.5, progress)!;
+  final paint = Paint()
+    ..shader = LinearGradient(
+      begin: Alignment(bandCenter - 0.42, -1.0),
+      end: Alignment(bandCenter + 0.42, 1.0),
+      colors: <Color>[
+        tintColor.withValues(alpha: 0.0),
+        tintColor.withValues(alpha: peakAlpha),
+        tintColor.withValues(alpha: 0.0),
+      ],
+      stops: const <double>[0.0, 0.5, 1.0],
+    ).createShader(Offset.zero & size);
+  canvas.drawRect(Offset.zero & size, paint);
+}
+
+class _DiagonalSilkSheenPainter extends CustomPainter {
+  const _DiagonalSilkSheenPainter({
+    required this.progress,
+    required this.tintColor,
+    required this.peakAlpha,
+  });
+
+  final double progress;
+  final Color tintColor;
+  final double peakAlpha;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    _paintDiagonalSheen(
+      canvas,
+      size,
+      progress: progress,
+      tintColor: tintColor,
+      peakAlpha: peakAlpha,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _DiagonalSilkSheenPainter oldDelegate) {
+    return oldDelegate.progress != progress;
+  }
+}
+
+/// 真实手压融蜡立体火漆画笔（多谐波二次贝塞尔有机溢边 + 厚唇斜角 + 内凹印盘双环 + 立体浮雕纹样 + 45° 镜面扫光 + 树枝状发光裂纹）。
 class _WaxSealPainter extends CustomPainter {
   const _WaxSealPainter({
     required this.style,
     required this.crackProgress,
     required this.brokenRemnant,
+    required this.shimmerPhase,
+    required this.showSplitEdgeGlow,
   });
 
   final WaxSealStyle style;
   final double crackProgress;
   final bool brokenRemnant;
+  final double shimmerPhase;
+  final bool showSplitEdgeGlow;
+
+  Path _buildOrganicWaxPath(Offset center, double baseRadius) {
+    const sampleCount = 24;
+    final pts = <Offset>[];
+    for (var i = 0; i < sampleCount; i++) {
+      final theta = (i / sampleCount) * math.pi * 2;
+      final organic = 1.0 +
+          0.056 * math.sin(theta * 3 + 0.55) +
+          0.038 * math.cos(theta * 5 - 0.72) +
+          0.022 * math.sin(theta * 7 + 1.15) +
+          0.015 * math.cos(theta * 2 + 0.3);
+      final r = baseRadius * organic;
+      pts.add(
+        Offset(
+          center.dx + math.cos(theta) * r,
+          center.dy + math.sin(theta) * r,
+        ),
+      );
+    }
+    // 二次贝塞尔中点平滑闭合，呈现出真正融化蜡液的自然厚唇曲率
+    final path = Path();
+    final firstMid = Offset(
+      (pts.last.dx + pts.first.dx) / 2,
+      (pts.last.dy + pts.first.dy) / 2,
+    );
+    path.moveTo(firstMid.dx, firstMid.dy);
+    for (var i = 0; i < sampleCount; i++) {
+      final cur = pts[i];
+      final next = pts[(i + 1) % sampleCount];
+      final mid = Offset((cur.dx + next.dx) / 2, (cur.dy + next.dy) / 2);
+      path.quadraticBezierTo(cur.dx, cur.dy, mid.dx, mid.dy);
+    }
+    path.close();
+    return path;
+  }
 
   @override
   void paint(Canvas canvas, Size size) {
     final center = Offset(size.width / 2, size.height / 2);
-    final radius = size.shortestSide * 0.46;
+    final radius = size.shortestSide * 0.44;
+    final waxPath = _buildOrganicWaxPath(center, radius);
 
-    // 蜡滴不规则边缘路径
-    final waxPath = Path();
-    const lobes = 14;
-    for (var i = 0; i <= lobes; i++) {
-      final theta = (i / lobes) * math.pi * 2;
-      final wobble = 1.0 + 0.055 * math.sin(theta * 5 + 0.4) + 0.03 * math.cos(theta * 3);
-      final r = radius * wobble;
-      final pt = Offset(
-        center.dx + math.cos(theta) * r,
-        center.dy + math.sin(theta) * r,
-      );
-      if (i == 0) {
-        waxPath.moveTo(pt.dx, pt.dy);
-      } else {
-        waxPath.lineTo(pt.dx, pt.dy);
-      }
-    }
-    waxPath.close();
-
-    // 残印模式裁去一角
+    // 残印模式裁去一角保留真实有机碎边
     if (brokenRemnant) {
       canvas.save();
       final clip = Path()
         ..addRect(Offset.zero & size)
         ..addOval(
           Rect.fromCircle(
-            center: center + Offset(radius * 0.55, -radius * 0.45),
-            radius: radius * 0.52,
+            center: center + Offset(radius * 0.58, -radius * 0.46),
+            radius: radius * 0.50,
           ),
         );
       clip.fillType = PathFillType.evenOdd;
       canvas.clipPath(clip);
     }
 
-    // 阴影与径向蜡体高光
-    canvas.drawShadow(waxPath, style.waxShadow.withValues(alpha: 0.55), 5, false);
-    final bodyPaint = Paint()
-      ..shader = RadialGradient(
-        center: const Alignment(-0.35, -0.35),
-        radius: 0.95,
-        colors: <Color>[
-          style.waxHighlight,
-          style.waxColor,
-          style.waxShadow,
-        ],
-        stops: const <double>[0.0, 0.58, 1.0],
-      ).createShader(Rect.fromCircle(center: center, radius: radius * 1.1));
-    canvas.drawPath(waxPath, bodyPaint);
+    // 1) 实体落地软阴影
+    canvas.drawShadow(
+      waxPath,
+      style.waxShadow.withValues(alpha: 0.62),
+      6.5,
+      false,
+    );
 
-    // 内圈浮雕凹槽
-    final ringRadius = radius * 0.72;
+    // 2) 外层厚唇融蜡基底（立体径向光照）
+    canvas.drawPath(
+      waxPath,
+      Paint()
+        ..shader = RadialGradient(
+          center: const Alignment(-0.38, -0.38),
+          radius: 1.05,
+          colors: <Color>[
+            Color.lerp(style.waxHighlight, Colors.white, 0.24)!,
+            style.waxHighlight,
+            style.waxColor,
+            style.waxShadow,
+          ],
+          stops: const <double>[0.0, 0.26, 0.68, 1.0],
+        ).createShader(Rect.fromCircle(center: center, radius: radius * 1.15)),
+    );
+
+    // 3) 融蜡外沿高光唇线（左上亮、右下暗）
+    canvas.drawPath(
+      waxPath,
+      Paint()
+        ..shader = LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: <Color>[
+            Colors.white.withValues(alpha: 0.42),
+            Colors.transparent,
+            style.waxShadow.withValues(alpha: 0.55),
+          ],
+        ).createShader(Rect.fromCircle(center: center, radius: radius * 1.1))
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.6,
+    );
+
+    // 4) 内凹印盘（铜章压印出的下沉质感）
+    final discRadius = radius * 0.72;
     canvas.drawCircle(
       center,
-      ringRadius,
+      discRadius,
       Paint()
-        ..color = style.waxShadow.withValues(alpha: 0.45)
+        ..shader = RadialGradient(
+          center: const Alignment(0.28, 0.28),
+          radius: 0.95,
+          colors: <Color>[
+            Color.lerp(style.waxColor, style.waxHighlight, 0.25)!,
+            style.waxColor,
+            Color.lerp(style.waxColor, style.waxShadow, 0.48)!,
+          ],
+          stops: const <double>[0.0, 0.62, 1.0],
+        ).createShader(Rect.fromCircle(center: center, radius: discRadius)),
+    );
+
+    // 双线凹环斜角高光与暗影
+    canvas.drawCircle(
+      center,
+      discRadius,
+      Paint()
+        ..shader = LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: <Color>[
+            style.waxShadow.withValues(alpha: 0.65),
+            Colors.transparent,
+            style.waxHighlight.withValues(alpha: 0.65),
+          ],
+        ).createShader(Rect.fromCircle(center: center, radius: discRadius))
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.5,
+        ..strokeWidth = 1.8,
     );
     canvas.drawCircle(
       center,
-      ringRadius - 1.2,
+      discRadius * 0.87,
       Paint()
-        ..color = style.waxHighlight.withValues(alpha: 0.5)
+        ..color = style.emblemColor.withValues(alpha: 0.32)
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 0.8,
+        ..strokeWidth = 0.7,
     );
 
-    // 4 种专属纹样浮雕
-    _drawEmblem(canvas, center, radius * 0.40);
+    // 5) 双层立体浮雕纹样（暗影底托 + 主高光浮雕）
+    canvas.save();
+    canvas.translate(0.7, 0.9);
+    _drawEmblem(
+      canvas,
+      center,
+      radius * 0.39,
+      style.waxShadow.withValues(alpha: 0.55),
+      1.8,
+    );
+    canvas.restore();
+    _drawEmblem(
+      canvas,
+      center,
+      radius * 0.39,
+      style.emblemColor.withValues(alpha: 0.92),
+      1.55,
+    );
 
-    // 裂纹蔓延（破蜡或残印）
-    final effectiveCrack = brokenRemnant ? 0.85 : crackProgress;
+    // 6) 45° 镜面高光扫光（严格裁切在有机蜡边内部）
+    if (shimmerPhase >= 0.0 && shimmerPhase <= 1.0) {
+      canvas.save();
+      canvas.clipPath(waxPath);
+      _paintDiagonalSheen(
+        canvas,
+        size,
+        progress: shimmerPhase,
+        tintColor: Colors.white,
+        peakAlpha: 0.34,
+      );
+      canvas.restore();
+    }
+
+    // 7) 树枝状发光裂纹蔓延（含核心劈裂线 + 次级分叉）
+    final effectiveCrack = brokenRemnant ? 0.88 : crackProgress;
     if (effectiveCrack > 0.02) {
-      final crackPaint = Paint()
-        ..color = style.waxShadow.withValues(alpha: 0.88)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.6
-        ..strokeCap = StrokeCap.round;
       final glowPaint = Paint()
-        ..color = style.emblemColor.withValues(alpha: 0.55 * effectiveCrack)
+        ..color = style.emblemColor.withValues(alpha: 0.80 * effectiveCrack)
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 0.8;
+        ..strokeWidth = 2.6
+        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 2.2)
+        ..strokeCap = StrokeCap.round;
+      final crackPaint = Paint()
+        ..color = style.waxShadow.withValues(alpha: 0.94)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.65
+        ..strokeCap = StrokeCap.round;
+      final coreLightPaint = Paint()
+        ..color = Colors.white.withValues(alpha: 0.72 * effectiveCrack)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 0.75
+        ..strokeCap = StrokeCap.round;
 
       final branches = <List<Offset>>[
+        // 主竖向锯齿劈裂主干（对齐 _WaxJaggedSplitClipper）
         <Offset>[
           center,
-          center + Offset(-radius * 0.25, -radius * 0.35),
-          center + Offset(-radius * 0.72, -radius * 0.52),
+          center + Offset(-radius * 0.14, -radius * 0.48),
+          center + Offset(radius * 0.09, -radius * 0.96),
         ],
         <Offset>[
           center,
-          center + Offset(radius * 0.32, -radius * 0.14),
-          center + Offset(radius * 0.78, -radius * 0.26),
+          center + Offset(-radius * 0.12, radius * 0.44),
+          center + Offset(radius * 0.06, radius * 0.96),
+        ],
+        // 左右分叉树枝裂纹
+        <Offset>[
+          center + Offset(-radius * 0.08, -radius * 0.22),
+          center + Offset(-radius * 0.45, -radius * 0.32),
+          center + Offset(-radius * 0.84, -radius * 0.18),
         ],
         <Offset>[
-          center,
-          center + Offset(radius * 0.16, radius * 0.38),
-          center + Offset(radius * 0.42, radius * 0.82),
+          center + Offset(radius * 0.06, -radius * 0.10),
+          center + Offset(radius * 0.46, -radius * 0.24),
+          center + Offset(radius * 0.86, -radius * 0.42),
         ],
         <Offset>[
-          center,
-          center + Offset(-radius * 0.34, radius * 0.24),
-          center + Offset(-radius * 0.74, radius * 0.44),
+          center + Offset(-radius * 0.04, radius * 0.24),
+          center + Offset(-radius * 0.44, radius * 0.42),
+          center + Offset(-radius * 0.78, radius * 0.62),
+        ],
+        <Offset>[
+          center + Offset(radius * 0.04, radius * 0.18),
+          center + Offset(radius * 0.42, radius * 0.36),
+          center + Offset(radius * 0.74, radius * 0.56),
         ],
       ];
 
       for (final pts in branches) {
-        final p1 = Offset.lerp(pts[0], pts[1], (effectiveCrack * 2).clamp(0.0, 1.0))!;
-        final p2 = Offset.lerp(
-          pts[1],
-          pts[2],
-          ((effectiveCrack - 0.4) / 0.6).clamp(0.0, 1.0),
-        )!;
-        final crackPath = Path()
+        final seg1 = (effectiveCrack * 1.9).clamp(0.0, 1.0);
+        final seg2 = ((effectiveCrack - 0.38) / 0.62).clamp(0.0, 1.0);
+        final p1 = Offset.lerp(pts[0], pts[1], seg1)!;
+        final p2 = Offset.lerp(pts[1], pts[2], seg2)!;
+        final path = Path()
           ..moveTo(pts[0].dx, pts[0].dy)
           ..lineTo(p1.dx, p1.dy);
-        if (effectiveCrack > 0.4) {
-          crackPath.lineTo(p2.dx, p2.dy);
+        if (seg2 > 0.0) {
+          path.lineTo(p2.dx, p2.dy);
         }
-        canvas.drawPath(crackPath, crackPaint);
-        canvas.drawPath(crackPath, glowPaint);
+        if (!brokenRemnant) {
+          canvas.drawPath(path, glowPaint);
+        }
+        canvas.drawPath(path, crackPaint);
+        if (!brokenRemnant || showSplitEdgeGlow) {
+          canvas.drawPath(path, coreLightPaint);
+        }
       }
     }
 
@@ -1885,21 +2802,25 @@ class _WaxSealPainter extends CustomPainter {
     }
   }
 
-  void _drawEmblem(Canvas canvas, Offset c, double r) {
+  void _drawEmblem(
+    Canvas canvas,
+    Offset c,
+    double r,
+    Color color,
+    double strokeWidth,
+  ) {
     final stroke = Paint()
-      ..color = style.emblemColor.withValues(alpha: 0.88)
+      ..color = color
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.6
+      ..strokeWidth = strokeWidth
       ..strokeCap = StrokeCap.round
       ..strokeJoin = StrokeJoin.round;
 
     switch (style) {
       case WaxSealStyle.amberHearts:
-        // 双心交叠
         _drawMiniHeart(canvas, c + Offset(-r * 0.22, 0), r * 0.56, stroke);
         _drawMiniHeart(canvas, c + Offset(r * 0.24, 0), r * 0.56, stroke);
       case WaxSealStyle.crimsonSea:
-        // 山海潮汐
         final mountain = Path()
           ..moveTo(c.dx - r * 0.85, c.dy + r * 0.2)
           ..lineTo(c.dx - r * 0.2, c.dy - r * 0.58)
@@ -1923,7 +2844,6 @@ class _WaxSealPainter extends CustomPainter {
           );
         canvas.drawPath(wave, stroke);
       case WaxSealStyle.pineStar:
-        // 弯月繁星
         final moon = Path()
           ..moveTo(c.dx + r * 0.15, c.dy - r * 0.65)
           ..arcToPoint(
@@ -1949,7 +2869,6 @@ class _WaxSealPainter extends CustomPainter {
           stroke,
         );
       case WaxSealStyle.terracottaFrame:
-        // 双人取景框
         final rect = Rect.fromCenter(center: c, width: r * 1.4, height: r * 1.15);
         canvas.drawRRect(
           RRect.fromRectAndRadius(rect, const Radius.circular(3)),
@@ -1997,6 +2916,8 @@ class _WaxSealPainter extends CustomPainter {
   bool shouldRepaint(covariant _WaxSealPainter oldDelegate) {
     return oldDelegate.style != style ||
         oldDelegate.crackProgress != crackProgress ||
-        oldDelegate.brokenRemnant != brokenRemnant;
+        oldDelegate.brokenRemnant != brokenRemnant ||
+        oldDelegate.shimmerPhase != shimmerPhase ||
+        oldDelegate.showSplitEdgeGlow != showSplitEdgeGlow;
   }
 }

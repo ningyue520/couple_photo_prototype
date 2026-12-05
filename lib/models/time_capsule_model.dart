@@ -8,7 +8,7 @@ enum WaxSealStyle {
   amberHearts(
     storageKey: 'amber_hearts',
     label: '琥珀金双心',
-    subtitle: '温润蜂蜜琥珀 · 双心交叠暗纹',
+    subtitle: '温润琥珀 · 双心',
     waxColor: Color(0xFFB87B32),
     waxHighlight: Color(0xFFE3B76B),
     waxShadow: Color(0xFF7B4C18),
@@ -19,7 +19,7 @@ enum WaxSealStyle {
   crimsonSea(
     storageKey: 'crimson_sea',
     label: '酒红山海',
-    subtitle: '复古勃艮第红 · 山海潮汐印记',
+    subtitle: '勃艮第红 · 山海',
     waxColor: Color(0xFF933239),
     waxHighlight: Color(0xFFC95A61),
     waxShadow: Color(0xFF5D1A20),
@@ -30,7 +30,7 @@ enum WaxSealStyle {
   pineStar(
     storageKey: 'pine_star',
     label: '松青星月',
-    subtitle: '静谧松针青绿 · 弯月繁星浮雕',
+    subtitle: '松石青绿 · 星月',
     waxColor: Color(0xFF3A6457),
     waxHighlight: Color(0xFF609283),
     waxShadow: Color(0xFF213F36),
@@ -41,7 +41,7 @@ enum WaxSealStyle {
   terracottaFrame(
     storageKey: 'terracotta_frame',
     label: '暖陶同框',
-    subtitle: '落日赤陶暖棕 · 双人取景框徽章',
+    subtitle: '暖陶红泥 · 同框',
     waxColor: Color(0xFFB55D44),
     waxHighlight: Color(0xFFDC856A),
     waxShadow: Color(0xFF7A3825),

@@ -674,11 +674,11 @@ void main() {
           expect(find.textContaining('深海与共鸣'), findsNothing);
           expect(find.textContaining('第一卷 · 初见与烟火 · 100/100 圆满'), findsOneWidget);
 
-          // 点击火漆印章破蜡 -> 120Hz 裂纹与星尘迸散 -> 首次揭晓《第二卷 · 深海与共鸣》
+          // 点击火漆印章破蜡 -> 120Hz 受压裂纹与物理双半劈裂+光环粒子迸散 -> 首次揭晓《第二卷 · 深海与共鸣》
           await tester.tap(
             find.byKey(const Key('bucket_ceremony_seal_tap_target')),
           );
-          await _pumpFrames(tester, 950);
+          await _pumpFrames(tester, 1150);
           expect(stores.rit.isVolume2Unlocked, isTrue);
           expect(find.text('第二卷 · 深海与共鸣'), findsOneWidget);
           expect(find.textContaining('NO.101–NO.200'), findsOneWidget);
@@ -764,7 +764,7 @@ void main() {
           await _pumpFrames(tester, 300);
           expect(stores.rit.timeCapsuleById(dueCap.id)!.isSealed, isTrue);
 
-          // 2) 再次点击并真正点击火漆印章 -> 走完 4 阶 1550ms 开封动效 -> 阅读画布与破蜡残印
+          // 2) 再次点击并真正点击火漆印章 -> 走完 2150ms 电影五拍开封动效 -> 无缝定格阅读画布与有机破蜡残印
           await tester.tap(
             find.byKey(ValueKey<String>('capsule_open_due_${dueCap.id}')),
           );
@@ -772,8 +772,11 @@ void main() {
           await tester.tap(
             find.byKey(const Key('wax_envelope_seal_tap_target')),
           );
-          // 推进完整 4 阶段（0-450ms -> 450-950ms -> 950-1550ms -> 展开）
-          await _pumpFrames(tester, 1850);
+          // 分拍推进完整 2150ms 五拍节奏（破蜡劈裂 -> 3D 掀封口 -> 独立不透明信纸抽出 -> 无缝阅读画布）
+          await _pumpFrames(tester, 500);
+          await _pumpFrames(tester, 700);
+          await _pumpFrames(tester, 700);
+          await _pumpFrames(tester, 600);
 
           expect(find.byKey(const Key('time_capsule_reading_canvas')), findsOneWidget);
           expect(find.byKey(const Key('capsule_broken_wax_remnant')), findsOneWidget);
@@ -844,6 +847,70 @@ void main() {
           expect(
             find.byKey(ValueKey<String>('capsule_early_mark_${futureCap.id}')),
             findsOneWidget,
+          );
+
+          // 4) 写信面板精雕校验：正式版仅 3 快捷预设 + 合一日期时间铭牌 + 5 列机械滚轮 + 长按 0.8s 实体铜印压蜡（中途松手回退 & 满 0.8s 封存）
+          await tester.tap(find.byKey(const Key('capsules_compose_btn')));
+          await _pumpFrames(tester, 320);
+          expect(find.byKey(const Key('time_capsule_editor_sheet')), findsOneWidget);
+          expect(find.byKey(const ValueKey<String>('capsule_preset_30d')), findsOneWidget);
+          expect(find.byKey(const ValueKey<String>('capsule_preset_6m')), findsOneWidget);
+          expect(find.byKey(const ValueKey<String>('capsule_preset_1y')), findsOneWidget);
+          expect(find.byKey(const ValueKey<String>('capsule_preset_10s')), findsNothing);
+          expect(find.byKey(const ValueKey<String>('capsule_preset_1m')), findsNothing);
+          expect(find.byKey(const ValueKey<String>('capsule_preset_10m')), findsNothing);
+          expect(find.byKey(const ValueKey<String>('capsule_preset_1h')), findsNothing);
+          expect(find.byKey(const Key('capsule_custom_datetime_pill')), findsOneWidget);
+          expect(find.text('温润琥珀 · 双心'), findsOneWidget);
+          expect(find.text('勃艮第红 · 山海'), findsOneWidget);
+          expect(find.text('松石青绿 · 星月'), findsOneWidget);
+          expect(find.text('暖陶红泥 · 同框'), findsOneWidget);
+          expect(find.byKey(const Key('capsule_seal_btn_mini_medallion')), findsOneWidget);
+
+          // 打开一体化 5 列精密机械滚轮选时并确认
+          await tester.tap(find.byKey(const Key('capsule_custom_datetime_pill')));
+          await _pumpFrames(tester, 300);
+          expect(find.byKey(const Key('capsule_wheel_datetime_sheet')), findsOneWidget);
+          expect(find.byKey(const Key('capsule_wheel_year')), findsOneWidget);
+          expect(find.byKey(const Key('capsule_wheel_minute')), findsOneWidget);
+          await tester.drag(
+            find.byKey(const Key('capsule_wheel_minute')),
+            const Offset(0, -40),
+          );
+          await _pumpFrames(tester, 200);
+          await tester.tap(find.byKey(const Key('capsule_wheel_confirm_btn')));
+          await _pumpFrames(tester, 260);
+
+          // 填写标题与正文 -> 测试长按 300ms 浮现铜印压蜡舞台后中途松手回退（绝不提交）
+          await tester.enterText(
+            find.byKey(const Key('capsule_editor_title_input')),
+            '铜印压蜡封存信',
+          );
+          await tester.enterText(
+            find.byKey(const Key('capsule_editor_body_input')),
+            '愿下一次重逢依然满怀炙热。',
+          );
+          await _pumpFrames(tester, 120);
+          final countBefore = stores.rit.timeCapsules.length;
+          final holdBtnCenter = tester.getCenter(
+            find.byKey(const Key('capsule_editor_hold_seal_btn')),
+          );
+          final shortHold = await tester.startGesture(holdBtnCenter);
+          await _pumpFrames(tester, 320);
+          expect(find.byKey(const Key('capsule_brass_press_stage')), findsOneWidget);
+          await shortHold.up();
+          await _pumpFrames(tester, 340);
+          expect(stores.rit.timeCapsules.length, countBefore);
+
+          // 再次按住完整 0.8s + 260ms 落印金环定格 -> 正式封存落盘
+          final fullHold = await tester.startGesture(holdBtnCenter);
+          await _pumpFrames(tester, 900);
+          await fullHold.up();
+          await _pumpFrames(tester, 450);
+          expect(stores.rit.timeCapsules.length, countBefore + 1);
+          expect(
+            stores.rit.timeCapsules.any((c) => c.title == '铜印压蜡封存信'),
+            isTrue,
           );
         });
       },
@@ -939,7 +1006,7 @@ void main() {
           );
           await _pumpFrames(tester, 250);
 
-          // 打开写信面板检验正式版无测试入口 + 丰富快捷选项 + 双自定义时间胶囊在 320×568 @1.5x 零溢出
+          // 打开写信面板检验正式版无测试入口 + 仅 3 快捷预设 + 合一日期时间铭牌与 5 列滚轮在 320×568 @1.5x 零溢出
           expect(find.byKey(const Key('bucket_test_lab_btn')), findsNothing);
           expect(find.text('模拟到期'), findsNothing);
           await tester.tap(find.byKey(const Key('capsules_compose_btn')));
@@ -947,30 +1014,23 @@ void main() {
           expect(find.byKey(const Key('time_capsule_editor_sheet')), findsOneWidget);
           expect(find.text('解封时间'), findsOneWidget);
           expect(find.byKey(const ValueKey<String>('capsule_preset_10s')), findsNothing);
-          expect(find.byKey(const ValueKey<String>('capsule_preset_1m')), findsOneWidget);
-          expect(find.byKey(const ValueKey<String>('capsule_preset_10m')), findsOneWidget);
-          expect(find.byKey(const ValueKey<String>('capsule_preset_1h')), findsOneWidget);
-          expect(find.byKey(const ValueKey<String>('capsule_preset_1d')), findsOneWidget);
-          expect(find.byKey(const ValueKey<String>('capsule_preset_7d')), findsOneWidget);
-          expect(find.byKey(const ValueKey<String>('capsule_preset_100d')), findsOneWidget);
-          expect(find.byKey(const Key('capsule_editor_custom_date_btn')), findsOneWidget);
-          final customTimeBtn = find.byKey(
-            const Key('capsule_editor_custom_time_btn'),
+          expect(find.byKey(const ValueKey<String>('capsule_preset_1m')), findsNothing);
+          expect(find.byKey(const ValueKey<String>('capsule_preset_30d')), findsOneWidget);
+          expect(find.byKey(const ValueKey<String>('capsule_preset_6m')), findsOneWidget);
+          expect(find.byKey(const ValueKey<String>('capsule_preset_1y')), findsOneWidget);
+          final customPill = find.byKey(
+            const Key('capsule_custom_datetime_pill'),
           );
-          expect(customTimeBtn, findsOneWidget);
-          await tester.ensureVisible(customTimeBtn);
+          expect(customPill, findsOneWidget);
+          await tester.ensureVisible(customPill);
           await _pumpFrames(tester, 120);
-          await tester.tap(customTimeBtn);
+          await tester.tap(customPill);
           await _pumpFrames(tester, 250);
           expect(
-            find.byKey(const Key('capsule_custom_time_picker_dialog')),
+            find.byKey(const Key('capsule_wheel_datetime_sheet')),
             findsOneWidget,
           );
-          await tester.tap(find.byKey(const Key('capsule_time_minute_inc')));
-          await _pumpFrames(tester, 100);
-          await tester.tap(
-            find.byKey(const Key('capsule_time_picker_confirm_btn')),
-          );
+          await tester.tap(find.byKey(const Key('capsule_wheel_confirm_btn')));
           await _pumpFrames(tester, 200);
           Navigator.of(
             tester.element(find.byKey(const Key('time_capsule_editor_sheet'))),

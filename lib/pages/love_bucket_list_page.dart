@@ -2330,53 +2330,45 @@ class _Volume2HiddenCeremonyOverlayState
     extends State<_Volume2HiddenCeremonyOverlay>
     with TickerProviderStateMixin {
   late final AnimationController _crackCtrl;
-  late final AnimationController _pulseCtrl;
-  late final List<_CeremonySpark> _sparks;
+  late final AnimationController _ambientCtrl;
+  late final List<WaxBurstParticle> _particles;
   bool _crackingStarted = false;
   bool _revealed = false;
-  Timer? _secondHapticTimer;
+  Timer? _crackHapticTimer;
+  Timer? _sparkleHapticTimer;
 
   @override
   void initState() {
     super.initState();
     _crackCtrl = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 680),
+      duration: const Duration(milliseconds: 920),
     )..addStatusListener(_onCrackStatus);
-    _pulseCtrl = AnimationController(
+    _ambientCtrl = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 1800),
+      duration: const Duration(milliseconds: 3200),
     );
-    final rng = math.Random(20260520);
-    _sparks = List<_CeremonySpark>.generate(24, (i) {
-      final angle = (i / 24) * math.pi * 2 + (rng.nextDouble() - 0.5) * 0.28;
-      final distance = 58.0 + rng.nextDouble() * 88.0;
-      return _CeremonySpark(
-        angle: angle,
-        distance: distance,
-        size: i % 3 == 0 ? 2.4 + rng.nextDouble() * 2.0 : 3.6 + rng.nextDouble() * 3.4,
-        isStar: i % 3 == 0,
-      );
-    }, growable: false);
+    _particles = WaxBurstParticle.generate(20260520, count: 42);
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     final reduceMotion = AppMotion.reduceMotionOf(context);
-    if (!reduceMotion && !_crackingStarted && !_pulseCtrl.isAnimating) {
-      _pulseCtrl.repeat(reverse: true);
-    } else if (reduceMotion && _pulseCtrl.isAnimating) {
-      _pulseCtrl.stop();
+    if (!reduceMotion && !_crackingStarted && !_ambientCtrl.isAnimating) {
+      _ambientCtrl.repeat();
+    } else if (reduceMotion && _ambientCtrl.isAnimating) {
+      _ambientCtrl.stop();
     }
   }
 
   @override
   void dispose() {
-    _secondHapticTimer?.cancel();
+    _crackHapticTimer?.cancel();
+    _sparkleHapticTimer?.cancel();
     _crackCtrl.removeStatusListener(_onCrackStatus);
     _crackCtrl.dispose();
-    _pulseCtrl.dispose();
+    _ambientCtrl.dispose();
     super.dispose();
   }
 
@@ -2390,12 +2382,16 @@ class _Volume2HiddenCeremonyOverlayState
     if (_crackingStarted) return;
     final reduceMotion = AppMotion.reduceMotionOf(context);
     setState(() => _crackingStarted = true);
-    _pulseCtrl.stop();
+    _ambientCtrl.stop();
 
-    unawaited(HapticsService.instance.trigger(HapticCue.magneticSnap));
-    unawaited(SoundService.instance.playSfx(AppSoundEffect.glassTap));
-    _secondHapticTimer?.cancel();
-    _secondHapticTimer = Timer(const Duration(milliseconds: 150), () {
+    unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
+    _crackHapticTimer?.cancel();
+    _crackHapticTimer = Timer(const Duration(milliseconds: 260), () {
+      unawaited(HapticsService.instance.trigger(HapticCue.magneticSnap));
+      unawaited(SoundService.instance.playSfx(AppSoundEffect.glassTap));
+    });
+    _sparkleHapticTimer?.cancel();
+    _sparkleHapticTimer = Timer(const Duration(milliseconds: 520), () {
       unawaited(HapticsService.instance.trigger(HapticCue.polaroidDrop));
       unawaited(SoundService.instance.playSfx(AppSoundEffect.sparkle));
     });
@@ -2425,7 +2421,7 @@ class _Volume2HiddenCeremonyOverlayState
         children: <Widget>[
           if (!reduceMotion)
             BackdropFilter(
-              filter: ui.ImageFilter.blur(sigmaX: 8, sigmaY: 8),
+              filter: ui.ImageFilter.blur(sigmaX: 10, sigmaY: 10),
               child: const SizedBox.expand(),
             ),
           SafeArea(
@@ -2436,7 +2432,7 @@ class _Volume2HiddenCeremonyOverlayState
                   vertical: 20,
                 ),
                 child: AnimatedSwitcher(
-                  duration: Duration(milliseconds: reduceMotion ? 160 : 360),
+                  duration: Duration(milliseconds: reduceMotion ? 160 : 380),
                   switchInCurve: Curves.easeOutCubic,
                   switchOutCurve: Curves.easeInCubic,
                   child: _revealed
@@ -2457,6 +2453,7 @@ class _Volume2HiddenCeremonyOverlayState
     bool compact,
     WaxSealStyle style,
   ) {
+    final reduceMotion = AppMotion.reduceMotionOf(context);
     return Container(
       key: const ValueKey<String>('bucket_ceremony_sealed_stage'),
       padding: EdgeInsets.fromLTRB(
@@ -2497,96 +2494,98 @@ class _Volume2HiddenCeremonyOverlayState
               ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
             ),
           ),
-          const SizedBox(height: 18),
+          const SizedBox(height: 16),
 
-          // 中央神秘封缄新卷册 + 可破蜡火漆印章
+          // 中央神秘封缄新卷册 + 有机立体火漆物理双半劈裂与暖金光环
           AnimatedBuilder(
-            animation: Listenable.merge(<Listenable>[_crackCtrl, _pulseCtrl]),
+            animation: Listenable.merge(<Listenable>[_crackCtrl, _ambientCtrl]),
             builder: (context, _) {
-              final crackT = _crackCtrl.value;
-              final pulse = _crackingStarted ? 0.0 : _pulseCtrl.value;
-              final shake = crackT > 0 && crackT < 0.7
-                  ? math.sin(crackT * math.pi * 10) * (1.0 - crackT) * 2.5
+              final t = _crackCtrl.value;
+              final ambientPhase = _ambientCtrl.value;
+              final pulse = (!_crackingStarted && !reduceMotion)
+                  ? 0.5 + 0.5 * math.sin(ambientPhase * math.pi * 2)
                   : 0.0;
-              return SizedBox(
-                width: 220,
-                height: 158,
-                child: Stack(
-                  alignment: Alignment.center,
-                  clipBehavior: Clip.none,
-                  children: <Widget>[
-                    // 神秘纸感封缄卷册外框
-                    Container(
-                      width: 196,
-                      height: 132,
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(18),
-                        color: theme.isLight
-                            ? style.envelopeTint
-                            : theme.cardSurfaceBg,
-                        border: Border.all(
-                          color: style.waxColor.withValues(alpha: 0.35),
-                          width: 0.8,
-                        ),
-                      ),
-                      child: Padding(
-                        padding: const EdgeInsets.all(8),
-                        child: DecoratedBox(
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(12),
-                            border: Border.all(
-                              color: style.waxColor.withValues(alpha: 0.2),
-                              width: 0.6,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                    // 呼吸微光环
-                    if (!_crackingStarted)
+              final floatY = (!_crackingStarted && !reduceMotion)
+                  ? math.sin(ambientPhase * math.pi * 2) * 2.5
+                  : 0.0;
+              final shimmer = (!_crackingStarted && !reduceMotion)
+                  ? ((ambientPhase - 0.3) / 0.42).clamp(-1.0, 1.0)
+                  : -1.0;
+
+              // 0..0.32 受压微缩 + 树枝裂纹；0.32..1.0 物理双半劈裂 + 光晕环 + 42 枚分层粒子
+              final pressCrackT = (t / 0.32).clamp(0.0, 1.0);
+              final splitBurstT = ((t - 0.32) / 0.68).clamp(0.0, 1.0);
+
+              return Transform.translate(
+                offset: Offset(0, floatY),
+                child: SizedBox(
+                  width: 230,
+                  height: 170,
+                  child: Stack(
+                    alignment: Alignment.center,
+                    clipBehavior: Clip.none,
+                    children: <Widget>[
+                      // 神秘纸感封缄卷册外框（破蜡后绽放柔和暖金内光）
                       Container(
-                        width: 82 + pulse * 16,
-                        height: 82 + pulse * 16,
+                        width: 200,
+                        height: 136,
                         decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: style.waxHighlight.withValues(
-                            alpha: 0.14 + pulse * 0.16,
+                          borderRadius: BorderRadius.circular(18),
+                          color: theme.isLight
+                              ? style.envelopeTint
+                              : theme.cardSurfaceBg,
+                          border: Border.all(
+                            color: style.waxColor.withValues(alpha: 0.38),
+                            width: 0.85,
                           ),
+                          boxShadow: <BoxShadow>[
+                            BoxShadow(
+                              color: style.waxHighlight.withValues(
+                                alpha: 0.14 + 0.24 * splitBurstT,
+                              ),
+                              blurRadius: 18 + 14 * splitBurstT,
+                              offset: const Offset(0, 8),
+                            ),
+                          ],
                         ),
-                      ),
-                    // 火漆印章点击/长按破蜡触发区
-                    Transform.translate(
-                      offset: Offset(shake, 0),
-                      child: GestureDetector(
-                        key: const Key('bucket_ceremony_seal_tap_target'),
-                        onTap: _triggerBreakWax,
-                        onLongPress: _triggerBreakWax,
-                        child: WaxSealMedallionWidget(
-                          style: style,
-                          size: 76,
-                          crackProgress: (crackT * 1.4).clamp(0.0, 1.0),
-                        ),
-                      ),
-                    ),
-                    if (crackT > 0.05)
-                      Positioned.fill(
-                        child: IgnorePointer(
-                          child: CustomPaint(
-                            painter: _CeremonyStardustPainter(
-                              sparks: _sparks,
-                              progress: crackT,
-                              waxColor: style.waxColor,
-                              starColor: style.waxHighlight,
+                        child: Padding(
+                          padding: const EdgeInsets.all(8),
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(
+                                color: style.waxHighlight.withValues(
+                                  alpha: 0.32,
+                                ),
+                                width: 0.6,
+                              ),
                             ),
                           ),
                         ),
                       ),
-                  ],
+                      Positioned.fill(
+                        child: WaxBreakAnimationStage(
+                          style: style,
+                          sealSize: 78,
+                          pressAndCrackT: pressCrackT,
+                          splitAndBurstT: splitBurstT,
+                          ambientPulse: pulse,
+                          shimmerPhase: shimmer,
+                          particles: _particles,
+                          sealTapKey: const Key(
+                            'bucket_ceremony_seal_tap_target',
+                          ),
+                          onTap: _triggerBreakWax,
+                          onLongPress: _triggerBreakWax,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               );
             },
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 14),
           Text(
             '你们已共同收藏 100 个温柔瞬间 · 隐藏篇章已悄然苏醒，轻触火漆拆封新章',
             textAlign: TextAlign.center,
@@ -2773,57 +2772,6 @@ class _Volume2HiddenCeremonyOverlayState
         ],
       ),
     );
-  }
-}
-
-class _CeremonySpark {
-  const _CeremonySpark({
-    required this.angle,
-    required this.distance,
-    required this.size,
-    required this.isStar,
-  });
-
-  final double angle;
-  final double distance;
-  final double size;
-  final bool isStar;
-}
-
-class _CeremonyStardustPainter extends CustomPainter {
-  const _CeremonyStardustPainter({
-    required this.sparks,
-    required this.progress,
-    required this.waxColor,
-    required this.starColor,
-  });
-
-  final List<_CeremonySpark> sparks;
-  final double progress;
-  final Color waxColor;
-  final Color starColor;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final center = Offset(size.width / 2, size.height / 2);
-    final t = Curves.easeOutCubic.transform(progress.clamp(0.0, 1.0));
-    final alpha = (1.0 - Curves.easeIn.transform(progress.clamp(0.0, 1.0)))
-        .clamp(0.0, 1.0);
-    for (final s in sparks) {
-      final pos = center +
-          Offset(
-            math.cos(s.angle) * s.distance * t,
-            math.sin(s.angle) * s.distance * t + 26 * t * t,
-          );
-      final paint = Paint()
-        ..color = (s.isStar ? starColor : waxColor).withValues(alpha: alpha);
-      canvas.drawCircle(pos, s.size * (1.0 - 0.35 * t), paint);
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _CeremonyStardustPainter oldDelegate) {
-    return oldDelegate.progress != progress;
   }
 }
 
