@@ -3,9 +3,13 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
+import '../models/vision_cluster_model.dart';
+import '../pages/vision_cluster_page.dart';
 import '../services/album_library_store.dart';
 import '../services/memory_interaction_store.dart';
+import '../services/offline_vision_service.dart';
 import '../theme/app_theme.dart';
+import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
 import 'liquid_glass.dart';
 import 'spring_pressable.dart';
@@ -62,12 +66,100 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
   final TextEditingController _queryCtrl = TextEditingController();
   Timer? _queryDebounce;
   String _query = '';
+  int _nativeQueryGen = 0;
+  List<SearchIndexMatch> _nativeMatches = const <SearchIndexMatch>[];
 
   @override
   void dispose() {
     _queryDebounce?.cancel();
     _queryCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _runNativeSearch(String rawQuery) async {
+    final trimmed = rawQuery.trim();
+    final gen = ++_nativeQueryGen;
+    if (trimmed.isEmpty) {
+      if (mounted && _nativeMatches.isNotEmpty) {
+        setState(() => _nativeMatches = const <SearchIndexMatch>[]);
+      }
+      return;
+    }
+    final matches = await OfflineVisionService.instance.querySearchIndex(
+      trimmed,
+      limit: 60,
+    );
+    if (!mounted || gen != _nativeQueryGen) return;
+    setState(() => _nativeMatches = matches);
+  }
+
+  List<({LibraryPhotoEntry entry, String matchHint})> _mergeMatchedPhotos(
+    String trimmed,
+  ) {
+    final local = widget.libraryStore.searchPhotos(
+      trimmed,
+      userWhispersFor: (photo) =>
+          widget.interactionStore.userWhispersFor(photo.id),
+    );
+    final publicById = <String, LibraryPhotoEntry>{
+      for (final entry in widget.libraryStore.allPhotoEntries())
+        entry.photo.id: entry,
+    };
+
+    final merged = <({LibraryPhotoEntry entry, String matchHint})>[];
+    final seenIds = <String>{};
+
+    // 1. 优先纳入口径一致的原生 SQLite WAL/FTS 毫秒级命中（严格限定公开活跃相册）
+    for (final m in _nativeMatches) {
+      final entry = publicById[m.photoId];
+      if (entry == null || !seenIds.add(entry.photo.id)) continue;
+      final hint = switch (m.matchedField) {
+        'autoTags' =>
+          entry.photo.caption.isNotEmpty
+              ? '${entry.photo.caption} · 智能识图'
+              : '智能识图命中',
+        'whispers' => '悄悄话命中',
+        'location' => entry.photo.location,
+        'weather' => entry.photo.weatherTag,
+        'date' => entry.photo.dateLabel,
+        _ => entry.photo.caption.isNotEmpty
+            ? entry.photo.caption
+            : entry.album.title,
+      };
+      merged.add((entry: entry, matchHint: hint));
+    }
+
+    // 2. 合并本地精确子串检索结果
+    for (final item in local) {
+      if (seenIds.add(item.entry.photo.id)) {
+        merged.add(item);
+      }
+    }
+
+    // 3. 结合 VisionCategory 自然词关键词匹配离线 autoTags
+    final matchedCats = VisionCategory.matchQueryKeywords(trimmed);
+    for (final cat in matchedCats) {
+      final catEntries = widget.libraryStore.publicPhotosForVisionCategory(cat);
+      for (final entry in catEntries) {
+        if (seenIds.add(entry.photo.id)) {
+          merged.add((entry: entry, matchHint: '智能聚落 · ${cat.label}'));
+        }
+      }
+    }
+    return merged;
+  }
+
+  List<({VisionCategory category, List<LibraryPhotoEntry> entries})>
+  _nonEmptyVisionClusters() {
+    final result =
+        <({VisionCategory category, List<LibraryPhotoEntry> entries})>[];
+    for (final cat in VisionCategory.values) {
+      final list = widget.libraryStore.publicPhotosForVisionCategory(cat);
+      if (list.isNotEmpty) {
+        result.add((category: cat, entries: list));
+      }
+    }
+    return result;
   }
 
   List<String> _buildQuickTags() {
@@ -90,10 +182,13 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
     _queryDebounce?.cancel();
     if (immediately || value.trim().isEmpty) {
       setState(() => _query = value);
+      unawaited(_runNativeSearch(value));
       return;
     }
     _queryDebounce = Timer(const Duration(milliseconds: 150), () {
+      if (!mounted) return;
       setState(() => _query = value);
+      unawaited(_runNativeSearch(value));
     });
   }
 
@@ -122,11 +217,10 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
         : widget.libraryStore.searchAlbums(trimmed);
     final matchedPhotos = trimmed.isEmpty
         ? const <({LibraryPhotoEntry entry, String matchHint})>[]
-        : widget.libraryStore.searchPhotos(
-            trimmed,
-            userWhispersFor: (photo) =>
-                widget.interactionStore.userWhispersFor(photo.id),
-          );
+        : _mergeMatchedPhotos(trimmed);
+    final visionClusters = trimmed.isEmpty
+        ? _nonEmptyVisionClusters()
+        : const <({VisionCategory category, List<LibraryPhotoEntry> entries})>[];
 
     return Padding(
       padding: EdgeInsets.fromLTRB(10, 0, 10, media.viewInsets.bottom + 10),
@@ -187,7 +281,7 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
                               decoration: InputDecoration(
                                 isDense: true,
                                 border: InputBorder.none,
-                                hintText: '搜索相册、地点、短句或悄悄话…',
+                                hintText: '搜相册、海边、美食、双人合照或悄悄话…',
                                 hintStyle: TextStyle(
                                   fontSize: 13.5,
                                   color: theme.textSecondary.withValues(
@@ -201,7 +295,11 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
                             GestureDetector(
                               onTap: () {
                                 _queryCtrl.clear();
-                                setState(() => _query = '');
+                                _nativeQueryGen++;
+                                setState(() {
+                                  _query = '';
+                                  _nativeMatches = const <SearchIndexMatch>[];
+                                });
                               },
                               child: Icon(
                                 Icons.cancel_rounded,
@@ -233,6 +331,139 @@ class _MemorySearchSheetBodyState extends State<_MemorySearchSheetBody> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: <Widget>[
+                            if (visionClusters.isNotEmpty) ...<Widget>[
+                              Text(
+                                '智能视觉聚落',
+                                key: const Key('search_vision_clusters_title'),
+                                style: AppTheme.secondaryMetaStyle.copyWith(
+                                  fontSize: 12,
+                                  color: theme.textSecondary,
+                                ),
+                              ),
+                              const SizedBox(height: 10),
+                              SizedBox(
+                                height: 108,
+                                child: ListView.separated(
+                                  key: const Key('search_vision_clusters_strip'),
+                                  scrollDirection: Axis.horizontal,
+                                  physics: const BouncingScrollPhysics(),
+                                  itemCount: visionClusters.length,
+                                  separatorBuilder: (_, _) =>
+                                      const SizedBox(width: 10),
+                                  itemBuilder: (context, index) {
+                                    final item = visionClusters[index];
+                                    final cover = item.entries.first.photo;
+                                    return SpringPressable(
+                                      key: ValueKey<String>(
+                                        'search_vision_cluster_${item.category.storageKey}',
+                                      ),
+                                      onTap: () {
+                                        V3HapticsBridge.trigger('light_tap');
+                                        Navigator.of(context).pop();
+                                        openVisionClusterPage(
+                                          context,
+                                          theme: theme,
+                                          libraryStore: widget.libraryStore,
+                                          interactionStore:
+                                              widget.interactionStore,
+                                          category: item.category,
+                                        );
+                                      },
+                                      borderRadius: 16,
+                                      rippleColor: theme.accent,
+                                      child: Container(
+                                        width: 96,
+                                        decoration: BoxDecoration(
+                                          borderRadius:
+                                              BorderRadius.circular(16),
+                                          color: theme.cardSurfaceBg,
+                                          border: Border.all(
+                                            color: theme.cardBorderColor,
+                                            width: theme.cardBorderWidth,
+                                          ),
+                                        ),
+                                        clipBehavior: Clip.antiAlias,
+                                        child: Stack(
+                                          fit: StackFit.expand,
+                                          children: <Widget>[
+                                            Image(
+                                              image:
+                                                  PhotoImageProviders.stillForTier(
+                                                cover.assetPath,
+                                                tier: PhotoDecodeTier.microGrid,
+                                                logicalScreenWidth: 160,
+                                                devicePixelRatio: dpr,
+                                                isAnimated:
+                                                    cover.isAnimatedImage,
+                                              ),
+                                              fit: BoxFit.cover,
+                                              gaplessPlayback: true,
+                                              errorBuilder: (_, _, _) =>
+                                                  ColoredBox(
+                                                color: theme.surfaceSecondary,
+                                              ),
+                                            ),
+                                            const IgnorePointer(
+                                              child: DecoratedBox(
+                                                decoration: BoxDecoration(
+                                                  gradient: LinearGradient(
+                                                    begin: Alignment.topCenter,
+                                                    end: Alignment.bottomCenter,
+                                                    stops: <double>[0.35, 1.0],
+                                                    colors: <Color>[
+                                                      Color(0x001E1B18),
+                                                      Color(0xB81E1B18),
+                                                    ],
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                            Positioned(
+                                              left: 8,
+                                              right: 8,
+                                              bottom: 7,
+                                              child: Column(
+                                                crossAxisAlignment:
+                                                    CrossAxisAlignment.start,
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: <Widget>[
+                                                  Text(
+                                                    item.category.label,
+                                                    maxLines: 1,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                    style: const TextStyle(
+                                                      color: Colors.white,
+                                                      fontSize: 12,
+                                                      fontWeight:
+                                                          FontWeight.w600,
+                                                    ),
+                                                  ),
+                                                  Text(
+                                                    '${item.entries.length} 帧',
+                                                    style: TextStyle(
+                                                      color: Colors.white
+                                                          .withValues(
+                                                            alpha: 0.84,
+                                                          ),
+                                                      fontSize: 10.2,
+                                                      fontFeatures:
+                                                          ThemeTypography
+                                                              .tabularFigures,
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    );
+                                  },
+                                ),
+                              ),
+                              const SizedBox(height: 16),
+                            ],
                             Text(
                               '常去的地方与主题',
                               style: AppTheme.secondaryMetaStyle.copyWith(

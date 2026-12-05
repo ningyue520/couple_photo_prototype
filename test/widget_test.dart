@@ -388,10 +388,13 @@ void main() {
     await pumpFrames(tester, 400);
     expect(find.text('全部时光'), findsOneWidget);
 
+    await tester.ensureVisible(find.text('心动精选'));
     await tester.tap(find.text('心动精选'));
     await pumpFrames(tester, 250);
+    await tester.ensureVisible(find.text('有悄悄话'));
     await tester.tap(find.text('有悄悄话'));
     await pumpFrames(tester, 250);
+    await tester.ensureVisible(find.text('全部'));
     await tester.tap(find.text('全部'));
     await pumpFrames(tester, 250);
 

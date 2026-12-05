@@ -1202,11 +1202,13 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
 
-      // 自动 prepare(muted: true, looping: false) + play(100)
+      // V8.0-M3：自动直接有声播放 prepare(muted: false, looping: false) + play(100)，画面零独立播放/声音按钮
       final prepareCall = calls.firstWhere((c) => c.method == 'prepare');
       expect((prepareCall.arguments as Map)['path'], '/private/user_photos/vl_1.motion.mp4');
-      expect((prepareCall.arguments as Map)['muted'], isTrue);
+      expect((prepareCall.arguments as Map)['muted'], isFalse);
       expect((prepareCall.arguments as Map)['looping'], isFalse);
+      expect(find.byKey(const Key('viewer_motion_toggle_btn')), findsNothing);
+      expect(find.byKey(const Key('viewer_motion_sound_btn')), findsNothing);
       expect(
         calls.any((c) => c.method == 'play' && (c.arguments as Map)['textureId'] == 100),
         isTrue,
@@ -1228,21 +1230,6 @@ void main() {
       expect(find.byType(Texture), findsOneWidget);
       expect(tester.widget<Texture>(find.byType(Texture)).textureId, 100);
 
-      // 点击原声开关 -> 持久化 motionSoundEnabled == true 并调用 setMuted(100, false)
-      expect(library.motionSoundEnabled, isFalse);
-      await tester.tap(find.byKey(const Key('viewer_motion_sound_btn')));
-      await tester.pump();
-      expect(library.motionSoundEnabled, isTrue);
-      expect(
-        calls.any(
-          (c) =>
-              c.method == 'setMuted' &&
-              (c.arguments as Map)['textureId'] == 100 &&
-              (c.arguments as Map)['muted'] == false,
-        ),
-        isTrue,
-      );
-
       // 派发 completed -> 平滑淡出并在 160ms 后回到静帧 + 释放纹理
       eventSink!.success(<String, Object?>{
         'textureId': 100,
@@ -1257,10 +1244,10 @@ void main() {
         isTrue,
       );
 
-      // 点击 LIVE 胶囊重播 -> 使用持久化后的有声偏好 muted: false，分配新纹理 101
-      await tester.tap(find.byKey(const Key('viewer_motion_toggle_btn')));
+      // 长按画面触发重播（默认有声 muted: false），分配新纹理 101
+      await tester.longPressAt(const Offset(200, 320));
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
+      await tester.pump(const Duration(milliseconds: 80));
       final replayPrepare = calls.lastWhere((c) => c.method == 'prepare');
       expect((replayPrepare.arguments as Map)['muted'], isFalse);
       expect(
@@ -1278,15 +1265,14 @@ void main() {
       await tester.pump(const Duration(milliseconds: 150));
       expect(find.byType(Texture), findsOneWidget);
 
-      // 播放中再次点击 LIVE 胶囊 -> 立即暂停并释放纹理 101
-      await tester.tap(find.byKey(const Key('viewer_motion_toggle_btn')));
+      // 派发 completed -> 平滑淡出并释放纹理 101
+      eventSink!.success(<String, Object?>{
+        'textureId': 101,
+        'type': 'completed',
+      });
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
+      await tester.pump(const Duration(milliseconds: 220));
       expect(find.byType(Texture), findsNothing);
-      expect(
-        calls.any((c) => c.method == 'pause' && (c.arguments as Map)['textureId'] == 101),
-        isTrue,
-      );
       expect(
         calls.any((c) => c.method == 'dispose' && (c.arguments as Map)['textureId'] == 101),
         isTrue,
@@ -1427,12 +1413,12 @@ void main() {
         isTrue,
       );
 
-      // 恢复 1.0x 并手动重播（分配纹理 201）
+      // 恢复 1.0x 并通过长按画面重播（分配纹理 201）
       gestureState.reset();
       await tester.pump(const Duration(milliseconds: 100));
-      await tester.tap(find.byKey(const Key('viewer_motion_toggle_btn')));
+      await tester.longPressAt(const Offset(200, 320));
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
+      await tester.pump(const Duration(milliseconds: 80));
       eventSink!.success(<String, Object?>{
         'textureId': 201,
         'type': 'first_frame',
@@ -1443,11 +1429,14 @@ void main() {
       await tester.pump(const Duration(milliseconds: 140));
       expect(find.byType(Texture), findsOneWidget);
 
-      // 2. 长按「仙女棒星轨」正常加心动，不与 LIVE 冲突
+      // 2. 双击画面触发心动点赞 +1 且不放大图片，不与 LIVE 冲突
       final heartsBefore = interactions.extraHeartsFor(livePhoto.id);
-      await tester.longPressAt(const Offset(200, 320));
-      await tester.pump(const Duration(milliseconds: 120));
+      await tester.tapAt(const Offset(200, 320));
+      await tester.pump(const Duration(milliseconds: 40));
+      await tester.tapAt(const Offset(200, 320));
+      await tester.pump(const Duration(milliseconds: 180));
       expect(interactions.extraHeartsFor(livePhoto.id), greaterThan(heartsBefore));
+      expect(gestureState.gestureDetails?.totalScale ?? 1.0, closeTo(1.0, 0.02));
 
       // 3. 点击底部翻面进入 3D 背面 -> 立即停播并释放纹理 201
       await tester.tap(find.textContaining('上滑翻面'));
@@ -1541,16 +1530,12 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 20));
 
-      // prepare 已发出（初始 muted: true）且尚未返回
+      // prepare 已发出（默认直接有声 muted: false）且尚未返回
       expect(calls.where((c) => c.method == 'prepare'), hasLength(1));
-      expect((calls.first.arguments as Map)['muted'], isTrue);
+      expect((calls.first.arguments as Map)['muted'], isFalse);
+      expect(find.byKey(const Key('viewer_motion_sound_btn')), findsNothing);
 
-      // 此时用户点击原声开关切换为有声
-      await tester.tap(find.byKey(const Key('viewer_motion_sound_btn')));
-      await tester.pump();
-      expect(library.motionSoundEnabled, isTrue);
-
-      // prepare 完成后应先补发 setMuted(300, false) 再 play(300)
+      // prepare 完成后直接调用 play(300)
       prepareCompleter.complete(<String, Object?>{
         'textureId': 300,
         'width': 1080,
@@ -1560,11 +1545,10 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
 
-      final methodsAfterPrepare = calls.skip(1).map((c) => c.method).toList();
-      expect(methodsAfterPrepare, containsAllInOrder(<String>['setMuted', 'play']));
-      final setMutedCall = calls.firstWhere((c) => c.method == 'setMuted');
-      expect((setMutedCall.arguments as Map)['textureId'], 300);
-      expect((setMutedCall.arguments as Map)['muted'], isFalse);
+      expect(
+        calls.any((c) => c.method == 'play' && (c.arguments as Map)['textureId'] == 300),
+        isTrue,
+      );
 
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
@@ -1662,8 +1646,8 @@ void main() {
 
       expect(calls.where((c) => c.method == 'prepare'), isEmpty);
       expect(find.byType(Texture), findsNothing);
-      expect(find.byKey(const Key('viewer_motion_toggle_btn')), findsOneWidget);
-      expect(find.byKey(const Key('viewer_motion_sound_btn')), findsOneWidget);
+      expect(find.byKey(const Key('viewer_motion_toggle_btn')), findsNothing);
+      expect(find.byKey(const Key('viewer_motion_sound_btn')), findsNothing);
       expect(find.text('100 / 105'), findsOneWidget);
 
       expect(tester.takeException(), isNull);

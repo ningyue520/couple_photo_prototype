@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import '../models/bucket_list_model.dart';
 import '../models/rituals_model.dart';
 import 'album_library_store.dart';
 import 'diagnostic_log_service.dart';
@@ -45,6 +46,156 @@ class RitualsStore extends ChangeNotifier {
   bool get isLoaded => _loaded;
   RitualsState get state => _state;
   WidgetPreference get widgetPreference => _state.widgetPreference;
+  BucketListState get bucketList => _state.parsedBucketList;
+
+  Future<void> _updateBucketListState(BucketListState next) async {
+    if (_disposed) return;
+    _state = _state.copyWith(bucketList: next.toJson());
+    _version++;
+    notifyListeners();
+    _scheduleWrite();
+    await flushChanges();
+  }
+
+  /// 点亮指定恋爱小事（支持绑定照片快照与心情随笔）。
+  Future<void> completeBucketItem({
+    required String itemId,
+    String? photoId,
+    String? albumId,
+    String? photoPathSnapshot,
+    String note = '',
+    int? completedAtMs,
+  }) async {
+    final cleanId = itemId.trim();
+    if (cleanId.isEmpty) return;
+    final current = bucketList;
+    final nextCompletions = Map<String, BucketCompletionRecord>.of(
+      current.completions,
+    );
+    nextCompletions[cleanId] = BucketCompletionRecord(
+      itemId: cleanId,
+      completedAtMs: completedAtMs ?? DateTime.now().millisecondsSinceEpoch,
+      photoId: photoId?.trim().isEmpty == true ? null : photoId?.trim(),
+      albumId: albumId?.trim().isEmpty == true ? null : albumId?.trim(),
+      photoPathSnapshot: photoPathSnapshot?.trim().isEmpty == true
+          ? null
+          : photoPathSnapshot?.trim(),
+      note: note.trim(),
+    );
+    await _updateBucketListState(
+      current.copyWith(completions: nextCompletions),
+    );
+  }
+
+  /// 取消点亮指定恋爱小事。
+  Future<void> uncompleteBucketItem(String itemId) async {
+    final cleanId = itemId.trim();
+    final current = bucketList;
+    if (!current.completions.containsKey(cleanId)) return;
+    final nextCompletions = Map<String, BucketCompletionRecord>.of(
+      current.completions,
+    )..remove(cleanId);
+    await _updateBucketListState(
+      current.copyWith(completions: nextCompletions),
+    );
+  }
+
+  /// 更新已点亮恋爱小事的纪念随笔。
+  Future<void> updateBucketNote(String itemId, String note) async {
+    final cleanId = itemId.trim();
+    final current = bucketList;
+    final existing = current.completions[cleanId];
+    if (existing == null) return;
+    final nextCompletions = Map<String, BucketCompletionRecord>.of(
+      current.completions,
+    );
+    nextCompletions[cleanId] = existing.copyWith(note: note.trim());
+    await _updateBucketListState(
+      current.copyWith(completions: nextCompletions),
+    );
+  }
+
+  /// 新增一条自定义恋爱小事并持久化。
+  Future<CustomBucketItem> addCustomBucketItem({
+    required String title,
+    String subtitle = '',
+    BucketChapter chapter = BucketChapter.milestones,
+  }) async {
+    final cleanTitle = title.trim();
+    if (cleanTitle.isEmpty) {
+      throw ArgumentError.value(title, 'title', 'Bucket item title is empty');
+    }
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final current = bucketList;
+    final item = CustomBucketItem(
+      id: 'custom_bucket_${nowMs}_${current.customItems.length}',
+      title: cleanTitle,
+      subtitle: subtitle.trim(),
+      chapter: chapter,
+      createdAtMs: nowMs,
+    );
+    final nextCustom = <CustomBucketItem>[...current.customItems, item];
+    await _updateBucketListState(current.copyWith(customItems: nextCustom));
+    return item;
+  }
+
+  /// 编辑自定义恋爱小事。
+  Future<bool> updateCustomBucketItem(
+    String id, {
+    String? title,
+    String? subtitle,
+    BucketChapter? chapter,
+  }) async {
+    final current = bucketList;
+    final idx = current.customItems.indexWhere((item) => item.id == id);
+    if (idx < 0) return false;
+    final nextTitle = title == null ? current.customItems[idx].title : title.trim();
+    if (nextTitle.isEmpty) return false;
+    final nextList = List<CustomBucketItem>.of(current.customItems);
+    nextList[idx] = nextList[idx].copyWith(
+      title: nextTitle,
+      subtitle: subtitle?.trim(),
+      chapter: chapter,
+    );
+    await _updateBucketListState(current.copyWith(customItems: nextList));
+    return true;
+  }
+
+  /// 删除自定义恋爱小事（同时清理对应完成记录与隐藏状态）。
+  Future<bool> removeCustomBucketItem(String id) async {
+    final current = bucketList;
+    final nextList = current.customItems
+        .where((item) => item.id != id)
+        .toList(growable: false);
+    if (nextList.length == current.customItems.length) return false;
+    final nextCompletions = Map<String, BucketCompletionRecord>.of(
+      current.completions,
+    )..remove(id);
+    final nextHidden = Set<String>.of(current.hiddenIds)..remove(id);
+    await _updateBucketListState(
+      current.copyWith(
+        customItems: nextList,
+        completions: nextCompletions,
+        hiddenIds: nextHidden,
+      ),
+    );
+    return true;
+  }
+
+  /// 隐藏或恢复显示指定恋爱小事（支持内置与自定义条目）。
+  Future<void> toggleHideBucketItem(String itemId, {bool? hidden}) async {
+    final cleanId = itemId.trim();
+    if (cleanId.isEmpty) return;
+    final current = bucketList;
+    final nextHidden = Set<String>.of(current.hiddenIds);
+    final targetHidden = hidden ?? !nextHidden.contains(cleanId);
+    if (targetHidden) {
+      nextHidden.add(cleanId);
+    } else {
+      nextHidden.remove(cleanId);
+    }
+    await _updateBucketListState(current.copyWith(hiddenIds: nextHidden));
+  }
 
   /// 加载 `rituals_state.json`（幂等防重入）。
   Future<void> load() {

@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 
 import '../theme/gallery_theme_pack.dart';
+import 'bucket_list_model.dart';
 
 /// 桌面杂志小组件的用户偏好配置。
 @immutable
@@ -170,8 +171,11 @@ class RitualsState {
   final int schemaVersion;
   final WidgetPreference widgetPreference;
 
-  /// M3 预留：恋爱 100 件小事状态字典（M1 原样保留不丢数据）。
+  /// M3：恋爱 100 件小事原始字典（保持与旧版/扩展字段兼容）。
   final Map<String, dynamic>? bucketList;
+
+  /// M3 强类型视图：恋爱 100 件小事状态。
+  BucketListState get parsedBucketList => BucketListState.fromJson(bucketList);
 
   /// M4 预留：离线时光胶囊信列表（M1 原样保留不丢数据）。
   final List<Map<String, dynamic>> timeCapsules;

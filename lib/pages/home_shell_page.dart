@@ -9,6 +9,7 @@ import '../services/album_library_store.dart';
 import '../services/diagnostic_log_service.dart';
 import '../services/media_import_service.dart';
 import '../services/memory_interaction_store.dart';
+import '../services/offline_vision_service.dart';
 import '../services/rituals_store.dart';
 import '../services/vault_service.dart';
 import '../services/vault_store.dart';
@@ -41,6 +42,7 @@ import 'home/home_timeline_view.dart';
 import 'home/home_types.dart';
 import 'home/layouts/desk_home_view.dart';
 import 'local_media_picker_page.dart';
+import 'love_bucket_list_page.dart';
 import 'memory_player_page.dart';
 import 'moments_theater_hub_page.dart';
 import 'motion_moments_page.dart';
@@ -48,6 +50,7 @@ import 'photo_compare_page.dart';
 import 'photo_viewer_page.dart';
 import 'quick_triage_page.dart';
 import 'time_frame_camera_page.dart';
+import 'today_capture_scan_page.dart';
 import 'trash_bin_page.dart';
 import 'vault_gate_page.dart';
 
@@ -94,6 +97,8 @@ class _HomeShellPageState extends State<HomeShellPage>
 
   RitualsStore? _ownedRitualsStore;
   Timer? _dockRestoreTimer;
+  Timer? _visionResumeTimer;
+  bool _visionPausedForScroll = false;
   List<String> _syncedTabs = const <String>['全部'];
 
   RitualsStore get _effectiveRitualsStore {
@@ -163,6 +168,11 @@ class _HomeShellPageState extends State<HomeShellPage>
     WidgetsBinding.instance.removeObserver(this);
     widget.libraryStore.removeListener(_onLibraryStoreChanged);
     _dockRestoreTimer?.cancel();
+    _visionResumeTimer?.cancel();
+    if (_visionPausedForScroll) {
+      _visionPausedForScroll = false;
+      unawaited(OfflineVisionService.instance.resume());
+    }
     _categoryPageValue.dispose();
     _hiddenSourcePhotoId.dispose();
     _dockDimmed.dispose();
@@ -175,6 +185,19 @@ class _HomeShellPageState extends State<HomeShellPage>
       <String>['全部', ...store.categories];
 
   void _handleScrollDelta(double delta, double pixels) {
+    if (delta.abs() > 26 && OfflineVisionService.instance.isRunning) {
+      if (!_visionPausedForScroll) {
+        _visionPausedForScroll = true;
+        unawaited(OfflineVisionService.instance.pause());
+      }
+      _visionResumeTimer?.cancel();
+      _visionResumeTimer = Timer(const Duration(milliseconds: 800), () {
+        _visionResumeTimer = null;
+        if (!mounted || !_visionPausedForScroll) return;
+        _visionPausedForScroll = false;
+        unawaited(OfflineVisionService.instance.resume());
+      });
+    }
     if (delta > 6 && pixels > 40) {
       if (!_dockDimmed.value && mounted) {
         _dockDimmed.value = true;
@@ -185,6 +208,11 @@ class _HomeShellPageState extends State<HomeShellPage>
         _dockDimmed.value = false;
       }
       _dockRestoreTimer?.cancel();
+    _visionResumeTimer?.cancel();
+    if (_visionPausedForScroll) {
+      _visionPausedForScroll = false;
+      unawaited(OfflineVisionService.instance.resume());
+    }
     } else if (_dockDimmed.value) {
       _scheduleDockRestore();
     }
@@ -192,6 +220,11 @@ class _HomeShellPageState extends State<HomeShellPage>
 
   void _scheduleDockRestore() {
     _dockRestoreTimer?.cancel();
+    _visionResumeTimer?.cancel();
+    if (_visionPausedForScroll) {
+      _visionPausedForScroll = false;
+      unawaited(OfflineVisionService.instance.resume());
+    }
     _dockRestoreTimer = Timer(const Duration(milliseconds: 280), () {
       if (mounted && _dockDimmed.value) {
         _dockDimmed.value = false;
@@ -307,6 +340,8 @@ class _HomeShellPageState extends State<HomeShellPage>
     switch (_timelineFilter) {
       case TimelineFilter.all:
         return all;
+      case TimelineFilter.coupleTogether:
+        return widget.libraryStore.publicCouplePhotos();
       case TimelineFilter.motion:
         return all.where((entry) => entry.photo.isMotion).toList(growable: false);
       case TimelineFilter.still:
@@ -623,14 +658,19 @@ class _HomeShellPageState extends State<HomeShellPage>
       category: '拾光月历',
     );
     V3HapticsBridge.trigger('light_tap');
-    await Navigator.of(context).push<void>(
-      MaterialPageRoute<void>(
-        builder: (_) => MemoryPlayerPage(
-          album: virtualAlbum,
-          store: widget.interactionStore,
+    unawaited(OfflineVisionService.instance.pause());
+    try {
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => MemoryPlayerPage(
+            album: virtualAlbum,
+            store: widget.interactionStore,
+          ),
         ),
-      ),
-    );
+      );
+    } finally {
+      unawaited(OfflineVisionService.instance.resume());
+    }
   }
 
   Future<void> _checkPendingDeepLink() async {
@@ -738,14 +778,19 @@ class _HomeShellPageState extends State<HomeShellPage>
       category: capsule.badgeLabel,
     );
     V3HapticsBridge.trigger('light_tap');
-    await Navigator.of(context).push<void>(
-      MaterialPageRoute<void>(
-        builder: (_) => MemoryPlayerPage(
-          album: virtualAlbum,
-          store: widget.interactionStore,
+    unawaited(OfflineVisionService.instance.pause());
+    try {
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => MemoryPlayerPage(
+            album: virtualAlbum,
+            store: widget.interactionStore,
+          ),
         ),
-      ),
-    );
+      );
+    } finally {
+      unawaited(OfflineVisionService.instance.resume());
+    }
   }
 
   Future<void> _handleCreateAlbum(AdaptivePhotoTheme theme) async {
@@ -847,6 +892,81 @@ class _HomeShellPageState extends State<HomeShellPage>
       GlassToast.show(
         context,
         _describeTrashFailure(error, fallback: '收录照片失败，请稍后重试'),
+        theme: theme,
+        icon: Icons.error_outline_rounded,
+      );
+    }
+  }
+
+  /// V8.0-M3 「扫描今日拍摄 & AI 智能分类选图」极速入库流：
+  /// 选完一步归类落库，同时将预计算的端侧 AI 标签写入新照片并同步 SQLite 检索索引（零重复推理）。
+  Future<void> _runTodayCaptureScanFlow(AdaptivePhotoTheme theme) async {
+    final result = await openTodayCaptureScanPage(
+      context,
+      theme: theme,
+      libraryStore: widget.libraryStore,
+      initialAlbumId: _resolvePreferredImportAlbumId(),
+    );
+    if (result == null || result.records.isEmpty || !mounted) return;
+    final store = widget.libraryStore;
+    final String? safeTargetId = store.albumById(result.targetAlbumId) != null
+        ? result.targetAlbumId
+        : store.albums.firstOrNull?.albumId;
+    if (safeTargetId == null) {
+      GlassToast.show(
+        context,
+        '目标相册已移除，请先新建相册后再导入',
+        theme: theme,
+        icon: Icons.info_outline_rounded,
+      );
+      return;
+    }
+    try {
+      final addedPhotos = await store.addPhotosToAlbum(
+        safeTargetId,
+        result.records,
+      );
+      if (addedPhotos.isNotEmpty && result.visionByRecordIndex.isNotEmpty) {
+        final visionMap =
+            <
+              String,
+              ({List<String> autoTags, int faceCount, int? modelVersion})
+            >{};
+        final count = addedPhotos.length < result.records.length
+            ? addedPhotos.length
+            : result.records.length;
+        for (var i = 0; i < count; i++) {
+          final meta = result.visionByRecordIndex[i];
+          if (meta == null) continue;
+          visionMap[addedPhotos[i].id] = (
+            autoTags: meta.autoTags,
+            faceCount: meta.faceCount,
+            modelVersion: OfflineVisionService.currentModelVersion,
+          );
+        }
+        if (visionMap.isNotEmpty) {
+          store.applyPhotoVisionResults(visionMap);
+        }
+      }
+      if (mounted &&
+          await saveImportedPhotos(
+            context,
+            store,
+            result.records,
+            theme: theme,
+          )) {
+        V3HapticsBridge.trigger('heart_bloom');
+        unawaited(
+          OfflineVisionService.instance
+              .syncSearchIndex(store, widget.interactionStore)
+              .catchError((Object _) => (ok: false, indexedCount: 0, engine: 'plain')),
+        );
+      }
+    } catch (error) {
+      if (!mounted) return;
+      GlassToast.show(
+        context,
+        _describeTrashFailure(error, fallback: '导入今日拍摄照片失败，请稍后重试'),
         theme: theme,
         icon: Icons.error_outline_rounded,
       );
@@ -1005,6 +1125,36 @@ class _HomeShellPageState extends State<HomeShellPage>
                           ),
                           Divider(height: 1, color: theme.dividerColor),
                           ListTile(
+                            key: const Key('plus_action_scan_today_captures'),
+                            leading: Icon(
+                              Icons.auto_awesome_outlined,
+                              color: theme.accent,
+                            ),
+                            title: Text(
+                              '扫描今日拍摄',
+                              style: AppTheme.bodyStyle.copyWith(
+                                color: theme.textPrimary,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            subtitle: Text(
+                              '端侧离线 AI 自动分类当天照片，按类精选导入',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: AppTheme.secondaryMetaStyle.copyWith(
+                                fontSize: 12,
+                                color: theme.textSecondary,
+                              ),
+                            ),
+                            trailing: Icon(
+                              Icons.chevron_right_rounded,
+                              size: 18,
+                              color: theme.textSecondary,
+                            ),
+                            onTap: () => popChoice('scan_today_captures'),
+                          ),
+                          Divider(height: 1, color: theme.dividerColor),
+                          ListTile(
                             key: const Key('plus_action_time_frame_camera'),
                             leading: Icon(
                               Icons.camera_enhance_outlined,
@@ -1140,6 +1290,8 @@ class _HomeShellPageState extends State<HomeShellPage>
       if (!mounted) return;
       if (action == 'import_photos') {
         await _runLocalPickerImportFlow(theme);
+      } else if (action == 'scan_today_captures') {
+        await _runTodayCaptureScanFlow(theme);
       } else if (action == 'time_frame_camera') {
         await openTimeFrameCameraPage(
           context,
@@ -1543,6 +1695,7 @@ class _HomeShellPageState extends State<HomeShellPage>
             interactionStore: widget.interactionStore,
             libraryStore: widget.libraryStore,
             thumbnailProviders: thumbProviders,
+            ritualsStore: _effectiveRitualsStore,
             zoomHandle: handle,
             hideViewerPhotoNotifier: hideViewerPhotoNotifier,
             hiddenSourcePhotoIdNotifier: _hiddenSourcePhotoId,
@@ -2112,6 +2265,7 @@ class _HomeShellPageState extends State<HomeShellPage>
                                 theme: theme,
                                 libraryStore: store,
                                 interactionStore: widget.interactionStore,
+                                ritualsStore: _effectiveRitualsStore,
                                 safeBottom: safeBottom,
                                 onOpenPhotoEntries: (entries, index) =>
                                     _openPhotoEntriesViewer(
@@ -2123,6 +2277,13 @@ class _HomeShellPageState extends State<HomeShellPage>
                                 onOpenTheaterHub: _openMomentsTheaterHub,
                                 onOpenWidgetStudio: () =>
                                     _openWidgetStudio(theme),
+                                onOpenBucketList: () => openLoveBucketListPage(
+                                  context,
+                                  theme: theme,
+                                  libraryStore: store,
+                                  interactionStore: widget.interactionStore,
+                                  ritualsStore: _effectiveRitualsStore,
+                                ),
                                 onOpenAnniversaries: () =>
                                     showCoupleAnniversarySheet(
                                   context,

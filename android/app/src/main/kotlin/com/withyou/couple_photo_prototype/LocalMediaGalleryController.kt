@@ -99,6 +99,13 @@ class LocalMediaGalleryController(
                 val limit = (call.argument<Number>("limit")?.toInt() ?: 60).coerceIn(1, 200)
                 handleListMedia(bucketId, offset, limit, result)
             }
+            "listMediaInRange" -> {
+                val startMs = call.argument<Number>("startMs")?.toLong() ?: 0L
+                val endMs = call.argument<Number>("endMs")?.toLong() ?: System.currentTimeMillis()
+                val includeScreenshots = call.argument<Boolean>("includeScreenshots") ?: false
+                val limit = (call.argument<Number>("limit")?.toInt() ?: 120).coerceIn(1, 300)
+                handleListMediaInRange(startMs, endMs, includeScreenshots, limit, result)
+            }
             "loadThumbnail" -> {
                 val id = call.argument<String>("id")?.trim()
                 val width = (call.argument<Number>("width")?.toInt() ?: 256).coerceIn(64, 720)
@@ -481,6 +488,225 @@ class LocalMediaGalleryController(
         return mapOf(
             "items" to items,
             "hasMore" to hasMore,
+        )
+    }
+
+    private fun handleListMediaInRange(
+        startMs: Long,
+        endMs: Long,
+        includeScreenshots: Boolean,
+        limit: Int,
+        result: MethodChannel.Result,
+    ) {
+        if (endMs < startMs) {
+            result.success(mapOf("items" to emptyList<Any>(), "totalCount" to 0))
+            return
+        }
+        queryExecutor.execute {
+            val payload = try {
+                queryMediaInRangeSync(startMs, endMs, includeScreenshots, limit)
+            } catch (error: SecurityException) {
+                ErrorClassifier.DiagnosticRing.record(
+                    "local_gallery",
+                    "list_media_in_range",
+                    ErrorClassifier.CODE_PERMISSION_DENIED,
+                )
+                mapOf("items" to emptyList<Any>(), "totalCount" to 0)
+            } catch (error: Exception) {
+                ErrorClassifier.DiagnosticRing.record(
+                    "local_gallery",
+                    "list_media_in_range",
+                    ErrorClassifier.classify(error),
+                )
+                mapOf("items" to emptyList<Any>(), "totalCount" to 0)
+            }
+            postResult(result, payload)
+        }
+    }
+
+    private fun queryMediaInRangeSync(
+        startMs: Long,
+        endMs: Long,
+        includeScreenshots: Boolean,
+        limit: Int,
+    ): Map<String, Any> {
+        val resolver = activity.contentResolver
+        val baseSelection = buildBaseSelection()
+        // 宽松下界预过滤（往前多留 1 天缓冲兼容秒/毫秒与时区差异），避免全库扫描数万张历史旧照
+        val marginMs = 86_400_000L
+        val lowerMs = (startMs - marginMs).coerceAtLeast(0L)
+        val lowerSec = (lowerMs / 1000L).coerceAtLeast(0L)
+        val selection = "$baseSelection AND (" +
+            "${MediaStore.Images.Media.DATE_TAKEN} >= ? OR " +
+            "${MediaStore.Images.Media.DATE_ADDED} >= ? OR " +
+            "${MediaStore.Images.Media.DATE_MODIFIED} >= ?)"
+        val selectionArgs = arrayOf(
+            lowerMs.toString(),
+            lowerSec.toString(),
+            lowerSec.toString(),
+        )
+
+        val projection = mutableListOf(
+            MediaStore.Images.Media._ID,
+            MediaStore.Images.Media.DISPLAY_NAME,
+            MediaStore.Images.Media.MIME_TYPE,
+            MediaStore.Images.Media.WIDTH,
+            MediaStore.Images.Media.HEIGHT,
+            MediaStore.Images.Media.DATE_MODIFIED,
+            MediaStore.Images.Media.DATE_ADDED,
+            MediaStore.Images.Media.DATE_TAKEN,
+            MediaStore.Images.Media.SIZE,
+            MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
+        ).apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                add(MediaStore.Images.Media.ORIENTATION)
+                add(MediaStore.Images.Media.RELATIVE_PATH)
+            }
+        }.toTypedArray()
+
+        val sortOrder = "${MediaStore.Images.Media.DATE_MODIFIED} DESC, ${MediaStore.Images.Media._ID} DESC"
+        data class RangeCandidate(
+            val effectiveMs: Long,
+            val mediaId: Long,
+            val payload: Map<String, Any?>,
+        )
+        val matched = mutableListOf<RangeCandidate>()
+        var totalCount = 0
+
+        resolver.query(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            projection,
+            selection,
+            selectionArgs,
+            sortOrder,
+        )?.use { cursor ->
+            val idIdx = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+            val nameIdx = cursor.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
+            val mimeIdx = cursor.getColumnIndex(MediaStore.Images.Media.MIME_TYPE)
+            val widthIdx = cursor.getColumnIndex(MediaStore.Images.Media.WIDTH)
+            val heightIdx = cursor.getColumnIndex(MediaStore.Images.Media.HEIGHT)
+            val modIdx = cursor.getColumnIndex(MediaStore.Images.Media.DATE_MODIFIED)
+            val addedIdx = cursor.getColumnIndex(MediaStore.Images.Media.DATE_ADDED)
+            val takenIdx = cursor.getColumnIndex(MediaStore.Images.Media.DATE_TAKEN)
+            val sizeIdx = cursor.getColumnIndex(MediaStore.Images.Media.SIZE)
+            val bucketNameIdx = cursor.getColumnIndex(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
+            val orientIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                cursor.getColumnIndex(MediaStore.Images.Media.ORIENTATION)
+            } else {
+                -1
+            }
+            val relPathIdx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                cursor.getColumnIndex(MediaStore.Images.Media.RELATIVE_PATH)
+            } else {
+                -1
+            }
+
+            while (cursor.moveToNext()) {
+                val dateTakenMs = if (takenIdx >= 0 && !cursor.isNull(takenIdx)) {
+                    val raw = cursor.getLong(takenIdx)
+                    when {
+                        raw in 1_000_000_000L..9_999_999_999L -> raw * 1000L
+                        raw >= 100_000_000_000L -> raw
+                        else -> null
+                    }
+                } else {
+                    null
+                }
+                val dateAddedSec = if (addedIdx >= 0 && !cursor.isNull(addedIdx)) cursor.getLong(addedIdx) else 0L
+                val dateModifiedSec = if (modIdx >= 0 && !cursor.isNull(modIdx)) cursor.getLong(modIdx) else 0L
+                val effectiveMs = dateTakenMs
+                    ?: (if (dateAddedSec > 0L) dateAddedSec * 1000L else null)
+                    ?: (if (dateModifiedSec > 0L) dateModifiedSec * 1000L else null)
+                    ?: continue
+
+                if (effectiveMs < startMs || effectiveMs > endMs) {
+                    continue
+                }
+
+                val displayName = if (nameIdx >= 0 && !cursor.isNull(nameIdx)) cursor.getString(nameIdx) ?: "" else ""
+                val bucketName = if (bucketNameIdx >= 0 && !cursor.isNull(bucketNameIdx)) {
+                    cursor.getString(bucketNameIdx)?.trim()
+                } else {
+                    null
+                }
+                val relPath = if (relPathIdx >= 0 && !cursor.isNull(relPathIdx)) {
+                    cursor.getString(relPathIdx)?.trim()
+                } else {
+                    null
+                }
+                val isScreenshot = VisionLabelMapper.isScreenshotMedia(bucketName, displayName, relPath)
+                if (!includeScreenshots && isScreenshot) {
+                    continue
+                }
+
+                totalCount++
+                // 为保证按 effectiveMs 精准倒序，最多缓存 3 倍 limit 候选后裁剪
+                if (matched.size >= limit * 3) {
+                    continue
+                }
+
+                val mediaId = cursor.getLong(idIdx)
+                val idStr = mediaId.toString()
+                val uriStr = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, mediaId).toString()
+                val mimeType = if (mimeIdx >= 0 && !cursor.isNull(mimeIdx)) {
+                    cursor.getString(mimeIdx)?.trim()?.lowercase() ?: "image/jpeg"
+                } else {
+                    "image/jpeg"
+                }
+                var width = if (widthIdx >= 0 && !cursor.isNull(widthIdx)) cursor.getInt(widthIdx) else 0
+                var height = if (heightIdx >= 0 && !cursor.isNull(heightIdx)) cursor.getInt(heightIdx) else 0
+                val orientation = if (orientIdx >= 0 && !cursor.isNull(orientIdx)) cursor.getInt(orientIdx) else 0
+                if ((orientation == 90 || orientation == 270) && width > 0 && height > 0) {
+                    val tmp = width
+                    width = height
+                    height = tmp
+                }
+                val sizeBytes = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                    cursor.getLong(sizeIdx).coerceAtLeast(0L)
+                } else {
+                    0L
+                }
+                val cached = animatedKindCache.get(idStr)
+                val quickKind = when {
+                    cached != null && cached.dateModifiedSec == dateModifiedSec -> cached.kind
+                    mimeType == "image/gif" -> MotionPhotoParser.MEDIA_TYPE_ANIMATED_GIF
+                    else -> MotionPhotoParser.MEDIA_TYPE_STILL
+                }
+
+                matched.add(
+                    RangeCandidate(
+                        effectiveMs = effectiveMs,
+                        mediaId = mediaId,
+                        payload = mapOf(
+                            "id" to idStr,
+                            "uri" to uriStr,
+                            "displayName" to displayName,
+                            "mimeType" to mimeType,
+                            "width" to width,
+                            "height" to height,
+                            "dateModifiedSec" to dateModifiedSec,
+                            "dateTakenMs" to (dateTakenMs ?: effectiveMs),
+                            "sizeBytes" to sizeBytes,
+                            "bucketName" to (bucketName ?: ""),
+                            "isScreenshot" to isScreenshot,
+                            "quickMediaKind" to quickKind,
+                        ),
+                    ),
+                )
+            }
+        }
+
+        val sortedItems = matched
+            .sortedWith(
+                compareByDescending<RangeCandidate> { it.effectiveMs }
+                    .thenByDescending { it.mediaId },
+            )
+            .take(limit)
+            .map { it.payload }
+
+        return mapOf(
+            "items" to sortedItems,
+            "totalCount" to totalCount,
         )
     }
 

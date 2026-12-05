@@ -1,5 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
+import 'vision_cluster_model.dart';
+
 class AuraPalette {
   const AuraPalette({
     required this.primary,
@@ -140,6 +142,10 @@ class PhotoItem {
     this.capturedAtEpochMs,
     this.pairedOriginPhotoId,
     this.pairKind,
+    this.autoTags = const <String>[],
+    this.mutedAutoTags = const <String>[],
+    this.faceCount,
+    this.aiModelVersion,
   });
 
   static const int currentPaletteVersion = 2;
@@ -183,9 +189,37 @@ class PhotoItem {
   final int? capturedAtEpochMs;
   final String? pairedOriginPhotoId;
   final String? pairKind;
+  final List<String> autoTags;
+  final List<String> mutedAutoTags;
+  final int? faceCount;
+  final int? aiModelVersion;
 
   bool get hasPairedOrigin =>
       pairedOriginPhotoId != null && pairedOriginPhotoId!.trim().isNotEmpty;
+
+  /// 排除用户手动移出（`mutedAutoTags`）后的有效端侧智能标签列表。
+  List<String> get effectiveAutoTags {
+    if (autoTags.isEmpty) return const <String>[];
+    if (mutedAutoTags.isEmpty) return autoTags;
+    final muted = mutedAutoTags.toSet();
+    return autoTags.where((t) => !muted.contains(t)).toList(growable: false);
+  }
+
+  /// 是否命中「双人合照」聚落（满足 `faceCount >= 2` 或有效 `couple` 标签且未被用户移出）。
+  bool get isCouplePhoto {
+    if (mutedAutoTags.contains(VisionCategory.couple.storageKey)) return false;
+    return (faceCount != null && faceCount! >= 2) ||
+        effectiveAutoTags.contains(VisionCategory.couple.storageKey);
+  }
+
+  /// 是否命中指定离线视觉聚落（严格尊重 `mutedAutoTags` 永久排除）。
+  bool matchesVisionCategory(VisionCategory category) {
+    if (mutedAutoTags.contains(category.storageKey)) return false;
+    if (category == VisionCategory.couple) {
+      return isCouplePhoto;
+    }
+    return effectiveAutoTags.contains(category.storageKey);
+  }
 
   PhotoMediaType get resolvedMediaType => PhotoMediaType.fromStorage(mediaType);
 
@@ -278,6 +312,10 @@ class PhotoItem {
     String? pairedOriginPhotoId,
     String? pairKind,
     bool clearPair = false,
+    List<String>? autoTags,
+    List<String>? mutedAutoTags,
+    int? faceCount,
+    int? aiModelVersion,
   }) {
     return PhotoItem(
       id: id ?? this.id,
@@ -319,6 +357,14 @@ class PhotoItem {
           ? null
           : (pairedOriginPhotoId ?? this.pairedOriginPhotoId),
       pairKind: clearPair ? null : (pairKind ?? this.pairKind),
+      autoTags: autoTags == null
+          ? this.autoTags
+          : List<String>.unmodifiable(autoTags),
+      mutedAutoTags: mutedAutoTags == null
+          ? this.mutedAutoTags
+          : List<String>.unmodifiable(mutedAutoTags),
+      faceCount: faceCount ?? this.faceCount,
+      aiModelVersion: aiModelVersion ?? this.aiModelVersion,
     );
   }
 
@@ -362,6 +408,11 @@ class PhotoItem {
       'pairedOriginPhotoId': pairedOriginPhotoId!.trim(),
     if (pairKind != null && pairKind!.trim().isNotEmpty)
       'pairKind': pairKind!.trim(),
+    if (autoTags.isNotEmpty) 'autoTags': List<String>.from(autoTags),
+    if (mutedAutoTags.isNotEmpty)
+      'mutedAutoTags': List<String>.from(mutedAutoTags),
+    'faceCount': ?faceCount,
+    'aiModelVersion': ?aiModelVersion,
   };
 
   factory PhotoItem.fromJson(Map<String, dynamic> json) {
@@ -446,7 +497,35 @@ class PhotoItem {
               (json['pairKind'] as String).trim().isNotEmpty
           ? (json['pairKind'] as String).trim()
           : null,
+      autoTags: _parseStringTagList(json['autoTags']),
+      mutedAutoTags: _parseStringTagList(json['mutedAutoTags']),
+      faceCount:
+          json['faceCount'] is num &&
+              (json['faceCount'] as num).isFinite &&
+              (json['faceCount'] as num) >= 0
+          ? (json['faceCount'] as num).toInt()
+          : null,
+      aiModelVersion:
+          json['aiModelVersion'] is num &&
+              (json['aiModelVersion'] as num).isFinite &&
+              (json['aiModelVersion'] as num) > 0
+          ? (json['aiModelVersion'] as num).toInt()
+          : null,
     );
+  }
+
+  static List<String> _parseStringTagList(Object? raw) {
+    if (raw is! List) return const <String>[];
+    final seen = <String>{};
+    for (final item in raw) {
+      if (item is String) {
+        final trimmed = item.trim();
+        if (trimmed.isNotEmpty) {
+          seen.add(trimmed);
+        }
+      }
+    }
+    return seen.isEmpty ? const <String>[] : List<String>.unmodifiable(seen);
   }
 
   static final _auraHexPattern = RegExp(r'^#?[0-9A-Fa-f]{6}$');

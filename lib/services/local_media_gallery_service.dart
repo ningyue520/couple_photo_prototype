@@ -89,6 +89,8 @@ class LocalMediaAsset {
     required this.dateModifiedSec,
     this.dateTakenMs,
     this.sizeBytes = 0,
+    this.bucketName,
+    this.isScreenshot = false,
     this.quickMediaKind = kindStill,
   });
 
@@ -107,6 +109,8 @@ class LocalMediaAsset {
   final int dateModifiedSec;
   final int? dateTakenMs;
   final int sizeBytes;
+  final String? bucketName;
+  final bool isScreenshot;
   final String quickMediaKind;
 
   bool get isLivePhoto => quickMediaKind == kindMotionPhoto;
@@ -149,6 +153,8 @@ class LocalMediaAsset {
       dateModifiedSec: dateModifiedSec,
       dateTakenMs: dateTakenMs,
       sizeBytes: sizeBytes,
+      bucketName: bucketName,
+      isScreenshot: isScreenshot,
       quickMediaKind: quickMediaKind == null
           ? this.quickMediaKind
           : normalizeMediaKind(quickMediaKind),
@@ -170,6 +176,8 @@ class LocalMediaAsset {
         ? rawDateTaken.toInt()
         : null;
     final sizeBytes = _safeInt(raw['sizeBytes'], fallback: 0, min: 0);
+    final rawBucketName = raw['bucketName']?.toString().trim();
+    final isScreenshot = raw['isScreenshot'] == true;
     final quickMediaKind = normalizeMediaKind(
       raw['quickMediaKind']?.toString(),
     );
@@ -183,6 +191,10 @@ class LocalMediaAsset {
       dateModifiedSec: dateModifiedSec,
       dateTakenMs: dateTakenMs,
       sizeBytes: sizeBytes,
+      bucketName: rawBucketName != null && rawBucketName.isNotEmpty
+          ? rawBucketName
+          : null,
+      isScreenshot: isScreenshot,
       quickMediaKind: quickMediaKind,
     );
   }
@@ -203,6 +215,23 @@ class LocalMediaPage {
 
   final List<LocalMediaAsset> items;
   final bool hasMore;
+}
+
+/// 本地媒体按时间区间扫描结果（供「扫描今日拍摄」使用）。
+@immutable
+class LocalMediaRangeResult {
+  const LocalMediaRangeResult({
+    required this.items,
+    required this.totalCount,
+  });
+
+  static const LocalMediaRangeResult empty = LocalMediaRangeResult(
+    items: <LocalMediaAsset>[],
+    totalCount: 0,
+  );
+
+  final List<LocalMediaAsset> items;
+  final int totalCount;
 }
 
 /// 本机全分类相册原生桥接服务（通道 `couple_photo_prototype/local_gallery`）。
@@ -328,6 +357,49 @@ class LocalMediaGalleryService {
       return LocalMediaPage.empty;
     } on TypeError {
       return LocalMediaPage.empty;
+    }
+  }
+
+  /// 按时间区间扫描手机拍摄照片（优先 `DATE_TAKEN`，缺则用 `DATE_ADDED*1000`）。
+  Future<LocalMediaRangeResult> listMediaInRange({
+    required int startMs,
+    required int endMs,
+    bool includeScreenshots = false,
+    int limit = 200,
+  }) async {
+    try {
+      final raw = await _channel.invokeMethod<Object?>(
+        'listMediaInRange',
+        <String, dynamic>{
+          'startMs': startMs,
+          'endMs': endMs,
+          'includeScreenshots': includeScreenshots,
+          'limit': limit.clamp(1, 500),
+        },
+      );
+      if (raw is! Map) return LocalMediaRangeResult.empty;
+      final rawItems = raw['items'];
+      final items = rawItems is List
+          ? rawItems
+                .map(LocalMediaAsset.fromMap)
+                .whereType<LocalMediaAsset>()
+                .toList(growable: false)
+          : const <LocalMediaAsset>[];
+      final totalCount = _safeInt(
+        raw['totalCount'],
+        fallback: items.length,
+        min: items.length,
+      );
+      return LocalMediaRangeResult(
+        items: List<LocalMediaAsset>.unmodifiable(items),
+        totalCount: totalCount,
+      );
+    } on MissingPluginException {
+      return LocalMediaRangeResult.empty;
+    } on PlatformException {
+      return LocalMediaRangeResult.empty;
+    } on TypeError {
+      return LocalMediaRangeResult.empty;
     }
   }
 

@@ -10,6 +10,7 @@ import '../services/backup_archive_service.dart';
 import '../services/diagnostic_log_service.dart';
 import '../services/media_import_service.dart';
 import '../services/memory_interaction_store.dart';
+import '../services/offline_vision_service.dart';
 import '../services/rituals_store.dart';
 import '../services/vault_store.dart';
 import '../theme/app_theme.dart';
@@ -442,6 +443,15 @@ class _GallerySettingsSheetContentState
       if (vaultStore != null) {
         await vaultStore.refreshStatus();
       }
+      unawaited(
+        OfflineVisionService.instance
+            .syncSearchIndex(
+              widget.libraryStore,
+              widget.interactionStore,
+              rebuildAll: true,
+            )
+            .catchError((Object _) => (ok: false, indexedCount: 0, engine: 'plain')),
+      );
     } catch (_) {
       _showToast(
         '备份已写入，重新载入画廊时遇到异常，请重启应用查看',
@@ -1027,8 +1037,12 @@ class _GallerySettingsSheetContentState
     final maxSheetHeight = (screenHeight * 0.85).clamp(260.0, 680.0);
     final vaultStore = _resolveVaultStore(listen: true);
 
+    final visionService = OfflineVisionService.instance;
     final listenables = <Listenable>[
       widget.libraryStore,
+      visionService.enabledNotifier,
+      visionService.progressNotifier,
+      visionService.isRunningNotifier,
       ?vaultStore,
     ];
 
@@ -1252,6 +1266,10 @@ class _GallerySettingsSheetContentState
                                 onTap: _handleRestoreBackup,
                               ),
                               const SizedBox(height: 14),
+                              _buildSectionTitle('离线智能识图', theme),
+                              const SizedBox(height: 8),
+                              _buildOfflineVisionCard(theme, visionService),
+                              const SizedBox(height: 14),
                               _buildSectionTitle('存储与隐私', theme),
                               const SizedBox(height: 8),
                               _buildActionTile(
@@ -1352,6 +1370,172 @@ class _GallerySettingsSheetContentState
             ),
           );
         },
+      ),
+    );
+  }
+
+  Widget _buildOfflineVisionCard(
+    AdaptivePhotoTheme theme,
+    OfflineVisionService visionService,
+  ) {
+    final enabled = visionService.isEnabled;
+    final progress = visionService.progressNotifier.value;
+    final running = visionService.isRunning;
+    final String statusText;
+    if (!enabled) {
+      statusText = '已关闭 · 开启后按场景自动归类并加速中文搜索';
+    } else if (!progress.isSupported) {
+      statusText = '当前设备暂不支持端侧视觉推理，保留高速本地检索';
+    } else if (running) {
+      statusText =
+          '正在本机离线分析 ${progress.indexedCount} / ${progress.totalCount} 帧…';
+    } else if (progress.totalCount > 0) {
+      statusText =
+          '已索引 ${progress.indexedCount} / ${progress.totalCount} 帧 · 引擎 ${progress.searchEngine.toUpperCase()}';
+    } else {
+      statusText = '空闲时自动为公开照片生成场景标签与搜索索引';
+    }
+
+    return Container(
+      key: const Key('settings_offline_vision_card'),
+      padding: const EdgeInsets.fromLTRB(14, 11, 12, 11),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(18),
+        color: theme.cardSurfaceBg,
+        border: Border.all(
+          color: theme.cardBorderColor,
+          width: theme.cardBorderWidth,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      '离线智能识图',
+                      style: AppTheme.bodyStyle.copyWith(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w500,
+                        color: theme.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 2.5),
+                    Text(
+                      '100% 本机离线推理，照片永不离机',
+                      style: AppTheme.secondaryMetaStyle.copyWith(
+                        fontSize: 11.4,
+                        color: theme.accent,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      statusText,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: AppTheme.secondaryMetaStyle.copyWith(
+                        fontSize: 11.2,
+                        color: theme.textSecondary,
+                        fontFeatures: ThemeTypography.tabularFigures,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              PureSwitch(
+                switchKey: const Key('settings_offline_vision_switch'),
+                value: enabled,
+                theme: theme,
+                onChanged: _busy
+                    ? null
+                    : (next) {
+                        V3HapticsBridge.trigger('light_tap');
+                        visionService.setEnabled(next);
+                        if (next) {
+                          unawaited(
+                            visionService.scheduleIdleIndexing(
+                              widget.libraryStore,
+                              widget.interactionStore,
+                            ),
+                          );
+                        }
+                      },
+              ),
+            ],
+          ),
+          if (enabled && progress.totalCount > 0) ...<Widget>[
+            const SizedBox(height: 9),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(99),
+              child: Container(
+                height: 4.5,
+                color: theme.surfaceSecondary,
+                alignment: Alignment.centerLeft,
+                child: FractionallySizedBox(
+                  widthFactor: progress.fraction,
+                  child: Container(color: theme.accent),
+                ),
+              ),
+            ),
+          ],
+          const SizedBox(height: 9),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: SpringPressable(
+              key: const Key('settings_rebuild_vision_index_btn'),
+              onTap: _busy || !enabled
+                  ? null
+                  : () {
+                      V3HapticsBridge.trigger('light_tap');
+                      _showToast(
+                        '已启动本机离线重建智能与搜索索引',
+                        icon: Icons.auto_awesome_outlined,
+                      );
+                      unawaited(
+                        visionService.scheduleIdleIndexing(
+                          widget.libraryStore,
+                          widget.interactionStore,
+                          forceReindex: true,
+                        ),
+                      );
+                    },
+              borderRadius: 999,
+              rippleColor: theme.accent,
+              child: Opacity(
+                opacity: (_busy || !enabled) ? 0.45 : 1.0,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 11,
+                    vertical: 5.5,
+                  ),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(999),
+                    color: theme.surfaceSecondary,
+                    border: Border.all(
+                      color: theme.cardBorderColor,
+                      width: theme.cardBorderWidth,
+                    ),
+                  ),
+                  child: Text(
+                    '一键重建索引',
+                    style: ThemeTypography.metaStyle(
+                      color: theme.textPrimary,
+                      fontSize: 11.4,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }

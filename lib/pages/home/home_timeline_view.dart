@@ -414,6 +414,8 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
                   Icon(
                     switch (timelineFilter) {
                       TimelineFilter.all => Icons.photo_outlined,
+                      TimelineFilter.coupleTogether =>
+                        Icons.people_outline_rounded,
                       TimelineFilter.motion => Icons.motion_photos_on_rounded,
                       TimelineFilter.still => Icons.photo_camera_outlined,
                       TimelineFilter.hearts ||
@@ -433,12 +435,17 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
                     ),
                   ),
                   if (timelineFilter == TimelineFilter.motion ||
-                      timelineFilter == TimelineFilter.still) ...<Widget>[
+                      timelineFilter == TimelineFilter.still ||
+                      timelineFilter == TimelineFilter.coupleTogether) ...<Widget>[
                     const SizedBox(height: 6),
                     Text(
-                      timelineFilter == TimelineFilter.motion
-                          ? '导入实况照片或动图后，会动的瞬间将自动归类于此'
-                          : '当前影集中尚未包含静态照片记录',
+                      switch (timelineFilter) {
+                        TimelineFilter.coupleTogether =>
+                          '离线智能识图完成分析后，双人同框照将自动汇聚于此',
+                        TimelineFilter.motion =>
+                          '导入实况照片或动图后，会动的瞬间将自动归类于此',
+                        _ => '当前影集中尚未包含静态照片记录',
+                      },
                       textAlign: TextAlign.center,
                       style: AppTheme.secondaryMetaStyle.copyWith(
                         fontSize: 12.5,

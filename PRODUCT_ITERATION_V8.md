@@ -154,6 +154,7 @@ flowchart LR
 - **Dart 层**：
   - `PhotoItem` 新增可选字段 `autoTags`、`mutedAutoTags`、`faceCount`、`aiModelVersion`。
   - `lib/models/vision_cluster_model.dart`、`lib/services/offline_vision_service.dart`、`lib/pages/vision_cluster_page.dart`：支持聚落详情浏览、长按误识图「移出此分类」永久写入 `mutedAutoTags`；搜索页空态展示 8 大聚落横滑卡（隐藏 0 张类目）；「照片」Tab 筛选栏增「双人合照」；设置页提供「离线智能识图」开关、进度条与重建入口。
+  - **新增「扫描今日拍摄 & AI 智能分类选图」**（`lib/pages/today_capture_scan_page.dart` + `LocalMediaGalleryController.listMediaInRange`）：底部 `(+)` 抽屉新增一级入口「扫描今日拍摄」，一键扫描手机当天（支持切换「今日 / 近 3 天」与「隐藏截屏」）拍摄的照片，离线调用 ML Kit 实时识别并按 8 大聚落 + 其他瞬间自动分类（带每类张数、`LIVE`/`GIF`/`WEBP`/`APNG` 动图角标与「已收录」防重标记），支持按分类一键全选或勾选后底栏直选目标相册一步导入（并将已算好的 AI 标签与人脸数一并写入 `PhotoItem`）。
   - **隐私隔离**：严禁对暗室或回收站照片建索引；照片软删或移入暗室时立即从 `withyou_index.db` 剔除。
 
 #### 模块 B：「恋爱 100 件小事」照片点亮成就墙

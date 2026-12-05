@@ -71,6 +71,7 @@ class MainActivity : FlutterFragmentActivity() {
     private val localGallery by lazy { LocalMediaGalleryController(this) }
     private val ritualsWidget by lazy { RitualsWidgetController(this, storageGate) }
     private val overlayCamera by lazy { OverlayCameraController(this, storageGate) }
+    private val offlineVision by lazy { OfflineVisionIndexController(this) }
     private val audioImport by lazy {
         AudioImportController(this) { block -> storageGate.withSharedAccess(block) }
     }
@@ -84,6 +85,7 @@ class MainActivity : FlutterFragmentActivity() {
             onClearThumbCache = {
                 MediaFingerprintAndThumbEngine.clearThumbCache(this)
                 ritualsWidget.onBackupRestored()
+                offlineVision.clearSearchIndex()
             },
             onVaultReplaced = { runOnUiThread { vaultController.onVaultReplacedByBackupRestore() } },
         )
@@ -154,6 +156,7 @@ class MainActivity : FlutterFragmentActivity() {
                     if (outcome.handled) {
                         MediaFingerprintAndThumbEngine.clearThumbCache(appContext)
                         WithYouWidgetRenderer.clearWidgetThumbs(appContext)
+                        try { appContext.deleteDatabase(LibrarySearchIndexDb.DB_NAME) } catch (_: Exception) {}
                     }
                     if (outcome.status == BackupArchiveEngine.TxRecoveryStatus.ROLLBACK_INCOMPLETE) {
                         ErrorClassifier.DiagnosticRing.record(
@@ -585,6 +588,9 @@ class MainActivity : FlutterFragmentActivity() {
         }
         MethodChannel(messenger, RitualsWidgetController.METHOD_CHANNEL).setMethodCallHandler { call, result ->
             ritualsWidget.onMethodCall(call, result)
+        }
+        MethodChannel(messenger, OfflineVisionIndexController.METHOD_CHANNEL).setMethodCallHandler { call, result ->
+            offlineVision.onMethodCall(call, result)
         }
         overlayCamera.attachTextureRegistry(flutterEngine.renderer)
         MethodChannel(messenger, OverlayCameraController.METHOD_CHANNEL).setMethodCallHandler { call, result ->
@@ -1123,6 +1129,7 @@ class MainActivity : FlutterFragmentActivity() {
         backupArchive.onHostResumed()
         postcardExport.onHostResumed()
         vaultController.onAppResumed()
+        offlineVision.onHostResumed()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -1144,6 +1151,7 @@ class MainActivity : FlutterFragmentActivity() {
         interruptPlayback()
         motionPlayer?.pauseActive()
         overlayCamera.onHostPaused()
+        offlineVision.onHostPaused()
         mediaImport.onHostPaused()
         audioImport.onHostPaused()
         backupArchive.onHostPaused()
@@ -1167,6 +1175,7 @@ class MainActivity : FlutterFragmentActivity() {
         localGallery.dispose()
         ritualsWidget.dispose()
         overlayCamera.dispose()
+        offlineVision.dispose()
         audioImport.dispose()
         postcardExport.dispose()
         backupArchive.dispose()

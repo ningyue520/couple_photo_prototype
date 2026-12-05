@@ -4,13 +4,14 @@ import 'dart:convert';
 import 'dart:io' show Platform;
 import 'dart:isolate';
 
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart' show kIsWeb, listEquals;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
 import '../models/anniversary_item.dart';
 import '../models/trash_item_model.dart';
+import '../models/vision_cluster_model.dart';
 import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../utils/image_providers.dart';
@@ -1556,6 +1557,157 @@ class AlbumLibraryStore extends ChangeNotifier {
         _motionPhotoEntriesCache = List<LibraryPhotoEntry>.unmodifiable(copy);
       }
     }
+  }
+
+  /// 批量原地回填端侧离线识图结果（节流落盘且绝不清空排序缓存与胶囊缓存）。
+  int applyPhotoVisionResults(
+    Map<String, ({List<String> autoTags, int faceCount, int? modelVersion})>
+    resultsByPhotoId, {
+    bool notify = true,
+  }) {
+    if (resultsByPhotoId.isEmpty) return 0;
+    var updatedCount = 0;
+    for (var albumIdx = 0; albumIdx < _albums.length; albumIdx++) {
+      final album = _albums[albumIdx];
+      List<PhotoItem>? nextPhotos;
+      final updatedPhotosInAlbum = <PhotoItem>[];
+      for (var photoIdx = 0; photoIdx < album.photos.length; photoIdx++) {
+        final photo = album.photos[photoIdx];
+        final incoming = resultsByPhotoId[photo.id];
+        if (incoming == null) continue;
+        final normalizedTags = <String>{};
+        for (final rawTag in incoming.autoTags) {
+          final cleaned = rawTag.trim();
+          if (cleaned.isEmpty) continue;
+          final resolved = VisionCategory.fromTag(cleaned);
+          normalizedTags.add(resolved?.storageKey ?? cleaned.toLowerCase());
+        }
+        if (incoming.faceCount >= 2) {
+          normalizedTags.add(VisionCategory.couple.storageKey);
+        }
+        final nextTagList = List<String>.unmodifiable(normalizedTags);
+        final nextModelVersion = incoming.modelVersion ?? photo.aiModelVersion;
+        final changed =
+            !listEquals(photo.autoTags, nextTagList) ||
+            photo.faceCount != incoming.faceCount ||
+            photo.aiModelVersion != nextModelVersion;
+        if (!changed) continue;
+        nextPhotos ??= List<PhotoItem>.of(album.photos);
+        final updatedPhoto = photo.copyWith(
+          autoTags: nextTagList,
+          faceCount: incoming.faceCount,
+          aiModelVersion: nextModelVersion,
+        );
+        nextPhotos[photoIdx] = updatedPhoto;
+        updatedPhotosInAlbum.add(updatedPhoto);
+        updatedCount++;
+      }
+      if (nextPhotos != null) {
+        final updatedAlbum = album.copyWith(
+          photos: List<PhotoItem>.unmodifiable(nextPhotos),
+        );
+        _albums[albumIdx] = updatedAlbum;
+        for (final p in updatedPhotosInAlbum) {
+          _syncAlbumPaletteSnapshotInPlace(updatedAlbum, p);
+        }
+      }
+    }
+    if (updatedCount > 0) {
+      _scheduleWrite();
+      if (notify && !_disposed) {
+        super.notifyListeners();
+      }
+    }
+    return updatedCount;
+  }
+
+  /// 将单张照片从指定 AI 视觉分类永久移出（写入 `mutedAutoTags`）。
+  bool mutePhotoAutoTag(String albumId, String photoId, String tag) {
+    final cleanTag =
+        VisionCategory.fromTag(tag)?.storageKey ?? tag.trim().toLowerCase();
+    if (cleanTag.isEmpty) return false;
+    final albumIdx = _albums.indexWhere((a) => a.albumId == albumId);
+    if (albumIdx < 0) return false;
+    final album = _albums[albumIdx];
+    final photoIdx = album.photos.indexWhere((p) => p.id == photoId);
+    if (photoIdx < 0) return false;
+    final photo = album.photos[photoIdx];
+    if (photo.mutedAutoTags.contains(cleanTag)) return false;
+
+    final nextMuted = List<String>.unmodifiable(<String>[
+      ...photo.mutedAutoTags,
+      cleanTag,
+    ]);
+    final updatedPhoto = photo.copyWith(mutedAutoTags: nextMuted);
+    final nextPhotos = List<PhotoItem>.of(album.photos)
+      ..[photoIdx] = updatedPhoto;
+    final updatedAlbum = album.copyWith(
+      photos: List<PhotoItem>.unmodifiable(nextPhotos),
+    );
+    _albums[albumIdx] = updatedAlbum;
+    _syncAlbumPaletteSnapshotInPlace(updatedAlbum, updatedPhoto);
+    _scheduleWrite();
+    if (!_disposed) {
+      super.notifyListeners();
+    }
+    return true;
+  }
+
+  static bool _isPublicSafeAssetPath(String path) {
+    final normalized = path.trim().replaceAll('\\', '/').toLowerCase();
+    if (normalized.isEmpty) return false;
+    return !normalized.contains('/private_vault/') &&
+        !normalized.contains('/vault_media/') &&
+        !normalized.contains('/vault_thumbs/') &&
+        !normalized.endsWith('.wyv');
+  }
+
+  /// 查询命中指定端侧智能视觉聚落的公开活跃照片（严禁包含回收站与暗室）。
+  List<LibraryPhotoEntry> publicPhotosForVisionCategory(
+    VisionCategory category,
+  ) {
+    final trashedIds = _trashItems
+        .expand((item) => item.allPhotos)
+        .map((photo) => photo.id)
+        .toSet();
+    final matched = <LibraryPhotoEntry>[];
+    for (final entry in orderedPhotoEntries) {
+      final p = entry.photo;
+      if (trashedIds.contains(p.id)) continue;
+      if (!_isPublicSafeAssetPath(p.assetPath)) continue;
+      if (p.matchesVisionCategory(category)) {
+        matched.add(entry);
+      }
+    }
+    return List<LibraryPhotoEntry>.unmodifiable(matched);
+  }
+
+  /// 查询公开活跃照片中的「双人合照」（严禁包含回收站与暗室）。
+  List<LibraryPhotoEntry> publicCouplePhotos() =>
+      publicPhotosForVisionCategory(VisionCategory.couple);
+
+  /// 聚合 8 大视觉聚落的公开活跃照片列表（仅返回非空聚落，供搜索空态横滑卡展示）。
+  Map<VisionCategory, List<LibraryPhotoEntry>> publicVisionClusters() {
+    final trashedIds = _trashItems
+        .expand((item) => item.allPhotos)
+        .map((photo) => photo.id)
+        .toSet();
+    final buckets = <VisionCategory, List<LibraryPhotoEntry>>{};
+    for (final entry in orderedPhotoEntries) {
+      final p = entry.photo;
+      if (trashedIds.contains(p.id)) continue;
+      if (!_isPublicSafeAssetPath(p.assetPath)) continue;
+      for (final cat in VisionCategory.values) {
+        if (p.matchesVisionCategory(cat)) {
+          buckets.putIfAbsent(cat, () => <LibraryPhotoEntry>[]).add(entry);
+        }
+      }
+    }
+    return Map<VisionCategory, List<LibraryPhotoEntry>>.unmodifiable(
+      buckets.map(
+        (key, value) => MapEntry(key, List<LibraryPhotoEntry>.unmodifiable(value)),
+      ),
+    );
   }
 
   Future<int> _runPaletteHydrationPass({

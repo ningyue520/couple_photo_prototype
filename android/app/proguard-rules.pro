@@ -27,6 +27,26 @@
 -keep class com.withyou.couple_photo_prototype.WithYouWidget4x4Provider { *; }
 -keep class com.withyou.couple_photo_prototype.OverlayCameraController { *; }
 -keep class com.withyou.couple_photo_prototype.OverlayComposeEngine { *; }
+-keep class com.withyou.couple_photo_prototype.OfflineVisionIndexController { *; }
+-keep class com.withyou.couple_photo_prototype.LibrarySearchIndexDb { *; }
+-keep class com.withyou.couple_photo_prototype.VisionLabelMapper { *; }
+-keep class com.withyou.couple_photo_prototype.SearchIndexTokenizer { *; }
+
+# ML Kit Bundled（离线端侧识图 image-labeling:17.0.9 + face-detection:16.1.7）与 TFLite / VKP / ComponentRegistrar 反射保活
+-keep class com.google.mlkit.** { *; }
+-keep class com.google.android.odml.** { *; }
+-keep class com.google.android.gms.internal.mlkit_** { *; }
+-keep class com.google.android.libraries.vision.** { *; }
+-keep class com.google.android.libraries.barhopper.** { *; }
+-keep class com.google.firebase.components.** { *; }
+-keep class * implements com.google.firebase.components.ComponentRegistrar { *; }
+-keep class org.tensorflow.lite.** { *; }
+-keep class com.google.android.gms.tasks.** { *; }
+-dontwarn com.google.mlkit.**
+-dontwarn com.google.android.gms.internal.mlkit_**
+-dontwarn com.google.android.libraries.vision.**
+-dontwarn org.tensorflow.lite.**
+-dontwarn com.google.firebase.components.**
 
 # AndroidX CameraX 1.4.2 反射入口与 Camera2 配置保活（严防 R8 Full Mode 裁删 DefaultProvider 构造器）
 -keep class androidx.camera.core.CameraXConfig$Provider { *; }

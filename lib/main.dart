@@ -8,6 +8,7 @@ import 'pages/home_shell_page.dart';
 import 'services/album_library_store.dart';
 import 'services/media_import_service.dart';
 import 'services/memory_interaction_store.dart';
+import 'services/offline_vision_service.dart';
 import 'services/photo_warmup_service.dart';
 import 'services/rituals_store.dart';
 import 'services/vault_store.dart';
@@ -104,6 +105,11 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
       if (_disposed || _isStorageFrozen) return;
       unawaited(
         _ritualsStore.syncFromLibrary(_libraryStore).catchError((Object _) {}),
+      );
+      unawaited(
+        OfflineVisionService.instance
+            .syncSearchIndex(_libraryStore, _interactionStore)
+            .catchError((Object _) => (ok: false, indexedCount: 0, engine: 'plain')),
       );
     });
   }
@@ -222,6 +228,15 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     try {
       await _libraryStore.upgradeLegacyPalettes();
     } catch (_) {}
+
+    if (!mounted || _disposed || _isStorageFrozen) return;
+
+    // 7. 空闲期低优调度 100% 离线端侧识图与原生 SQLite WAL/FTS 检索索引（严禁触碰回收站与暗室）。
+    unawaited(
+      OfflineVisionService.instance
+          .scheduleIdleIndexing(_libraryStore, _interactionStore)
+          .catchError((Object _) {}),
+    );
   }
 
   @override
@@ -232,10 +247,11 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
       case AppLifecycleState.detached:
         _savePendingState();
         unawaited(_vaultStore.onAppBackgrounded());
+        unawaited(OfflineVisionService.instance.pause());
       case AppLifecycleState.inactive:
+        break;
       case AppLifecycleState.resumed:
-        // 不在 inactive 触发重锁：系统 BiometricPrompt 透明窗或下拉通知栏均会进入 inactive，
-        // 避免指纹解锁瞬间自杀取消；多任务切换预览由原生 FLAG_SECURE 系统级黑屏保护。
+        unawaited(OfflineVisionService.instance.resume());
         break;
     }
   }

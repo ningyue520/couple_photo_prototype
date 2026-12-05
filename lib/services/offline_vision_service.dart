@@ -1,0 +1,465 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+
+import '../models/album_model.dart';
+import '../models/vision_cluster_model.dart';
+import 'album_library_store.dart';
+import 'diagnostic_log_service.dart';
+import 'memory_interaction_store.dart';
+
+/// 100% 离线端侧智能识图（ML Kit Bundled）与原生 SQLite WAL/FTS 中文检索桥接服务。
+///
+/// 通道：`couple_photo_prototype/vision_index`
+/// - `analyzeBatch({items, modelVersion})` -> `{results, supported}`（兼容私有路径与 `content://` URI）
+/// - `pauseAnalysis` / `resumeAnalysis` -> `{ok}`
+/// - `syncSearchIndex({upserts, removePhotoIds, rebuildAll})` -> `{ok, indexedCount, engine}`
+/// - `querySearchIndex({query, limit})` -> `{matches, engine}`
+class OfflineVisionService {
+  OfflineVisionService({MethodChannel? channel})
+    : _channel = channel ?? _defaultChannel;
+
+  static const MethodChannel _defaultChannel = MethodChannel(
+    'couple_photo_prototype/vision_index',
+  );
+  static const int currentModelVersion = 1;
+  static const int _batchSize = 6;
+
+  static final OfflineVisionService instance = OfflineVisionService();
+
+  final MethodChannel _channel;
+
+  final ValueNotifier<bool> enabledNotifier = ValueNotifier<bool>(true);
+  final ValueNotifier<VisionIndexProgress> progressNotifier =
+      ValueNotifier<VisionIndexProgress>(VisionIndexProgress.idle);
+  final ValueNotifier<bool> isRunningNotifier = ValueNotifier<bool>(false);
+
+  bool _paused = false;
+  int _runEpoch = 0;
+
+  bool get isEnabled => enabledNotifier.value;
+  bool get isPaused => _paused;
+  bool get isRunning => isRunningNotifier.value;
+
+  /// 开启或关闭离线智能识图（关闭时立即中止在途推理队列）。
+  void setEnabled(bool enabled) {
+    if (enabledNotifier.value == enabled) return;
+    enabledNotifier.value = enabled;
+    if (!enabled) {
+      _runEpoch++;
+      isRunningNotifier.value = false;
+      unawaited(pause());
+    }
+  }
+
+  /// 暂停后台离线推理队列（如快速滑动、回忆剧场播放或切后台时调用）。
+  Future<bool> pause() async {
+    _paused = true;
+    progressNotifier.value = progressNotifier.value.copyWith(isPaused: true);
+    return _invokeOk('pauseAnalysis');
+  }
+
+  /// 恢复后台离线推理队列。
+  Future<bool> resume() async {
+    _paused = false;
+    progressNotifier.value = progressNotifier.value.copyWith(isPaused: false);
+    return _invokeOk('resumeAnalysis');
+  }
+
+  /// 批量离线分析给定媒体条目（兼容应用私有路径与手机相册 `content://` URI）。
+  Future<({List<PhotoVisionResult> results, bool supported})> analyzeMediaItems(
+    List<({String photoId, String path, bool isAnimated})> items, {
+    int modelVersion = currentModelVersion,
+  }) async {
+    final safePayload = <Map<String, dynamic>>[];
+    for (final item in items) {
+      final id = item.photoId.trim();
+      final path = item.path.trim();
+      if (id.isEmpty || path.isEmpty) continue;
+      if (!_isPublicAnalyzablePath(path)) continue;
+      safePayload.add(<String, dynamic>{
+        'photoId': id,
+        'path': path,
+        'isAnimated': item.isAnimated,
+      });
+    }
+    if (safePayload.isEmpty) {
+      return (results: const <PhotoVisionResult>[], supported: true);
+    }
+
+    try {
+      final raw = await _channel.invokeMethod<Object?>(
+        'analyzeBatch',
+        <String, dynamic>{
+          'items': safePayload,
+          'modelVersion': modelVersion,
+        },
+      );
+      if (raw is! Map) {
+        return (results: const <PhotoVisionResult>[], supported: false);
+      }
+      final supported = raw['supported'] is bool
+          ? raw['supported'] as bool
+          : true;
+      final rawResults = raw['results'];
+      final parsed = rawResults is List
+          ? rawResults
+                .map(PhotoVisionResult.fromRaw)
+                .whereType<PhotoVisionResult>()
+                .toList(growable: false)
+          : const <PhotoVisionResult>[];
+      return (
+        results: List<PhotoVisionResult>.unmodifiable(parsed),
+        supported: supported,
+      );
+    } on MissingPluginException {
+      return (results: const <PhotoVisionResult>[], supported: false);
+    } on PlatformException catch (error) {
+      DiagnosticLogService.instance.record(
+        module: 'offline_vision',
+        action: 'analyze_batch',
+        code: DiagnosticLogService.sanitizeToken(
+          error.code,
+          fallback: 'vision_unavailable',
+        ),
+      );
+      return (results: const <PhotoVisionResult>[], supported: false);
+    } on TypeError {
+      return (results: const <PhotoVisionResult>[], supported: false);
+    }
+  }
+
+  /// 在应用空闲期分批执行公开活跃相册的离线端侧识图，并同步刷新 SQLite 检索索引。
+  /// 严禁触碰回收站与暗室照片；支持 `pause()` 让步与老机 `supported=false` 优雅停机。
+  Future<void> scheduleIdleIndexing(
+    AlbumLibraryStore libraryStore,
+    MemoryInteractionStore interactionStore, {
+    bool forceReindex = false,
+  }) async {
+    if (!enabledNotifier.value || libraryStore.isStorageFrozen) return;
+    if (isRunningNotifier.value && !forceReindex) return;
+
+    final epoch = ++_runEpoch;
+    final candidates = _collectPublicActiveEntries(libraryStore);
+    final pending = candidates
+        .where((entry) {
+          final photo = entry.photo;
+          if (!photo.isLocalFile) return false;
+          if (forceReindex) return true;
+          return (photo.aiModelVersion ?? 0) < currentModelVersion;
+        })
+        .toList(growable: false);
+
+    final alreadyDone = candidates.length - pending.length;
+    progressNotifier.value = progressNotifier.value.copyWith(
+      indexedCount: alreadyDone,
+      totalCount: candidates.length,
+      isPaused: _paused,
+    );
+
+    if (pending.isEmpty) {
+      await syncSearchIndex(libraryStore, interactionStore);
+      return;
+    }
+
+    isRunningNotifier.value = true;
+    var processed = alreadyDone;
+    var anyUpdated = false;
+    try {
+      for (var start = 0; start < pending.length; start += _batchSize) {
+        if (epoch != _runEpoch ||
+            !enabledNotifier.value ||
+            libraryStore.isStorageFrozen) {
+          break;
+        }
+        if (_paused) {
+          progressNotifier.value = progressNotifier.value.copyWith(
+            indexedCount: processed,
+            totalCount: candidates.length,
+            isPaused: true,
+          );
+          break;
+        }
+
+        final end = (start + _batchSize).clamp(0, pending.length);
+        final chunk = pending.sublist(start, end);
+        final batchReq = chunk
+            .map(
+              (entry) => (
+                photoId: entry.photo.id,
+                path: entry.photo.assetPath,
+                isAnimated: entry.photo.isAnimatedImage,
+              ),
+            )
+            .toList(growable: false);
+
+        final response = await analyzeMediaItems(
+          batchReq,
+          modelVersion: currentModelVersion,
+        );
+        if (epoch != _runEpoch) break;
+
+        if (!response.supported) {
+          progressNotifier.value = progressNotifier.value.copyWith(
+            isSupported: false,
+            indexedCount: processed,
+            totalCount: candidates.length,
+          );
+          break;
+        }
+
+        final updateMap =
+            <String, ({List<String> autoTags, int faceCount, int? modelVersion})>{};
+        var skippedBatch = false;
+        for (final item in response.results) {
+          if (item.skipped) {
+            skippedBatch = true;
+            continue;
+          }
+          updateMap[item.photoId] = (
+            autoTags: item.autoTags,
+            faceCount: item.faceCount,
+            modelVersion: currentModelVersion,
+          );
+        }
+
+        if (updateMap.isNotEmpty) {
+          final updated = libraryStore.applyPhotoVisionResults(updateMap);
+          if (updated > 0) {
+            anyUpdated = true;
+          }
+        }
+
+        processed = (processed + updateMap.length).clamp(0, candidates.length);
+        progressNotifier.value = progressNotifier.value.copyWith(
+          indexedCount: processed,
+          totalCount: candidates.length,
+          isPaused: skippedBatch || _paused,
+          isSupported: true,
+        );
+
+        if (skippedBatch) {
+          // 低电量或系统暂停信号触发自动让步
+          break;
+        }
+
+        // 每批间让步主线程，保证 120Hz 滑动流畅
+        if (end < pending.length) {
+          await Future<void>.delayed(const Duration(milliseconds: 60));
+        }
+      }
+
+      if (epoch == _runEpoch && (anyUpdated || forceReindex)) {
+        await syncSearchIndex(
+          libraryStore,
+          interactionStore,
+          rebuildAll: forceReindex,
+        );
+      }
+    } finally {
+      if (epoch == _runEpoch) {
+        isRunningNotifier.value = false;
+      }
+    }
+  }
+
+  /// 将公开活跃相册照片与悄悄话同步写入原生 SQLite WAL/FTS 检索库（严禁写入暗室与回收站）。
+  Future<({bool ok, int indexedCount, String engine})> syncSearchIndex(
+    AlbumLibraryStore libraryStore,
+    MemoryInteractionStore interactionStore, {
+    bool rebuildAll = false,
+    Iterable<String> removePhotoIds = const <String>[],
+  }) async {
+    final entries = _collectPublicActiveEntries(libraryStore);
+    final upserts = <Map<String, dynamic>>[];
+    for (final entry in entries) {
+      final p = entry.photo;
+      final whispers = interactionStore.whispersFor(p);
+      final whispersText = whispers
+          .map((w) => w.text.trim())
+          .where((t) => t.isNotEmpty)
+          .join(' ');
+      final autoTagsText = _buildSearchableAutoTagsText(p);
+      upserts.add(<String, dynamic>{
+        'photoId': p.id,
+        'albumId': entry.album.albumId,
+        'dateLabel': p.dateLabel,
+        'takenAtMs': p.effectiveTakenAtMs,
+        'caption': p.caption,
+        'location': p.location,
+        'weatherTag': p.weatherTag,
+        'whispersText': whispersText,
+        'autoTagsText': autoTagsText,
+        'faceCount': p.faceCount ?? 0,
+        if (p.sha256 != null && p.sha256!.isNotEmpty) 'sha256': p.sha256,
+        if (p.dHash != null && p.dHash!.isNotEmpty) 'dHash': p.dHash,
+      });
+    }
+
+    final trashedIds = libraryStore.trashItems
+        .expand((e) => e.allPhotos)
+        .map((p) => p.id)
+        .where((id) => id.isNotEmpty);
+    final removals = <String>{...removePhotoIds, ...trashedIds}
+        .where((id) => id.trim().isNotEmpty)
+        .toList(growable: false);
+
+    try {
+      final raw = await _channel.invokeMethod<Object?>(
+        'syncSearchIndex',
+        <String, dynamic>{
+          'upserts': upserts,
+          'removePhotoIds': removals,
+          'rebuildAll': rebuildAll,
+        },
+      );
+      if (raw is! Map) {
+        return (ok: false, indexedCount: 0, engine: 'plain');
+      }
+      final ok = raw['ok'] == true;
+      final rawCount = raw['indexedCount'];
+      final indexedCount = rawCount is num && rawCount.isFinite && rawCount >= 0
+          ? rawCount.toInt()
+          : upserts.length;
+      final engine = raw['engine']?.toString().trim().isNotEmpty == true
+          ? raw['engine'].toString().trim()
+          : 'plain';
+      progressNotifier.value = progressNotifier.value.copyWith(
+        searchEngine: engine,
+      );
+      return (ok: ok, indexedCount: indexedCount, engine: engine);
+    } on MissingPluginException {
+      return (ok: false, indexedCount: 0, engine: 'plain');
+    } on PlatformException {
+      return (ok: false, indexedCount: 0, engine: 'plain');
+    } on TypeError {
+      return (ok: false, indexedCount: 0, engine: 'plain');
+    }
+  }
+
+  /// 照片删除或移入暗室时立即从原生 SQLite 索引库彻底剔除。
+  Future<bool> removePhotosFromIndex(Iterable<String> photoIds) async {
+    final ids = photoIds
+        .map((id) => id.trim())
+        .where((id) => id.isNotEmpty)
+        .toSet()
+        .toList(growable: false);
+    if (ids.isEmpty) return true;
+    try {
+      final raw = await _channel.invokeMethod<Object?>(
+        'syncSearchIndex',
+        <String, dynamic>{
+          'upserts': const <Map<String, dynamic>>[],
+          'removePhotoIds': ids,
+          'rebuildAll': false,
+        },
+      );
+      return raw is Map && raw['ok'] == true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    } on TypeError {
+      return false;
+    }
+  }
+
+  /// 调用原生 SQLite WAL + FTS5/FTS4/普通表中文 2-gram 毫秒级检索。
+  Future<List<SearchIndexMatch>> querySearchIndex(
+    String query, {
+    int limit = 60,
+  }) async {
+    final cleanQuery = query.trim();
+    if (cleanQuery.isEmpty) return const <SearchIndexMatch>[];
+    try {
+      final raw = await _channel.invokeMethod<Object?>(
+        'querySearchIndex',
+        <String, dynamic>{
+          'query': cleanQuery,
+          'limit': limit.clamp(1, 200),
+        },
+      );
+      if (raw is! Map) return const <SearchIndexMatch>[];
+      final engine = raw['engine']?.toString().trim();
+      if (engine != null && engine.isNotEmpty) {
+        progressNotifier.value = progressNotifier.value.copyWith(
+          searchEngine: engine,
+        );
+      }
+      final rawMatches = raw['matches'];
+      if (rawMatches is! List) return const <SearchIndexMatch>[];
+      return List<SearchIndexMatch>.unmodifiable(
+        rawMatches
+            .map(SearchIndexMatch.fromRaw)
+            .whereType<SearchIndexMatch>(),
+      );
+    } on MissingPluginException {
+      return const <SearchIndexMatch>[];
+    } on PlatformException {
+      return const <SearchIndexMatch>[];
+    } on TypeError {
+      return const <SearchIndexMatch>[];
+    }
+  }
+
+  Future<bool> _invokeOk(String method) async {
+    try {
+      final raw = await _channel.invokeMethod<Object?>(method);
+      if (raw is bool) return raw;
+      if (raw is Map) return raw['ok'] == true;
+      return false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    } on TypeError {
+      return false;
+    }
+  }
+
+  static List<LibraryPhotoEntry> _collectPublicActiveEntries(
+    AlbumLibraryStore libraryStore,
+  ) {
+    final trashedIds = libraryStore.trashItems
+        .expand((e) => e.allPhotos)
+        .map((p) => p.id)
+        .toSet();
+    final result = <LibraryPhotoEntry>[];
+    for (final entry in libraryStore.orderedPhotoEntries) {
+      final photo = entry.photo;
+      if (trashedIds.contains(photo.id)) continue;
+      if (!_isPublicAnalyzablePath(photo.assetPath)) continue;
+      result.add(entry);
+    }
+    return result;
+  }
+
+  static String _buildSearchableAutoTagsText(PhotoItem photo) {
+    final tokens = <String>{};
+    for (final cat in VisionCategory.values) {
+      if (photo.matchesVisionCategory(cat)) {
+        tokens.add(cat.storageKey);
+        tokens.add(cat.label);
+        tokens.addAll(cat.keywords);
+      }
+    }
+    for (final rawTag in photo.effectiveAutoTags) {
+      tokens.add(rawTag);
+    }
+    return tokens.join(' ');
+  }
+
+  static bool _isPublicAnalyzablePath(String path) {
+    final trimmed = path.trim();
+    if (trimmed.isEmpty) return false;
+    final lower = trimmed.replaceAll('\\', '/').toLowerCase();
+    if (lower.contains('/private_vault/') ||
+        lower.contains('/vault_media/') ||
+        lower.contains('/vault_thumbs/') ||
+        lower.endsWith('.wyv')) {
+      return false;
+    }
+    return true;
+  }
+}

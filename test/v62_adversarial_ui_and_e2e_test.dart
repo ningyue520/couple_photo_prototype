@@ -1143,14 +1143,14 @@ void main() {
 
             expect(find.text('118 / 120'), findsOneWidget);
             expect(
-              find.byKey(const Key('viewer_motion_toggle_btn')).hitTestable(),
-              findsOneWidget,
-              reason: '$label: LIVE 胶囊必须可点击',
+              find.byKey(const Key('viewer_motion_toggle_btn')),
+              findsNothing,
+              reason: '$label: V8.0-M3 彻底移除独立动态播放按钮',
             );
             expect(
-              find.byKey(const Key('viewer_motion_sound_btn')).hitTestable(),
-              findsOneWidget,
-              reason: '$label: 喇叭按钮必须可点击',
+              find.byKey(const Key('viewer_motion_sound_btn')),
+              findsNothing,
+              reason: '$label: V8.0-M3 彻底移除独立静音/声音按钮',
             );
             final moreBtn = find.byIcon(Icons.more_horiz_rounded);
             expect(
@@ -1163,7 +1163,11 @@ void main() {
             await tester.tap(moreBtn);
             await _pumpFrames(tester, 360);
             expect(find.text('生成明信片分享').hitTestable(), findsOneWidget);
+            await tester.ensureVisible(find.text('移动到其他相册'));
+            await _pumpFrames(tester, 120);
             expect(find.text('移动到其他相册').hitTestable(), findsOneWidget);
+            await tester.ensureVisible(find.text('删除这张照片'));
+            await _pumpFrames(tester, 120);
             expect(find.text('删除这张照片').hitTestable(), findsOneWidget);
             // 关闭更多菜单
             Navigator.of(

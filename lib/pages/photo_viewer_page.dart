@@ -15,6 +15,7 @@ import '../services/album_library_store.dart';
 import '../services/diagnostic_log_service.dart';
 import '../services/memory_interaction_store.dart';
 import '../services/motion_player_service.dart';
+import '../services/rituals_store.dart';
 import '../services/sound_service.dart';
 import '../services/tilt_sensor_service.dart';
 import '../services/vault_service.dart';
@@ -28,6 +29,7 @@ import '../widgets/photo_zoom_route.dart';
 import '../widgets/postcard_export_sheet.dart';
 import '../widgets/silk_shader_canvas.dart';
 import '../widgets/sparkle_burst_overlay.dart';
+import 'love_bucket_list_page.dart';
 import 'time_curtain_compare_page.dart';
 import 'time_frame_camera_page.dart';
 import 'vault_gate_page.dart';
@@ -43,6 +45,7 @@ class PhotoViewerPage extends StatefulWidget {
     required this.interactionStore,
     required this.libraryStore,
     required this.thumbnailProviders,
+    this.ritualsStore,
     this.zoomHandle,
     this.hideViewerPhotoNotifier,
     this.hiddenSourcePhotoIdNotifier,
@@ -55,6 +58,7 @@ class PhotoViewerPage extends StatefulWidget {
   final MemoryInteractionStore interactionStore;
   final AlbumLibraryStore libraryStore;
   final Map<String, ImageProvider> thumbnailProviders;
+  final RitualsStore? ritualsStore;
   final PhotoZoomHandle? zoomHandle;
   final ValueListenable<bool>? hideViewerPhotoNotifier;
   final ValueNotifier<String?>? hiddenSourcePhotoIdNotifier;
@@ -192,9 +196,11 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   final SparkleBurstController _sparkleController = SparkleBurstController();
   final GlobalKey _heartButtonKey = GlobalKey();
   final TextEditingController _whisperController = TextEditingController();
+  final FocusNode _whisperFocusNode = FocusNode();
 
   Timer? _flipPeekTimer;
   Offset? _doubleTapGlobalPos;
+  int _lastDoubleTapHeartMs = 0;
 
   late int _currentIndex;
   int _lastPageDirection = 1;
@@ -228,9 +234,11 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   bool _pinchStartedUnzoomed = false;
   double _pinchMinScaleReached = 1.0;
 
-  // 仙女棒星轨节流记数状态
+  // 仙女棒星轨节流记数状态与长按实况/动图重播状态
   Offset? _lastWandHeartPos;
   int _lastWandHeartMs = 0;
+  bool _isLongPressReplayingMotion = false;
+  int _animatedImageReplayGen = 0;
 
   List<LibraryPhotoEntry> get _liveEntries {
     // 跟随仓库同步最新元数据与删除变化
@@ -297,6 +305,13 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       _precacheNeighbors(_currentIndex);
       _scheduleFlipPeekIfNeeded();
       _maybeAutoPlayCurrentLivePhoto();
+      if (!_isRouteHidingNotifier.value &&
+          !_motionState.value.isLivePlaying &&
+          _currentPhotoOrNull()?.isLivePhoto == true) {
+        _scheduleAutoPlayCurrentLivePhoto(
+          delay: const Duration(milliseconds: 60),
+        );
+      }
     });
   }
 
@@ -368,6 +383,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     _isRouteHidingNotifier.dispose();
     _whisperScrollController.dispose();
     _sparkleController.dispose();
+    _whisperFocusNode.dispose();
     _whisperController.dispose();
     _pageController.dispose();
     clearGestureDetailsCache();
@@ -725,10 +741,10 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       isAnimatedImagePaused: _motionState.value.isAnimatedImagePaused,
     );
 
-    final bool initialMuted = !widget.libraryStore.motionSoundEnabled;
+    // 默认有声直接播放，由系统音量自然控制，画面零多余开关按钮
     final session = await MotionPlayerService.instance.prepare(
       photo.motionVideoPath!,
-      muted: initialMuted,
+      muted: false,
       looping: false,
       ownerToken: _motionOwnerToken,
       motionWidth: photo.motionWidth,
@@ -777,21 +793,6 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       hasFirstFrame: false,
       mountTexture: false,
     );
-
-    // 若 prepare 异步期间用户切换了原声开关，补发最新静音状态后再开始播放
-    final bool latestMuted = !widget.libraryStore.motionSoundEnabled;
-    if (latestMuted != initialMuted) {
-      await MotionPlayerService.instance.setMuted(
-        session.textureId,
-        latestMuted,
-      );
-      if (!mounted || gen != _motionSessionGen) {
-        unawaited(
-          MotionPlayerService.instance.disposeTexture(session.textureId),
-        );
-        return;
-      }
-    }
 
     final started = await MotionPlayerService.instance.play(session.textureId);
     if (!mounted || gen != _motionSessionGen) {
@@ -923,64 +924,47 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     }
   }
 
-  void _handleMotionToggleTap(PhotoItem photo) {
-    if (_isFlipped || _isPopping || _isPullingDown || _isDraggingFlipUp) {
+  void _handleLongPressStart(
+    LongPressStartDetails details,
+    PhotoItem currentPhoto,
+  ) {
+    if (_isFlipped || _isDraggingFlipUp || _isPullingDown || _isPopping) {
       return;
     }
-    V3HapticsBridge.trigger('light_tap');
-    if (photo.isLivePhoto) {
-      final current = _motionState.value;
-      final bool isPlayingThis =
-          current.isLivePlaying && current.photoId == photo.id;
-      if (isPlayingThis) {
-        _stopLivePhotoPlayback(pauseBeforeDispose: true);
-      } else {
-        if (!photo.hasLocalMotionVideo) return;
-        if (_currentImageScale() > 1.04 || _isZoomedNotifier.value) {
-          _gestureKeys[photo.id]?.currentState?.reset();
-          _isZoomedNotifier.value = false;
-        }
-        unawaited(_startLivePhotoPlayback(photo, isManualReplay: true));
+    if (currentPhoto.isMotion) {
+      _isLongPressReplayingMotion = true;
+      V3HapticsBridge.trigger('light_tap');
+      if (_currentImageScale() > 1.04 || _isZoomedNotifier.value) {
+        _gestureKeys[currentPhoto.id]?.currentState?.reset();
+        _isZoomedNotifier.value = false;
       }
-      return;
-    }
-    if (photo.isAnimatedImage) {
-      final reduceMotion = AppMotion.reduceMotionOf(context);
-      if (reduceMotion) return;
-      final bool isCurrentlyPlaying = _shouldPlayAnimatedImage(
-        photo,
-        index: _currentIndex,
-        activeIndex: _currentIndex,
-        isPulling: _isPullingDownNotifier.value,
-        isZoomed: _isZoomedNotifier.value,
-        isRouteHiding: _isRouteHidingNotifier.value,
-        isAppResumed: _isAppResumedNotifier.value,
-        isPausedByUser: _motionState.value.isAnimatedImagePaused,
-        reduceMotion: reduceMotion,
-      );
-      if (isCurrentlyPlaying) {
-        _motionState.value = _motionState.value.copyWith(
-          isAnimatedImagePaused: true,
-        );
-      } else {
-        if (_currentImageScale() > 1.04 || _isZoomedNotifier.value) {
-          _gestureKeys[photo.id]?.currentState?.reset();
-          _isZoomedNotifier.value = false;
-        }
+      if (currentPhoto.isLivePhoto && currentPhoto.hasLocalMotionVideo) {
+        unawaited(_startLivePhotoPlayback(currentPhoto, isManualReplay: true));
+      } else if (currentPhoto.isAnimatedImage) {
         _motionState.value = _motionState.value.copyWith(
           isAnimatedImagePaused: false,
         );
+        setState(() {
+          _animatedImageReplayGen += 1;
+        });
       }
+      return;
     }
+    _isLongPressReplayingMotion = false;
+    _handleWandStart(details);
   }
 
-  void _handleMotionSoundTap() {
-    V3HapticsBridge.trigger('light_tap');
-    final bool enabled = widget.libraryStore.toggleMotionSound();
-    final int? tid = _motionState.value.textureId;
-    if (tid != null) {
-      unawaited(MotionPlayerService.instance.setMuted(tid, !enabled));
+  void _handleLongPressMove(LongPressMoveUpdateDetails details) {
+    if (_isLongPressReplayingMotion) return;
+    _handleWandMove(details);
+  }
+
+  void _handleLongPressEnd() {
+    if (_isLongPressReplayingMotion) {
+      _isLongPressReplayingMotion = false;
+      return;
     }
+    _handleWandEnd();
   }
 
   Rect _currentDisplayImageRect(PhotoItem photo) {
@@ -1004,12 +988,16 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
 
   void _handleDoubleTapHeartAt(Offset origin, PhotoItem photo) {
     if (_isFlipped || _isPopping) return;
-    V3HapticsBridge.trigger('magnetic_snap');
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (nowMs - _lastDoubleTapHeartMs < 180) return;
+    _lastDoubleTapHeartMs = nowMs;
+    V3HapticsBridge.trigger('sparkle_charge');
     SoundService.instance.playSfx(AppSoundEffect.sparkle);
     widget.interactionStore.addHearts(photo.id);
     final theme = AdaptivePhotoTheme.fromPhoto(
       photo,
       atmosphere: widget.libraryStore.themeAtmosphere,
+      themePack: widget.libraryStore.activeThemePack,
     );
     _sparkleController.burstHeartAt(
       origin,
@@ -1579,6 +1567,43 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                     },
                   ),
                   ViewerSheetActionTile(
+                    key: const Key('viewer_light_bucket_tile'),
+                    icon: Icons.checklist_rounded,
+                    label: '点亮恋爱小事',
+                    theme: theme,
+                    onTap: () async {
+                      if (ModalRoute.of(sheetContext)?.isCurrent != true) {
+                        return;
+                      }
+                      Navigator.of(sheetContext).pop();
+                      _stopLivePhotoPlayback(
+                        clearAutoPlayMark: true,
+                        resetAnimatedImagePause: true,
+                      );
+                      final RitualsStore? externalStore = widget.ritualsStore;
+                      final RitualsStore store =
+                          externalStore ?? RitualsStore();
+                      try {
+                        await showBucketQuickLightSheet(
+                          context,
+                          theme: theme,
+                          libraryStore: widget.libraryStore,
+                          ritualsStore: store,
+                          entry: entry,
+                        );
+                      } finally {
+                        if (externalStore == null) {
+                          unawaited(
+                            Future<void>.delayed(
+                              const Duration(milliseconds: 500),
+                              store.dispose,
+                            ),
+                          );
+                        }
+                      }
+                    },
+                  ),
+                  ViewerSheetActionTile(
                     icon: Icons.edit_note_rounded,
                     label: '编辑心情短句与地点',
                     theme: theme,
@@ -2043,43 +2068,43 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
             return RepaintBoundary(
               child: Builder(
                 builder: (backCtx) {
-                  final double keyboardBottom =
-                      MediaQuery.viewInsetsOf(backCtx).bottom;
-                  Widget postcard = FloatingCrystalPostcard(
-                    photo: currentPhoto,
-                    whispers: whispers,
-                    activeAuthor: _activeAuthor,
-                    authorOptions: _authorOptions(),
-                    theme: theme,
-                    tilt: Offset.zero,
-                    textController: _whisperController,
-                    scrollController: _whisperScrollController,
-                    disableListScroll: _isDraggingFlipDown,
-                    onAuthorChanged: (author) {
-                      V3HapticsBridge.trigger('glass_switch');
-                      setState(() => _activeAuthor = author);
-                    },
-                    onSubmit: () => _submitWhisper(currentPhoto),
-                    onFlipBack: () => _snapFlipTo(false),
-                    onExportPostcard: () => showPostcardExportSheet(
-                      context,
-                      entry: currentEntry,
-                      libraryStore: widget.libraryStore,
-                      interactionStore: widget.interactionStore,
-                      theme: theme,
+                  final media = MediaQuery.of(backCtx);
+                  final double keyboardBottom = media.viewInsets.bottom;
+                  // 始终保持固定不变的 MediaQuery -> Padding -> FloatingCrystalPostcard 树拓扑，
+                  // 防止键盘拉起时根节点类型切换触发 TextField 销毁重建导致输入法秒关。
+                  return MediaQuery(
+                    data: keyboardBottom > 0
+                        ? media.removePadding(removeBottom: true)
+                        : media,
+                    child: Padding(
+                      padding: EdgeInsets.only(bottom: keyboardBottom),
+                      child: FloatingCrystalPostcard(
+                        photo: currentPhoto,
+                        whispers: whispers,
+                        activeAuthor: _activeAuthor,
+                        authorOptions: _authorOptions(),
+                        theme: theme,
+                        tilt: Offset.zero,
+                        textController: _whisperController,
+                        focusNode: _whisperFocusNode,
+                        scrollController: _whisperScrollController,
+                        disableListScroll: _isDraggingFlipDown,
+                        onAuthorChanged: (author) {
+                          V3HapticsBridge.trigger('glass_switch');
+                          setState(() => _activeAuthor = author);
+                        },
+                        onSubmit: () => _submitWhisper(currentPhoto),
+                        onFlipBack: () => _snapFlipTo(false),
+                        onExportPostcard: () => showPostcardExportSheet(
+                          context,
+                          entry: currentEntry,
+                          libraryStore: widget.libraryStore,
+                          interactionStore: widget.interactionStore,
+                          theme: theme,
+                        ),
+                      ),
                     ),
                   );
-                  if (keyboardBottom > 0) {
-                    postcard = MediaQuery.removePadding(
-                      context: backCtx,
-                      removeBottom: true,
-                      child: Padding(
-                        padding: EdgeInsets.only(bottom: keyboardBottom),
-                        child: postcard,
-                      ),
-                    );
-                  }
-                  return postcard;
                 },
               ),
             );
@@ -2302,53 +2327,19 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                         ),
                       ),
 
-                      // 顶部极简透明返回、动态控制胶囊、页码与更多管理菜单
+                      // 顶部极净透明返回、页码与更多管理菜单（零多余播放/声音按钮）
                       Positioned(
                         top: 0,
                         left: 0,
                         right: 0,
-                        child: ListenableBuilder(
-                          listenable: _motionControlListenable,
-                          builder: (context, _) {
-                            final isPulling = _isPullingDownNotifier.value;
-                            final motion = _motionState.value;
-                            final bool isMotionPlaying = currentPhoto.isLivePhoto
-                                ? (motion.isLivePlaying &&
-                                      motion.photoId == currentPhoto.id)
-                                : _shouldPlayAnimatedImage(
-                                    currentPhoto,
-                                    index: safeIdx,
-                                    activeIndex: safeIdx,
-                                    isPulling: isPulling,
-                                    isZoomed: _isZoomedNotifier.value,
-                                    isRouteHiding: _isRouteHidingNotifier.value,
-                                    isAppResumed: _isAppResumedNotifier.value,
-                                    isPausedByUser:
-                                        motion.isAnimatedImagePaused,
-                                    reduceMotion: reduceMotion,
-                                  );
+                        child: ValueListenableBuilder<bool>(
+                          valueListenable: _isPullingDownNotifier,
+                          builder: (context, isPulling, _) {
                             return ViewerTopOverlayBar(
                               visible: baseOverlayVisible && !isPulling,
                               isFlipped: _isFlipped,
                               indexText: indexText,
                               theme: theme,
-                              motionBadgeLabel: currentPhoto.isMotion
-                                  ? currentPhoto.motionBadgeLabel
-                                  : null,
-                              isMotionPlaying: isMotionPlaying,
-                              showMotionSoundToggle:
-                                  currentPhoto.isLivePhoto &&
-                                  currentPhoto.hasMotionAudio != false,
-                              motionSoundEnabled:
-                                  widget.libraryStore.motionSoundEnabled,
-                              onMotionToggleTap: currentPhoto.isMotion
-                                  ? () => _handleMotionToggleTap(currentPhoto)
-                                  : null,
-                              onMotionSoundTap:
-                                  currentPhoto.isLivePhoto &&
-                                      currentPhoto.hasMotionAudio != false
-                                  ? _handleMotionSoundTap
-                                  : null,
                               onBackTap: _exitViewerWithCurrentRect,
                               onMoreTap: () =>
                                   _openMoreActions(currentEntry, theme),
@@ -2546,10 +2537,11 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
         _doubleTapGlobalPos ?? MediaQuery.sizeOf(context).center(Offset.zero),
         currentPhoto,
       ),
-      onLongPressStart: _handleWandStart,
-      onLongPressMoveUpdate: _handleWandMove,
-      onLongPressEnd: (_) => _handleWandEnd(),
-      onLongPressCancel: _handleWandEnd,
+      onLongPressStart: (details) =>
+          _handleLongPressStart(details, currentPhoto),
+      onLongPressMoveUpdate: _handleLongPressMove,
+      onLongPressEnd: (_) => _handleLongPressEnd(),
+      onLongPressCancel: _handleLongPressEnd,
       child: NotificationListener<ScrollEndNotification>(
         onNotification: (notification) {
           if (notification.metrics.axis == Axis.horizontal) {
@@ -2596,9 +2588,16 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
               () => GlobalKey<ExtendedImageGestureState>(),
             );
 
-            Widget buildExtendedImage(ImageProvider imageProvider) {
+            Widget buildExtendedImage(
+              ImageProvider imageProvider, {
+              int replayGen = 0,
+            }) {
               return ExtendedImage(
-                key: ValueKey<String>('viewer_img_${photo.id}'),
+                key: ValueKey<String>(
+                  replayGen == 0
+                      ? 'viewer_img_${photo.id}'
+                      : 'viewer_img_${photo.id}_$replayGen',
+                ),
                 extendedImageGestureKey: gestureKey,
                 image: imageProvider,
                 fit: BoxFit.contain,
@@ -2608,6 +2607,12 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                 clearMemoryCacheWhenDispose: false,
                 filterQuality: FilterQuality.medium,
                 semanticLabel: '${photo.timeLabel}，${photo.caption}',
+                // V8.0-M3：彻底将双击替换为「心动点赞 +1」（保留双指捏合放大不变）
+                onDoubleTap: (state) => _handleDoubleTapHeartAt(
+                  state.pointerDownPosition ??
+                      MediaQuery.sizeOf(context).center(Offset.zero),
+                  photo,
+                ),
                 initGestureConfigHandler: (state) {
                   return GestureConfig(
                     minScale: 0.78,
@@ -2686,7 +2691,10 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                           logicalScreenWidth: screenSize.width,
                           devicePixelRatio: devicePixelRatio,
                         );
-                  return buildExtendedImage(provider);
+                  return buildExtendedImage(
+                    provider,
+                    replayGen: shouldAnimate ? _animatedImageReplayGen : 0,
+                  );
                 },
               );
             } else {

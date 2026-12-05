@@ -1,7 +1,9 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../../data/love_bucket_list_catalog.dart';
 import '../../services/album_library_store.dart';
 import '../../services/memory_interaction_store.dart';
+import '../../services/rituals_store.dart';
 import '../../theme/app_motion.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/theme_typography.dart';
@@ -30,6 +32,8 @@ class HomeMomentsTab extends StatefulWidget {
     required this.onOpenWidgetStudio,
     required this.onOpenAnniversaries,
     required this.onScrollDelta,
+    this.ritualsStore,
+    this.onOpenBucketList,
     this.initialFocusMonth,
     this.initialCalendarExpanded = false,
   });
@@ -46,6 +50,8 @@ class HomeMomentsTab extends StatefulWidget {
   final VoidCallback onOpenWidgetStudio;
   final VoidCallback onOpenAnniversaries;
   final void Function(double delta, double pixels) onScrollDelta;
+  final RitualsStore? ritualsStore;
+  final VoidCallback? onOpenBucketList;
   final DateTime? initialFocusMonth;
   final bool initialCalendarExpanded;
 
@@ -472,18 +478,37 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
                       Row(
                         children: <Widget>[
                           Expanded(
-                            child: _MomentsFeatureTile(
-                              tileKey: const Key('moments_card_bucket_list'),
-                              icon: Icons.checklist_rounded,
-                              title: '恋爱 100 件小事',
-                              subtitle: 'M3 解锁 · 照片点亮成就墙',
-                              theme: theme,
-                              isPreview: true,
-                              onTap: () => _showMilestonePreviewToast(
-                                context,
-                                title: '恋爱 100 件小事',
-                                milestone: 'V8.0-M3',
-                              ),
+                            child: AnimatedBuilder(
+                              animation: widget.ritualsStore ?? store,
+                              builder: (context, _) {
+                                final bucketState =
+                                    widget.ritualsStore?.bucketList;
+                                final totalBucket = bucketState == null
+                                    ? LoveBucketCatalog.all.length
+                                    : LoveBucketCatalog.mergedItems(
+                                        bucketState,
+                                      ).length;
+                                final doneBucket = bucketState == null
+                                    ? 0
+                                    : LoveBucketCatalog.mergedItems(bucketState)
+                                          .where(
+                                            (i) =>
+                                                bucketState.isCompleted(i.id),
+                                          )
+                                          .length;
+                                return _MomentsFeatureTile(
+                                  tileKey: const Key('moments_card_bucket_list'),
+                                  icon: Icons.checklist_rounded,
+                                  title: '恋爱 100 件小事',
+                                  subtitle: '已点亮 $doneBucket / $totalBucket · 成就墙',
+                                  theme: theme,
+                                  isPreview: false,
+                                  onTap: () {
+                                    V3HapticsBridge.trigger('light_tap');
+                                    widget.onOpenBucketList?.call();
+                                  },
+                                );
+                              },
                             ),
                           ),
                           const SizedBox(width: 10),
