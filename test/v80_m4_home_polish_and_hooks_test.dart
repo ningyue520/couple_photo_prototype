@@ -822,7 +822,13 @@ void main() {
       await _pumpFrames(tester, 180);
       expect(createSubcatCard, findsOneWidget);
 
-      // 独立渲染 HomeMomentsTab 在 320x568 @1.5x 下含 4 激活格与胶囊重温条零溢出
+      // 独立渲染 HomeMomentsTab 在 320x568 @1.5x 下含 4 激活格与到期胶囊单行轻纸签零溢出
+      await stores.rit.addTimeCapsule(
+        title: '今日到期窄屏压测信',
+        body: '拆封这一刻也能优雅零溢出。',
+        unlockAt: DateTime(now.year, now.month, now.day),
+        createdAt: now.subtract(const Duration(days: 3)),
+      );
       final theme = AdaptivePhotoTheme.fromGalleryTheme(
         themeId: GalleryThemeId.eveningCinema,
       );
@@ -939,14 +945,14 @@ void main() {
   );
 
   testWidgets(
-    '6. #120 月历选中日时光信收敛为单行极净纯色轻纸签：单封直开、同日 3 封严守 1 行汇总并弹窗见全部（含 320x568 @1.5x 零溢出）',
+    '6. #127 方案 2（拆完自动消失）：仅到期未启封显示单行轻纸签、多封收敛弹窗见全部、未到期或全部启封后立即消失（含 320x568 @1.5x 零溢出）',
     (tester) async {
       tester.view.physicalSize = const Size(390, 844);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
 
-      await _runZeroError(tester, 'MomentsDayCapsuleCompactNote', () async {
+      await _runZeroError(tester, 'MomentsDayCapsuleAutoHideAfterOpen', () async {
         final stores = await createStores();
         addTearDown(stores.lib.dispose);
         addTearDown(stores.mem.dispose);
@@ -954,11 +960,14 @@ void main() {
 
         final now = DateTime.now();
         final today = DateTime(now.year, now.month, now.day, 10);
+        final todayDotKey =
+            '${now.year.toString().padLeft(4, '0')}.${now.month.toString().padLeft(2, '0')}.${now.day.toString().padLeft(2, '0')}';
         final openedLog = <TimeCapsuleEntry>[];
 
-        final cap1 = await stores.rit.addTimeCapsule(
-          title: '清晨海风一封信',
-          body: '第一封留在今天的轻声细语。',
+        // 预置 1 封「未到期」时光信（今天写下，未来 20 天后启封）
+        final futureCap = await stores.rit.addTimeCapsule(
+          title: '留给下个月的未到期信',
+          body: '未到期前静静躺在信匣，不占月历底部空间。',
           unlockAt: today.add(const Duration(days: 20)),
           sealStyle: WaxSealStyle.crimsonSea,
           senderLabel: '阿泽',
@@ -998,18 +1007,36 @@ void main() {
           );
         }
 
-        // 1) 仅 1 封时：展示单行轻纸签，无多封汇总条，高度紧凑且点击直开
+        // 1) 仅存在未到期胶囊时：日历日期格微标低调保留，月历底部轻纸签不显示
         await tester.pumpWidget(
           buildMoments(size: const Size(390, 844), textScale: 1.0),
         );
         await _pumpFrames(tester, 360);
 
+        expect(
+          find.byKey(ValueKey<String>('moments_day_capsule_badge_$todayDotKey')),
+          findsOneWidget,
+        );
+        expect(find.byKey(const Key('moments_day_capsule_strip')), findsNothing);
+
+        // 2) 新增 1 封「已到期未启封」时光信：底部立刻出现单行轻纸签且点击直开
+        final due1 = await stores.rit.addTimeCapsule(
+          title: '清晨海风一封信',
+          body: '今天到期的第一封轻声细语。',
+          unlockAt: DateTime(now.year, now.month, now.day),
+          sealStyle: WaxSealStyle.crimsonSea,
+          senderLabel: '阿泽',
+          createdAt: today.subtract(const Duration(days: 5)),
+        );
+        await _pumpFrames(tester, 300);
+
         final singleStrip = find.byKey(const Key('moments_day_capsule_strip'));
         expect(singleStrip, findsOneWidget);
         expect(
-          find.byKey(ValueKey<String>('moments_day_capsule_item_${cap1.id}')),
+          find.byKey(ValueKey<String>('moments_day_capsule_item_${due1.id}')),
           findsOneWidget,
         );
+        expect(find.textContaining('时光信已到期 · 《清晨海风一封信》'), findsOneWidget);
         expect(
           find.byKey(const Key('moments_day_capsule_summary_tile')),
           findsNothing,
@@ -1018,24 +1045,24 @@ void main() {
 
         await tester.tap(singleStrip);
         await _pumpFrames(tester, 180);
-        expect(openedLog.map((e) => e.id), <String>[cap1.id]);
+        expect(openedLog.map((e) => e.id), <String>[due1.id]);
 
-        // 2) 同一天增至 3 封：月历内仍严格收敛为 1 条紧凑汇总纸签，绝不纵向铺 3 条长卡
-        final cap2 = await stores.rit.addTimeCapsule(
+        // 3) 同日增至 3 封「已到期未启封」时光信：月历内仍严格收敛为 1 条紧凑汇总纸签，绝不纵向铺 3 条长卡
+        final due2 = await stores.rit.addTimeCapsule(
           title: '午后咖啡店的约定',
-          body: '第二封留给午后的阳光。',
-          unlockAt: today.subtract(const Duration(hours: 1)),
+          body: '第二封今日到期的信。',
+          unlockAt: DateTime(now.year, now.month, now.day),
           sealStyle: WaxSealStyle.amberHearts,
           senderLabel: '林夕',
-          createdAt: today.add(const Duration(minutes: 5)),
+          createdAt: today.subtract(const Duration(days: 4)),
         );
-        final cap3 = await stores.rit.addTimeCapsule(
+        final due3 = await stores.rit.addTimeCapsule(
           title: '晚霞与晚安手记',
-          body: '第三封写给未来一起看的日落。',
-          unlockAt: today.add(const Duration(days: 60)),
+          body: '第三封今日到期的信。',
+          unlockAt: DateTime(now.year, now.month, now.day),
           sealStyle: WaxSealStyle.pineStar,
           senderLabel: '阿泽',
-          createdAt: today.add(const Duration(minutes: 10)),
+          createdAt: today.subtract(const Duration(days: 3)),
         );
         await _pumpFrames(tester, 300);
 
@@ -1043,23 +1070,22 @@ void main() {
           const Key('moments_day_capsule_summary_tile'),
         );
         expect(summaryTile, findsOneWidget);
-        expect(find.textContaining('这一天有 3 封时光信'), findsOneWidget);
+        expect(find.textContaining('这一天有 3 封时光信待启封'), findsOneWidget);
         expect(tester.getSize(summaryTile).height, lessThanOrEqualTo(52));
-        // 绝不在月历内平铺 3 条单封卡
         expect(
-          find.byKey(ValueKey<String>('moments_day_capsule_item_${cap1.id}')),
+          find.byKey(ValueKey<String>('moments_day_capsule_item_${due1.id}')),
           findsNothing,
         );
         expect(
-          find.byKey(ValueKey<String>('moments_day_capsule_item_${cap2.id}')),
+          find.byKey(ValueKey<String>('moments_day_capsule_item_${due2.id}')),
           findsNothing,
         );
         expect(
-          find.byKey(ValueKey<String>('moments_day_capsule_item_${cap3.id}')),
+          find.byKey(ValueKey<String>('moments_day_capsule_item_${due3.id}')),
           findsNothing,
         );
 
-        // 点击汇总纸签 -> 弹出阳光桌面纯色底部浮层，可见全部 3 封并可点击打开
+        // 点击汇总纸签 -> 弹出纯色底部浮层，仅展示全部 3 封待启封信（不混入未到期信）
         await tester.tap(summaryTile);
         await _pumpFrames(tester, 360);
         expect(
@@ -1068,26 +1094,32 @@ void main() {
         );
         expect(
           find.byKey(
-            ValueKey<String>('moments_day_capsule_sheet_item_${cap1.id}'),
+            ValueKey<String>('moments_day_capsule_sheet_item_${due1.id}'),
           ),
           findsOneWidget,
         );
         expect(
           find.byKey(
-            ValueKey<String>('moments_day_capsule_sheet_item_${cap2.id}'),
+            ValueKey<String>('moments_day_capsule_sheet_item_${due2.id}'),
           ),
           findsOneWidget,
         );
         expect(
           find.byKey(
-            ValueKey<String>('moments_day_capsule_sheet_item_${cap3.id}'),
+            ValueKey<String>('moments_day_capsule_sheet_item_${due3.id}'),
           ),
           findsOneWidget,
+        );
+        expect(
+          find.byKey(
+            ValueKey<String>('moments_day_capsule_sheet_item_${futureCap.id}'),
+          ),
+          findsNothing,
         );
 
         await tester.tap(
           find.byKey(
-            ValueKey<String>('moments_day_capsule_sheet_item_${cap2.id}'),
+            ValueKey<String>('moments_day_capsule_sheet_item_${due2.id}'),
           ),
         );
         await _pumpFrames(tester, 360);
@@ -1095,9 +1127,9 @@ void main() {
           find.byKey(const Key('moments_day_capsules_sheet')),
           findsNothing,
         );
-        expect(openedLog.map((e) => e.id), <String>[cap1.id, cap2.id]);
+        expect(openedLog.map((e) => e.id), <String>[due1.id, due2.id]);
 
-        // 3) 极端窄屏大字（320x568 @1.5x）：汇总纸签与展开浮层均零溢出且可点击
+        // 4) 极端窄屏大字（320x568 @1.5x）：汇总纸签与展开浮层均零溢出且可点击
         tester.view.physicalSize = const Size(320, 568);
         await tester.pumpWidget(
           buildMoments(size: const Size(320, 568), textScale: 1.5),
@@ -1115,18 +1147,44 @@ void main() {
         );
         expect(
           find.byKey(
-            ValueKey<String>('moments_day_capsule_sheet_item_${cap3.id}'),
+            ValueKey<String>('moments_day_capsule_sheet_item_${due3.id}'),
           ),
           findsOneWidget,
         );
 
         await tester.tap(
           find.byKey(
-            ValueKey<String>('moments_day_capsule_sheet_item_${cap3.id}'),
+            ValueKey<String>('moments_day_capsule_sheet_item_${due3.id}'),
           ),
         );
         await _pumpFrames(tester, 360);
-        expect(openedLog.map((e) => e.id), <String>[cap1.id, cap2.id, cap3.id]);
+        expect(openedLog.map((e) => e.id), <String>[due1.id, due2.id, due3.id]);
+
+        // 5) 拆完自动消失：先启封 2 封（含正常启封 opened 与提前启封 openedEarly）-> 自动收敛回单封轻纸签；
+        //    再启封最后 1 封 -> 全部到期胶囊启封完毕后底部轻纸签立即自动消失，日历微标仍低调保留！
+        await stores.rit.openTimeCapsule(due1.id, now: today);
+        await stores.rit.openTimeCapsule(due2.id, early: true, now: today);
+        await _pumpFrames(tester, 300);
+        expect(
+          find.byKey(const Key('moments_day_capsule_summary_tile')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(ValueKey<String>('moments_day_capsule_item_${due3.id}')),
+          findsOneWidget,
+        );
+
+        await stores.rit.openTimeCapsule(due3.id, now: today);
+        await _pumpFrames(tester, 300);
+        expect(find.byKey(const Key('moments_day_capsule_strip')), findsNothing);
+        expect(
+          find.byKey(const Key('moments_day_capsule_summary_tile')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(ValueKey<String>('moments_day_capsule_badge_$todayDotKey')),
+          findsOneWidget,
+        );
 
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump();

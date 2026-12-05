@@ -1281,10 +1281,11 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
   }) {
     final lunar = LunarCalendar.solarToLunar(_selectedDate);
     final lunarText = lunar != null ? lunar.formatChinese(withPrefix: false) : '';
-    final String selectedIsoKey =
-        '${_selectedDate.year.toString().padLeft(4, '0')}-'
-        '${_selectedDate.month.toString().padLeft(2, '0')}-'
-        '${_selectedDate.day.toString().padLeft(2, '0')}';
+    final DateTime now = DateTime.now();
+    // 方案 2（拆完自动消失）：仅当日存在「已到期且尚未启封」的时光信时才展示底部轻纸签
+    final List<TimeCapsuleEntry> dueDayCapsules = dayCapsules
+        .where((c) => c.isSealed && c.isDueAt(now))
+        .toList(growable: false);
 
     return Column(
       key: const Key('moments_selected_day_strip'),
@@ -1467,31 +1468,16 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
             ),
           ),
         ],
-        if (dayCapsules.isNotEmpty) ...<Widget>[
+        if (dueDayCapsules.isNotEmpty) ...<Widget>[
           const SizedBox(height: 9),
           _buildDayCapsuleCompactNote(
             theme: theme,
             selectedKey: selectedKey,
-            selectedIsoKey: selectedIsoKey,
-            dayCapsules: dayCapsules,
+            dueDayCapsules: dueDayCapsules,
           ),
         ],
       ],
     );
-  }
-
-  String _capsuleShortStatusLabel(
-    TimeCapsuleEntry capsule, {
-    required String selectedIsoKey,
-    required DateTime now,
-  }) {
-    if (capsule.isOpened) {
-      return capsule.openedDayKey == selectedIsoKey ? '启封于这天' : '已启封';
-    }
-    if (capsule.isDueAt(now)) {
-      return '已到期';
-    }
-    return capsule.createdDayKey == selectedIsoKey ? '写于这天' : '待启封';
   }
 
   void _triggerDayCapsuleTap(TimeCapsuleEntry capsule) {
@@ -1503,17 +1489,16 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
     }
   }
 
-  /// 月历选中日下方精致单行纯色轻纸签：
-  /// 无论 1 封还是 N 封严格只占 1 行（~40–42dp），零深灰重块、绝不纵向堆叠拉长页面。
+  /// 月历选中日下方精致单行纯色轻纸签（方案 2 · 拆完自动消失）：
+  /// 仅当日存在「已到期且尚未启封」时光信时显示，无论 1 封还是 N 封严格只占 1 行（~40–42dp）；
+  /// 全部启封完毕或仅剩未到期信件时自动消失，已启封信件统一在「时光胶囊信 → 已启封珍藏」重温。
   Widget _buildDayCapsuleCompactNote({
     required AdaptivePhotoTheme theme,
     required String selectedKey,
-    required String selectedIsoKey,
-    required List<TimeCapsuleEntry> dayCapsules,
+    required List<TimeCapsuleEntry> dueDayCapsules,
   }) {
-    final now = DateTime.now();
-    final bool single = dayCapsules.length == 1;
-    final first = dayCapsules.first;
+    final bool single = dueDayCapsules.length == 1;
+    final first = dueDayCapsules.first;
     final Color primaryWax = first.sealStyle.waxColor;
     final Color noteFill = Color.alphaBlend(
       primaryWax.withValues(alpha: theme.isLight ? 0.032 : 0.075),
@@ -1521,15 +1506,9 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
     );
 
     if (single) {
-      final bool isDue = !first.isOpened && first.isDueAt(now);
-      final String statusLabel = _capsuleShortStatusLabel(
-        first,
-        selectedIsoKey: selectedIsoKey,
-        now: now,
-      );
       return Semantics(
         button: true,
-        label: '时光信，${first.title}，$statusLabel',
+        label: '时光信已到期，${first.title}，点击启封',
         child: SpringPressable(
           key: const Key('moments_day_capsule_strip'),
           onTap: () => _triggerDayCapsuleTap(first),
@@ -1560,9 +1539,7 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
                     ),
                   ),
                   child: Icon(
-                    first.isOpened
-                        ? Icons.drafts_outlined
-                        : Icons.mail_outline_rounded,
+                    Icons.mail_outline_rounded,
                     size: 12.5,
                     color: primaryWax,
                   ),
@@ -1570,7 +1547,7 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    '时光信 · 《${first.title}》',
+                    '时光信已到期 · 《${first.title}》',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: ThemeTypography.bodyStyle(
@@ -1582,13 +1559,13 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
                 ),
                 const SizedBox(width: 8),
                 Text(
-                  statusLabel,
+                  '启封',
                   maxLines: 1,
                   softWrap: false,
                   style: ThemeTypography.metaStyle(
-                    color: isDue ? primaryWax : theme.textSecondary,
-                    fontSize: 10.8,
-                    fontWeight: isDue ? FontWeight.w600 : FontWeight.w400,
+                    color: primaryWax,
+                    fontSize: 11.0,
+                    fontWeight: FontWeight.w600,
                   ),
                 ),
                 const SizedBox(width: 2),
@@ -1604,19 +1581,17 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
       );
     }
 
-    // 多封（>= 2）：仍严格占 1 行紧凑纸签，左侧微交叠双蜡色圆章，点击弹出纯色底浮层查看全部
-    final Color secondWax = dayCapsules[1].sealStyle.waxColor;
-    final bool hasAnyDue = dayCapsules.any((c) => !c.isOpened && c.isDueAt(now));
+    // 多封（>= 2）：仍严格占 1 行紧凑纸签，左侧微交叠双蜡色圆章，点击弹出纯色底浮层逐一启封
+    final Color secondWax = dueDayCapsules[1].sealStyle.waxColor;
     return Semantics(
       button: true,
-      label: '这一天有 ${dayCapsules.length} 封时光信，点击查看全部',
+      label: '这一天有 ${dueDayCapsules.length} 封时光信待启封，点击查看',
       child: SpringPressable(
         key: const Key('moments_day_capsule_strip'),
         onTap: () => _showDayCapsulesSheet(
           theme: theme,
           selectedKey: selectedKey,
-          selectedIsoKey: selectedIsoKey,
-          dayCapsules: dayCapsules,
+          dueDayCapsules: dueDayCapsules,
         ),
         borderRadius: 12,
         pressedScale: 0.985,
@@ -1689,7 +1664,7 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  '这一天有 ${dayCapsules.length} 封时光信 · 《${first.title}》',
+                  '这一天有 ${dueDayCapsules.length} 封时光信待启封',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: ThemeTypography.bodyStyle(
@@ -1701,11 +1676,11 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
               ),
               const SizedBox(width: 8),
               Text(
-                hasAnyDue ? '可启封' : '查看',
+                '查看',
                 maxLines: 1,
                 softWrap: false,
                 style: ThemeTypography.metaStyle(
-                  color: hasAnyDue ? primaryWax : theme.accent,
+                  color: primaryWax,
                   fontSize: 11.0,
                   fontWeight: FontWeight.w600,
                 ),
@@ -1726,11 +1701,9 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
   Future<void> _showDayCapsulesSheet({
     required AdaptivePhotoTheme theme,
     required String selectedKey,
-    required String selectedIsoKey,
-    required List<TimeCapsuleEntry> dayCapsules,
+    required List<TimeCapsuleEntry> dueDayCapsules,
   }) async {
     V3HapticsBridge.trigger('light_tap');
-    final now = DateTime.now();
     final Color shadowInk =
         theme.isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
     final selected = await showModalBottomSheet<TimeCapsuleEntry>(
@@ -1786,7 +1759,7 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
                         children: <Widget>[
                           Expanded(
                             child: Text(
-                              '$selectedKey 的时光信',
+                              '$selectedKey 待启封时光信',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: ThemeTypography.sectionHeadingStyle(
@@ -1798,7 +1771,7 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
                           ),
                           const SizedBox(width: 8),
                           Text(
-                            '共 ${dayCapsules.length} 封',
+                            '共 ${dueDayCapsules.length} 封',
                             style: ThemeTypography.metaStyle(
                               color: theme.textSecondary,
                               fontSize: 11.8,
@@ -1814,18 +1787,12 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
                         child: ListView.separated(
                           shrinkWrap: true,
                           padding: const EdgeInsets.only(top: 6, bottom: 2),
-                          itemCount: dayCapsules.length,
+                          itemCount: dueDayCapsules.length,
                           separatorBuilder: (_, _) =>
                               Divider(height: 1, color: theme.dividerColor),
                           itemBuilder: (ctx, idx) {
-                            final capsule = dayCapsules[idx];
+                            final capsule = dueDayCapsules[idx];
                             final wax = capsule.sealStyle.waxColor;
-                            final isDue = !capsule.isOpened && capsule.isDueAt(now);
-                            final statusText = _capsuleShortStatusLabel(
-                              capsule,
-                              selectedIsoKey: selectedIsoKey,
-                              now: now,
-                            );
                             return InkWell(
                               key: ValueKey<String>(
                                 'moments_day_capsule_sheet_item_${capsule.id}',
@@ -1849,9 +1816,7 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
                                         ),
                                       ),
                                       child: Icon(
-                                        capsule.isOpened
-                                            ? Icons.drafts_outlined
-                                            : Icons.mail_outline_rounded,
+                                        Icons.mail_outline_rounded,
                                         size: 14.5,
                                         color: wax,
                                       ),
@@ -1875,13 +1840,11 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
                                           ),
                                           const SizedBox(height: 1.5),
                                           Text(
-                                            '$statusText · ${capsule.sealStyle.label}',
+                                            '已到期 · ${capsule.sealStyle.label}',
                                             maxLines: 1,
                                             overflow: TextOverflow.ellipsis,
                                             style: ThemeTypography.metaStyle(
-                                              color: isDue
-                                                  ? wax
-                                                  : theme.textSecondary,
+                                              color: wax,
                                               fontSize: 11.2,
                                             ),
                                           ),
@@ -1889,9 +1852,20 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
                                       ),
                                     ),
                                     const SizedBox(width: 6),
+                                    Text(
+                                      '启封',
+                                      maxLines: 1,
+                                      softWrap: false,
+                                      style: ThemeTypography.metaStyle(
+                                        color: wax,
+                                        fontSize: 11.2,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 2),
                                     Icon(
                                       Icons.chevron_right_rounded,
-                                      size: 17,
+                                      size: 16,
                                       color: theme.textSecondary,
                                     ),
                                   ],
