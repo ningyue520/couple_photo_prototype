@@ -32,6 +32,7 @@ class RitualsStore extends ChangeNotifier {
   );
   static const String storageFileName = 'rituals_state.json';
   static const int maxSnapshotPhotos = 30;
+  static const String _kVolume2BonusDayKey = 'volume2UnlockBonusDayKey';
 
   final MethodChannel _storageChannel;
   final MethodChannel _widgetChannel;
@@ -70,15 +71,73 @@ class RitualsStore extends ChangeNotifier {
     return matched?.itemId;
   }
 
+  /// 第二卷启封礼遇生效的自然日键（`YYYY-MM-DD`）：
+  /// 在满 100/100 启封第二卷当天，额外放行 1 件第二卷（NO.101–NO.200）首件任务，
+  /// 避免刚点亮第 100 件并翻开第二卷就遭遇「今日限 1 件」阻断。
+  String? get volume2UnlockBonusDayKey =>
+      normalizeBucketDayKey(_state.bucketList?[_kVolume2BonusDayKey]?.toString());
+
+  bool _hasCompletedVolume2OnDay(String targetDay, {String? excludeItemId}) {
+    final exclude = excludeItemId?.trim();
+    final current = bucketList;
+    for (final rec in current.completions.values) {
+      if (rec.effectiveDayKey != targetDay) continue;
+      if (exclude != null && exclude.isNotEmpty && rec.itemId == exclude) {
+        continue;
+      }
+      final def = LoveBucketCatalog.findItem(current, rec.itemId);
+      if (def?.volume == BucketVolume.volume2) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// 指定条目是否在 [now] 所在自然日点亮（用于今日标识与撤销释放名额判断）。
+  bool isCompletedToday(String itemId, [DateTime? now]) {
+    final cleanId = itemId.trim();
+    if (cleanId.isEmpty) return false;
+    final rec = bucketList.completions[cleanId];
+    if (rec == null) return false;
+    return rec.effectiveDayKey == dayKeyOf(now ?? DateTime.now());
+  }
+
+  /// 当日是否仍持有未消费的「第二卷新卷启封礼遇」额外首件名额。
+  bool hasActiveVolume2UnlockBonus([DateTime? now]) {
+    final targetDay = dayKeyOf(now ?? DateTime.now());
+    return bucketList.volume2Unlocked &&
+        volume2UnlockBonusDayKey == targetDay &&
+        !_hasCompletedVolume2OnDay(targetDay);
+  }
+
   /// 按本地自然日 `YYYY-MM-DD` 校验今日是否允许点亮/编辑 [itemId]：
   /// - 今日尚未点亮任何条目 -> 允许；
   /// - 今日已点亮的就是 [itemId] 本身（允许修改当天刚点亮的那 1 件）-> 允许；
-  /// - 今日已点亮了其他条目 -> 拒绝（防刷）。
+  /// - 新卷启封礼遇：第二卷启封当日，若尚未点亮过任何第二卷条目，额外放行 1 件第二卷（NO.101–NO.200）首件任务；
+  /// - 其余情况 -> 拒绝（防刷）。
   bool canCompleteToday(String itemId, [DateTime? now]) {
     final cleanId = itemId.trim();
     if (cleanId.isEmpty) return false;
-    final todayId = todayCompletedItemId(now);
-    return todayId == null || todayId == cleanId;
+    final currentNow = now ?? DateTime.now();
+    final targetDay = dayKeyOf(currentNow);
+    final current = bucketList;
+    final existing = current.completions[cleanId];
+    if (existing != null && existing.effectiveDayKey == targetDay) {
+      return true;
+    }
+    final todayId = todayCompletedItemId(currentNow);
+    if (todayId == null || todayId == cleanId) {
+      return true;
+    }
+    if (current.volume2Unlocked && volume2UnlockBonusDayKey == targetDay) {
+      final targetItem = LoveBucketCatalog.findItem(current, cleanId);
+      if (targetItem != null &&
+          targetItem.volume == BucketVolume.volume2 &&
+          !_hasCompletedVolume2OnDay(targetDay, excludeItemId: cleanId)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /// 距离明日 `00:00` 可再次打卡还剩多久。
@@ -126,12 +185,15 @@ class RitualsStore extends ChangeNotifier {
   /// 第二卷《深海与共鸣》是否已正式启封解锁。
   bool get isVolume2Unlocked => bucketList.volume2Unlocked;
 
-  /// 当且仅当第一卷完成 100/100 时，执行启封解锁第二卷并持久化。
-  Future<bool> unlockVolume2() async {
+  /// 当且仅当第一卷完成 100/100 时，执行启封解锁第二卷并持久化，同时赋予启封当日一次性第二卷首件礼遇。
+  Future<bool> unlockVolume2({DateTime? now}) async {
     if (!isVolume1Completed) return false;
     final current = bucketList;
     if (current.volume2Unlocked) return true;
-    await _updateBucketListState(current.copyWith(volume2Unlocked: true));
+    await _updateBucketListState(
+      current.copyWith(volume2Unlocked: true),
+      volume2UnlockBonusDayKey: dayKeyOf(now ?? DateTime.now()),
+    );
     return true;
   }
 
@@ -164,9 +226,21 @@ class RitualsStore extends ChangeNotifier {
     );
   }
 
-  Future<void> _updateBucketListState(BucketListState next) async {
+  Future<void> _updateBucketListState(
+    BucketListState next, {
+    String? volume2UnlockBonusDayKey,
+    bool clearVolume2UnlockBonus = false,
+  }) async {
     if (_disposed) return;
-    _state = _state.copyWith(bucketList: next.toJson());
+    final nextJson = Map<String, dynamic>.of(next.toJson());
+    final resolvedBonusDay = clearVolume2UnlockBonus || !next.volume2Unlocked
+        ? null
+        : (normalizeBucketDayKey(volume2UnlockBonusDayKey) ??
+              this.volume2UnlockBonusDayKey);
+    if (resolvedBonusDay != null && resolvedBonusDay.isNotEmpty) {
+      nextJson[_kVolume2BonusDayKey] = resolvedBonusDay;
+    }
+    _state = _state.copyWith(bucketList: nextJson);
     _version++;
     notifyListeners();
     _scheduleWrite();
@@ -636,7 +710,19 @@ class RitualsStore extends ChangeNotifier {
         completions: nextCompletions,
         volume2Unlocked: false,
       ),
+      clearVolume2UnlockBonus: true,
     );
+  }
+
+  /// 内测辅助：在预演满百火漆启封仪式后临时解锁第二卷《深海与共鸣》并赋予当日首件点亮礼遇，
+  /// 便于直接点亮体验 NO.101–NO.200；点击「清空测试进度」可一键还原。
+  Future<bool> debugUnlockVolume2ForTestLab([DateTime? now]) async {
+    final current = bucketList;
+    await _updateBucketListState(
+      current.copyWith(volume2Unlocked: true),
+      volume2UnlockBonusDayKey: dayKeyOf(now ?? DateTime.now()),
+    );
+    return true;
   }
 
   /// 内测辅助：清空百事志点亮进度、约定与第二卷解锁态（保留自定义条目与时光胶囊信）。
@@ -649,6 +735,7 @@ class RitualsStore extends ChangeNotifier {
         clearWeeklyPromise: true,
         volume2Unlocked: false,
       ),
+      clearVolume2UnlockBonus: true,
     );
   }
 

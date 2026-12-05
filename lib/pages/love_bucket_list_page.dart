@@ -128,6 +128,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
   bool _didAutoPromptCeremony = false;
   bool _ceremonyOpen = false;
   final math.Random _random = math.Random();
+  final ScrollController _scrollController = ScrollController();
 
   OfflineVisionService get _vision =>
       widget.visionService ?? OfflineVisionService.instance;
@@ -149,6 +150,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
   @override
   void dispose() {
     widget.ritualsStore.removeListener(_onRitualsChanged);
+    _scrollController.dispose();
     super.dispose();
   }
 
@@ -473,10 +475,42 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
     }
   }
 
+  void _enterVolume2AfterUnlock({bool showBonusHint = false}) {
+    if (!mounted) return;
+    setState(() {
+      _selectedVolume = BucketVolume.volume2;
+      _selectedChapter = null;
+      _statusFilter = _BucketStatusFilter.all;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scrollController.hasClients) return;
+      final reduceMotion = AppMotion.reduceMotionOf(context);
+      if (reduceMotion) {
+        _scrollController.jumpTo(0);
+      } else {
+        unawaited(
+          _scrollController.animateTo(
+            0,
+            duration: const Duration(milliseconds: 260),
+            curve: Curves.easeOutCubic,
+          ),
+        );
+      }
+    });
+    GlassToast.show(
+      context,
+      showBonusHint
+          ? '第二卷《深海与共鸣》已翻开 · 赠今日新卷首件点亮礼遇'
+          : '第二卷《深海与共鸣》已为你翻开',
+      theme: widget.theme,
+      icon: Icons.auto_awesome_rounded,
+    );
+  }
+
   /// 满 100/100 电影级「隐藏卷启封」全屏火漆仪式弹层：
   /// - 启封前零剧透卷名，仅呈「第一卷 · 初见与烟火 · 100/100 圆满」与神秘火漆新卷册；
   /// - 点击或长按火漆破蜡 → 裂纹蔓延与星尘迸散 → 首次揭晓《第二卷 · 深海与共鸣（NO.101–NO.200）》并解锁；
-  /// - 点「翻开第二卷」丝滑跳入第二卷，点「稍后再看」绝不死锁。
+  /// - 点「翻开第二卷」丝滑跳入第二卷并重置筛选滚回顶部，点「稍后再看」绝不死锁。
   Future<void> _showVolume2UnlockCeremonyOverlay() async {
     if (!widget.ritualsStore.isVolume1Completed || _ceremonyOpen) return;
     _ceremonyOpen = true;
@@ -491,7 +525,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
         pageBuilder: (dialogCtx, _, _) {
           return _Volume2HiddenCeremonyOverlay(
             theme: widget.theme,
-            onCommitUnlock: () => widget.ritualsStore.unlockVolume2(),
+            onCommitUnlock: () => widget.ritualsStore.unlockVolume2(now: _now),
           );
         },
         transitionBuilder: (ctx, animation, _, child) {
@@ -504,19 +538,17 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
           );
         },
       );
-    if (!mounted) return;
-    if (openVol2Now == true && widget.ritualsStore.isVolume2Unlocked) {
-      setState(() {
-        _selectedVolume = BucketVolume.volume2;
-        _selectedChapter = null;
-      });
-      GlassToast.show(
-        context,
-        '第二卷《深海与共鸣》已为你翻开',
-        theme: widget.theme,
-        icon: Icons.auto_awesome_rounded,
-      );
-    }
+      if (!mounted) return;
+      if (openVol2Now == true) {
+        if (!widget.ritualsStore.isVolume2Unlocked) {
+          await widget.ritualsStore.unlockVolume2(now: _now);
+        }
+        if (mounted && widget.ritualsStore.isVolume2Unlocked) {
+          _enterVolume2AfterUnlock(
+            showBonusHint: widget.ritualsStore.hasActiveVolume2UnlockBonus(_now),
+          );
+        }
+      }
     } finally {
       _ceremonyOpen = false;
     }
@@ -705,9 +737,9 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
             theme: widget.theme,
             onCommitUnlock: () async {
               if (widget.ritualsStore.isVolume1Completed) {
-                return widget.ritualsStore.unlockVolume2();
+                return widget.ritualsStore.unlockVolume2(now: _now);
               }
-              return false;
+              return widget.ritualsStore.debugUnlockVolume2ForTestLab(_now);
             },
           );
         },
@@ -722,11 +754,15 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
         },
       );
       if (!mounted) return;
-      if (openVol2Now == true && widget.ritualsStore.isVolume2Unlocked) {
-        setState(() {
-          _selectedVolume = BucketVolume.volume2;
-          _selectedChapter = null;
-        });
+      if (openVol2Now == true) {
+        if (!widget.ritualsStore.isVolume2Unlocked) {
+          await widget.ritualsStore.debugUnlockVolume2ForTestLab(_now);
+        }
+        if (mounted && widget.ritualsStore.isVolume2Unlocked) {
+          _enterVolume2AfterUnlock(
+            showBonusHint: widget.ritualsStore.hasActiveVolume2UnlockBonus(_now),
+          );
+        }
       }
     } finally {
       _ceremonyOpen = false;
@@ -741,7 +777,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
   ) async {
     V3HapticsBridge.trigger('light_tap');
     final theme = widget.theme;
-    final isTodayItem = widget.ritualsStore.todayCompletedItemId(_now) == item.id;
+    final isTodayItem = widget.ritualsStore.isCompletedToday(item.id, _now);
 
     final action = await showModalBottomSheet<String>(
       context: context,
@@ -986,9 +1022,17 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
   Future<void> _openInspirationDrawDialog() async {
     V3HapticsBridge.trigger('light_tap');
     final state = widget.ritualsStore.bucketList;
-    final pending = LoveBucketCatalog.mergedItems(state)
-        .where((item) => !state.isCompleted(item.id))
-        .toList(growable: false);
+    List<BucketListItemDef> pending = _selectedVolume == BucketVolume.volume2 &&
+            state.volume2Unlocked
+        ? LoveBucketCatalog.byVolume(BucketVolume.volume2, state)
+              .where((item) => !state.isCompleted(item.id))
+              .toList(growable: false)
+        : const <BucketListItemDef>[];
+    if (pending.isEmpty) {
+      pending = LoveBucketCatalog.mergedItems(state)
+          .where((item) => !state.isCompleted(item.id))
+          .toList(growable: false);
+    }
     if (pending.isEmpty) {
       GlassToast.show(
         context,
@@ -1636,6 +1680,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
 
                 Expanded(
                   child: CustomScrollView(
+                    controller: _scrollController,
                     physics: const BouncingScrollPhysics(
                       parent: AlwaysScrollableScrollPhysics(),
                     ),
@@ -1701,7 +1746,14 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
                                           ),
                                           const SizedBox(height: 2),
                                           Text(
-                                            todayDoneId != null
+                                            effectiveVolume ==
+                                                        BucketVolume.volume2 &&
+                                                    widget.ritualsStore
+                                                        .hasActiveVolume2UnlockBonus(
+                                                          now,
+                                                        )
+                                                ? '新卷启封礼遇 · 今日可立即点亮第二卷首件小事'
+                                                : todayDoneId != null
                                                 ? '今日已点亮 1 件 · 把下一份心动留给明天'
                                                 : '每日限点亮 1 件 · 慢慢走过每一份仪式感',
                                             maxLines: 1,
@@ -2072,7 +2124,8 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
                                 item: item,
                                 record: rec,
                                 isHidden: isHidden,
-                                isTodayCompleted: todayDoneId == item.id,
+                                isTodayCompleted: widget.ritualsStore
+                                    .isCompletedToday(item.id, now),
                                 isTomorrowPromise:
                                     state.tomorrowPromiseItemId == item.id,
                                 isWeeklyPromise:
@@ -2334,6 +2387,7 @@ class _Volume2HiddenCeremonyOverlayState
   late final List<WaxBurstParticle> _particles;
   bool _crackingStarted = false;
   bool _revealed = false;
+  Future<bool>? _unlockFuture;
   Timer? _crackHapticTimer;
   Timer? _sparkleHapticTimer;
 
@@ -2396,7 +2450,7 @@ class _Volume2HiddenCeremonyOverlayState
       unawaited(SoundService.instance.playSfx(AppSoundEffect.sparkle));
     });
 
-    unawaited(widget.onCommitUnlock());
+    _unlockFuture = widget.onCommitUnlock();
 
     if (reduceMotion) {
       _crackCtrl.value = 1.0;
@@ -2735,7 +2789,16 @@ class _Volume2HiddenCeremonyOverlayState
           SizedBox(height: compact ? 12 : 18),
           SpringPressable(
             key: const Key('bucket_ceremony_open_vol2_btn'),
-            onTap: () => Navigator.of(context).pop(true),
+            onTap: () async {
+              final pendingUnlock = _unlockFuture;
+              if (pendingUnlock != null) {
+                try {
+                  await pendingUnlock;
+                } catch (_) {}
+              }
+              if (!mounted) return;
+              Navigator.of(context).pop(true);
+            },
             borderRadius: 999,
             rippleColor: theme.accent,
             child: Container(

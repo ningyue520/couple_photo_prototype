@@ -1468,112 +1468,451 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
           ),
         ],
         if (dayCapsules.isNotEmpty) ...<Widget>[
-          const SizedBox(height: 10),
-          Column(
-            key: const Key('moments_day_capsule_strip'),
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            mainAxisSize: MainAxisSize.min,
-            children: dayCapsules.map((capsule) {
-              final bool isOpenedDay = capsule.openedDayKey == selectedIsoKey;
-              final bool isWrittenDay = capsule.createdDayKey == selectedIsoKey;
-              final String badgeText = capsule.isOpened
-                  ? (isOpenedDay ? '启封于这一天 · 点击重温' : '已启封珍藏 · 点击重温')
-                  : (capsule.isDueAt(DateTime.now())
-                        ? '今日可破蜡启封'
-                        : (isWrittenDay ? '封存于这一天 · 待启封' : '预定于这一天启封'));
-              return Padding(
-                padding: const EdgeInsets.only(top: 4),
-                child: SpringPressable(
-                  key: ValueKey<String>('moments_day_capsule_item_${capsule.id}'),
-                  onTap: () {
-                    V3HapticsBridge.trigger('light_tap');
-                    if (widget.onTapDayCapsule != null) {
-                      widget.onTapDayCapsule!(capsule);
-                    } else {
-                      widget.onOpenTimeCapsules?.call();
-                    }
-                  },
-                  borderRadius: 12,
-                  pressedScale: 0.985,
-                  rippleColor: capsule.sealStyle.waxColor,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 11,
-                      vertical: 8,
-                    ),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(12),
-                      color: theme.surfaceSecondary.withValues(
-                        alpha: theme.isLight ? 0.62 : 0.50,
-                      ),
-                      border: Border.all(
-                        color: theme.cardBorderColor,
-                        width: theme.cardBorderWidth,
-                      ),
-                    ),
-                    child: Row(
-                      children: <Widget>[
-                        Container(
-                          width: 24,
-                          height: 24,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: capsule.sealStyle.waxColor.withValues(
-                              alpha: theme.isLight ? 0.14 : 0.28,
-                            ),
-                          ),
-                          child: Icon(
-                            capsule.isOpened
-                                ? Icons.drafts_outlined
-                                : Icons.mail_outline_rounded,
-                            size: 13.5,
-                            color: capsule.sealStyle.waxColor,
-                          ),
-                        ),
-                        const SizedBox(width: 9),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            mainAxisSize: MainAxisSize.min,
-                            children: <Widget>[
-                              Text(
-                                '时光信 · ${capsule.title}',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: ThemeTypography.bodyStyle(
-                                  color: theme.textPrimary,
-                                  fontSize: 12.2,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                              Text(
-                                badgeText,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: ThemeTypography.metaStyle(
-                                  color: theme.textSecondary,
-                                  fontSize: 10.8,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        Icon(
-                          Icons.chevron_right_rounded,
-                          size: 16,
-                          color: theme.textSecondary,
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              );
-            }).toList(growable: false),
+          const SizedBox(height: 9),
+          _buildDayCapsuleCompactNote(
+            theme: theme,
+            selectedKey: selectedKey,
+            selectedIsoKey: selectedIsoKey,
+            dayCapsules: dayCapsules,
           ),
         ],
       ],
     );
+  }
+
+  String _capsuleShortStatusLabel(
+    TimeCapsuleEntry capsule, {
+    required String selectedIsoKey,
+    required DateTime now,
+  }) {
+    if (capsule.isOpened) {
+      return capsule.openedDayKey == selectedIsoKey ? '启封于这天' : '已启封';
+    }
+    if (capsule.isDueAt(now)) {
+      return '已到期';
+    }
+    return capsule.createdDayKey == selectedIsoKey ? '写于这天' : '待启封';
+  }
+
+  void _triggerDayCapsuleTap(TimeCapsuleEntry capsule) {
+    V3HapticsBridge.trigger('light_tap');
+    if (widget.onTapDayCapsule != null) {
+      widget.onTapDayCapsule!(capsule);
+    } else {
+      widget.onOpenTimeCapsules?.call();
+    }
+  }
+
+  /// 月历选中日下方精致单行纯色轻纸签：
+  /// 无论 1 封还是 N 封严格只占 1 行（~40–42dp），零深灰重块、绝不纵向堆叠拉长页面。
+  Widget _buildDayCapsuleCompactNote({
+    required AdaptivePhotoTheme theme,
+    required String selectedKey,
+    required String selectedIsoKey,
+    required List<TimeCapsuleEntry> dayCapsules,
+  }) {
+    final now = DateTime.now();
+    final bool single = dayCapsules.length == 1;
+    final first = dayCapsules.first;
+    final Color primaryWax = first.sealStyle.waxColor;
+    final Color noteFill = Color.alphaBlend(
+      primaryWax.withValues(alpha: theme.isLight ? 0.032 : 0.075),
+      theme.paperFrameBg,
+    );
+
+    if (single) {
+      final bool isDue = !first.isOpened && first.isDueAt(now);
+      final String statusLabel = _capsuleShortStatusLabel(
+        first,
+        selectedIsoKey: selectedIsoKey,
+        now: now,
+      );
+      return Semantics(
+        button: true,
+        label: '时光信，${first.title}，$statusLabel',
+        child: SpringPressable(
+          key: const Key('moments_day_capsule_strip'),
+          onTap: () => _triggerDayCapsuleTap(first),
+          borderRadius: 12,
+          pressedScale: 0.985,
+          rippleColor: primaryWax,
+          child: Container(
+            key: ValueKey<String>('moments_day_capsule_item_${first.id}'),
+            constraints: const BoxConstraints(minHeight: 40),
+            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(12),
+              color: noteFill,
+              border: Border.all(
+                color: theme.cardBorderColor,
+                width: theme.cardBorderWidth,
+              ),
+            ),
+            child: Row(
+              children: <Widget>[
+                Container(
+                  width: 22,
+                  height: 22,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: primaryWax.withValues(
+                      alpha: theme.isLight ? 0.13 : 0.26,
+                    ),
+                  ),
+                  child: Icon(
+                    first.isOpened
+                        ? Icons.drafts_outlined
+                        : Icons.mail_outline_rounded,
+                    size: 12.5,
+                    color: primaryWax,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '时光信 · 《${first.title}》',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.bodyStyle(
+                      color: theme.textPrimary,
+                      fontSize: 12.2,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  statusLabel,
+                  maxLines: 1,
+                  softWrap: false,
+                  style: ThemeTypography.metaStyle(
+                    color: isDue ? primaryWax : theme.textSecondary,
+                    fontSize: 10.8,
+                    fontWeight: isDue ? FontWeight.w600 : FontWeight.w400,
+                  ),
+                ),
+                const SizedBox(width: 2),
+                Icon(
+                  Icons.chevron_right_rounded,
+                  size: 15,
+                  color: theme.textSecondary.withValues(alpha: 0.72),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    // 多封（>= 2）：仍严格占 1 行紧凑纸签，左侧微交叠双蜡色圆章，点击弹出纯色底浮层查看全部
+    final Color secondWax = dayCapsules[1].sealStyle.waxColor;
+    final bool hasAnyDue = dayCapsules.any((c) => !c.isOpened && c.isDueAt(now));
+    return Semantics(
+      button: true,
+      label: '这一天有 ${dayCapsules.length} 封时光信，点击查看全部',
+      child: SpringPressable(
+        key: const Key('moments_day_capsule_strip'),
+        onTap: () => _showDayCapsulesSheet(
+          theme: theme,
+          selectedKey: selectedKey,
+          selectedIsoKey: selectedIsoKey,
+          dayCapsules: dayCapsules,
+        ),
+        borderRadius: 12,
+        pressedScale: 0.985,
+        rippleColor: primaryWax,
+        child: Container(
+          key: const Key('moments_day_capsule_summary_tile'),
+          constraints: const BoxConstraints(minHeight: 40),
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(12),
+            color: noteFill,
+            border: Border.all(
+              color: theme.cardBorderColor,
+              width: theme.cardBorderWidth,
+            ),
+          ),
+          child: Row(
+            children: <Widget>[
+              // 精致微交叠双蜡色微章
+              SizedBox(
+                width: 28,
+                height: 20,
+                child: Stack(
+                  clipBehavior: Clip.none,
+                  children: <Widget>[
+                    Positioned(
+                      left: 10,
+                      top: 1,
+                      child: Container(
+                        width: 18,
+                        height: 18,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: secondWax.withValues(
+                            alpha: theme.isLight ? 0.22 : 0.36,
+                          ),
+                          border: Border.all(
+                            color: theme.paperFrameBg,
+                            width: 1.2,
+                          ),
+                        ),
+                      ),
+                    ),
+                    Positioned(
+                      left: 0,
+                      top: 1,
+                      child: Container(
+                        width: 18,
+                        height: 18,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: primaryWax.withValues(
+                            alpha: theme.isLight ? 0.16 : 0.32,
+                          ),
+                          border: Border.all(
+                            color: theme.paperFrameBg,
+                            width: 1.2,
+                          ),
+                        ),
+                        child: Icon(
+                          Icons.mail_outline_rounded,
+                          size: 10,
+                          color: primaryWax,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '这一天有 ${dayCapsules.length} 封时光信 · 《${first.title}》',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.bodyStyle(
+                    color: theme.textPrimary,
+                    fontSize: 12.2,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                hasAnyDue ? '可启封' : '查看',
+                maxLines: 1,
+                softWrap: false,
+                style: ThemeTypography.metaStyle(
+                  color: hasAnyDue ? primaryWax : theme.accent,
+                  fontSize: 11.0,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(width: 2),
+              Icon(
+                Icons.chevron_right_rounded,
+                size: 15,
+                color: theme.textSecondary.withValues(alpha: 0.72),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showDayCapsulesSheet({
+    required AdaptivePhotoTheme theme,
+    required String selectedKey,
+    required String selectedIsoKey,
+    required List<TimeCapsuleEntry> dayCapsules,
+  }) async {
+    V3HapticsBridge.trigger('light_tap');
+    final now = DateTime.now();
+    final Color shadowInk =
+        theme.isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
+    final selected = await showModalBottomSheet<TimeCapsuleEntry>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (sheetCtx) {
+        final maxH =
+            (MediaQuery.sizeOf(sheetCtx).height * 0.72).clamp(240.0, 520.0);
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: maxH),
+              child: Container(
+                key: const Key('moments_day_capsules_sheet'),
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+                decoration: BoxDecoration(
+                  color: theme.paperFrameBg,
+                  borderRadius: BorderRadius.circular(24),
+                  border: Border.all(
+                    color: theme.cardBorderColor,
+                    width: theme.cardBorderWidth,
+                  ),
+                  boxShadow: <BoxShadow>[
+                    BoxShadow(
+                      color: shadowInk.withValues(
+                        alpha: theme.isLight ? 0.08 : 0.30,
+                      ),
+                      blurRadius: 24,
+                      offset: const Offset(0, 8),
+                    ),
+                  ],
+                ),
+                child: Material(
+                  type: MaterialType.transparency,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      Center(
+                        child: Container(
+                          width: 32,
+                          height: 3.5,
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(99),
+                            color: theme.textSecondary.withValues(alpha: 0.24),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      Row(
+                        children: <Widget>[
+                          Expanded(
+                            child: Text(
+                              '$selectedKey 的时光信',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: ThemeTypography.sectionHeadingStyle(
+                                color: theme.textPrimary,
+                                fontSize: 15.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            '共 ${dayCapsules.length} 封',
+                            style: ThemeTypography.metaStyle(
+                              color: theme.textSecondary,
+                              fontSize: 11.8,
+                            ).copyWith(
+                              fontFeatures: ThemeTypography.tabularFigures,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      Divider(height: 1, color: theme.dividerColor),
+                      Flexible(
+                        child: ListView.separated(
+                          shrinkWrap: true,
+                          padding: const EdgeInsets.only(top: 6, bottom: 2),
+                          itemCount: dayCapsules.length,
+                          separatorBuilder: (_, _) =>
+                              Divider(height: 1, color: theme.dividerColor),
+                          itemBuilder: (ctx, idx) {
+                            final capsule = dayCapsules[idx];
+                            final wax = capsule.sealStyle.waxColor;
+                            final isDue = !capsule.isOpened && capsule.isDueAt(now);
+                            final statusText = _capsuleShortStatusLabel(
+                              capsule,
+                              selectedIsoKey: selectedIsoKey,
+                              now: now,
+                            );
+                            return InkWell(
+                              key: ValueKey<String>(
+                                'moments_day_capsule_sheet_item_${capsule.id}',
+                              ),
+                              borderRadius: BorderRadius.circular(12),
+                              onTap: () => Navigator.of(sheetCtx).pop(capsule),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 4,
+                                  vertical: 11,
+                                ),
+                                child: Row(
+                                  children: <Widget>[
+                                    Container(
+                                      width: 28,
+                                      height: 28,
+                                      decoration: BoxDecoration(
+                                        shape: BoxShape.circle,
+                                        color: wax.withValues(
+                                          alpha: theme.isLight ? 0.13 : 0.26,
+                                        ),
+                                      ),
+                                      child: Icon(
+                                        capsule.isOpened
+                                            ? Icons.drafts_outlined
+                                            : Icons.mail_outline_rounded,
+                                        size: 14.5,
+                                        color: wax,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: <Widget>[
+                                          Text(
+                                            capsule.title,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: ThemeTypography.bodyStyle(
+                                              color: theme.textPrimary,
+                                              fontSize: 13.5,
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 1.5),
+                                          Text(
+                                            '$statusText · ${capsule.sealStyle.label}',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: ThemeTypography.metaStyle(
+                                              color: isDue
+                                                  ? wax
+                                                  : theme.textSecondary,
+                                              fontSize: 11.2,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    const SizedBox(width: 6),
+                                    Icon(
+                                      Icons.chevron_right_rounded,
+                                      size: 17,
+                                      color: theme.textSecondary,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+    if (selected != null && mounted) {
+      _triggerDayCapsuleTap(selected);
+    }
   }
 }
 

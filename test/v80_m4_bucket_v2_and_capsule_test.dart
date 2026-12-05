@@ -1057,5 +1057,204 @@ void main() {
         });
       },
     );
+
+    testWidgets(
+      '#120 满百盖章第 100 件触发破蜡翻开第二卷 -> 立刻享新卷启封礼遇点亮 NO.101 落盘，且内测预演可直接畅通体验第二卷',
+      (tester) async {
+        await _runZeroError(tester, 'Volume2UnlockAndLightUpE2E', () async {
+          final stores = await createStores();
+          addTearDown(stores.lib.dispose);
+          addTearDown(stores.mem.dispose);
+          addTearDown(stores.rit.dispose);
+
+          final fixedNow = DateTime(2026, 6, 15, 20, 10);
+          final theme = AdaptivePhotoTheme.fromGalleryTheme(
+            themeId: GalleryThemeId.warmPaper,
+          );
+
+          // 1) 预填第一卷前 99 件（历史日期，不占当日名额）
+          await stores.rit.debugPrefillVolume1To99(stores.lib);
+          expect(stores.rit.volume1CompletedCount, 99);
+          expect(stores.rit.isVolume2Unlocked, isFalse);
+
+          await tester.pumpWidget(
+            _wrapViewport(
+              size: const Size(390, 844),
+              child: LoveBucketListPage(
+                theme: theme,
+                libraryStore: stores.lib,
+                interactionStore: stores.mem,
+                ritualsStore: stores.rit,
+                clock: () => fixedNow,
+              ),
+            ),
+          );
+          await _pumpFrames(tester, 300);
+
+          // 切到「待打卡」直接露出第 100 件 NO.100，亲手走完盖章流程触发满百启封仪式
+          await tester.tap(
+            find.byKey(const ValueKey<String>('bucket_status_pending')),
+          );
+          await _pumpFrames(tester, 200);
+          final card100 = find.byKey(
+            const ValueKey<String>('bucket_card_bucket_100'),
+          );
+          expect(card100, findsOneWidget);
+          await tester.tap(card100);
+          await _pumpFrames(tester, 260);
+          await tester.tap(
+            find.byKey(const Key('bucket_picker_text_only_chip')),
+          );
+          await _pumpFrames(tester, 120);
+          await tester.tap(
+            find.byKey(const Key('bucket_picker_next_witness_btn')),
+          );
+          await _pumpFrames(tester, 180);
+          await tester.enterText(
+            find.byKey(const Key('bucket_picker_note_input')),
+            '第一卷第 100 件圆满收官！',
+          );
+          await _pumpFrames(tester, 100);
+          final stamp100 = await tester.startGesture(
+            tester.getCenter(
+              find.byKey(const Key('bucket_witness_hold_stamp_btn')),
+            ),
+          );
+          await _pumpFrames(tester, 900);
+          await stamp100.up();
+          await _pumpFrames(tester, 400);
+
+          // 第 100 件落盘占用了当日普通名额，同时自动弹出满百火漆启封仪式
+          expect(stores.rit.isVolume1Completed, isTrue);
+          expect(stores.rit.todayCompletedItemId(fixedNow), 'bucket_100');
+          expect(
+            find.byKey(const Key('bucket_volume2_ceremony_dialog')),
+            findsOneWidget,
+          );
+
+          // 2) 破蜡 -> 点击「翻开第二卷」-> 立即切入第二卷并重置筛选，获得当日新卷首件启封礼遇
+          await tester.tap(
+            find.byKey(const Key('bucket_ceremony_seal_tap_target')),
+          );
+          await _pumpFrames(tester, 1100);
+          expect(find.text('第二卷 · 深海与共鸣'), findsOneWidget);
+          await tester.tap(
+            find.byKey(const Key('bucket_ceremony_open_vol2_btn')),
+          );
+          await _pumpFrames(tester, 380);
+
+          expect(stores.rit.isVolume2Unlocked, isTrue);
+          expect(stores.rit.hasActiveVolume2UnlockBonus(fixedNow), isTrue);
+          expect(
+            find.textContaining('新卷启封礼遇'),
+            findsOneWidget,
+          );
+          final card101 = find.byKey(
+            const ValueKey<String>('bucket_card_bucket_101'),
+          );
+          expect(card101, findsOneWidget);
+
+          // 3) 立刻点击第二卷 NO.101 -> 绝不吃「今日限 1 件」闭门羹，可顺利走完见证卡盖章并落盘
+          await tester.tap(card101);
+          await _pumpFrames(tester, 300);
+          expect(find.byKey(const Key('bucket_daily_limit_dialog')), findsNothing);
+          expect(
+            find.byKey(const Key('bucket_photo_picker_sheet')),
+            findsOneWidget,
+          );
+          await tester.tap(
+            find.byKey(const Key('bucket_picker_text_only_chip')),
+          );
+          await _pumpFrames(tester, 120);
+          await tester.tap(
+            find.byKey(const Key('bucket_picker_next_witness_btn')),
+          );
+          await _pumpFrames(tester, 180);
+          await tester.enterText(
+            find.byKey(const Key('bucket_picker_note_input')),
+            '深海与共鸣第一章开启！',
+          );
+          await _pumpFrames(tester, 100);
+          final stamp101 = await tester.startGesture(
+            tester.getCenter(
+              find.byKey(const Key('bucket_witness_hold_stamp_btn')),
+            ),
+          );
+          await _pumpFrames(tester, 900);
+          await stamp101.up();
+          await _pumpFrames(tester, 350);
+
+          expect(stores.rit.bucketList.isCompleted('bucket_101'), isTrue);
+          expect(stores.rit.hasActiveVolume2UnlockBonus(fixedNow), isFalse);
+
+          // 持久化重启校验：第二卷解锁态与 NO.101 均完好落盘
+          await stores.rit.reloadFromDisk();
+          expect(stores.rit.isVolume2Unlocked, isTrue);
+          expect(stores.rit.bucketList.isCompleted('bucket_101'), isTrue);
+
+          // 4) 当日再点第二卷 NO.102 -> 仍遵守每日防刷弹出温润倒计时卡
+          await tester.tap(
+            find.byKey(const ValueKey<String>('bucket_card_bucket_102')),
+          );
+          await _pumpFrames(tester, 300);
+          expect(
+            find.byKey(const Key('bucket_daily_limit_dialog')),
+            findsOneWidget,
+          );
+          await tester.tap(find.text('好，明天见'));
+          await _pumpFrames(tester, 200);
+
+          // 5) 撤销当日新卷首件后礼遇名额立即恢复
+          await stores.rit.uncompleteBucketItem('bucket_101');
+          expect(stores.rit.hasActiveVolume2UnlockBonus(fixedNow), isTrue);
+          expect(stores.rit.canCompleteToday('bucket_102', fixedNow), isTrue);
+
+          // 6) 清空测试进度 -> 内测预演解锁 `debugUnlockVolume2ForTestLab` 可直接进入并点亮 NO.101
+          await stores.rit.debugResetBucketTestProgress();
+          expect(stores.rit.isVolume2Unlocked, isFalse);
+          expect(stores.rit.volume2UnlockBonusDayKey, isNull);
+          await stores.rit.debugUnlockVolume2ForTestLab(fixedNow);
+          expect(stores.rit.isVolume2Unlocked, isTrue);
+          expect(stores.rit.canCompleteToday('bucket_101', fixedNow), isTrue);
+
+          // 若在内测编译模式下，再真实走一遍「测试 -> 直接预演满百火漆启封仪式 -> 翻开第二卷 -> 点击 NO.101」
+          if (kWithYouTestLabEnabled) {
+            await stores.rit.debugResetBucketTestProgress();
+            await _pumpFrames(tester, 200);
+            await tester.tap(find.byKey(const Key('bucket_test_lab_btn')));
+            await _pumpFrames(tester, 240);
+            await tester.tap(
+              find.byKey(const Key('bucket_test_preview_ceremony_btn')),
+            );
+            await _pumpFrames(tester, 280);
+            await tester.tap(
+              find.byKey(const Key('bucket_ceremony_seal_tap_target')),
+            );
+            await _pumpFrames(tester, 1100);
+            await tester.tap(
+              find.byKey(const Key('bucket_ceremony_open_vol2_btn')),
+            );
+            await _pumpFrames(tester, 360);
+            expect(stores.rit.isVolume2Unlocked, isTrue);
+            expect(
+              find.byKey(const ValueKey<String>('bucket_card_bucket_101')),
+              findsOneWidget,
+            );
+            await tester.tap(
+              find.byKey(const ValueKey<String>('bucket_card_bucket_101')),
+            );
+            await _pumpFrames(tester, 260);
+            expect(
+              find.byKey(const Key('bucket_photo_picker_sheet')),
+              findsOneWidget,
+            );
+            await tester.tap(
+              find.byKey(const Key('bucket_picker_close_btn')),
+            );
+            await _pumpFrames(tester, 200);
+          }
+        });
+      },
+    );
   });
 }
