@@ -1,15 +1,21 @@
+import 'dart:math' as math;
+
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
 import '../services/album_library_store.dart';
 import '../services/memory_interaction_store.dart';
+import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
+import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
 import '../widgets/album_action_sheets.dart';
+import '../widgets/gallery_page_route.dart';
 import '../widgets/gallery_photo_card.dart';
 import '../widgets/glass_toast.dart';
 import '../widgets/liquid_glass.dart';
+import '../widgets/optical_surface_card.dart';
 import '../widgets/photo_zoom_route.dart';
 import '../widgets/silk_shader_canvas.dart';
 import '../widgets/spring_pressable.dart';
@@ -244,7 +250,7 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
     );
     V3HapticsBridge.trigger('light_tap');
     await Navigator.of(context).push<void>(
-      MaterialPageRoute<void>(
+      GalleryPageRoute<void>(
         builder: (_) => MemoryPlayerPage(
           album: virtualAlbum,
           store: widget.interactionStore,
@@ -433,7 +439,12 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
         final safeBottom = MediaQuery.paddingOf(context).bottom;
         final screenWidth = MediaQuery.sizeOf(context).width;
         final dpr = MediaQuery.devicePixelRatioOf(context);
-        final decodeTier = _gridColumns <= 2
+        final bool isWideScreen = screenWidth >= 600.0;
+        final int effectiveColumns = isWideScreen
+            ? math.max(_gridColumns + 1, 4)
+            : _gridColumns;
+        final double horizontalPadding = isWideScreen ? 28.0 : 16.0;
+        final decodeTier = effectiveColumns <= 2
             ? PhotoDecodeTier.editorialCard
             : PhotoDecodeTier.microGrid;
 
@@ -510,28 +521,41 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                               Row(
                                 crossAxisAlignment: CrossAxisAlignment.center,
                                 children: <Widget>[
-                                  SpringPressable(
-                                    onTap: () {
-                                      V3HapticsBridge.trigger('light_tap');
-                                      Navigator.of(context).pop();
-                                    },
-                                    borderRadius: 999,
-                                    rippleColor: theme.accent,
-                                    child: LiquidGlassContainer(
-                                      theme: theme,
+                                  Semantics(
+                                    button: true,
+                                    label: '返回上一页',
+                                    child: SpringPressable(
+                                      onTap: () {
+                                        V3HapticsBridge.trigger('light_tap');
+                                        Navigator.of(context).pop();
+                                      },
                                       borderRadius: 999,
-                                      blurSigma: 0,
-                                      enableBlur: false,
-                                      fillColor: theme.glassFillElevated,
-                                      padding: const EdgeInsets.all(8),
-                                      child: Icon(
-                                        Icons.arrow_back_ios_new_rounded,
-                                        size: 17,
-                                        color: theme.textPrimary,
+                                      rippleColor: theme.accent,
+                                      child: ConstrainedBox(
+                                        constraints: const BoxConstraints(
+                                          minWidth: 48,
+                                          minHeight: 48,
+                                        ),
+                                        child: Center(
+                                          widthFactor: 1.0,
+                                          heightFactor: 1.0,
+                                          child: OpticalSurfaceCard(
+                                            theme: theme,
+                                            borderRadius: 999,
+                                            compact: true,
+                                            color: theme.glassFillElevated,
+                                            padding: const EdgeInsets.all(8),
+                                            child: Icon(
+                                              Icons.arrow_back_ios_new_rounded,
+                                              size: 17,
+                                              color: theme.textPrimary,
+                                            ),
+                                          ),
+                                        ),
                                       ),
                                     ),
                                   ),
-                                  const SizedBox(width: 10),
+                                  const SizedBox(width: 6),
                                   Expanded(
                                     child: Column(
                                       crossAxisAlignment:
@@ -542,8 +566,7 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                                           '动态瞬间',
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
-                                          style:
-                                              AppTheme.albumTitleStyle.copyWith(
+                                          style: ThemeTypography.titleStyle(
                                             fontSize: 23,
                                             height: 1.15,
                                             color: theme.textPrimary,
@@ -554,8 +577,7 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                                           '共 ${allMotion.length} 帧 · 实况 $liveCount · 动图 $animatedCount',
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
-                                          style: AppTheme.secondaryMetaStyle
-                                              .copyWith(
+                                          style: ThemeTypography.monoMetaStyle(
                                             fontSize: 11.5,
                                             color: theme.textSecondary,
                                           ),
@@ -665,10 +687,8 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                                               borderRadius: 999,
                                               rippleColor: theme.accent,
                                               child: AnimatedContainer(
-                                                duration: const Duration(
-                                                  milliseconds: 220,
-                                                ),
-                                                curve: Curves.easeOutCubic,
+                                                duration: AppMotion.quickSwitch,
+                                                curve: AppMotion.switchCurve,
                                                 padding:
                                                     const EdgeInsets.symmetric(
                                                   horizontal: 11,
@@ -732,10 +752,8 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                                             }
                                           },
                                           child: AnimatedContainer(
-                                            duration: const Duration(
-                                              milliseconds: 220,
-                                            ),
-                                            curve: Curves.easeOutCubic,
+                                            duration: AppMotion.quickSwitch,
+                                            curve: AppMotion.switchCurve,
                                             padding: const EdgeInsets.symmetric(
                                               horizontal: 8,
                                               vertical: 4.5,
@@ -765,8 +783,11 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                                     ),
                                   ),
                                   const SizedBox(width: 6),
-                                  SpringPressable(
-                                    key: const Key('motion_select_toggle'),
+                                  Semantics(
+                                    button: true,
+                                    label: _isSelecting ? '完成选择' : '选择动态照片',
+                                    child: SpringPressable(
+                                      key: const Key('motion_select_toggle'),
                                     onTap: () {
                                       if (!_isSelecting &&
                                           filteredEntries.isEmpty) {
@@ -796,7 +817,7 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                                       ),
                                       child: Text(
                                         _isSelecting ? '完成' : '选择',
-                                        style: TextStyle(
+                                        style: ThemeTypography.metaStyle(
                                           fontSize: 12,
                                           fontWeight: FontWeight.w500,
                                           color: _isSelecting
@@ -805,6 +826,7 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                                         ),
                                       ),
                                     ),
+                                  ),
                                   ),
                                 ],
                               ),
@@ -828,12 +850,17 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                       for (final group in groups) ...<Widget>[
                         SliverToBoxAdapter(
                           child: Padding(
-                            padding: const EdgeInsets.fromLTRB(20, 14, 20, 8),
+                            padding: EdgeInsets.fromLTRB(
+                              horizontalPadding + 4,
+                              14,
+                              horizontalPadding + 4,
+                              8,
+                            ),
                             child: Row(
                               children: <Widget>[
                                 Text(
                                   group.dateLabel,
-                                  style: AppTheme.chapterQuoteStyle.copyWith(
+                                  style: ThemeTypography.sectionHeadingStyle(
                                     fontSize: 15,
                                     color: theme.textPrimary,
                                   ),
@@ -841,7 +868,7 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                                 const SizedBox(width: 8),
                                 Text(
                                   '${group.entries.length}张',
-                                  style: AppTheme.secondaryMetaStyle.copyWith(
+                                  style: ThemeTypography.monoMetaStyle(
                                     fontSize: 11.5,
                                     color: theme.textSecondary,
                                   ),
@@ -851,7 +878,9 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                           ),
                         ),
                         SliverPadding(
-                          padding: const EdgeInsets.symmetric(horizontal: 16),
+                          padding: EdgeInsets.symmetric(
+                            horizontal: horizontalPadding,
+                          ),
                           sliver: SliverGrid(
                             delegate: SliverChildBuilderDelegate(
                               (context, idx) {
@@ -864,7 +893,7 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                                   entry.photo.assetPath,
                                   tier: decodeTier,
                                   logicalScreenWidth:
-                                      screenWidth / _gridColumns,
+                                      screenWidth / effectiveColumns,
                                   devicePixelRatio: dpr,
                                   isAnimated: entry.photo.isAnimatedImage,
                                 );
@@ -961,7 +990,7 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                             ),
                             gridDelegate:
                                 SliverGridDelegateWithFixedCrossAxisCount(
-                              crossAxisCount: _gridColumns,
+                              crossAxisCount: effectiveColumns,
                               crossAxisSpacing: 8,
                               mainAxisSpacing: 8,
                               childAspectRatio: 1.0,
@@ -1035,7 +1064,7 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
           Text(
             allMotionEmpty ? '暂无动态瞬间' : '暂无符合「${_filter.label}」的照片',
             textAlign: TextAlign.center,
-            style: AppTheme.chapterQuoteStyle.copyWith(
+            style: ThemeTypography.sectionHeadingStyle(
               color: theme.textPrimary,
             ),
           ),
@@ -1045,7 +1074,7 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                 ? '导入实况照片或动图后，会动的回忆会自动汇聚到这里'
                 : '可以切换其他动态类型，查看画廊中收录的动态瞬间',
             textAlign: TextAlign.center,
-            style: AppTheme.secondaryMetaStyle.copyWith(
+            style: ThemeTypography.editorialCaptionStyle(
               fontSize: 12.5,
               color: theme.textSecondary,
             ),

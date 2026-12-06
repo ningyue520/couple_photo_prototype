@@ -10,6 +10,7 @@ import '../theme/theme_typography.dart';
 import '../utils/couple_label_parser.dart';
 import '../utils/lunar_calendar.dart';
 import 'anniversary_date_picker.dart';
+import 'gallery_modal_sheet.dart';
 import 'glass_toast.dart';
 import 'pure_switch.dart';
 import 'spring_pressable.dart';
@@ -25,11 +26,12 @@ Future<void> showCoupleAnniversarySheet(
   CoupleHubTab initialTab = CoupleHubTab.anniversaries,
   RitualsStore? ritualsStore,
 }) {
-  return showModalBottomSheet<void>(
+  return showGalleryModalSheet<void>(
     context: context,
-    isScrollControlled: true,
-    backgroundColor: Colors.transparent,
-    barrierColor: const Color(0x661C1917),
+    theme: theme,
+    showDragHandle: false,
+    contentPadding: EdgeInsets.zero,
+    maxHeightFactor: 0.94,
     builder: (sheetCtx) => _CoupleAnniversarySheet(
       libraryStore: libraryStore,
       theme: theme,
@@ -167,11 +169,12 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
     _editorOpen = true;
     V3HapticsBridge.trigger('light_tap');
     try {
-      final result = await showModalBottomSheet<_AnniversaryEditorOutcome>(
+      final result = await showGalleryModalSheet<_AnniversaryEditorOutcome>(
         context: context,
-        isScrollControlled: true,
-        backgroundColor: Colors.transparent,
-        barrierColor: const Color(0x521C1917),
+        theme: widget.theme,
+        showDragHandle: false,
+        contentPadding: EdgeInsets.zero,
+        maxHeightFactor: 0.94,
         builder: (editorCtx) => _AnniversaryEditorSheet(
           libraryStore: widget.libraryStore,
           theme: widget.theme,
@@ -1561,11 +1564,12 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
   }
 
   Future<void> _pickLunarDate() async {
-    final picked = await showModalBottomSheet<LunarDate>(
+    final picked = await showGalleryModalSheet<LunarDate>(
       context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      barrierColor: const Color(0x521C1917),
+      theme: widget.theme,
+      showDragHandle: false,
+      contentPadding: EdgeInsets.zero,
+      maxHeightFactor: 0.90,
       builder: (_) => _LunarDatePickerSheet(
         theme: widget.theme,
         initial: LunarDate(

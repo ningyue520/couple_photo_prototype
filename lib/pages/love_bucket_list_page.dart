@@ -23,6 +23,7 @@ import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
 import '../widgets/bucket_photo_picker_sheet.dart';
 import '../widgets/bucket_poster_export_sheet.dart';
+import '../widgets/gallery_modal_sheet.dart';
 import '../widgets/gallery_page_route.dart';
 import '../widgets/lazy_layout_helpers.dart';
 import '../widgets/glass_toast.dart';
@@ -67,11 +68,12 @@ Future<void> showBucketQuickLightSheet(
     await ritualsStore.load().catchError((Object _) {});
     if (!context.mounted) return;
   }
-  await showModalBottomSheet<void>(
+  await showGalleryModalSheet<void>(
     context: context,
-    isScrollControlled: true,
-    backgroundColor: Colors.transparent,
-    barrierColor: const Color(0x661C1917),
+    theme: theme,
+    showDragHandle: false,
+    contentPadding: EdgeInsets.zero,
+    maxHeightFactor: 0.90,
     builder: (sheetCtx) => _BucketQuickLightSheetBody(
       hostContext: context,
       theme: theme,
@@ -562,115 +564,100 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
     if (!kWithYouTestLabEnabled) return;
     V3HapticsBridge.trigger('light_tap');
     final theme = _liveTheme;
-    final action = await showModalBottomSheet<String>(
+    final action = await showGalleryModalSheet<String>(
       context: context,
-      backgroundColor: Colors.transparent,
-      barrierColor: const Color(0x661C1917),
+      theme: theme,
+      sheetKey: const Key('bucket_test_lab_sheet'),
+      maxHeightFactor: 0.75,
+      contentPadding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
       builder: (sheetCtx) {
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-            child: Container(
-              key: const Key('bucket_test_lab_sheet'),
-              padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
-              decoration: BoxDecoration(
-                color: theme.paperFrameBg,
-                borderRadius: BorderRadius.circular(24),
-                border: Border.all(
-                  color: theme.cardBorderColor,
-                  width: theme.cardBorderWidth,
-                ),
+        return SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Row(
+                children: <Widget>[
+                  Icon(Icons.science_outlined, size: 18, color: theme.accent),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      '恋爱百事志 · 内测体验工具',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.sectionHeadingStyle(
+                        color: theme.textPrimary,
+                        fontSize: 15.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ],
               ),
-              child: Material(
-                type: MaterialType.transparency,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: <Widget>[
-                    Row(
-                      children: <Widget>[
-                        Icon(
-                          Icons.science_outlined,
-                          size: 18,
-                          color: theme.accent,
-                        ),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: Text(
-                            '恋爱百事志 · 内测体验工具',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: ThemeTypography.sectionHeadingStyle(
-                              color: theme.textPrimary,
-                              fontSize: 15.5,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    ListTile(
-                      key: const Key('bucket_test_reset_today_btn'),
-                      dense: true,
-                      contentPadding: EdgeInsets.zero,
-                      leading: Icon(
-                        Icons.lock_open_rounded,
-                        color: theme.accent,
-                      ),
-                      title: Text(
-                        '解除今日限 1 件（立即再测）',
-                        style: TextStyle(color: theme.textPrimary),
-                      ),
-                      onTap: () => Navigator.of(sheetCtx).pop('reset_today'),
-                    ),
-                    ListTile(
-                      key: const Key('bucket_test_prefill_99_btn'),
-                      dense: true,
-                      contentPadding: EdgeInsets.zero,
-                      leading: Icon(
-                        Icons.playlist_add_check_rounded,
-                        color: theme.accent,
-                      ),
-                      title: Text(
-                        '一键填至 99/100（亲手盖章第 100 件触发第二卷破蜡启封）',
-                        style: TextStyle(color: theme.textPrimary),
-                      ),
-                      onTap: () => Navigator.of(sheetCtx).pop('prefill_99'),
-                    ),
-                    ListTile(
-                      key: const Key('bucket_test_preview_ceremony_btn'),
-                      dense: true,
-                      contentPadding: EdgeInsets.zero,
-                      leading: Icon(
-                        Icons.auto_awesome_rounded,
-                        color: theme.accent,
-                      ),
-                      title: Text(
-                        '直接预演满百火漆启封仪式',
-                        style: TextStyle(color: theme.textPrimary),
-                      ),
-                      onTap: () =>
-                          Navigator.of(sheetCtx).pop('preview_ceremony'),
-                    ),
-                    ListTile(
-                      key: const Key('bucket_test_reset_all_btn'),
-                      dense: true,
-                      contentPadding: EdgeInsets.zero,
-                      leading: Icon(
-                        Icons.restart_alt_rounded,
-                        color: theme.dangerColor,
-                      ),
-                      title: Text(
-                        '清空测试进度',
-                        style: TextStyle(color: theme.dangerColor),
-                      ),
-                      onTap: () => Navigator.of(sheetCtx).pop('reset_all'),
-                    ),
-                  ],
+              const SizedBox(height: 8),
+              ListTile(
+                key: const Key('bucket_test_reset_today_btn'),
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                leading: Icon(Icons.lock_open_rounded, color: theme.accent),
+                title: Text(
+                  '解除今日限 1 件（立即再测）',
+                  style: ThemeTypography.bodyStyle(
+                    color: theme.textPrimary,
+                    fontSize: 14,
+                  ),
                 ),
+                onTap: () => Navigator.of(sheetCtx).pop('reset_today'),
               ),
-            ),
+              ListTile(
+                key: const Key('bucket_test_prefill_99_btn'),
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                leading: Icon(
+                  Icons.playlist_add_check_rounded,
+                  color: theme.accent,
+                ),
+                title: Text(
+                  '一键填至 99/100（亲手盖章第 100 件触发第二卷破蜡启封）',
+                  style: ThemeTypography.bodyStyle(
+                    color: theme.textPrimary,
+                    fontSize: 14,
+                  ),
+                ),
+                onTap: () => Navigator.of(sheetCtx).pop('prefill_99'),
+              ),
+              ListTile(
+                key: const Key('bucket_test_preview_ceremony_btn'),
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                leading: Icon(Icons.auto_awesome_rounded, color: theme.accent),
+                title: Text(
+                  '直接预演满百火漆启封仪式',
+                  style: ThemeTypography.bodyStyle(
+                    color: theme.textPrimary,
+                    fontSize: 14,
+                  ),
+                ),
+                onTap: () => Navigator.of(sheetCtx).pop('preview_ceremony'),
+              ),
+              ListTile(
+                key: const Key('bucket_test_reset_all_btn'),
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                leading: Icon(
+                  Icons.restart_alt_rounded,
+                  color: theme.dangerColor,
+                ),
+                title: Text(
+                  '清空测试进度',
+                  style: ThemeTypography.bodyStyle(
+                    color: theme.dangerColor,
+                    fontSize: 14,
+                  ),
+                ),
+                onTap: () => Navigator.of(sheetCtx).pop('reset_all'),
+              ),
+            ],
           ),
         );
       },
@@ -779,39 +766,18 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
     final theme = _liveTheme;
     final isTodayItem = widget.ritualsStore.isCompletedToday(item.id, _now);
 
-    final action = await showModalBottomSheet<String>(
+    final action = await showGalleryModalSheet<String>(
       context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      barrierColor: const Color(0x661C1917),
+      theme: theme,
+      sheetKey: const Key('bucket_item_detail_sheet'),
+      maxHeightFactor: 0.80,
+      contentPadding: const EdgeInsets.fromLTRB(18, 4, 18, 14),
       builder: (sheetCtx) {
-        final maxH = (MediaQuery.sizeOf(sheetCtx).height * 0.78).clamp(
-          260.0,
-          560.0,
-        );
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxHeight: maxH),
-              child: Container(
-                key: const Key('bucket_item_detail_sheet'),
-                padding: const EdgeInsets.fromLTRB(18, 14, 18, 14),
-                decoration: BoxDecoration(
-                  color: theme.paperFrameBg,
-                  borderRadius: BorderRadius.circular(24),
-                  border: Border.all(
-                    color: theme.cardBorderColor,
-                    width: theme.cardBorderWidth,
-                  ),
-                ),
-                child: Material(
-                  type: MaterialType.transparency,
-                  child: SingleChildScrollView(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: <Widget>[
+        return SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
                         Row(
                           children: <Widget>[
                             Text(
@@ -993,11 +959,6 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
                         ),
                       ],
                     ),
-                  ),
-                ),
-              ),
-            ),
-          ),
         );
       },
     );
@@ -1279,84 +1240,79 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
       }
     }
 
-    final action = await showModalBottomSheet<String>(
+    final action = await showGalleryModalSheet<String>(
       context: context,
-      backgroundColor: Colors.transparent,
-      barrierColor: const Color(0x661C1917),
+      theme: theme,
+      maxHeightFactor: 0.65,
+      contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
       builder: (sheetCtx) {
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-            child: Container(
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              decoration: BoxDecoration(
-                color: theme.paperFrameBg,
-                borderRadius: BorderRadius.circular(22),
-                border: Border.all(
-                  color: theme.cardBorderColor,
-                  width: theme.cardBorderWidth,
+        return SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              if (!state.isCompleted(item.id))
+                ListTile(
+                  key: const Key('bucket_opt_set_tomorrow'),
+                  leading: Icon(
+                    Icons.event_available_outlined,
+                    color: theme.accent,
+                  ),
+                  title: Text(
+                    '设为明日约定',
+                    style: ThemeTypography.bodyStyle(
+                      color: theme.textPrimary,
+                      fontSize: 14.5,
+                    ),
+                  ),
+                  onTap: () => Navigator.of(sheetCtx).pop('tomorrow'),
                 ),
-              ),
-              child: Material(
-                type: MaterialType.transparency,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    if (!state.isCompleted(item.id))
-                      ListTile(
-                        key: const Key('bucket_opt_set_tomorrow'),
-                        leading: Icon(
-                          Icons.event_available_outlined,
-                          color: theme.accent,
-                        ),
-                        title: Text(
-                          '设为明日约定',
-                          style: TextStyle(color: theme.textPrimary),
-                        ),
-                        onTap: () => Navigator.of(sheetCtx).pop('tomorrow'),
-                      ),
-                    if (customMatch != null) ...<Widget>[
-                      ListTile(
-                        key: const Key('bucket_opt_edit_custom'),
-                        leading: Icon(Icons.edit_outlined, color: theme.accent),
-                        title: Text(
-                          '编辑自定义小事',
-                          style: TextStyle(color: theme.textPrimary),
-                        ),
-                        onTap: () => Navigator.of(sheetCtx).pop('edit_custom'),
-                      ),
-                      ListTile(
-                        key: const Key('bucket_opt_delete_custom'),
-                        leading: Icon(
-                          Icons.delete_outline_rounded,
-                          color: theme.dangerColor,
-                        ),
-                        title: Text(
-                          '删除自定义小事',
-                          style: TextStyle(color: theme.dangerColor),
-                        ),
-                        onTap: () =>
-                            Navigator.of(sheetCtx).pop('delete_custom'),
-                      ),
-                    ] else
-                      ListTile(
-                        key: const Key('bucket_opt_toggle_hide'),
-                        leading: Icon(
-                          isHidden
-                              ? Icons.visibility_outlined
-                              : Icons.visibility_off_outlined,
-                          color: theme.accent,
-                        ),
-                        title: Text(
-                          isHidden ? '恢复显示此条小事' : '隐藏此条小事',
-                          style: TextStyle(color: theme.textPrimary),
-                        ),
-                        onTap: () => Navigator.of(sheetCtx).pop('toggle_hide'),
-                      ),
-                  ],
+              if (customMatch != null) ...<Widget>[
+                ListTile(
+                  key: const Key('bucket_opt_edit_custom'),
+                  leading: Icon(Icons.edit_outlined, color: theme.accent),
+                  title: Text(
+                    '编辑自定义小事',
+                    style: ThemeTypography.bodyStyle(
+                      color: theme.textPrimary,
+                      fontSize: 14.5,
+                    ),
+                  ),
+                  onTap: () => Navigator.of(sheetCtx).pop('edit_custom'),
                 ),
-              ),
-            ),
+                ListTile(
+                  key: const Key('bucket_opt_delete_custom'),
+                  leading: Icon(
+                    Icons.delete_outline_rounded,
+                    color: theme.dangerColor,
+                  ),
+                  title: Text(
+                    '删除自定义小事',
+                    style: ThemeTypography.bodyStyle(
+                      color: theme.dangerColor,
+                      fontSize: 14.5,
+                    ),
+                  ),
+                  onTap: () => Navigator.of(sheetCtx).pop('delete_custom'),
+                ),
+              ] else
+                ListTile(
+                  key: const Key('bucket_opt_toggle_hide'),
+                  leading: Icon(
+                    isHidden
+                        ? Icons.visibility_outlined
+                        : Icons.visibility_off_outlined,
+                    color: theme.accent,
+                  ),
+                  title: Text(
+                    isHidden ? '恢复显示此条小事' : '隐藏此条小事',
+                    style: ThemeTypography.bodyStyle(
+                      color: theme.textPrimary,
+                      fontSize: 14.5,
+                    ),
+                  ),
+                  onTap: () => Navigator.of(sheetCtx).pop('toggle_hide'),
+                ),
+            ],
           ),
         );
       },

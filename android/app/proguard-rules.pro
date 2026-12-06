@@ -26,6 +26,7 @@
 -keep class com.withyou.couple_photo_prototype.WithYouWidget4x2Provider { *; }
 -keep class com.withyou.couple_photo_prototype.WithYouWidget4x4Provider { *; }
 -keep class com.withyou.couple_photo_prototype.OverlayCameraController { *; }
+-keep class com.withyou.couple_photo_prototype.OverlayCameraMath { *; }
 -keep class com.withyou.couple_photo_prototype.OverlayComposeEngine { *; }
 -keep class com.withyou.couple_photo_prototype.OfflineVisionIndexController { *; }
 -keep class com.withyou.couple_photo_prototype.LibrarySearchIndexDb { *; }
@@ -38,6 +39,15 @@
 -keep class com.withyou.couple_photo_prototype.WidgetSnapshotSupport { *; }
 -keep class com.withyou.couple_photo_prototype.WithYouWidgetRenderer { *; }
 -keep class com.withyou.couple_photo_prototype.StorageMaintenanceGate { *; }
+-keep class com.withyou.couple_photo_prototype.LibraryStateDb { *; }
+-keep class com.withyou.couple_photo_prototype.LibraryStateWalSpec { *; }
+-keep class com.withyou.couple_photo_prototype.HapticCompositionEngine { *; }
+-keep class com.withyou.couple_photo_prototype.HapticCueCatalog { *; }
+-keep class com.withyou.couple_photo_prototype.HapticThrottleGate { *; }
+-keep class com.withyou.couple_photo_prototype.LaunchIntentRules { *; }
+-keep class com.withyou.couple_photo_prototype.LaunchIntentParser { *; }
+-keep class com.withyou.couple_photo_prototype.BackupArchivePolicy { *; }
+-keep class com.withyou.couple_photo_prototype.VaultCryptoPrimitives { *; }
 -keep class com.withyou.couple_photo_prototype.MotionPhotoParser { *; }
 -keep class com.withyou.couple_photo_prototype.LunarCalendarEngine { *; }
 -keep class com.withyou.couple_photo_prototype.ErrorClassifier { *; }
@@ -65,19 +75,25 @@
 -keep class androidx.camera.camera2.** { *; }
 -keep class androidx.camera.lifecycle.** { *; }
 
-# AndroidX Room / WorkManager / App Startup 保活（彻底防御 AGP 9.x R8 Full Mode 裁删反射构造器与 Worker/DAO 实现）
+# AndroidX Room / WorkManager / App Startup 保活（彻底防御 AGP 9.x R8 Full Mode 裁删/重命名抽象基类、反射构造器与 Worker/DAO 实现）
+-keep class androidx.room.RoomDatabase { *; }
 -keep class * extends androidx.room.RoomDatabase { *; }
 -keep class androidx.work.impl.WorkDatabase { *; }
 -keep class androidx.work.impl.WorkDatabase_Impl { *; }
 -keep class androidx.work.impl.WorkDatabase_AutoMigration* { *; }
 -keep class androidx.work.impl.model.** { *; }
+-keep class androidx.work.ListenableWorker { *; }
+-keep class androidx.work.Worker { *; }
+-keep class androidx.work.CoroutineWorker { *; }
 -keep class * extends androidx.work.ListenableWorker { *; }
+-keep class androidx.work.InputMerger { *; }
 -keep class * extends androidx.work.InputMerger { *; }
 -keep class androidx.work.WorkerParameters { *; }
 -keep class androidx.work.WorkManagerInitializer { *; }
 -keep class androidx.startup.InitializationProvider { *; }
 -keep class androidx.startup.Initializer { *; }
 -keep class * extends androidx.startup.Initializer { *; }
+-keep class * implements androidx.startup.Initializer { *; }
 
 # AndroidX BiometricPrompt & Fragment 反射保活
 -keep class androidx.biometric.** { *; }

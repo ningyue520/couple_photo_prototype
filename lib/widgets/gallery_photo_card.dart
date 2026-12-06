@@ -2,7 +2,9 @@ import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
+import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
+import '../theme/theme_typography.dart';
 import 'spring_pressable.dart';
 
 /// 高定摄影画廊照片卡片：
@@ -29,6 +31,7 @@ class GalleryPhotoCard extends StatelessWidget {
     this.rippleColor,
     this.lightweight = false,
     this.suppressShadow = false,
+    this.imageAlignment = Alignment.center,
   });
 
   final PhotoItem photo;
@@ -47,6 +50,7 @@ class GalleryPhotoCard extends StatelessWidget {
   final Color? rippleColor;
   final bool lightweight;
   final bool suppressShadow;
+  final AlignmentGeometry imageAlignment;
 
   @override
   Widget build(BuildContext context) {
@@ -65,6 +69,7 @@ class GalleryPhotoCard extends StatelessWidget {
     Widget imageCore = Image(
       image: provider,
       fit: BoxFit.cover,
+      alignment: imageAlignment,
       gaplessPlayback: true,
       errorBuilder: (context, _, _) => ColoredBox(
         color: placeholderSurface,
@@ -177,7 +182,7 @@ class GalleryPhotoCard extends StatelessWidget {
                   ),
                   child: Text(
                     badgeText!,
-                    style: AppTheme.eyebrowStyle.copyWith(
+                    style: ThemeTypography.monoMetaStyle(
                       fontSize: 10,
                       height: 1.15,
                       letterSpacing: 1.0,
@@ -252,18 +257,27 @@ class GalleryPhotoCard extends StatelessWidget {
       );
     }
 
+    final String semanticDesc = selectionMode
+        ? '${isSelected ? '已选中' : '未选中'}照片${photo.caption.isNotEmpty ? '，${photo.caption}' : ''}'
+        : '照片${photo.caption.isNotEmpty ? '，${photo.caption}' : ''}${photo.dateLabel.isNotEmpty ? '，${photo.dateLabel}' : ''}';
+
     return RepaintBoundary(
-      child: AnimatedScale(
-        scale: selectionMode && isSelected ? 0.94 : 1.0,
-        duration: const Duration(milliseconds: 220),
-        curve: Curves.easeOutCubic,
-        child: GestureDetector(
-          onLongPress: onLongPress,
-          child: SpringPressable(
-            onTap: onTap,
-            borderRadius: borderRadius,
-            rippleColor: effectiveAccent,
-            child: cardBody,
+      child: Semantics(
+        button: true,
+        selected: selectionMode ? isSelected : null,
+        label: semanticDesc,
+        child: AnimatedScale(
+          scale: selectionMode && isSelected ? 0.94 : 1.0,
+          duration: AppMotion.quickSwitch,
+          curve: AppMotion.switchCurve,
+          child: GestureDetector(
+            onLongPress: onLongPress,
+            child: SpringPressable(
+              onTap: onTap,
+              borderRadius: borderRadius,
+              rippleColor: effectiveAccent,
+              child: cardBody,
+            ),
           ),
         ),
       ),

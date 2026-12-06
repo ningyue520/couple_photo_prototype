@@ -10,12 +10,16 @@ import 'package:material_ui/material_ui.dart';
 import '../models/album_model.dart';
 import '../services/diagnostic_log_service.dart';
 import '../services/media_import_service.dart';
+import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
+import '../widgets/gallery_page_route.dart';
 import '../widgets/glass_toast.dart';
+import '../widgets/optical_surface_card.dart';
 import '../widgets/spring_pressable.dart';
+import 'viewer/viewer_display_controller.dart';
 
 /// 打开全屏「昔日今朝」时光拉帘对比页。
 Future<void> openTimeCurtainComparePage(
@@ -25,7 +29,7 @@ Future<void> openTimeCurtainComparePage(
   required PhotoItem originPhoto,
 }) {
   return Navigator.of(context).push<void>(
-    MaterialPageRoute<void>(
+    GalleryPageRoute<void>(
       builder: (_) => TimeCurtainComparePage(
         theme: theme,
         currentPhoto: currentPhoto,
@@ -58,6 +62,32 @@ class _TimeCurtainComparePageState extends State<TimeCurtainComparePage> {
   bool _wasSnappedCenter = true;
   bool _swapped = false;
   bool _exporting = false;
+  ViewerOrientationLockMode _orientationLock =
+      ViewerOrientationLockMode.unlocked;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(ViewerDisplayController.acquireHdrColorMode());
+    unawaited(ViewerDisplayController.acquireLandscapeSupport());
+    _orientationLock = ViewerDisplayController.orientationLockMode;
+  }
+
+  @override
+  void dispose() {
+    unawaited(ViewerDisplayController.releaseLandscapeSupport());
+    unawaited(ViewerDisplayController.releaseHdrColorMode());
+    super.dispose();
+  }
+
+  Future<void> _toggleOrientationLock() async {
+    final orientation = MediaQuery.orientationOf(context);
+    final next = await ViewerDisplayController.toggleOrientationLock(
+      currentOrientation: orientation,
+    );
+    if (!mounted) return;
+    setState(() => _orientationLock = next);
+  }
 
   PhotoItem get _leftPhoto =>
       _swapped ? widget.currentPhoto : widget.originPhoto;
@@ -269,6 +299,30 @@ class _TimeCurtainComparePageState extends State<TimeCurtainComparePage> {
                       ),
                     ),
                   ),
+                  Semantics(
+                    button: true,
+                    toggled: _orientationLock.isLocked,
+                    label: _orientationLock.isLocked
+                        ? '${_orientationLock.label}，点按解锁横屏'
+                        : '锁定当前屏幕方向',
+                    child: IconButton(
+                      key: const Key('time_curtain_orientation_lock_btn'),
+                      tooltip: _orientationLock.label,
+                      onPressed: () {
+                        V3HapticsBridge.trigger('light_tap');
+                        unawaited(_toggleOrientationLock());
+                      },
+                      icon: Icon(
+                        _orientationLock.isLocked
+                            ? Icons.screen_lock_rotation_rounded
+                            : Icons.screen_rotation_rounded,
+                        size: 18,
+                        color: _orientationLock.isLocked
+                            ? pack.accent
+                            : pack.textSecondary,
+                      ),
+                    ),
+                  ),
                   SpringPressable(
                     key: const Key('time_curtain_swap_btn'),
                     onTap: () {
@@ -320,13 +374,13 @@ class _TimeCurtainComparePageState extends State<TimeCurtainComparePage> {
                 padding: const EdgeInsets.fromLTRB(16, 6, 16, 12),
                 child: RepaintBoundary(
                   key: _exportPosterKey,
-                  child: Container(
+                  child: OpticalSurfaceCard(
+                    theme: theme,
+                    color: pack.cardSurface,
+                    borderRadius: 22,
+                    borderColor: pack.cardBorder,
+                    borderWidth: 0.6,
                     padding: const EdgeInsets.all(10),
-                    decoration: BoxDecoration(
-                      color: pack.cardSurface,
-                      borderRadius: BorderRadius.circular(22),
-                      border: Border.all(color: pack.cardBorder, width: 0.6),
-                    ),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: <Widget>[
@@ -499,7 +553,11 @@ class _TimeCurtainComparePageState extends State<TimeCurtainComparePage> {
                           : () => unawaited(_exportComparisonCard(share: false)),
                       borderRadius: 999,
                       rippleColor: pack.accent,
-                      child: Container(
+                      child: AnimatedContainer(
+                        duration: AppMotion.reduceMotionOf(context)
+                            ? Duration.zero
+                            : AppMotion.quickSwitch,
+                        curve: AppMotion.switchCurve,
                         padding: const EdgeInsets.symmetric(vertical: 11),
                         decoration: BoxDecoration(
                           color: pack.controlActiveBg,

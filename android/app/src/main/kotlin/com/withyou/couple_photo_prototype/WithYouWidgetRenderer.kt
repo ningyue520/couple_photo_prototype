@@ -141,7 +141,11 @@ object WithYouWidgetRenderer {
                 WidgetSnapshotSupport.WidgetSizeSpec.SIZE_4X2 -> 10f
                 WidgetSnapshotSupport.WidgetSizeSpec.SIZE_4X4 -> 12f
             }
-            val cardRadius = 24f
+            val cardRadius = when (sizeSpec) {
+                WidgetSnapshotSupport.WidgetSizeSpec.SIZE_2X2 -> 26f
+                WidgetSnapshotSupport.WidgetSizeSpec.SIZE_4X2 -> 26f
+                WidgetSnapshotSupport.WidgetSizeSpec.SIZE_4X4 -> 28f
+            }
             val cardRect = RectF(
                 outerMargin,
                 outerMargin,
@@ -256,7 +260,15 @@ object WithYouWidgetRenderer {
         val pad = 16f
         if (photoBitmap != null && !snapshot.privacyTextOnly) {
             val photoRect = RectF(card.left + pad, card.top + pad, card.right - pad, card.bottom - 76f)
-            drawRoundedPhoto(canvas, photoRect, 16f, photoBitmap, palette)
+            drawRoundedPhoto(
+                canvas = canvas,
+                rect = photoRect,
+                radius = 18f,
+                bitmap = photoBitmap,
+                palette = palette,
+                focusX = photoEntry?.focusX,
+                focusY = photoEntry?.focusY,
+            )
 
             val primaryText = buildPrimaryBadgeText(snapshot)
             val secondaryText = photoEntry?.dateLabel?.takeIf { it.isNotEmpty() }
@@ -284,7 +296,15 @@ object WithYouWidgetRenderer {
         if (photoBitmap != null && !snapshot.privacyTextOnly) {
             val photoWidth = (card.width() - pad * 3) * 0.44f
             val photoRect = RectF(card.left + pad, card.top + pad, card.left + pad + photoWidth, card.bottom - pad)
-            drawRoundedPhoto(canvas, photoRect, 16f, photoBitmap, palette)
+            drawRoundedPhoto(
+                canvas = canvas,
+                rect = photoRect,
+                radius = 18f,
+                bitmap = photoBitmap,
+                palette = palette,
+                focusX = photoEntry?.focusX,
+                focusY = photoEntry?.focusY,
+            )
 
             val textLeft = photoRect.right + 18f
             val textWidth = (card.right - pad) - textLeft
@@ -351,7 +371,15 @@ object WithYouWidgetRenderer {
             canvas.drawLine(card.left + pad, card.top + 54f, card.right - pad, card.top + 54f, rulePaint)
 
             val photoRect = RectF(card.left + pad, card.top + 66f, card.right - pad, card.bottom - 76f)
-            drawRoundedPhoto(canvas, photoRect, 16f, photoBitmap, palette)
+            drawRoundedPhoto(
+                canvas = canvas,
+                rect = photoRect,
+                radius = 18f,
+                bitmap = photoBitmap,
+                palette = palette,
+                focusX = photoEntry?.focusX,
+                focusY = photoEntry?.focusY,
+            )
 
             val caption = photoEntry?.caption?.takeIf { it.isNotEmpty() }
                 ?: buildAnniversarySubtitle(snapshot)
@@ -441,6 +469,8 @@ object WithYouWidgetRenderer {
         radius: Float,
         bitmap: Bitmap,
         palette: WidgetSnapshotSupport.WidgetThemePalette,
+        focusX: Float? = null,
+        focusY: Float? = null,
     ) {
         val placeholderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
@@ -452,15 +482,18 @@ object WithYouWidgetRenderer {
         val clipPath = Path().apply { addRoundRect(rect, radius, radius, Path.Direction.CW) }
         canvas.clipPath(clipPath)
 
-        // Center-crop 等比铺满圆角画框
-        val bw = bitmap.width.toFloat().coerceAtLeast(1f)
-        val bh = bitmap.height.toFloat().coerceAtLeast(1f)
-        val scale = maxOf(rect.width() / bw, rect.height() / bh)
-        val drawW = bw * scale
-        val drawH = bh * scale
-        val dx = rect.centerX() - drawW / 2f
-        val dy = rect.centerY() - drawH / 2f
-        val dst = RectF(dx, dy, dx + drawW, dy + drawH)
+        // 按 AI 人脸构图焦点 (focusX, focusY) 智能裁切铺满圆角画框，无焦点时等价 Center-Crop
+        val crop = WidgetSnapshotSupport.computeFocalCropRect(
+            srcWidth = bitmap.width.toFloat(),
+            srcHeight = bitmap.height.toFloat(),
+            dstLeft = rect.left,
+            dstTop = rect.top,
+            dstRight = rect.right,
+            dstBottom = rect.bottom,
+            focusX = focusX,
+            focusY = focusY,
+        )
+        val dst = RectF(crop[0], crop[1], crop[2], crop[3])
         val imgPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         canvas.drawBitmap(bitmap, Rect(0, 0, bitmap.width, bitmap.height), dst, imgPaint)
         canvas.restoreToCount(saveCount)

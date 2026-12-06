@@ -1,10 +1,11 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../services/album_library_store.dart';
+import '../../theme/app_motion.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/theme_typography.dart';
 import '../../utils/image_providers.dart';
-import '../../widgets/liquid_glass.dart';
+import '../../widgets/optical_surface_card.dart';
 import '../../widgets/spring_pressable.dart';
 
 /// 首页「往年今日 / 相爱里程碑」单行紧凑液态玻璃时光胶囊：
@@ -59,12 +60,11 @@ class HomeMemoriesCapsule extends StatelessWidget {
         borderRadius: 999,
         pressedScale: 0.985,
         rippleColor: theme.accent,
-        child: LiquidGlassContainer(
+        child: OpticalSurfaceCard(
           theme: theme,
           borderRadius: 999,
-          blurSigma: 0,
-          enableBlur: false,
-          fillColor: theme.cardSurfaceBg,
+          compact: true,
+          color: theme.cardSurfaceBg,
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
           child: Row(
             children: <Widget>[
@@ -119,15 +119,17 @@ class HomeMemoriesCapsule extends StatelessWidget {
     return Semantics(
       container: true,
       label: '${payload.badgeLabel}，${payload.title}，$subtitleText',
-      child: LiquidGlassContainer(
-        key: const Key('home_memories_capsule'),
-        theme: theme,
-        borderRadius: 20,
-        blurSigma: 0,
-        enableBlur: false,
-        fillColor: theme.cardSurfaceBg,
-        padding: const EdgeInsets.fromLTRB(12, 11, 10, 11),
-        child: Row(
+      child: AnimatedSize(
+        duration: AppMotion.quickSwitch,
+        curve: AppMotion.switchCurve,
+        child: OpticalSurfaceCard(
+          key: const Key('home_memories_capsule'),
+          theme: theme,
+          borderRadius: 20,
+          compact: true,
+          color: theme.cardSurfaceBg,
+          padding: const EdgeInsets.fromLTRB(12, 11, 10, 11),
+          child: Row(
           crossAxisAlignment: CrossAxisAlignment.center,
           children: <Widget>[
             Expanded(
@@ -275,6 +277,7 @@ class HomeMemoriesCapsule extends StatelessWidget {
             ),
           ],
         ),
+      ),
       ),
     );
   }

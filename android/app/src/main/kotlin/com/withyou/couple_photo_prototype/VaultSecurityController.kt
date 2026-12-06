@@ -40,7 +40,6 @@ import java.nio.charset.StandardCharsets
 import java.security.GeneralSecurityException
 import java.security.KeyStore
 import java.security.MessageDigest
-import java.security.SecureRandom
 import java.security.UnrecoverableKeyException
 import java.util.Arrays
 import java.util.UUID
@@ -206,97 +205,20 @@ internal object VaultCryptoEngine {
 
     private val WYVM_MAGIC = byteArrayOf(0x57, 0x59, 0x56, 0x4D) // "WYVM"
     private val WYVS_MAGIC = byteArrayOf(0x57, 0x59, 0x56, 0x53) // "WYVS"
-    private val PIN_REGEX = Regex("""^[0-9]{4,8}$""")
-    private val SAFE_VAULT_FILE_REGEX = Regex("""^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$""")
-    private val SAFE_VAULT_VOICE_ID_REGEX = Regex("""^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$""")
-    private val VALID_PUBLIC_VOICE_FILE_REGEX = Regex("""^vn_[a-zA-Z0-9_-]{8,64}\.m4a$""")
-    private val ALLOWED_VOICE_M4A_BRANDS = setOf(
-        "m4a ", "m4b ", "m4p ", "m4v ", "mp4a", "mp41", "mp42",
-        "isom", "iso2", "iso5", "iso6", "dash", "3gp4", "3gp5", "3gp6", "3g2a", "qt  ",
-    )
-    private val SAFE_EXT_REGEX = Regex("""^[a-zA-Z0-9]{1,10}$""")
     private val ALLOWED_RESTORE_DIRS = setOf("user_photos", "user_audio", "user_voice")
 
-    private val secureRandom = SecureRandom()
+    fun randomBytes(length: Int): ByteArray = VaultCryptoPrimitives.randomBytes(length)
 
-    fun randomBytes(length: Int): ByteArray {
-        val out = ByteArray(length)
-        secureRandom.nextBytes(out)
-        return out
-    }
-
-    private const val BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-    private val BASE64_DECODE_TABLE = IntArray(128) { -1 }.apply {
-        for (i in BASE64_ALPHABET.indices) {
-            this[BASE64_ALPHABET[i].code] = i
-        }
-    }
-
-    /** 纯 Kotlin RFC 4648 Base64 编码（100% 兼容 Android API 24+，避免依赖 API 26 的 java.util.Base64）。 */
-    fun encodeBase64(bytes: ByteArray): String {
-        if (bytes.isEmpty()) return ""
-        val sb = StringBuilder(((bytes.size + 2) / 3) * 4)
-        var i = 0
-        while (i < bytes.size) {
-            val b0 = bytes[i].toInt() and 0xFF
-            val hasB1 = i + 1 < bytes.size
-            val hasB2 = i + 2 < bytes.size
-            val b1 = if (hasB1) bytes[i + 1].toInt() and 0xFF else 0
-            val b2 = if (hasB2) bytes[i + 2].toInt() and 0xFF else 0
-            val triple = (b0 shl 16) or (b1 shl 8) or b2
-            sb.append(BASE64_ALPHABET[(triple ushr 18) and 0x3F])
-            sb.append(BASE64_ALPHABET[(triple ushr 12) and 0x3F])
-            sb.append(if (hasB1) BASE64_ALPHABET[(triple ushr 6) and 0x3F] else '=')
-            sb.append(if (hasB2) BASE64_ALPHABET[triple and 0x3F] else '=')
-            i += 3
-        }
-        return sb.toString()
-    }
+    /** 纯 Kotlin RFC 4648 Base64 编码（委托 [VaultCryptoPrimitives]，兼容 API 24+）。 */
+    fun encodeBase64(bytes: ByteArray): String = VaultCryptoPrimitives.encodeBase64(bytes)
 
     /** 纯 Kotlin RFC 4648 Base64 解码（严格校验非法字符与长度，兼容 API 24+ 与 JVM 单测）。 */
-    fun decodeBase64(raw: String): ByteArray {
-        val cleaned = raw.filterNot { it == '\r' || it == '\n' || it == ' ' || it == '\t' }
-        if (cleaned.isEmpty()) return ByteArray(0)
-        if (cleaned.length % 4 != 0) {
-            throw VaultException(ERR_CORRUPT_VAULT, "Invalid base64 length in vault data")
-        }
-        val padCount = when {
-            cleaned.endsWith("==") -> 2
-            cleaned.endsWith("=") -> 1
-            else -> 0
-        }
-        val outLen = (cleaned.length / 4) * 3 - padCount
-        val out = ByteArray(outLen)
-        var outIdx = 0
-        var i = 0
-        while (i < cleaned.length) {
-            val c0 = decodeBase64Char(cleaned[i])
-            val c1 = decodeBase64Char(cleaned[i + 1])
-            val ch2 = cleaned[i + 2]
-            val ch3 = cleaned[i + 3]
-            val isLastQuad = (i + 4 == cleaned.length)
-            val c2 = if (ch2 == '=' && isLastQuad && ch3 == '=') 0 else decodeBase64Char(ch2)
-            val c3 = if (ch3 == '=' && isLastQuad) 0 else decodeBase64Char(ch3)
-            val triple = (c0 shl 18) or (c1 shl 12) or (c2 shl 6) or c3
-            if (outIdx < outLen) out[outIdx++] = ((triple ushr 16) and 0xFF).toByte()
-            if (outIdx < outLen) out[outIdx++] = ((triple ushr 8) and 0xFF).toByte()
-            if (outIdx < outLen) out[outIdx++] = (triple and 0xFF).toByte()
-            i += 4
-        }
-        return out
-    }
-
-    private fun decodeBase64Char(ch: Char): Int {
-        val code = ch.code
-        val value = if (code in 0..127) BASE64_DECODE_TABLE[code] else -1
-        if (value < 0) {
-            throw VaultException(ERR_CORRUPT_VAULT, "Invalid base64 character in vault data")
-        }
-        return value
-    }
+    fun decodeBase64(raw: String): ByteArray =
+        VaultCryptoPrimitives.decodeBase64OrNull(raw)
+            ?: throw VaultException(ERR_CORRUPT_VAULT, "Invalid base64 data in vault")
 
     fun validatePinFormat(pin: String?) {
-        if (pin == null || !PIN_REGEX.matches(pin)) {
+        if (!VaultCryptoPrimitives.isValidPinFormat(pin)) {
             throw VaultException(ERR_INVALID_PIN, "PIN must be 4 to 8 ASCII digits.")
         }
     }
@@ -311,23 +233,11 @@ internal object VaultCryptoEngine {
         }
     }
 
-    fun isSafeVaultFileName(raw: String?): Boolean {
-        if (raw.isNullOrBlank()) return false
-        if (raw.contains("..") || raw.contains('/') || raw.contains('\\')) return false
-        return SAFE_VAULT_FILE_REGEX.matches(raw)
-    }
+    fun isSafeVaultFileName(raw: String?): Boolean = VaultCryptoPrimitives.isSafeVaultFileName(raw)
 
-    fun isValidPublicVoiceFileName(raw: String?): Boolean {
-        if (raw.isNullOrEmpty()) return false
-        if (raw.contains("..") || raw.contains('/') || raw.contains('\\') || raw.indexOf('\u0000') >= 0) return false
-        return VALID_PUBLIC_VOICE_FILE_REGEX.matches(raw)
-    }
+    fun isValidPublicVoiceFileName(raw: String?): Boolean = VaultCryptoPrimitives.isValidPublicVoiceFileName(raw)
 
-    fun isSafeVaultVoiceId(raw: String?): Boolean {
-        if (raw.isNullOrBlank()) return false
-        if (raw.contains("..") || raw.contains('/') || raw.contains('\\') || raw.indexOf('\u0000') >= 0) return false
-        return SAFE_VAULT_VOICE_ID_REGEX.matches(raw)
-    }
+    fun isSafeVaultVoiceId(raw: String?): Boolean = VaultCryptoPrimitives.isSafeVaultVoiceId(raw)
 
     /** 将逻辑 `vaultId`（或已有 `.wyvm` 密文名）规范化为暗室语音密文文件名。 */
     fun resolveVaultVoiceFileName(vaultId: String): String {
@@ -338,41 +248,7 @@ internal object VaultCryptoEngine {
         return if (trimmed.endsWith(".wyvm")) trimmed else "vv_${trimmed}.voice.wyvm"
     }
 
-    fun isValidM4aHeaderBytes(bytes: ByteArray): Boolean {
-        if (bytes.size < 12) return false
-        if (bytes[4] != 'f'.code.toByte() ||
-            bytes[5] != 't'.code.toByte() ||
-            bytes[6] != 'y'.code.toByte() ||
-            bytes[7] != 'p'.code.toByte()
-        ) {
-            return false
-        }
-        val boxSize = ((bytes[0].toInt() and 0xFF) shl 24) or
-            ((bytes[1].toInt() and 0xFF) shl 16) or
-            ((bytes[2].toInt() and 0xFF) shl 8) or
-            (bytes[3].toInt() and 0xFF)
-        if (boxSize != 0 && (boxSize < 12 || boxSize > 4096)) return false
-        fun fourCc(off: Int): String? {
-            if (off < 0 || off + 4 > bytes.size) return null
-            val cs = CharArray(4)
-            for (i in 0 until 4) {
-                val c = bytes[off + i].toInt() and 0xFF
-                if (c < 0x20 || c > 0x7E) return null
-                cs[i] = c.toChar().lowercaseChar()
-            }
-            return String(cs)
-        }
-        val major = fourCc(8) ?: return false
-        if (major in ALLOWED_VOICE_M4A_BRANDS) return true
-        val scanEnd = minOf(bytes.size, if (boxSize > 0) boxSize else bytes.size)
-        var offset = 16
-        while (offset + 4 <= scanEnd) {
-            val brand = fourCc(offset)
-            if (brand != null && brand in ALLOWED_VOICE_M4A_BRANDS) return true
-            offset += 4
-        }
-        return false
-    }
+    fun isValidM4aHeaderBytes(bytes: ByteArray): Boolean = VaultCryptoPrimitives.isValidM4aHeaderBytes(bytes)
 
     fun isValidM4aVoiceFile(file: File): Boolean {
         if (!file.isFile || !file.canRead()) return false
@@ -646,59 +522,20 @@ internal object VaultCryptoEngine {
         return deleted
     }
 
-    fun sanitizeRestoreExtension(rawExt: String?, targetDir: String): String {
-        val cleaned = rawExt?.trim()?.trimStart('.')?.lowercase().orEmpty()
-        if (targetDir == "user_photos" && cleaned == "motion.mp4") {
-            return "motion.mp4"
-        }
-        if (targetDir == USER_VOICE_DIR_NAME) {
-            return "m4a"
-        }
-        if (cleaned.isNotEmpty() && SAFE_EXT_REGEX.matches(cleaned)) {
-            return cleaned
-        }
-        return if (targetDir == "user_audio") "audio" else "photo"
-    }
+    fun sanitizeRestoreExtension(rawExt: String?, targetDir: String): String =
+        VaultCryptoPrimitives.sanitizeRestoreExtension(rawExt, targetDir)
 
-    fun computeCooldownDurationMs(failedAttempts: Int): Long = when {
-        failedAttempts < 5 -> 0L
-        failedAttempts == 5 -> COOLDOWN_5_ATTEMPTS_MS
-        failedAttempts == 6 -> COOLDOWN_6_ATTEMPTS_MS
-        else -> COOLDOWN_7_PLUS_ATTEMPTS_MS
-    }
+    fun computeCooldownDurationMs(failedAttempts: Int): Long =
+        VaultCryptoPrimitives.computeCooldownDurationMs(failedAttempts)
 
-    fun remainingLockoutMs(header: VaultHeaderData, nowMs: Long): Long {
-        if (header.lockoutUntilMs <= 0L) return 0L
-        if (header.lastAttemptAtMs > 0L && nowMs < header.lastAttemptAtMs - CLOCK_ROLLBACK_TOLERANCE_MS) {
-            return (header.lockoutUntilMs - header.lastAttemptAtMs).coerceAtLeast(0L)
-        }
-        return (header.lockoutUntilMs - nowMs).coerceAtLeast(0L)
-    }
+    fun remainingLockoutMs(header: VaultHeaderData, nowMs: Long): Long =
+        VaultCryptoPrimitives.computeRemainingLockoutMs(header.lockoutUntilMs, header.lastAttemptAtMs, nowMs)
 
-    fun cooldownDetails(failedAttempts: Int, remainingMs: Long): Map<String, Any> {
-        val safeAttempts = failedAttempts.coerceAtLeast(0)
-        val safeRemainingMs = remainingMs.coerceAtLeast(0L)
-        val remainingSeconds = if (safeRemainingMs == 0L) 0L else (safeRemainingMs + 999L) / 1000L
-        val remainingAttempts = (5 - safeAttempts).coerceAtLeast(0)
-        return mapOf(
-            "lockoutRemainingMs" to safeRemainingMs,
-            "lockoutRemainingSeconds" to remainingSeconds,
-            "failedAttempts" to safeAttempts,
-            "remainingAttempts" to remainingAttempts,
-        )
-    }
+    fun cooldownDetails(failedAttempts: Int, remainingMs: Long): Map<String, Any> =
+        VaultCryptoPrimitives.buildCooldownDetails(failedAttempts, remainingMs)
 
-    fun derivePinKek(pin: String, salt: ByteArray, iterations: Int = PBKDF2_ITERATIONS): ByteArray {
-        val chars = pin.toCharArray()
-        val spec = PBEKeySpec(chars, salt, iterations, DEK_SIZE_BYTES * 8)
-        return try {
-            val factory = SecretKeyFactory.getInstance(PBKDF2_ALGORITHM)
-            factory.generateSecret(spec).encoded
-        } finally {
-            spec.clearPassword()
-            Arrays.fill(chars, '\u0000')
-        }
-    }
+    fun derivePinKek(pin: String, salt: ByteArray, iterations: Int = PBKDF2_ITERATIONS): ByteArray =
+        VaultCryptoPrimitives.derivePinKek(pin, salt, iterations)
 
     fun wrapDekWithPin(
         dek: ByteArray,
@@ -711,17 +548,19 @@ internal object VaultCryptoEngine {
         val iv = randomBytes(GCM_NONCE_BYTES)
         val kek = derivePinKek(pin, salt, iterations)
         try {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(kek, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
-            cipher.updateAAD("WYVH:v$HEADER_VERSION:$modeLabel".toByteArray(StandardCharsets.UTF_8))
-            val wrapped = cipher.doFinal(dek)
+            val wrapped = VaultCryptoPrimitives.aesGcmEncrypt(
+                key = kek,
+                iv = iv,
+                plaintext = dek,
+                aad = "WYVH:v$HEADER_VERSION:$modeLabel".toByteArray(StandardCharsets.UTF_8),
+            )
             return WrappedKeyBlob(
                 saltBase64 = encodeBase64(salt),
                 ivBase64 = encodeBase64(iv),
                 wrappedBase64 = encodeBase64(wrapped),
             )
         } finally {
-            Arrays.fill(kek, 0.toByte())
+            VaultCryptoPrimitives.zeroize(kek)
         }
     }
 
@@ -739,19 +578,21 @@ internal object VaultCryptoEngine {
         }
         val kek = derivePinKek(pin, salt, iterations)
         return try {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(kek, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
-            cipher.updateAAD("WYVH:v$HEADER_VERSION:$modeLabel".toByteArray(StandardCharsets.UTF_8))
-            val plain = cipher.doFinal(wrapped)
+            val plain = VaultCryptoPrimitives.aesGcmDecrypt(
+                key = kek,
+                iv = iv,
+                ciphertext = wrapped,
+                aad = "WYVH:v$HEADER_VERSION:$modeLabel".toByteArray(StandardCharsets.UTF_8),
+            )
             if (plain.size != DEK_SIZE_BYTES) {
-                Arrays.fill(plain, 0.toByte())
+                VaultCryptoPrimitives.zeroize(plain)
                 throw VaultException(ERR_CORRUPT_VAULT, "Unexpected DEK size")
             }
             plain
         } catch (_: AEADBadTagException) {
             null
         } finally {
-            Arrays.fill(kek, 0.toByte())
+            VaultCryptoPrimitives.zeroize(kek)
         }
     }
 
@@ -761,10 +602,12 @@ internal object VaultCryptoEngine {
             "DEK must be $DEK_SIZE_BYTES bytes"
         }
         val iv = randomBytes(GCM_NONCE_BYTES)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(primaryDek, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
-        cipher.updateAAD("WYVH:v$HEADER_VERSION:decoy_by_primary".toByteArray(StandardCharsets.UTF_8))
-        val wrapped = cipher.doFinal(decoyDek)
+        val wrapped = VaultCryptoPrimitives.aesGcmEncrypt(
+            key = primaryDek,
+            iv = iv,
+            plaintext = decoyDek,
+            aad = "WYVH:v$HEADER_VERSION:decoy_by_primary".toByteArray(StandardCharsets.UTF_8),
+        )
         return BioWrappedKeyBlob(
             ivBase64 = encodeBase64(iv),
             wrappedBase64 = encodeBase64(wrapped),
@@ -780,12 +623,14 @@ internal object VaultCryptoEngine {
             return null
         }
         return try {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(primaryDek, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
-            cipher.updateAAD("WYVH:v$HEADER_VERSION:decoy_by_primary".toByteArray(StandardCharsets.UTF_8))
-            val plain = cipher.doFinal(wrapped)
+            val plain = VaultCryptoPrimitives.aesGcmDecrypt(
+                key = primaryDek,
+                iv = iv,
+                ciphertext = wrapped,
+                aad = "WYVH:v$HEADER_VERSION:decoy_by_primary".toByteArray(StandardCharsets.UTF_8),
+            )
             if (plain.size != DEK_SIZE_BYTES) {
-                Arrays.fill(plain, 0.toByte())
+                VaultCryptoPrimitives.zeroize(plain)
                 null
             } else {
                 plain

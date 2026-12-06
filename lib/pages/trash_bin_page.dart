@@ -11,6 +11,7 @@ import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
 import '../widgets/framed_photo_shell.dart';
+import '../widgets/gallery_modal_sheet.dart';
 import '../widgets/glass_toast.dart';
 import '../widgets/spring_pressable.dart';
 import '../widgets/surface_texture_layer.dart';
@@ -515,112 +516,58 @@ class _TrashBinPageState extends State<TrashBinPage> {
     if (_busy) return;
     V3HapticsBridge.trigger('light_tap');
     final title = _itemTitle(item);
-    final action = await showModalBottomSheet<String>(
+    final action = await showGalleryModalSheet<String>(
       context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
+      theme: theme,
+      title: title,
+      subtitle: '原属「${item.originalAlbumTitle}」 · 剩余 ${item.remainingDays} 天',
+      maxHeightFactor: 0.72,
+      contentPadding: EdgeInsets.zero,
       builder: (sheetCtx) {
-        final maxSheetHeight =
-            (MediaQuery.sizeOf(sheetCtx).height * 0.85).clamp(240.0, 480.0);
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxHeight: maxSheetHeight),
-              child: Container(
-                padding: const EdgeInsets.symmetric(vertical: 8),
-                decoration: BoxDecoration(
-                  color: theme.paperFrameBg,
-                  borderRadius: BorderRadius.circular(24),
-                  border: Border.all(
-                    color: theme.cardBorderColor,
-                    width: theme.cardBorderWidth,
-                  ),
-                  boxShadow: <BoxShadow>[
-                    BoxShadow(
-                      color: theme.subtleShadowColor,
-                      blurRadius: 24,
-                      offset: const Offset(0, 8),
-                    ),
-                  ],
-                ),
-                child: Material(
-                  type: MaterialType.transparency,
-                  child: SingleChildScrollView(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: <Widget>[
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(20, 10, 20, 10),
-                          child: Column(
-                            children: <Widget>[
-                              Text(
-                                title,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: ThemeTypography.titleStyle(
-                                  color: theme.textPrimary,
-                                  fontSize: 15.5,
-                                  letterSpacing:
-                                      theme.pack.titleLetterSpacing * 0.6,
-                                ),
-                              ),
-                              const SizedBox(height: 4),
-                              Text(
-                                '原属「${item.originalAlbumTitle}」 · 剩余 ${item.remainingDays} 天',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: ThemeTypography.metaStyle(
-                                  color: theme.textSecondary,
-                                  fontSize: 12,
-                                ).copyWith(
-                                  fontFeatures: ThemeTypography.tabularFigures,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        Divider(height: 1, color: theme.dividerColor),
-                        ListTile(
-                          key: const Key('trash_item_restore_btn'),
-                          leading: Icon(
-                            Icons.restore_rounded,
-                            color: theme.accent,
-                          ),
-                          title: Text(
-                            item.kind == TrashItemKind.album
-                                ? '恢复整本相册（${item.totalPhotoCount} 张）'
-                                : '恢复到原相册',
-                            style: TextStyle(color: theme.textPrimary),
-                          ),
-                          onTap: () => Navigator.of(sheetCtx).pop('restore'),
-                        ),
-                        Divider(height: 1, color: theme.dividerColor),
-                        ListTile(
-                          key: const Key('trash_item_purge_btn'),
-                          leading: Icon(
-                            Icons.delete_forever_outlined,
-                            color: theme.dangerColor,
-                          ),
-                          title: Text(
-                            '立即永久删除',
-                            style: TextStyle(color: theme.dangerColor),
-                          ),
-                          subtitle: Text(
-                            '彻底销毁本地文件，不可恢复',
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              color: theme.textSecondary,
-                            ),
-                          ),
-                          onTap: () => Navigator.of(sheetCtx).pop('purge'),
-                        ),
-                      ],
-                    ),
+        return SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Divider(height: 1, color: theme.dividerColor),
+              ListTile(
+                key: const Key('trash_item_restore_btn'),
+                leading: Icon(Icons.restore_rounded, color: theme.accent),
+                title: Text(
+                  item.kind == TrashItemKind.album
+                      ? '恢复整本相册（${item.totalPhotoCount} 张）'
+                      : '恢复到原相册',
+                  style: ThemeTypography.bodyStyle(
+                    color: theme.textPrimary,
+                    fontSize: 14.5,
                   ),
                 ),
+                onTap: () => Navigator.of(sheetCtx).pop('restore'),
               ),
-            ),
+              Divider(height: 1, color: theme.dividerColor),
+              ListTile(
+                key: const Key('trash_item_purge_btn'),
+                leading: Icon(
+                  Icons.delete_forever_outlined,
+                  color: theme.dangerColor,
+                ),
+                title: Text(
+                  '立即永久删除',
+                  style: ThemeTypography.bodyStyle(
+                    color: theme.dangerColor,
+                    fontSize: 14.5,
+                  ),
+                ),
+                subtitle: Text(
+                  '彻底销毁本地文件，不可恢复',
+                  style: ThemeTypography.metaStyle(
+                    fontSize: 11.5,
+                    color: theme.textSecondary,
+                  ),
+                ),
+                onTap: () => Navigator.of(sheetCtx).pop('purge'),
+              ),
+              const SizedBox(height: 8),
+            ],
           ),
         );
       },

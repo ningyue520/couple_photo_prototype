@@ -2,6 +2,7 @@
 $root = Split-Path -Parent $PSScriptRoot
 $lunarSource = Join-Path $root 'android/app/src/main/kotlin/com/withyou/couple_photo_prototype/LunarCalendarEngine.kt'
 $widgetSupportSource = Join-Path $root 'android/app/src/main/kotlin/com/withyou/couple_photo_prototype/WidgetSnapshotSupport.kt'
+$backupPolicySource = Join-Path $root 'android/app/src/main/kotlin/com/withyou/couple_photo_prototype/BackupArchivePolicy.kt'
 $backupSource = Join-Path $root 'android/app/src/main/kotlin/com/withyou/couple_photo_prototype/BackupArchiveController.kt'
 $parserSource = Join-Path $root 'android/app/src/main/kotlin/com/withyou/couple_photo_prototype/MotionPhotoParser.kt'
 $errorClassifierSource = Join-Path $root 'android/app/src/main/kotlin/com/withyou/couple_photo_prototype/ErrorClassifier.kt'
@@ -818,7 +819,7 @@ object V80LunarAndWidgetTest {
     $classesDir = Join-Path $temp 'classes'
     $compileArgs = @(
         '-no-stdlib', '-no-reflect', '-classpath', $stdlib, '-d', $classesDir
-    ) + $stubFiles + @($lunarSource, $widgetSupportSource, $errorClassifierSource, $parserSource, $backupSource, $testKt)
+    ) + $stubFiles + @($lunarSource, $widgetSupportSource, $errorClassifierSource, $parserSource, $backupPolicySource, $backupSource, $testKt)
     & java -cp $compiler org.jetbrains.kotlin.cli.jvm.K2JVMCompiler @compileArgs
     if ($LASTEXITCODE -ne 0) { throw 'Kotlin compilation failed' }
 

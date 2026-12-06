@@ -6,6 +6,7 @@ import android.appwidget.AppWidgetProvider
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.widget.RemoteViews
 
@@ -64,6 +65,7 @@ abstract class BaseWithYouAppWidgetProvider(
 
                     val launchIntent = Intent(context, MainActivity::class.java).apply {
                         action = "com.withyou.couple_photo_prototype.WIDGET_OPEN_${sizeSpec.key}_$widgetId"
+                        data = Uri.parse("withyou://widget/${sizeSpec.key}/$widgetId/${rendered.photoId ?: "home"}")
                         flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                             Intent.FLAG_ACTIVITY_CLEAR_TOP or
                             Intent.FLAG_ACTIVITY_SINGLE_TOP

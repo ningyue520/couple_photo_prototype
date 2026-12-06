@@ -150,6 +150,8 @@ class PhotoItem {
     this.longitude,
     this.resolvedCity,
     this.resolvedProvince,
+    this.focusX,
+    this.focusY,
   });
 
   static const int currentPaletteVersion = 2;
@@ -201,6 +203,26 @@ class PhotoItem {
   final double? longitude;
   final String? resolvedCity;
   final String? resolvedProvince;
+  final double? focusX;
+  final double? focusY;
+
+  /// 是否具备端侧 AI 识别并持久化的归一化人脸构图焦点（`[-1.0, 1.0]`）。
+  bool get hasFaceFocus =>
+      focusX != null &&
+      focusY != null &&
+      focusX!.isFinite &&
+      focusY!.isFinite;
+
+  /// 防裁脸智能对齐锚点：存在有效人脸质心时对齐人脸，否则平滑回退 `Alignment.center`。
+  Alignment get smartAlignment {
+    final fx = (focusX != null && focusX!.isFinite)
+        ? focusX!.clamp(-1.0, 1.0).toDouble()
+        : 0.0;
+    final fy = (focusY != null && focusY!.isFinite)
+        ? focusY!.clamp(-1.0, 1.0).toDouble()
+        : 0.0;
+    return Alignment(fx, fy);
+  }
 
   bool get hasGpsCoordinates =>
       latitude != null &&
@@ -338,6 +360,9 @@ class PhotoItem {
     String? resolvedCity,
     String? resolvedProvince,
     bool clearResolvedCity = false,
+    double? focusX,
+    double? focusY,
+    bool clearFaceFocus = false,
   }) {
     return PhotoItem(
       id: id ?? this.id,
@@ -395,6 +420,16 @@ class PhotoItem {
       resolvedProvince: clearResolvedCity
           ? null
           : (resolvedProvince ?? this.resolvedProvince),
+      focusX: clearFaceFocus
+          ? null
+          : (focusX == null
+                ? this.focusX
+                : _clampNormalizedFocus(focusX)),
+      focusY: clearFaceFocus
+          ? null
+          : (focusY == null
+                ? this.focusY
+                : _clampNormalizedFocus(focusY)),
     );
   }
 
@@ -449,6 +484,10 @@ class PhotoItem {
       'resolvedCity': resolvedCity!.trim(),
     if (resolvedProvince != null && resolvedProvince!.trim().isNotEmpty)
       'resolvedProvince': resolvedProvince!.trim(),
+    if (focusX != null && focusX!.isFinite)
+      'focusX': focusX!.clamp(-1.0, 1.0).toDouble(),
+    if (focusY != null && focusY!.isFinite)
+      'focusY': focusY!.clamp(-1.0, 1.0).toDouble(),
   };
 
   factory PhotoItem.fromJson(Map<String, dynamic> json) {
@@ -559,7 +598,19 @@ class PhotoItem {
               (json['resolvedProvince'] as String).trim().isNotEmpty
           ? (json['resolvedProvince'] as String).trim()
           : null,
+      focusX: _parseFocusAxis(json['focusX']),
+      focusY: _parseFocusAxis(json['focusY']),
     );
+  }
+
+  static double? _clampNormalizedFocus(double value) {
+    if (!value.isFinite) return null;
+    return value.clamp(-1.0, 1.0).toDouble();
+  }
+
+  static double? _parseFocusAxis(Object? raw) {
+    if (raw is! num || !raw.isFinite) return null;
+    return raw.toDouble().clamp(-1.0, 1.0).toDouble();
   }
 
   static double? _parseCoordinate(Object? raw, {required double maxAbs}) {
@@ -618,6 +669,7 @@ class AlbumModel {
     this.coverAlignmentX = 0.0,
     this.coverAlignmentY = 0.0,
     this.coverScale = 1.0,
+    this.customOrderEnabled = false,
   });
 
   static const int maxDayChapterTitleLength = 24;
@@ -642,6 +694,7 @@ class AlbumModel {
   final double coverAlignmentX;
   final double coverAlignmentY;
   final double coverScale;
+  final bool customOrderEnabled;
 
   bool get hasCustomBgm => bgmPath != null && bgmPath!.trim().isNotEmpty;
 
@@ -765,6 +818,7 @@ class AlbumModel {
     double? coverAlignmentX,
     double? coverAlignmentY,
     double? coverScale,
+    bool? customOrderEnabled,
   }) {
     return AlbumModel(
       albumId: albumId ?? this.albumId,
@@ -793,6 +847,7 @@ class AlbumModel {
       coverScale: coverScale == null
           ? this.coverScale
           : clampCoverScale(coverScale),
+      customOrderEnabled: customOrderEnabled ?? this.customOrderEnabled,
     );
   }
 
@@ -820,6 +875,7 @@ class AlbumModel {
       if (clampedX.abs() > 0.0001) 'coverAlignmentX': clampedX,
       if (clampedY.abs() > 0.0001) 'coverAlignmentY': clampedY,
       if ((clampedScale - 1.0).abs() > 0.0001) 'coverScale': clampedScale,
+      if (customOrderEnabled) 'customOrderEnabled': true,
       'photos': photos.map((p) => p.toJson()).toList(),
     };
   }
@@ -877,6 +933,7 @@ class AlbumModel {
         max: maxCoverScale,
         fallback: 1.0,
       ),
+      customOrderEnabled: json['customOrderEnabled'] == true,
       photos: rawPhotos
           .map(
             (item) => PhotoItem.fromJson(item as Map<String, dynamic>),

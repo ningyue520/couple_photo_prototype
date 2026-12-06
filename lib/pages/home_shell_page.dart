@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import '../models/album_model.dart';
 import '../models/time_capsule_model.dart';
 import '../services/album_library_store.dart';
+import '../services/background_import_coordinator.dart';
 import '../services/diagnostic_log_service.dart';
 import '../services/media_import_service.dart';
 import '../services/memory_interaction_store.dart';
@@ -18,16 +19,18 @@ import '../services/wax_envelope_service.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
+import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
 import '../widgets/album_action_sheets.dart';
 import '../widgets/category_manager_sheet.dart';
 import '../widgets/couple_anniversary_sheet.dart';
 import '../widgets/create_album_sheet.dart';
+import '../widgets/floating_import_progress_pill.dart';
+import '../widgets/gallery_modal_sheet.dart';
 import '../widgets/gallery_page_route.dart';
 import '../widgets/gallery_settings_sheet.dart';
 import '../widgets/glass_toast.dart';
 import '../widgets/keep_alive_tab_stage.dart';
-import '../widgets/liquid_glass.dart';
 import '../widgets/memory_search_sheet.dart';
 import '../widgets/photo_zoom_route.dart';
 import '../widgets/silk_shader_canvas.dart';
@@ -35,6 +38,7 @@ import '../widgets/spring_pressable.dart';
 import '../widgets/surface_texture_layer.dart';
 import '../widgets/theme_palette_sheet.dart';
 import '../widgets/theme_transition_scope.dart';
+import '../widgets/time_capsule_editor_sheet.dart';
 import '../widgets/wax_envelope_reveal_dialog.dart';
 import '../widgets/widget_studio_sheet.dart';
 import 'album_page.dart';
@@ -74,11 +78,15 @@ class HomeShellPage extends StatefulWidget {
     required this.libraryStore,
     required this.interactionStore,
     this.ritualsStore,
+    this.launchIntentListenable,
+    this.onConsumeLaunchIntent,
   });
 
   final AlbumLibraryStore libraryStore;
   final MemoryInteractionStore interactionStore;
   final RitualsStore? ritualsStore;
+  final ValueListenable<Map<String, dynamic>?>? launchIntentListenable;
+  final VoidCallback? onConsumeLaunchIntent;
 
   @override
   State<HomeShellPage> createState() => _HomeShellPageState();
@@ -88,6 +96,9 @@ class _HomeShellPageState extends State<HomeShellPage>
     with WidgetsBindingObserver {
   final ValueNotifier<String?> _hiddenSourcePhotoId = ValueNotifier<String?>(null);
   final ValueNotifier<bool> _dockDimmed = ValueNotifier<bool>(false);
+  final ValueNotifier<int> _albumsScrollToTopSignal = ValueNotifier<int>(0);
+  final ValueNotifier<int> _momentsScrollToTopSignal = ValueNotifier<int>(0);
+  final ScrollController _timelineScrollController = ScrollController();
 
   HomeTab _activeTab = HomeTab.albums;
   TimelineFilter _timelineFilter = TimelineFilter.all;
@@ -101,6 +112,7 @@ class _HomeShellPageState extends State<HomeShellPage>
   bool _isVaultBusy = false;
   bool _importFlowBusy = false;
   bool _handlingDeepLink = false;
+  bool _handlingLaunchIntent = false;
   bool _handlingEnvelopeUri = false;
   bool _dueCapsuleDialogOpen = false;
   final Set<String> _deferredDueCapsuleIds = <String>{};
@@ -207,11 +219,237 @@ class _HomeShellPageState extends State<HomeShellPage>
     _lastThemeSyncSignature = _themeSyncSignature(widget.libraryStore);
     _syncedTabs = _categoryTabs(widget.libraryStore);
     widget.libraryStore.addListener(_onLibraryStoreChanged);
+    widget.launchIntentListenable?.addListener(_onPendingLaunchIntentChanged);
     _syncThemeScheduleTimer();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       unawaited(_runStartupEntryChecks());
+      _onPendingLaunchIntentChanged();
     });
+  }
+
+  void _onPendingLaunchIntentChanged() {
+    if (!mounted) return;
+    final payload = widget.launchIntentListenable?.value;
+    if (payload == null || payload.isEmpty) return;
+    widget.onConsumeLaunchIntent?.call();
+    unawaited(_handleSystemLaunchIntent(payload));
+  }
+
+  Future<void> _handleSystemLaunchIntent(Map<String, dynamic> payload) async {
+    if (!mounted || _handlingLaunchIntent) return;
+    _handlingLaunchIntent = true;
+    try {
+      final type = (payload['type'] as String?)?.trim() ?? '';
+      final theme = _resolveCurrentTheme(
+        _filteredTimelineEntries(widget.libraryStore.allPhotoEntries()),
+      );
+      switch (type) {
+        case 'share_images':
+          final rawUris = payload['uris'];
+          final uris = <String>[
+            if (rawUris is List)
+              for (final item in rawUris)
+                if (item is String && item.trim().isNotEmpty) item.trim(),
+          ];
+          if (uris.isNotEmpty && mounted) {
+            await _showShareReceiveAlbumPickerSheet(uris: uris, theme: theme);
+          }
+        case 'shortcut':
+          final shortcut = (payload['shortcut'] as String?)?.trim() ?? '';
+          await _dispatchAppShortcut(shortcut, theme);
+        case 'widget_deeplink':
+          await _dispatchDeepLinkMap(payload);
+      }
+    } catch (_) {
+      // 忽略异常外部意图，确保主界面稳定。
+    } finally {
+      _handlingLaunchIntent = false;
+    }
+  }
+
+  Future<void> _dispatchAppShortcut(
+    String shortcut,
+    AdaptivePhotoTheme theme,
+  ) async {
+    if (!mounted) return;
+    switch (shortcut) {
+      case 'quick_import':
+        await _handleQuickImportFromTimeline(theme);
+      case 'time_frame_camera':
+        await openTimeFrameCameraPage(
+          context,
+          theme: theme,
+          libraryStore: widget.libraryStore,
+          initialTargetAlbumId: _resolvePreferredImportAlbumId(),
+        );
+      case 'private_vault':
+        await _openVaultEntry(theme);
+      case 'time_capsule':
+        final created = await showTimeCapsuleEditorSheet(
+          context,
+          theme: theme,
+          libraryStore: widget.libraryStore,
+          ritualsStore: _effectiveRitualsStore,
+        );
+        if (mounted && created != null) {
+          GlassToast.show(
+            context,
+            '时光胶囊《${created.title}》已用火漆封存',
+            theme: theme,
+            icon: Icons.auto_awesome_rounded,
+          );
+        }
+    }
+  }
+
+  Future<void> _showShareReceiveAlbumPickerSheet({
+    required List<String> uris,
+    required AdaptivePhotoTheme theme,
+  }) async {
+    final store = widget.libraryStore;
+    final albums = store.albums;
+    final selectedId = await showGalleryModalSheet<String>(
+      context: context,
+      theme: theme,
+      sheetKey: const Key('share_receive_album_picker_sheet'),
+      title: '收进哪本相册？',
+      subtitle: '已收到来自系统分享的 ${uris.length} 张照片，选册后后台静默收入',
+      maxHeightFactor: 0.72,
+      builder: (sheetCtx) {
+        return SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              for (final album in albums) ...<Widget>[
+                ListTile(
+                  key: Key('share_target_album_${album.albumId}'),
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 2,
+                  ),
+                  leading: Icon(
+                    Icons.photo_album_outlined,
+                    color: theme.accent,
+                  ),
+                  title: Text(
+                    album.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.bodyStyle(
+                      color: theme.textPrimary,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                  subtitle: Text(
+                    '${album.photos.length} 帧 · ${album.category.isEmpty ? '默认分类' : album.category}',
+                    style: ThemeTypography.monoMetaStyle(
+                      color: theme.textSecondary,
+                      fontSize: 11.2,
+                    ),
+                  ),
+                  trailing: Icon(
+                    Icons.chevron_right_rounded,
+                    size: 18,
+                    color: theme.textSecondary,
+                  ),
+                  onTap: () => Navigator.of(sheetCtx).pop(album.albumId),
+                ),
+                Divider(height: 1, color: theme.dividerColor),
+              ],
+              ListTile(
+                key: const Key('share_target_create_album'),
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 6,
+                  vertical: 2,
+                ),
+                leading: Icon(
+                  Icons.add_circle_outline_rounded,
+                  color: theme.accent,
+                ),
+                title: Text(
+                  '新建相册并收入',
+                  style: ThemeTypography.bodyStyle(
+                    color: theme.accent,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                onTap: () => Navigator.of(sheetCtx).pop('__create_new__'),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+    if (!mounted || selectedId == null) return;
+    AlbumModel? targetAlbum;
+    if (selectedId == '__create_new__') {
+      targetAlbum = await showCreateOrEditAlbumSheet(
+        context,
+        libraryStore: store,
+        theme: theme,
+      );
+    } else {
+      targetAlbum = store.albumById(selectedId);
+    }
+    if (!mounted || targetAlbum == null) return;
+
+    BackgroundImportCoordinator.instance.enqueueUriImport(
+      uris: uris,
+      targetAlbumId: targetAlbum.albumId,
+      targetAlbumTitle: targetAlbum.title,
+      spaceSaver: store.spaceSaverEnabled,
+      libraryStore: store,
+      onCompleted: (summary) async {
+        try {
+          await store.flushChanges();
+        } catch (_) {
+          // 后台落盘异常静默保留脏标待下次重试，不阻塞前台交互。
+        }
+        if (!mounted) return;
+        if (summary.succeededCount > 0) {
+          V3HapticsBridge.trigger('heart_bloom');
+          GlassToast.show(
+            context,
+            '已后台收入 ${summary.succeededCount} 张分享照片至《${summary.targetAlbumTitle}》',
+            theme: theme,
+            icon: Icons.check_circle_outline_rounded,
+          );
+        }
+      },
+    );
+    GlassToast.show(
+      context,
+      '正在后台收入 ${uris.length} 张照片至《${targetAlbum.title}》',
+      theme: theme,
+      icon: Icons.cloud_done_outlined,
+    );
+  }
+
+  void _scrollActiveTabToTop(HomeTab tab) {
+    if (!mounted) return;
+    switch (tab) {
+      case HomeTab.albums:
+        _albumsScrollToTopSignal.value += 1;
+      case HomeTab.moments:
+        _momentsScrollToTopSignal.value += 1;
+      case HomeTab.timeline:
+        if (_timelineScrollController.hasClients &&
+            _timelineScrollController.offset > 1.0) {
+          if (AppMotion.reduceMotionOf(context)) {
+            _timelineScrollController.jumpTo(0.0);
+          } else {
+            unawaited(
+              _timelineScrollController.animateTo(
+                0.0,
+                duration: AppMotion.cardSwap,
+                curve: AppMotion.swapCurve,
+              ),
+            );
+          }
+        }
+    }
   }
 
   Future<void> _runStartupEntryChecks({
@@ -324,6 +562,15 @@ class _HomeShellPageState extends State<HomeShellPage>
       _ownedRitualsStore?.dispose();
       _ownedRitualsStore = null;
     }
+    if (!identical(
+      oldWidget.launchIntentListenable,
+      widget.launchIntentListenable,
+    )) {
+      oldWidget.launchIntentListenable?.removeListener(
+        _onPendingLaunchIntentChanged,
+      );
+      widget.launchIntentListenable?.addListener(_onPendingLaunchIntentChanged);
+    }
   }
 
   @override
@@ -411,6 +658,9 @@ class _HomeShellPageState extends State<HomeShellPage>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     widget.libraryStore.removeListener(_onLibraryStoreChanged);
+    widget.launchIntentListenable?.removeListener(
+      _onPendingLaunchIntentChanged,
+    );
     _dockRestoreTimer?.cancel();
     _visionResumeTimer?.cancel();
     _dueCapsuleTimer?.cancel();
@@ -420,7 +670,13 @@ class _HomeShellPageState extends State<HomeShellPage>
       _visionPausedForScroll = false;
       unawaited(OfflineVisionService.instance.resume());
     }
+    _albumsScrollToTopSignal.dispose();
+    _momentsScrollToTopSignal.dispose();
+    _timelineScrollController.dispose();
     _categoryPageValue.dispose();
+    if (!BackgroundImportCoordinator.instance.hasActiveOrQueuedWork) {
+      BackgroundImportCoordinator.instance.dismissBanner();
+    }
     _hiddenSourcePhotoId.dispose();
     _dockDimmed.dispose();
     _ownedRitualsStore?.dispose();
@@ -768,88 +1024,63 @@ class _HomeShellPageState extends State<HomeShellPage>
     String? undoSuccessMessage,
   }) {
     if (!mounted) return;
-    final messenger = ScaffoldMessenger.maybeOf(context);
-    if (messenger == null) return;
-    final safeBottom = MediaQuery.paddingOf(context).bottom;
     var undoRunning = false;
-    messenger
-      ..clearSnackBars()
-      ..showSnackBar(
-        SnackBar(
-          key: const Key('trash_undo_snackbar'),
-          duration: const Duration(seconds: 5),
-          persist: false,
-          behavior: SnackBarBehavior.floating,
-          margin: EdgeInsets.fromLTRB(16, 0, 16, safeBottom + 78),
-          backgroundColor: theme.paperFrameBg,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
-            side: BorderSide(
-              color: theme.cardBorderColor,
-              width: theme.cardBorderWidth,
-            ),
-          ),
-          content: Text(
-            message,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: AppTheme.bodyStyle.copyWith(
-              fontSize: 13,
-              color: theme.textPrimary,
-            ),
-          ),
-          action: SnackBarAction(
-            key: const Key('trash_undo_action_btn'),
-            label: '撤销',
-            textColor: theme.accent,
-            onPressed: () {
-              if (undoRunning) return;
-              undoRunning = true;
-              unawaited(
-                () async {
-                  try {
-                    final restored = await widget.libraryStore
-                        .restoreTrashBatch(batchId);
-                    if (!mounted) return;
-                    if (restored > 0) {
-                      V3HapticsBridge.trigger('heart_bloom');
-                      GlassToast.show(
-                        context,
-                        undoSuccessMessage ?? '已撤销删除，恢复 $restored 张照片',
-                        theme: theme,
-                        icon: Icons.restore_rounded,
-                      );
-                    } else {
-                      GlassToast.show(
-                        context,
-                        '该项目已恢复或不在回收站中',
-                        theme: theme,
-                        icon: Icons.info_outline_rounded,
-                      );
-                    }
-                  } catch (error) {
-                    if (!mounted) return;
-                    final reason = _describeTrashFailure(
-                      error,
-                      fallback: '撤销恢复失败，请稍后重试或前往最近删除恢复',
-                    );
-                    GlassToast.show(
-                      context,
-                      reason.contains('恢复')
-                          ? reason
-                          : '撤销恢复失败（$reason），请稍后重试或前往最近删除恢复',
-                      theme: theme,
-                      icon: Icons.error_outline_rounded,
-                    );
-                  } finally {
-                    undoRunning = false;
-                  }
-                }(),
+    GlassToast.show(
+      context,
+      message,
+      theme: theme,
+      icon: Icons.delete_outline_rounded,
+      duration: const Duration(seconds: 5),
+      toastKey: const Key('trash_undo_snackbar'),
+      actionKey: const Key('trash_undo_action_btn'),
+      actionLabel: '撤销',
+      onAction: () {
+        if (undoRunning) return;
+        undoRunning = true;
+        unawaited(
+          () async {
+            try {
+              final restored = await widget.libraryStore.restoreTrashBatch(
+                batchId,
               );
-            },
-          ),
-        ),
-      );
+              if (!mounted) return;
+              if (restored > 0) {
+                V3HapticsBridge.trigger('heart_bloom');
+                GlassToast.show(
+                  context,
+                  undoSuccessMessage ?? '已撤销删除，恢复 $restored 张照片',
+                  theme: theme,
+                  icon: Icons.restore_rounded,
+                );
+              } else {
+                GlassToast.show(
+                  context,
+                  '该项目已恢复或不在回收站中',
+                  theme: theme,
+                  icon: Icons.info_outline_rounded,
+                );
+              }
+            } catch (error) {
+              if (!mounted) return;
+              final reason = _describeTrashFailure(
+                error,
+                fallback: '撤销恢复失败，请稍后重试或前往最近删除恢复',
+              );
+              GlassToast.show(
+                context,
+                reason.contains('恢复')
+                    ? reason
+                    : '撤销恢复失败（$reason），请稍后重试或前往最近删除恢复',
+                theme: theme,
+                icon: Icons.error_outline_rounded,
+              );
+            } finally {
+              undoRunning = false;
+            }
+          }(),
+        );
+      },
+    );
   }
 
   Future<void> _openSettingsSheet(AdaptivePhotoTheme theme) async {
@@ -1059,7 +1290,7 @@ class _HomeShellPageState extends State<HomeShellPage>
     unawaited(OfflineVisionService.instance.pause());
     try {
       await Navigator.of(context).push<void>(
-        MaterialPageRoute<void>(
+        GalleryPageRoute<void>(
           builder: (_) => MemoryPlayerPage(
             album: virtualAlbum,
             store: widget.interactionStore,
@@ -1077,79 +1308,83 @@ class _HomeShellPageState extends State<HomeShellPage>
     try {
       final link = await _effectiveRitualsStore.consumePendingDeepLink();
       if (!mounted || link == null || link.isEmpty) return;
-
-      String? readStringField(Object? raw) {
-        if (raw is! String) return null;
-        final trimmed = raw.trim();
-        return trimmed.isEmpty ? null : trimmed;
-      }
-
-      final String? tab = readStringField(link['tab']);
-      final String? albumId = readStringField(link['albumId']);
-      final String? photoId = readStringField(link['photoId']);
-      final bool requireVault = link['requireVaultUnlock'] == true;
-
-      // 若全局隐私保护锁开启，先经过 VaultGatePage 验证通过后再进入目标页
-      final vaultStore = VaultScope.readMaybeOf(context);
-      if (vaultStore != null &&
-          vaultStore.isInitialized &&
-          !vaultStore.isUnlocked &&
-          (vaultStore.screenSecureEnabled || requireVault)) {
-        final theme = _resolveCurrentTheme(
-          _filteredTimelineEntries(widget.libraryStore.allPhotoEntries()),
-        );
-        await _openVaultEntry(theme, popOnUnlock: true);
-        if (!mounted || !vaultStore.isUnlocked) return;
-      }
-
-      if (tab == 'moments') {
-        if (_activeTab != HomeTab.moments) {
-          setState(() {
-            _activeTab = HomeTab.moments;
-            _isTimelineSelecting = false;
-            _selectedCompositeKeys.clear();
-          });
-        }
-        return;
-      }
-      if (tab == 'timeline') {
-        if (_activeTab != HomeTab.timeline) {
-          setState(() {
-            _activeTab = HomeTab.timeline;
-          });
-        }
-        return;
-      }
-
-      if (albumId != null && albumId.isNotEmpty) {
-        final album = widget.libraryStore.albumById(albumId);
-        if (album != null) {
-          if (photoId != null && photoId.isNotEmpty) {
-            final idx = album.photos.indexWhere((p) => p.id == photoId);
-            if (idx >= 0) {
-              final entries = album.photos
-                  .map((p) => LibraryPhotoEntry(album: album, photo: p))
-                  .toList(growable: false);
-              await _openPhotoEntriesViewer(entries, idx, resolveRect: null);
-              return;
-            }
-          }
-          await _openAlbum(album);
-          return;
-        }
-      }
-
-      if (photoId != null && photoId.isNotEmpty) {
-        final all = widget.libraryStore.allPhotoEntries();
-        final idx = all.indexWhere((e) => e.photo.id == photoId);
-        if (idx >= 0) {
-          await _openPhotoEntriesViewer(all, idx, resolveRect: null);
-        }
-      }
+      await _dispatchDeepLinkMap(link);
     } catch (_) {
       // 忽略无效深链，保持首页稳定可用
     } finally {
       _handlingDeepLink = false;
+    }
+  }
+
+  Future<void> _dispatchDeepLinkMap(Map<String, dynamic> link) async {
+    if (!mounted) return;
+    String? readStringField(Object? raw) {
+      if (raw is! String) return null;
+      final trimmed = raw.trim();
+      return trimmed.isEmpty ? null : trimmed;
+    }
+
+    final String? tab = readStringField(link['tab']);
+    final String? albumId = readStringField(link['albumId']);
+    final String? photoId = readStringField(link['photoId']);
+    final bool requireVault = link['requireVaultUnlock'] == true;
+
+    // 若全局隐私保护锁开启，先经过 VaultGatePage 验证通过后再进入目标页
+    final vaultStore = VaultScope.readMaybeOf(context);
+    if (vaultStore != null &&
+        vaultStore.isInitialized &&
+        !vaultStore.isUnlocked &&
+        (vaultStore.screenSecureEnabled || requireVault)) {
+      final theme = _resolveCurrentTheme(
+        _filteredTimelineEntries(widget.libraryStore.allPhotoEntries()),
+      );
+      await _openVaultEntry(theme, popOnUnlock: true);
+      if (!mounted || !vaultStore.isUnlocked) return;
+    }
+
+    if (tab == 'moments') {
+      if (_activeTab != HomeTab.moments) {
+        setState(() {
+          _activeTab = HomeTab.moments;
+          _isTimelineSelecting = false;
+          _selectedCompositeKeys.clear();
+        });
+      }
+      return;
+    }
+    if (tab == 'timeline') {
+      if (_activeTab != HomeTab.timeline) {
+        setState(() {
+          _activeTab = HomeTab.timeline;
+        });
+      }
+      return;
+    }
+
+    if (albumId != null && albumId.isNotEmpty) {
+      final album = widget.libraryStore.albumById(albumId);
+      if (album != null) {
+        if (photoId != null && photoId.isNotEmpty) {
+          final idx = album.photos.indexWhere((p) => p.id == photoId);
+          if (idx >= 0) {
+            final entries = album.photos
+                .map((p) => LibraryPhotoEntry(album: album, photo: p))
+                .toList(growable: false);
+            await _openPhotoEntriesViewer(entries, idx, resolveRect: null);
+            return;
+          }
+        }
+        await _openAlbum(album);
+        return;
+      }
+    }
+
+    if (photoId != null && photoId.isNotEmpty) {
+      final all = widget.libraryStore.allPhotoEntries();
+      final idx = all.indexWhere((e) => e.photo.id == photoId);
+      if (idx >= 0) {
+        await _openPhotoEntriesViewer(all, idx, resolveRect: null);
+      }
     }
   }
 
@@ -1177,7 +1412,7 @@ class _HomeShellPageState extends State<HomeShellPage>
     unawaited(OfflineVisionService.instance.pause());
     try {
       await Navigator.of(context).push<void>(
-        MaterialPageRoute<void>(
+        GalleryPageRoute<void>(
           builder: (_) => MemoryPlayerPage(
             album: virtualAlbum,
             store: widget.interactionStore,
@@ -1257,8 +1492,11 @@ class _HomeShellPageState extends State<HomeShellPage>
       libraryStore: widget.libraryStore,
       initialAlbumId: initialAlbumId ?? _resolvePreferredImportAlbumId(),
       lockTargetAlbum: lockTargetAlbum,
+      enableBackgroundImport: true,
     );
-    if (result == null || result.records.isEmpty || !mounted) return;
+    if (result == null || result.queuedInBackground || result.records.isEmpty || !mounted) {
+      return;
+    }
     final store = widget.libraryStore;
     final String? safeTargetId = store.albumById(result.targetAlbumId) != null
         ? result.targetAlbumId
@@ -1434,11 +1672,12 @@ class _HomeShellPageState extends State<HomeShellPage>
     _importFlowBusy = true;
     try {
       V3HapticsBridge.trigger('light_tap');
-      final Color shadowInk = theme.pack.opticalShadowInk;
-      final action = await showModalBottomSheet<String>(
+      final action = await showGalleryModalSheet<String>(
         context: context,
-        isScrollControlled: true,
-        backgroundColor: Colors.transparent,
+        theme: theme,
+        sheetKey: const Key('home_plus_creation_sheet'),
+        contentPadding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+        maxHeightFactor: 0.85,
         builder: (sheetCtx) {
           var popped = false;
           void popChoice(String value) {
@@ -1447,39 +1686,10 @@ class _HomeShellPageState extends State<HomeShellPage>
             Navigator.of(sheetCtx).pop(value);
           }
 
-          final maxSheetHeight =
-              (MediaQuery.sizeOf(sheetCtx).height * 0.85).clamp(240.0, 580.0);
-          return SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-              child: ConstrainedBox(
-                constraints: BoxConstraints(maxHeight: maxSheetHeight),
-                child: Container(
-                  key: const Key('home_plus_creation_sheet'),
-                  padding: const EdgeInsets.symmetric(vertical: 8),
-                  decoration: BoxDecoration(
-                    color: theme.paperFrameBg,
-                    borderRadius: BorderRadius.circular(24),
-                    border: Border.all(
-                      color: theme.cardBorderColor,
-                      width: theme.cardBorderWidth,
-                    ),
-                    boxShadow: <BoxShadow>[
-                      BoxShadow(
-                        color: shadowInk.withValues(
-                          alpha: theme.isLight ? 0.08 : 0.30,
-                        ),
-                        blurRadius: 24,
-                        offset: const Offset(0, 8),
-                      ),
-                    ],
-                  ),
-                  child: Material(
-                    type: MaterialType.transparency,
-                    child: SingleChildScrollView(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
+          return SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
                           ListTile(
                             key: const Key('plus_action_import_photos'),
                             leading: Container(
@@ -1703,12 +1913,7 @@ class _HomeShellPageState extends State<HomeShellPage>
                           ),
                         ],
                       ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          );
+                    );
         },
       );
 
@@ -1754,76 +1959,46 @@ class _HomeShellPageState extends State<HomeShellPage>
     AdaptivePhotoTheme theme,
   ) async {
     V3HapticsBridge.trigger('light_tap');
-    final action = await showModalBottomSheet<String>(
+    final action = await showGalleryModalSheet<String>(
       context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
+      theme: theme,
+      title: '管理分类 · $category',
+      contentPadding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+      maxHeightFactor: 0.72,
       builder: (sheetCtx) {
-        final maxSheetHeight =
-            (MediaQuery.sizeOf(sheetCtx).height * 0.85).clamp(240.0, 520.0);
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxHeight: maxSheetHeight),
-              child: LiquidGlassContainer(
-                theme: theme,
-                fillColor: theme.glassFillElevated,
-                borderRadius: 24,
-                blurSigma: 12,
-                padding: const EdgeInsets.symmetric(vertical: 8),
-                child: SingleChildScrollView(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 20,
-                          vertical: 10,
-                        ),
-                        child: Text(
-                          '管理分类 · $category',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: AppTheme.chapterQuoteStyle.copyWith(
-                            fontSize: 15,
-                            color: theme.textPrimary,
-                          ),
-                        ),
-                      ),
-                      Divider(height: 1, color: theme.dividerColor),
-                      ListTile(
-                        leading: Icon(Icons.edit_outlined, color: theme.accent),
-                        title: Text(
-                          '重命名分类',
-                          style: TextStyle(color: theme.textPrimary),
-                        ),
-                        onTap: () => Navigator.of(sheetCtx).pop('rename'),
-                      ),
-                      Divider(height: 1, color: theme.dividerColor),
-                      ListTile(
-                        leading: Icon(
-                          Icons.delete_outline_rounded,
-                          color: theme.dangerColor,
-                        ),
-                        title: Text(
-                          '删除此分类',
-                          style: TextStyle(color: theme.dangerColor),
-                        ),
-                        subtitle: Text(
-                          '该分类下的相册不会删除，将保留在「全部」中',
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            color: theme.textSecondary,
-                          ),
-                        ),
-                        onTap: () => Navigator.of(sheetCtx).pop('delete'),
-                      ),
-                    ],
+        return SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Divider(height: 1, color: theme.dividerColor),
+              ListTile(
+                leading: Icon(Icons.edit_outlined, color: theme.accent),
+                title: Text(
+                  '重命名分类',
+                  style: ThemeTypography.bodyStyle(color: theme.textPrimary),
+                ),
+                onTap: () => Navigator.of(sheetCtx).pop('rename'),
+              ),
+              Divider(height: 1, color: theme.dividerColor),
+              ListTile(
+                leading: Icon(
+                  Icons.delete_outline_rounded,
+                  color: theme.dangerColor,
+                ),
+                title: Text(
+                  '删除此分类',
+                  style: ThemeTypography.bodyStyle(color: theme.dangerColor),
+                ),
+                subtitle: Text(
+                  '该分类下的相册不会删除，将保留在「全部」中',
+                  style: ThemeTypography.metaStyle(
+                    fontSize: 11.5,
+                    color: theme.textSecondary,
                   ),
                 ),
+                onTap: () => Navigator.of(sheetCtx).pop('delete'),
               ),
-            ),
+            ],
           ),
         );
       },
@@ -1869,112 +2044,84 @@ class _HomeShellPageState extends State<HomeShellPage>
     AdaptivePhotoTheme theme,
   ) async {
     V3HapticsBridge.trigger('light_tap');
-    final action = await showModalBottomSheet<String>(
+    final action = await showGalleryModalSheet<String>(
       context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
+      theme: theme,
+      title: album.title,
+      contentPadding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+      maxHeightFactor: 0.78,
       builder: (sheetCtx) {
-        final maxSheetHeight =
-            (MediaQuery.sizeOf(sheetCtx).height * 0.85).clamp(240.0, 560.0);
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxHeight: maxSheetHeight),
-              child: LiquidGlassContainer(
-                theme: theme,
-                fillColor: theme.glassFillElevated,
-                borderRadius: 24,
-                blurSigma: 12,
-                padding: const EdgeInsets.symmetric(vertical: 8),
-                child: SingleChildScrollView(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 20,
-                          vertical: 10,
-                        ),
-                        child: Text(
-                          album.title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: AppTheme.chapterQuoteStyle.copyWith(
-                            fontSize: 15.5,
-                            color: theme.textPrimary,
-                          ),
-                        ),
-                      ),
-                      Divider(height: 1, color: theme.dividerColor),
-                      ListTile(
-                        leading: Icon(
-                          album.isPinned
-                              ? Icons.push_pin_rounded
-                              : Icons.push_pin_outlined,
-                          color: theme.accent,
-                        ),
-                        title: Text(
-                          album.isPinned ? '取消置顶' : '置顶到大画报位置',
-                          style: TextStyle(color: theme.textPrimary),
-                        ),
-                        onTap: () => Navigator.of(sheetCtx).pop('pin'),
-                      ),
-                      Divider(height: 1, color: theme.dividerColor),
-                      ListTile(
-                        leading: Icon(Icons.edit_outlined, color: theme.accent),
-                        title: Text(
-                          '编辑相册与分类',
-                          style: TextStyle(color: theme.textPrimary),
-                        ),
-                        onTap: () => Navigator.of(sheetCtx).pop('edit'),
-                      ),
-                      Divider(height: 1, color: theme.dividerColor),
-                      ListTile(
-                        leading: Icon(Icons.add_photo_alternate_outlined,
-                            color: theme.accent),
-                        title: Text(
-                          '添置新照片到本册',
-                          style: TextStyle(color: theme.textPrimary),
-                        ),
-                        onTap: () => Navigator.of(sheetCtx).pop('add_photos'),
-                      ),
-                      Divider(height: 1, color: theme.dividerColor),
-                      ListTile(
-                        key: const Key('home_album_quick_triage_tile'),
-                        leading: Icon(Icons.bolt_rounded, color: theme.accent),
-                        title: Text(
-                          '闪电筛图',
-                          style: TextStyle(color: theme.textPrimary),
-                        ),
-                        subtitle: Text(
-                          '左滑待删 · 右滑保留 · 上滑心动',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: theme.textSecondary,
-                          ),
-                        ),
-                        onTap: () => Navigator.of(sheetCtx).pop('triage'),
-                      ),
-                      Divider(height: 1, color: theme.dividerColor),
-                      ListTile(
-                        leading: Icon(
-                          Icons.delete_outline_rounded,
-                          color: theme.dangerColor,
-                        ),
-                        title: Text(
-                          '删除此相册',
-                          style: TextStyle(color: theme.dangerColor),
-                        ),
-                        onTap: () => Navigator.of(sheetCtx).pop('delete'),
-                      ),
-                    ],
+        return SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Divider(height: 1, color: theme.dividerColor),
+              ListTile(
+                leading: Icon(
+                  album.isPinned
+                      ? Icons.push_pin_rounded
+                      : Icons.push_pin_outlined,
+                  color: theme.accent,
+                ),
+                title: Text(
+                  album.isPinned ? '取消置顶' : '置顶到大画报位置',
+                  style: ThemeTypography.bodyStyle(color: theme.textPrimary),
+                ),
+                onTap: () => Navigator.of(sheetCtx).pop('pin'),
+              ),
+              Divider(height: 1, color: theme.dividerColor),
+              ListTile(
+                leading: Icon(Icons.edit_outlined, color: theme.accent),
+                title: Text(
+                  '编辑相册与分类',
+                  style: ThemeTypography.bodyStyle(color: theme.textPrimary),
+                ),
+                onTap: () => Navigator.of(sheetCtx).pop('edit'),
+              ),
+              Divider(height: 1, color: theme.dividerColor),
+              ListTile(
+                leading: Icon(
+                  Icons.add_photo_alternate_outlined,
+                  color: theme.accent,
+                ),
+                title: Text(
+                  '添置新照片到本册',
+                  style: ThemeTypography.bodyStyle(color: theme.textPrimary),
+                ),
+                onTap: () => Navigator.of(sheetCtx).pop('add_photos'),
+              ),
+              Divider(height: 1, color: theme.dividerColor),
+              ListTile(
+                key: const Key('home_album_quick_triage_tile'),
+                leading: Icon(Icons.bolt_rounded, color: theme.accent),
+                title: Text(
+                  '闪电筛图',
+                  style: ThemeTypography.bodyStyle(color: theme.textPrimary),
+                ),
+                subtitle: Text(
+                  '左滑待删 · 右滑保留 · 上滑心动',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.metaStyle(
+                    fontSize: 12,
+                    color: theme.textSecondary,
                   ),
                 ),
+                onTap: () => Navigator.of(sheetCtx).pop('triage'),
               ),
-            ),
+              Divider(height: 1, color: theme.dividerColor),
+              ListTile(
+                leading: Icon(
+                  Icons.delete_outline_rounded,
+                  color: theme.dangerColor,
+                ),
+                title: Text(
+                  '删除此相册',
+                  style: ThemeTypography.bodyStyle(color: theme.dangerColor),
+                ),
+                onTap: () => Navigator.of(sheetCtx).pop('delete'),
+              ),
+            ],
           ),
         );
       },
@@ -2676,6 +2823,8 @@ class _HomeShellPageState extends State<HomeShellPage>
                           onSettingsTap: () => _openSettingsSheet(theme),
                           onVaultSecretTrigger: () =>
                               _openVaultEntry(theme),
+                          onHeaderTap: () =>
+                              _scrollActiveTabToTop(HomeTab.albums),
                           statusBanner: _buildSystemStatusBanners(theme),
                           onCoupleProfileTap: () =>
                               showCoupleAnniversarySheet(
@@ -2722,6 +2871,7 @@ class _HomeShellPageState extends State<HomeShellPage>
                           interactionStore: widget.interactionStore,
                           ritualsStore: _effectiveRitualsStore,
                           safeBottom: safeBottom,
+                          scrollToTopSignal: _momentsScrollToTopSignal,
                           onOpenPhotoEntries: (entries, index) =>
                               _openPhotoEntriesViewer(
                             entries,
@@ -2772,6 +2922,12 @@ class _HomeShellPageState extends State<HomeShellPage>
                   },
                 ),
                 Positioned(
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  child: FloatingImportProgressPill(theme: theme),
+                ),
+                Positioned(
                   left: 18,
                   right: 18,
                   bottom: safeBottom + 14,
@@ -2819,6 +2975,7 @@ class _HomeShellPageState extends State<HomeShellPage>
                                 dimmed: dimmed,
                                 onPlusPressed: () =>
                                     _handleDockPlusPressed(theme),
+                                onActiveTabDoubleTap: _scrollActiveTabToTop,
                                 onSelectTab: (tab) {
                                   if (_activeTab == tab) return;
                                   FocusManager.instance.primaryFocus?.unfocus();
@@ -3152,6 +3309,7 @@ class _HomeShellPageState extends State<HomeShellPage>
         final bool effectiveSelecting =
             isActive && _isTimelineSelecting && filteredTimeline.isNotEmpty;
         return HomeTimelineView(
+          scrollController: _timelineScrollController,
           theme: theme,
           interactionStore: widget.interactionStore,
           filteredEntries: filteredTimeline,
@@ -3160,9 +3318,19 @@ class _HomeShellPageState extends State<HomeShellPage>
             filterOverride: filter,
           ),
           gridColumns: _gridColumns,
+          pinchSoundEnabled: widget.libraryStore.pinchDetentSoundEnabled,
           timelineFilter: _timelineFilter,
           isSelecting: effectiveSelecting,
           selectedCompositeKeys: _selectedCompositeKeys,
+          onSetSelectEntry: (compositeKey, selected) {
+            setState(() {
+              if (selected) {
+                _selectedCompositeKeys.add(compositeKey);
+              } else {
+                _selectedCompositeKeys.remove(compositeKey);
+              }
+            });
+          },
           hiddenSourcePhotoId: _hiddenSourcePhotoId,
           safeBottom: safeBottom,
           compositeKeyFor: _compositeKey,
@@ -3337,6 +3505,7 @@ class _HomeShellPageState extends State<HomeShellPage>
         }
       },
       onScrollDelta: _handleScrollDelta,
+      scrollToTopSignal: _albumsScrollToTopSignal,
     );
   }
 }
@@ -3358,6 +3527,7 @@ class _HomeAlbumsTabView extends StatefulWidget {
     required this.onAtmosphereTap,
     required this.onSettingsTap,
     this.onVaultSecretTrigger,
+    this.onHeaderTap,
     this.statusBanner,
     required this.onCoupleProfileTap,
     required this.onSelectCategory,
@@ -3380,6 +3550,7 @@ class _HomeAlbumsTabView extends StatefulWidget {
   final VoidCallback onAtmosphereTap;
   final VoidCallback onSettingsTap;
   final VoidCallback? onVaultSecretTrigger;
+  final VoidCallback? onHeaderTap;
   final Widget? statusBanner;
   final VoidCallback onCoupleProfileTap;
   final ValueChanged<String> onSelectCategory;
@@ -3494,6 +3665,7 @@ class _HomeAlbumsTabViewState extends State<_HomeAlbumsTabView> {
           onAtmosphereTap: widget.onAtmosphereTap,
           onSettingsTap: widget.onSettingsTap,
           onVaultSecretTrigger: widget.onVaultSecretTrigger,
+          onHeaderTap: widget.onHeaderTap,
           onCoupleProfileTap: widget.onCoupleProfileTap,
         ),
         if (widget.statusBanner != null) widget.statusBanner!,

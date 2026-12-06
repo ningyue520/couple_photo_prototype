@@ -12,6 +12,8 @@ import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
+import '../widgets/gallery_modal_sheet.dart';
+import '../widgets/gallery_page_route.dart';
 import '../widgets/glass_toast.dart';
 import '../widgets/spring_pressable.dart';
 import 'memory_player_page.dart';
@@ -145,7 +147,7 @@ class _MomentsTheaterHubPageState extends State<MomentsTheaterHubPage> {
     }
     V3HapticsBridge.trigger('light_tap');
     await Navigator.of(context).push<void>(
-      MaterialPageRoute<void>(
+      GalleryPageRoute<void>(
         builder: (_) => MemoryPlayerPage(
           album: album,
           store: widget.interactionStore,
@@ -188,7 +190,7 @@ class _MomentsTheaterHubPageState extends State<MomentsTheaterHubPage> {
     );
     V3HapticsBridge.trigger('light_tap');
     await Navigator.of(context).push<void>(
-      MaterialPageRoute<void>(
+      GalleryPageRoute<void>(
         builder: (_) => MemoryPlayerPage(
           album: virtualAlbum,
           store: widget.interactionStore,
@@ -216,120 +218,76 @@ class _MomentsTheaterHubPageState extends State<MomentsTheaterHubPage> {
             : '专属配乐')
         : '默认 · 海浪轻语';
 
-    final choice = await showModalBottomSheet<String>(
+    final choice = await showGalleryModalSheet<String>(
       context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
+      theme: theme,
+      sheetKey: const Key('theater_hub_bgm_sheet'),
+      title: '${album.title} · 剧场配乐',
+      subtitle: '当前：$currentTitle',
+      maxHeightFactor: 0.72,
+      contentPadding: EdgeInsets.zero,
       builder: (sheetCtx) {
-        final maxSheetHeight =
-            (MediaQuery.sizeOf(sheetCtx).height * 0.85).clamp(220.0, 440.0);
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxHeight: maxSheetHeight),
-              child: Container(
-                key: const Key('theater_hub_bgm_sheet'),
-                padding: const EdgeInsets.symmetric(vertical: 10),
-                decoration: BoxDecoration(
-                  color: theme.paperFrameBg,
-                  borderRadius: BorderRadius.circular(24),
-                  border: Border.all(
-                    color: theme.cardBorderColor,
-                    width: theme.cardBorderWidth,
+        return SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Divider(height: 1, color: theme.dividerColor),
+              ListTile(
+                key: const Key('theater_hub_bgm_pick_btn'),
+                leading: Icon(
+                  Icons.library_music_outlined,
+                  color: theme.accent,
+                ),
+                title: Text(
+                  '选择本地音乐',
+                  style: ThemeTypography.bodyStyle(
+                    color: theme.textPrimary,
+                    fontSize: 14.5,
                   ),
                 ),
-                child: Material(
-                  type: MaterialType.transparency,
-                  child: SingleChildScrollView(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: <Widget>[
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(20, 6, 20, 10),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: <Widget>[
-                              Text(
-                                '${album.title} · 剧场配乐',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: ThemeTypography.sectionHeadingStyle(
-                                  color: theme.textPrimary,
-                                  fontSize: 15.5,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                              const SizedBox(height: 2),
-                              Text(
-                                '当前：$currentTitle',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: ThemeTypography.metaStyle(
-                                  color: theme.textSecondary,
-                                  fontSize: 12,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        Divider(height: 1, color: theme.dividerColor),
-                        ListTile(
-                          key: const Key('theater_hub_bgm_pick_btn'),
-                          leading: Icon(
-                            Icons.library_music_outlined,
-                            color: theme.accent,
-                          ),
-                          title: Text(
-                            '选择本地音乐',
-                            style: TextStyle(color: theme.textPrimary),
-                          ),
-                          subtitle: Text(
-                            '支持 MP3 / M4A / FLAC / WAV 等常见音频',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              color: theme.textSecondary,
-                            ),
-                          ),
-                          onTap: () => Navigator.of(sheetCtx).pop('pick'),
-                        ),
-                        Divider(height: 1, color: theme.dividerColor),
-                        ListTile(
-                          key: const Key('theater_hub_bgm_clear_btn'),
-                          leading: Icon(
-                            Icons.waves_rounded,
-                            color: album.hasCustomBgm
-                                ? theme.accent
-                                : theme.textSecondary,
-                          ),
-                          title: Text(
-                            '恢复默认海浪音',
-                            style: TextStyle(
-                              color: album.hasCustomBgm
-                                  ? theme.textPrimary
-                                  : theme.textSecondary,
-                            ),
-                          ),
-                          trailing: album.hasCustomBgm
-                              ? null
-                              : Text(
-                                  '使用中',
-                                  style: TextStyle(
-                                    fontSize: 11.5,
-                                    color: theme.textSecondary,
-                                  ),
-                                ),
-                          onTap: () => Navigator.of(sheetCtx).pop('clear'),
-                        ),
-                      ],
-                    ),
+                subtitle: Text(
+                  '支持 MP3 / M4A / FLAC / WAV 等常见音频',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.metaStyle(
+                    fontSize: 11.5,
+                    color: theme.textSecondary,
                   ),
                 ),
+                onTap: () => Navigator.of(sheetCtx).pop('pick'),
               ),
-            ),
+              Divider(height: 1, color: theme.dividerColor),
+              ListTile(
+                key: const Key('theater_hub_bgm_clear_btn'),
+                leading: Icon(
+                  Icons.waves_rounded,
+                  color: album.hasCustomBgm
+                      ? theme.accent
+                      : theme.textSecondary,
+                ),
+                title: Text(
+                  '恢复默认海浪音',
+                  style: ThemeTypography.bodyStyle(
+                    color: album.hasCustomBgm
+                        ? theme.textPrimary
+                        : theme.textSecondary,
+                    fontSize: 14.5,
+                  ),
+                ),
+                trailing: album.hasCustomBgm
+                    ? null
+                    : Text(
+                        '使用中',
+                        style: ThemeTypography.metaStyle(
+                          fontSize: 11.5,
+                          color: theme.textSecondary,
+                        ),
+                      ),
+                onTap: () => Navigator.of(sheetCtx).pop('clear'),
+              ),
+              const SizedBox(height: 8),
+            ],
           ),
         );
       },

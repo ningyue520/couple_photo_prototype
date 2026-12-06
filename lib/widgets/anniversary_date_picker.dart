@@ -1,7 +1,10 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
+import '../theme/theme_typography.dart';
 import 'lazy_layout_helpers.dart';
+import 'optical_surface_card.dart';
 
 enum _PickerMode { days, ym }
 
@@ -102,14 +105,15 @@ Future<DateTime?> showAnniversaryDatePickerDialog(
     clampedInitial = maxD;
   }
 
-  final reduceMotion = MediaQuery.disableAnimationsOf(context);
+  final reduceMotion = AppMotion.reduceMotionOf(context);
 
   return showGeneralDialog<DateTime>(
     context: context,
     barrierDismissible: true,
     barrierLabel: '关闭',
     barrierColor: const Color(0x731C1917),
-    transitionDuration: Duration(milliseconds: reduceMotion ? 120 : 300),
+    transitionDuration:
+        reduceMotion ? AppMotion.reducedMotionFade : AppMotion.quickSwitch,
     pageBuilder: (dialogContext, animation, secondaryAnimation) {
       return _AnniversaryDatePickerDialog(
         initialDate: clampedInitial,
@@ -264,8 +268,6 @@ class _AnniversaryDatePickerDialogState
     final Color primaryBtnBg = theme.controlActiveBg;
     final Color primaryBtnFg = theme.controlActiveFg;
     final Color pillHoverBg = theme.surfaceSecondary;
-    final Color shadowInk =
-        isLight ? const Color(0xFF2F2A26) : const Color(0xFF0E0D0C);
 
     return SafeArea(
       child: AnimatedPadding(
@@ -282,22 +284,13 @@ class _AnniversaryDatePickerDialogState
             constraints: const BoxConstraints(maxWidth: 332),
             child: Material(
               color: Colors.transparent,
-              child: Container(
-                decoration: BoxDecoration(
-                  color: surfaceBg,
-                  borderRadius: BorderRadius.circular(28),
-                  border: Border.all(
-                    color: theme.cardBorderColor,
-                  ),
-                  boxShadow: <BoxShadow>[
-                    BoxShadow(
-                      color: shadowInk.withValues(alpha: isLight ? 0.16 : 0.45),
-                      blurRadius: 36,
-                      offset: const Offset(0, 16),
-                    ),
-                  ],
-                ),
+              child: OpticalSurfaceCard(
+                theme: theme,
+                color: surfaceBg,
+                borderRadius: 28,
+                borderColor: theme.cardBorderColor,
                 clipBehavior: Clip.antiAlias,
+                elevation: 1.25,
                 child: SingleChildScrollView(
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
@@ -316,7 +309,7 @@ class _AnniversaryDatePickerDialogState
                           children: <Widget>[
                             Text(
                               widget.headerTitle,
-                              style: TextStyle(
+                              style: ThemeTypography.metaStyle(
                                 fontSize: 12.5,
                                 fontWeight: FontWeight.w500,
                                 color: mutedInk,
@@ -393,7 +386,7 @@ class _AnniversaryDatePickerDialogState
                                           ),
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(
+                                          style: ThemeTypography.titleStyle(
                                             fontSize: 28,
                                             fontWeight: FontWeight.w500,
                                             letterSpacing: -0.4,
@@ -403,34 +396,47 @@ class _AnniversaryDatePickerDialogState
                                         ),
                                 ),
                                 const SizedBox(width: 8),
-                                Tooltip(
-                                  message: _editingInput ? '完成输入' : '手动输入日期',
-                                  child: InkWell(
-                                    onTap: _toggleEditing,
-                                    borderRadius: BorderRadius.circular(999),
-                                    child: AnimatedContainer(
-                                      duration: const Duration(
-                                        milliseconds: 180,
-                                      ),
-                                      width: 36,
-                                      height: 36,
-                                      decoration: BoxDecoration(
-                                        shape: BoxShape.circle,
-                                        color: _editingInput
-                                            ? primaryBtnBg
-                                            : pillHoverBg.withValues(
-                                                alpha: isLight ? 0.6 : 0.8,
-                                              ),
-                                      ),
-                                      alignment: Alignment.center,
-                                      child: Icon(
-                                        _editingInput
-                                            ? Icons.check_rounded
-                                            : Icons.edit_outlined,
-                                        size: 18,
-                                        color: _editingInput
-                                            ? primaryBtnFg
-                                            : mutedInk,
+                                Semantics(
+                                  button: true,
+                                  label: _editingInput ? '完成日期输入' : '手动输入日期',
+                                  child: Tooltip(
+                                    message: _editingInput ? '完成输入' : '手动输入日期',
+                                    child: InkWell(
+                                      onTap: _toggleEditing,
+                                      borderRadius: BorderRadius.circular(999),
+                                      child: ConstrainedBox(
+                                        constraints: const BoxConstraints(
+                                          minWidth: 48,
+                                          minHeight: 48,
+                                        ),
+                                        child: Center(
+                                          widthFactor: 1.0,
+                                          heightFactor: 1.0,
+                                          child: AnimatedContainer(
+                                            duration: AppMotion.quickSwitch,
+                                            curve: AppMotion.switchCurve,
+                                            width: 36,
+                                            height: 36,
+                                            decoration: BoxDecoration(
+                                              shape: BoxShape.circle,
+                                              color: _editingInput
+                                                  ? primaryBtnBg
+                                                  : pillHoverBg.withValues(
+                                                      alpha: isLight ? 0.6 : 0.8,
+                                                    ),
+                                            ),
+                                            alignment: Alignment.center,
+                                            child: Icon(
+                                              _editingInput
+                                                  ? Icons.check_rounded
+                                                  : Icons.edit_outlined,
+                                              size: 18,
+                                              color: _editingInput
+                                                  ? primaryBtnFg
+                                                  : mutedInk,
+                                            ),
+                                          ),
+                                        ),
                                       ),
                                     ),
                                   ),

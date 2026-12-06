@@ -4,6 +4,7 @@ import '../services/album_library_store.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
 import 'album_action_sheets.dart';
+import 'gallery_modal_sheet.dart';
 import 'spring_pressable.dart';
 
 /// V7.2 Apple / Muji 风格底部「管理分类」面板：
@@ -17,10 +18,12 @@ Future<void> showCategoryManagerSheet(
   void Function(String oldName, String newName)? onCategoryRenamed,
 }) {
   V3HapticsBridge.trigger('light_tap');
-  return showModalBottomSheet<void>(
+  return showGalleryModalSheet<void>(
     context: context,
-    isScrollControlled: true,
-    backgroundColor: Colors.transparent,
+    theme: theme,
+    showDragHandle: false,
+    contentPadding: EdgeInsets.zero,
+    maxHeightFactor: 0.95,
     builder: (sheetCtx) {
       return _CategoryManagerSheetBody(
         libraryStore: libraryStore,
@@ -203,47 +206,23 @@ class _CategoryManagerSheetBodyState extends State<_CategoryManagerSheetBody> {
         final double availableH =
             (media.size.height - bottomInset - media.padding.top - 16)
                 .clamp(120.0, ceilingH);
-        final Color shadowInk = currentTheme.isLight
-            ? const Color(0xFF2F2A26)
-            : const Color(0xFF0E0D0C);
         final bool ultraCompact = availableH < 250.0;
         final double vPad = ultraCompact ? 8.0 : 12.0;
 
-        return SafeArea(
-          top: false,
-          child: Padding(
-            padding: EdgeInsets.fromLTRB(12, 0, 12, bottomInset + 12),
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxHeight: availableH),
-              child: Container(
-                key: const Key('category_manager_sheet'),
-                padding: EdgeInsets.fromLTRB(18, vPad, 18, vPad + 2),
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(pack.cardRadius),
-                  color: currentTheme.glassFillElevated,
-                  border: Border.all(
-                    color: currentTheme.cardBorderColor,
-                    width: pack.cardBorderWidth,
-                  ),
-                  boxShadow: pack.shadowStrength <= 0.01
-                      ? const <BoxShadow>[]
-                      : <BoxShadow>[
-                          BoxShadow(
-                            color: shadowInk.withValues(
-                              alpha: (currentTheme.isLight ? 0.07 : 0.28) *
-                                  pack.shadowStrength,
-                            ),
-                            blurRadius: 24,
-                            offset: const Offset(0, 8),
-                          ),
-                        ],
-                ),
-                child: Material(
-                  type: MaterialType.transparency,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: <Widget>[
+        return Padding(
+          padding: EdgeInsets.only(bottom: bottomInset),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: availableH),
+            child: Container(
+              key: const Key('category_manager_sheet'),
+              padding: EdgeInsets.fromLTRB(18, vPad, 18, vPad + 2),
+              color: currentTheme.glassFillElevated,
+              child: Material(
+                type: MaterialType.transparency,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
                       Center(
                         child: Container(
                           width: 36,
@@ -592,7 +571,6 @@ class _CategoryManagerSheetBodyState extends State<_CategoryManagerSheetBody> {
                 ),
               ),
             ),
-          ),
         );
       },
     );

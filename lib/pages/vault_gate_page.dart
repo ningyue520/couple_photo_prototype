@@ -1,17 +1,20 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../services/album_library_store.dart';
 import '../services/diagnostic_log_service.dart';
 import '../services/memory_interaction_store.dart';
+import '../services/tilt_sensor_service.dart';
 import '../services/vault_service.dart';
 import '../services/vault_store.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
+import '../widgets/optical_surface_card.dart';
 import '../widgets/spring_pressable.dart';
 import '../widgets/surface_texture_layer.dart';
 import '../widgets/vault_setup_sheet.dart';
@@ -29,6 +32,8 @@ class VaultGatePage extends StatefulWidget {
     this.vaultStore,
     this.popOnUnlock = false,
     this.autoPromptBiometric = true,
+    this.gravityZListenable,
+    this.faceDownHoldDuration = const Duration(milliseconds: 400),
   });
 
   final AlbumLibraryStore libraryStore;
@@ -41,6 +46,12 @@ class VaultGatePage extends StatefulWidget {
   /// 为 `true` 且已开启生物识别时，进入门禁页稍候自动拉起一次指纹/面容弹窗，一碰即开。
   final bool autoPromptBiometric;
 
+  /// 可选注入归一化重力 Z 轴监听源（测试环境模拟扣桌防窥信号，并透传给 [VaultHomePage]）。
+  final ValueListenable<double>? gravityZListenable;
+
+  /// 扣桌翻转触发无声退回阳光桌面的持续时长（默认 400ms）。
+  final Duration faceDownHoldDuration;
+
   @override
   State<VaultGatePage> createState() => _VaultGatePageState();
 }
@@ -52,6 +63,7 @@ class _VaultGatePageState extends State<VaultGatePage>
 
   late final AnimationController _shakeController;
   VaultStore? _boundVaultStore;
+  FaceDownLockMonitor? _faceDownMonitor;
   bool _initialSyncRequested = false;
   bool _navigatedToHome = false;
   bool _autoBiometricTriggered = false;
@@ -82,6 +94,37 @@ class _VaultGatePageState extends State<VaultGatePage>
         }
       });
     widget.libraryStore.addListener(_onStoreChanged);
+    _startFaceDownMonitor();
+  }
+
+  void _startFaceDownMonitor() {
+    _faceDownMonitor?.stop();
+    _faceDownMonitor = FaceDownLockMonitor(
+      gravityZListenable: widget.gravityZListenable,
+      holdDuration: widget.faceDownHoldDuration,
+      isEnabled: () =>
+          mounted &&
+          !_navigatedToHome &&
+          widget.libraryStore.vaultFaceDownLockEnabled,
+      onFaceDownLock: _handleFaceDownExitGate,
+    )..start();
+  }
+
+  void _handleFaceDownExitGate() {
+    if (!mounted || _navigatedToHome) return;
+    setState(() {
+      _enteredPin = '';
+      _errorMessage = null;
+      _showErrorFlash = false;
+    });
+    final store = _boundVaultStore;
+    if (store != null && store.isUnlocked) {
+      unawaited(store.lock());
+    }
+    final nav = Navigator.of(context);
+    if (nav.canPop()) {
+      nav.pop();
+    }
   }
 
   @override
@@ -154,10 +197,16 @@ class _VaultGatePageState extends State<VaultGatePage>
         _syncCooldownFromStore(nextStore);
       }
     }
+    if (!identical(oldWidget.gravityZListenable, widget.gravityZListenable) ||
+        oldWidget.faceDownHoldDuration != widget.faceDownHoldDuration) {
+      _startFaceDownMonitor();
+    }
   }
 
   @override
   void dispose() {
+    _faceDownMonitor?.stop();
+    _faceDownMonitor = null;
     widget.libraryStore.removeListener(_onStoreChanged);
     _boundVaultStore?.removeListener(_onVaultStoreChanged);
     _cooldownTimer?.cancel();
@@ -278,6 +327,8 @@ class _VaultGatePageState extends State<VaultGatePage>
       libraryStore: widget.libraryStore,
       interactionStore: widget.interactionStore,
       vaultStore: store,
+      gravityZListenable: widget.gravityZListenable,
+      faceDownHoldDuration: widget.faceDownHoldDuration,
     );
     Navigator.of(context).pushReplacement<void, void>(
       PageRouteBuilder<void>(
@@ -579,24 +630,12 @@ class _VaultGatePageState extends State<VaultGatePage>
         child: Center(
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 420),
-            child: Container(
+            child: OpticalSurfaceCard(
               key: const Key('vault_gate_onboarding_card'),
+              theme: theme,
+              borderRadius: pack.cardRadius,
+              color: theme.cardSurfaceBg,
               padding: EdgeInsets.all(compact ? 16 : 24),
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(pack.cardRadius),
-                color: theme.cardSurfaceBg,
-                border: Border.all(
-              color: theme.cardBorderColor,
-              width: theme.cardBorderWidth,
-            ),
-                boxShadow: <BoxShadow>[
-                  BoxShadow(
-                    color: theme.subtleShadowColor,
-                    blurRadius: 22,
-                    offset: const Offset(0, 10),
-                  ),
-                ],
-              ),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,

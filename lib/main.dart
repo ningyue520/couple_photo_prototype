@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui';
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -13,9 +14,35 @@ import 'services/photo_warmup_service.dart';
 import 'services/rituals_store.dart';
 import 'services/vault_store.dart';
 import 'services/voice_note_service.dart';
+import 'theme/app_motion.dart';
 import 'theme/app_theme.dart';
 import 'theme/gallery_theme_pack.dart';
+import 'theme/theme_typography.dart';
 import 'widgets/intro_ritual_overlay.dart';
+
+/// V10.0 日夜自适应冷启动占位底色（与原生 styles.xml / values-night/styles.xml 100% 一致，消灭冷启动黑闪）。
+const Color kColdSplashLightBg = Color(0xFFFAF8F5);
+const Color kColdSplashDarkBg = Color(0xFF141416);
+
+const MethodChannel _systemUxChannel = MethodChannel(
+  'couple_photo_prototype/system_ux',
+);
+const EventChannel _launchIntentsChannel = EventChannel(
+  'couple_photo_prototype/launch_intents',
+);
+
+SystemUiOverlayStyle resolveInitialSystemUiStyle(Brightness brightness) {
+  final bool isDark = brightness == Brightness.dark;
+  final Color splashBg = isDark ? kColdSplashDarkBg : kColdSplashLightBg;
+  final Brightness iconBrightness = isDark ? Brightness.light : Brightness.dark;
+  return SystemUiOverlayStyle(
+    statusBarColor: Colors.transparent,
+    statusBarIconBrightness: iconBrightness,
+    statusBarBrightness: isDark ? Brightness.dark : Brightness.light,
+    systemNavigationBarColor: splashBg,
+    systemNavigationBarIconBrightness: iconBrightness,
+  );
+}
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -24,18 +51,19 @@ Future<void> main() async {
     DeviceOrientation.portraitUp,
   ]);
   await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+  final Brightness initialBrightness =
+      PlatformDispatcher.instance.platformBrightness;
   SystemChrome.setSystemUIOverlayStyle(
-    const SystemUiOverlayStyle(
-      statusBarColor: Colors.transparent,
-      statusBarIconBrightness: Brightness.light,
-      systemNavigationBarColor: AppTheme.pageBg,
-      systemNavigationBarIconBrightness: Brightness.light,
-    ),
+    resolveInitialSystemUiStyle(initialBrightness),
   );
   runApp(const CouplePhotoApp());
 }
 
-/// 《与你同框》V7 高定摄影画廊 × 五维材质主题 × 真隐私暗室主入口。
+/// 《与你同框》V10.0 全栈体验重塑主入口：
+/// - 日夜自适应冷启动底色与状态栏图标，彻底消灭黑闪；
+/// - 首装 / 纪念日当日首次 / 开启 `alwaysShowIntroRitual` 才播开场仪式，日常 0 秒瞬入画廊；
+/// - 顶层多任务栏实时模糊防窥遮罩（暗室未锁定强制启用，普通态随 `privacyRecentsBlurEnabled` 生效）；
+/// - 接入 `system_ux` 与 `launch_intents` 统一分发系统分享收图、桌面 App Shortcuts 与小组件单图 Deep-link。
 class CouplePhotoApp extends StatefulWidget {
   const CouplePhotoApp({
     super.key,
@@ -45,6 +73,9 @@ class CouplePhotoApp extends StatefulWidget {
     this.ritualsStoreOverride,
     this.skipIntro = false,
     this.maintenanceDelay = const Duration(seconds: 3),
+    this.nowOverride,
+    this.initialLaunchIntentOverride,
+    this.launchIntentStreamOverride,
   });
 
   final AlbumModel? albumOverride;
@@ -53,6 +84,15 @@ class CouplePhotoApp extends StatefulWidget {
   final RitualsStore? ritualsStoreOverride;
   final bool skipIntro;
   final Duration maintenanceDelay;
+
+  /// 测试用当前时间覆盖（用于确定性验证纪念日当日首次开场仪式）。
+  final DateTime? nowOverride;
+
+  /// 测试用冷启动待处理原生生态意图覆盖。
+  final Map<String, dynamic>? initialLaunchIntentOverride;
+
+  /// 测试用热启动原生生态意图事件流覆盖。
+  final Stream<Map<String, dynamic>>? launchIntentStreamOverride;
 
   @override
   State<CouplePhotoApp> createState() => _CouplePhotoAppState();
@@ -70,10 +110,19 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
   late Future<void> _initFuture;
   Timer? _maintenanceTimer;
   Timer? _widgetSyncDebounceTimer;
+  StreamSubscription<Object?>? _launchIntentSub;
+  final ValueNotifier<Map<String, dynamic>?> _pendingLaunchIntent =
+      ValueNotifier<Map<String, dynamic>?>(null);
   bool _introFinished = false;
   bool _storesLoaded = false;
   bool _maintenanceCompleted = false;
   bool _disposed = false;
+
+  /// 顶层多任务栏实时模糊防窥遮罩显隐态：
+  /// `_privacyShieldActive` 控制不透明度（inactive/paused 时 1.0，resumed 时丝滑淡出至 0.0）；
+  /// `_privacyShieldMounted` 控制节点挂载（常态 0 GPU/BackdropFilter 开销）。
+  bool _privacyShieldActive = false;
+  bool _privacyShieldMounted = false;
 
   @override
   void initState() {
@@ -95,8 +144,77 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
       _interactionStore.removePhotoInteractionsDurably,
     );
     _libraryStore.addListener(_onLibraryChangedForWidgetSync);
+    _subscribeLaunchIntents();
 
     _initFuture = _loadStores();
+  }
+
+  void _subscribeLaunchIntents() {
+    final overrideStream = widget.launchIntentStreamOverride;
+    if (overrideStream != null) {
+      _launchIntentSub = overrideStream.listen(
+        _onLaunchIntentEvent,
+        onError: (Object _) {},
+      );
+      return;
+    }
+    try {
+      _launchIntentSub = _launchIntentsChannel.receiveBroadcastStream().listen(
+        _onLaunchIntentEvent,
+        onError: (Object _) {},
+      );
+    } catch (_) {
+      // 非 Android 或测试环境无 EventChannel 实现时静默忽略。
+    }
+  }
+
+  Map<String, dynamic>? _normalizeLaunchIntentPayload(Object? raw) {
+    if (raw is! Map) return null;
+    final normalized = <String, dynamic>{};
+    for (final entry in raw.entries) {
+      normalized[entry.key.toString()] = entry.value;
+    }
+    final type = (normalized['type'] as String?)?.trim() ?? '';
+    if (type.isEmpty) return null;
+    return Map<String, dynamic>.unmodifiable(normalized);
+  }
+
+  void _onLaunchIntentEvent(Object? rawEvent) {
+    if (_disposed) return;
+    final parsed = _normalizeLaunchIntentPayload(rawEvent);
+    if (parsed == null) return;
+    _pendingLaunchIntent.value = parsed;
+  }
+
+  Future<void> _consumeInitialLaunchIntent() async {
+    if (_disposed) return;
+    final override = widget.initialLaunchIntentOverride;
+    if (override != null) {
+      final parsed = _normalizeLaunchIntentPayload(override);
+      if (parsed != null) {
+        _pendingLaunchIntent.value = parsed;
+      }
+      return;
+    }
+    try {
+      final raw = await _systemUxChannel.invokeMethod<dynamic>(
+        'consumePendingLaunchIntent',
+      );
+      if (_disposed) return;
+      final parsed = _normalizeLaunchIntentPayload(raw);
+      if (parsed != null) {
+        _pendingLaunchIntent.value = parsed;
+      }
+    } on MissingPluginException {
+      // 测试或非 Android 宿主无该通道时静默忽略。
+    } on PlatformException {
+      // 忽略偶发平台通道异常，不阻塞首帧。
+    } catch (_) {}
+  }
+
+  void _clearPendingLaunchIntent() {
+    if (_disposed) return;
+    _pendingLaunchIntent.value = null;
   }
 
   void _onLibraryChangedForWidgetSync() {
@@ -126,12 +244,13 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
       _ritualsStore.load().catchError((Object _) {}),
     ]);
     _storesLoaded = true;
-    // 将桌面小组件快照同步推迟至首帧渲染完成后执行，避免与首页首帧构建争抢主线程与 Binder。
+    // 将桌面小组件快照同步与原生冷启动意图拉取推迟至首帧渲染完成后执行，避免与首页首帧构建争抢主线程与 Binder。
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_disposed || _isStorageFrozen) return;
       unawaited(
         _ritualsStore.syncFromLibrary(_libraryStore).catchError((Object _) {}),
       );
+      unawaited(_consumeInitialLaunchIntent());
     });
     unawaited(
       _vaultStore
@@ -314,20 +433,47 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     }
   }
 
+  void _activatePrivacyShieldIfNeeded() {
+    final bool shouldShield =
+        _vaultStore.isUnlocked || _libraryStore.privacyRecentsBlurEnabled;
+    if (!shouldShield) return;
+    if (!_privacyShieldMounted || !_privacyShieldActive) {
+      if (mounted) {
+        setState(() {
+          _privacyShieldMounted = true;
+          _privacyShieldActive = true;
+        });
+      }
+    }
+  }
+
+  void _releasePrivacyShield() {
+    if (!_privacyShieldActive && !_privacyShieldMounted) return;
+    if (mounted) {
+      setState(() {
+        _privacyShieldActive = false;
+      });
+    }
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     switch (state) {
+      case AppLifecycleState.inactive:
+        // 多任务卡片/控制中心拉起瞬间立即覆膜防窥（暗室未锁定强制覆盖，普通态随开关生效）。
+        _activatePrivacyShieldIfNeeded();
       case AppLifecycleState.hidden:
       case AppLifecycleState.paused:
       case AppLifecycleState.detached:
+        // 先激活防窥遮罩再通知暗室上锁，确保最近任务缩略图截帧绝不泄露一帧暗室明文。
+        _activatePrivacyShieldIfNeeded();
         _savePendingState();
         unawaited(_vaultStore.onAppBackgrounded());
         unawaited(OfflineVisionService.instance.pause());
-      case AppLifecycleState.inactive:
-        break;
       case AppLifecycleState.resumed:
+        _releasePrivacyShield();
         unawaited(OfflineVisionService.instance.resume());
-        break;
+        unawaited(_consumeInitialLaunchIntent());
     }
   }
 
@@ -341,6 +487,9 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
   @override
   void dispose() {
     _disposed = true;
+    unawaited(_launchIntentSub?.cancel());
+    _launchIntentSub = null;
+    _pendingLaunchIntent.dispose();
     _maintenanceTimer?.cancel();
     _maintenanceTimer = null;
     _widgetSyncDebounceTimer?.cancel();
@@ -362,19 +511,32 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
 
   @override
   Widget build(BuildContext context) {
+    final Brightness platformBrightness =
+        MediaQuery.maybePlatformBrightnessOf(context) ??
+        PlatformDispatcher.instance.platformBrightness;
+    final bool isPlatformDark = platformBrightness == Brightness.dark;
+    final Color coldSplashBg =
+        isPlatformDark ? kColdSplashDarkBg : kColdSplashLightBg;
+    final Color coldSplashInk = isPlatformDark
+        ? const Color(0xFFA6A19B)
+        : const Color(0xFF78716C);
+
     final homeChild = FutureBuilder<void>(
       future: _initFuture,
       builder: (context, snapshot) {
         if (snapshot.connectionState != ConnectionState.done) {
-          return const Scaffold(
-            backgroundColor: AppTheme.pageBg,
+          return Scaffold(
+            key: const Key('cold_launch_placeholder'),
+            backgroundColor: coldSplashBg,
             body: Center(
               child: SizedBox(
                 width: 24,
                 height: 24,
                 child: CircularProgressIndicator(
                   strokeWidth: 2,
-                  color: AppTheme.accentGold,
+                  color: isPlatformDark
+                      ? const Color(0xFFCFA77F)
+                      : const Color(0xFF9C7B5C),
                 ),
               ),
             ),
@@ -383,7 +545,7 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
 
         if (snapshot.hasError) {
           return Scaffold(
-            backgroundColor: AppTheme.pageBg,
+            backgroundColor: coldSplashBg,
             body: Center(
               child: Padding(
                 padding: const EdgeInsets.all(24),
@@ -393,8 +555,8 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
                     Text(
                       '暂时无法读取影集，请重试。',
                       textAlign: TextAlign.center,
-                      style: AppTheme.bodyStyle.copyWith(
-                        color: AppTheme.textSecondary,
+                      style: ThemeTypography.bodyStyle(
+                        color: coldSplashInk,
                       ),
                     ),
                     const SizedBox(height: 12),
@@ -411,9 +573,18 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
           );
         }
 
-        final reduceMotion = MediaQuery.disableAnimationsOf(context);
-        final shouldShowIntro =
-            !_introFinished && !_libraryStore.hasSeenIntro && !reduceMotion;
+        final reduceMotion = AppMotion.reduceMotionOf(context);
+        final DateTime now = widget.nowOverride ?? DateTime.now();
+        final bool isFirstInstall = !_libraryStore.hasSeenIntro;
+        final bool isAnniversaryFirstToday =
+            _libraryStore.shouldShowAnniversaryIntroToday(now);
+        final bool shouldShowIntro =
+            !widget.skipIntro &&
+            !_introFinished &&
+            !reduceMotion &&
+            (isFirstInstall ||
+                isAnniversaryFirstToday ||
+                _libraryStore.alwaysShowIntroRitual);
 
         return Stack(
           fit: StackFit.expand,
@@ -422,6 +593,8 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
               libraryStore: _libraryStore,
               interactionStore: _interactionStore,
               ritualsStore: _ritualsStore,
+              launchIntentListenable: _pendingLaunchIntent,
+              onConsumeLaunchIntent: _clearPendingLaunchIntent,
             ),
             if (shouldShowIntro)
               IntroRitualOverlay(
@@ -431,7 +604,12 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
                   ambientTintEnabled: false,
                 ),
                 onFinished: () {
-                  _libraryStore.markIntroSeen();
+                  if (isFirstInstall) {
+                    _libraryStore.markIntroSeen();
+                  }
+                  if (isAnniversaryFirstToday) {
+                    _libraryStore.markAnniversaryIntroShownToday(now);
+                  }
                   if (mounted) {
                     setState(() => _introFinished = true);
                   }
@@ -464,9 +642,105 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
               isLight: !activePack.isDark,
               pack: activePack,
             ),
+            builder: (appCtx, appChild) {
+              if (!_privacyShieldMounted) {
+                return appChild ?? const SizedBox.shrink();
+              }
+              final reduceMotion = AppMotion.reduceMotionOf(appCtx);
+              return Stack(
+                fit: StackFit.expand,
+                children: <Widget>[
+                  appChild ?? const SizedBox.shrink(),
+                  IgnorePointer(
+                    ignoring: !_privacyShieldActive,
+                    child: AnimatedOpacity(
+                      key: const Key('privacy_recents_blur_overlay'),
+                      duration: reduceMotion
+                          ? Duration.zero
+                          : AppMotion.quickSwitch,
+                      curve: AppMotion.switchCurve,
+                      opacity: _privacyShieldActive ? 1.0 : 0.0,
+                      onEnd: () {
+                        if (!_privacyShieldActive &&
+                            _privacyShieldMounted &&
+                            mounted) {
+                          setState(() => _privacyShieldMounted = false);
+                        }
+                      },
+                      child: _PrivacyRecentsBlurOverlay(pack: activePack),
+                    ),
+                  ),
+                ],
+              );
+            },
             home: child,
           );
         },
+      ),
+    );
+  }
+}
+
+/// 顶层多任务栏极净纯色毛玻璃品牌防窥遮罩：
+/// 严守 60-30-10 纯色美学，挂在 `MaterialApp.builder` 顶层以完整覆盖首页、相册、看图与隐私暗室全路由栈。
+class _PrivacyRecentsBlurOverlay extends StatelessWidget {
+  const _PrivacyRecentsBlurOverlay({required this.pack});
+
+  final GalleryThemePack pack;
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      container: true,
+      label: '隐私防窥遮罩已启用',
+      child: ClipRect(
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: 26.0, sigmaY: 26.0),
+          child: ColoredBox(
+            color: pack.canvasBase.withValues(alpha: pack.isDark ? 0.90 : 0.88),
+            child: Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Container(
+                    width: 58,
+                    height: 58,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: pack.cardSurface,
+                      border: Border.all(
+                        color: pack.cardBorder,
+                        width: pack.cardBorderWidth,
+                      ),
+                    ),
+                    child: Icon(
+                      Icons.shield_outlined,
+                      size: 26,
+                      color: pack.accent,
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  Text(
+                    '与你同框',
+                    style: ThemeTypography.titleStyle(
+                      color: pack.textPrimary,
+                      fontSize: 22,
+                      letterSpacing: 2.2,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    '隐私防窥保护中',
+                    style: ThemeTypography.metaStyle(
+                      color: pack.textSecondary,
+                      fontSize: 12.2,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }

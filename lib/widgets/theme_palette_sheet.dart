@@ -4,6 +4,7 @@ import '../services/album_library_store.dart';
 import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
+import 'gallery_modal_sheet.dart';
 import 'optical_surface_card.dart';
 import 'pure_switch.dart';
 import 'spring_pressable.dart';
@@ -19,10 +20,12 @@ Future<void> showThemePaletteSheet(
   ValueChanged<GalleryThemeId>? onThemeSelected,
 }) {
   V3HapticsBridge.trigger('light_tap');
-  return showModalBottomSheet<void>(
+  return showGalleryModalSheet<void>(
     context: context,
-    isScrollControlled: true,
-    backgroundColor: Colors.transparent,
+    theme: theme,
+    showDragHandle: false,
+    contentPadding: EdgeInsets.zero,
+    maxHeightFactor: 0.94,
     builder: (sheetCtx) {
       return _ThemePaletteSheetBody(
         libraryStore: libraryStore,

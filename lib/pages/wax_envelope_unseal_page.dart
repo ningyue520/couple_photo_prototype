@@ -14,10 +14,13 @@ import '../services/memory_interaction_store.dart';
 import '../services/rituals_store.dart';
 import '../services/vault_store.dart';
 import '../services/wax_envelope_service.dart';
+import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
+import '../widgets/gallery_page_route.dart';
 import '../widgets/glass_toast.dart';
+import '../widgets/optical_surface_card.dart';
 import '../widgets/spring_pressable.dart';
 
 /// 打开「拆封火漆信封」页面（支持 `.withyou-album` 单册与 `.withyou-capsule` 时光胶囊信）。
@@ -33,7 +36,7 @@ Future<bool> openWaxEnvelopeUnsealPage(
   String? initialUri,
 }) async {
   final result = await Navigator.of(context).push<bool>(
-    MaterialPageRoute<bool>(
+    GalleryPageRoute<bool>(
       builder: (_) => WaxEnvelopeUnsealPage(
         theme: theme,
         libraryStore: libraryStore,
@@ -587,28 +590,45 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
     );
   }
 
+  AdaptivePhotoTheme _themeForPack(GalleryThemePack pack) =>
+      AdaptivePhotoTheme.fromGalleryTheme(
+        themeId: pack.id,
+        ambientTintEnabled: widget.libraryStore.ambientTintEnabled,
+      );
+
   Widget _buildTopBar(BuildContext context, GalleryThemePack pack) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
       child: Row(
         children: <Widget>[
-          SpringPressable(
-            key: const Key('wax_unseal_back_btn'),
-            onTap: () => Navigator.of(context).pop(false),
-            borderRadius: 999,
-            rippleColor: pack.accent,
-            child: Container(
-              width: 38,
-              height: 38,
-              decoration: BoxDecoration(
-                color: pack.cardSurface,
-                shape: BoxShape.circle,
-                border: Border.all(color: pack.cardBorder, width: 0.6),
-              ),
-              child: Icon(
-                Icons.arrow_back_ios_new_rounded,
-                size: 16,
-                color: pack.textPrimary,
+          Semantics(
+            button: true,
+            label: '返回上一页',
+            child: SpringPressable(
+              key: const Key('wax_unseal_back_btn'),
+              onTap: () => Navigator.of(context).pop(false),
+              borderRadius: 999,
+              rippleColor: pack.accent,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+                child: Center(
+                  widthFactor: 1.0,
+                  heightFactor: 1.0,
+                  child: Container(
+                    width: 38,
+                    height: 38,
+                    decoration: BoxDecoration(
+                      color: pack.cardSurface,
+                      shape: BoxShape.circle,
+                      border: Border.all(color: pack.cardBorder, width: 0.6),
+                    ),
+                    child: Icon(
+                      Icons.arrow_back_ios_new_rounded,
+                      size: 16,
+                      color: pack.textPrimary,
+                    ),
+                  ),
+                ),
               ),
             ),
           ),
@@ -645,13 +665,13 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
   }
 
   Widget _buildPickerEmptyCard(GalleryThemePack pack) {
-    return Container(
+    return OpticalSurfaceCard(
+      theme: _themeForPack(pack),
+      color: pack.cardSurface,
+      borderRadius: 22,
+      borderColor: pack.cardBorder,
+      borderWidth: 0.6,
       padding: const EdgeInsets.all(22),
-      decoration: BoxDecoration(
-        color: pack.cardSurface,
-        borderRadius: BorderRadius.circular(22),
-        border: Border.all(color: pack.cardBorder, width: 0.6),
-      ),
       child: Column(
         children: <Widget>[
           Container(
@@ -721,13 +741,13 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
     GalleryThemePack pack,
     WaxEnvelopeInspectResult inspect,
   ) {
-    return Container(
+    return OpticalSurfaceCard(
+      theme: _themeForPack(pack),
+      color: pack.cardSurface,
+      borderRadius: 22,
+      borderColor: pack.cardBorder,
+      borderWidth: 0.6,
       padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: pack.cardSurface,
-        borderRadius: BorderRadius.circular(22),
-        border: Border.all(color: pack.cardBorder, width: 0.6),
-      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
@@ -801,14 +821,14 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
     WaxEnvelopeInspectResult inspect,
   ) {
     final sealStyle = WaxSealStyle.fromStorage(inspect.resolvedSealStyle);
-    return Container(
+    return OpticalSurfaceCard(
       key: const Key('wax_unseal_capsule_card'),
+      theme: _themeForPack(pack),
+      color: pack.cardSurface,
+      borderRadius: 22,
+      borderColor: pack.cardBorder,
+      borderWidth: 0.6,
       padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: pack.cardSurface,
-        borderRadius: BorderRadius.circular(22),
-        border: Border.all(color: pack.cardBorder, width: 0.6),
-      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
@@ -903,14 +923,14 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
     WaxEnvelopeInspectResult inspect,
   ) {
     final albums = widget.libraryStore.albums;
-    return Container(
+    return OpticalSurfaceCard(
       key: const Key('wax_unseal_album_card'),
+      theme: _themeForPack(pack),
+      color: pack.cardSurface,
+      borderRadius: 22,
+      borderColor: pack.cardBorder,
+      borderWidth: 0.6,
       padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: pack.cardSurface,
-        borderRadius: BorderRadius.circular(22),
-        border: Border.all(color: pack.cardBorder, width: 0.6),
-      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
@@ -1153,56 +1173,64 @@ class _TargetModeTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return SpringPressable(
-      onTap: () {
-        V3HapticsBridge.trigger('light_tap');
-        onTap();
-      },
-      borderRadius: 14,
-      rippleColor: pack.accent,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-        decoration: BoxDecoration(
-          color: selected ? pack.accent.withValues(alpha: 0.12) : pack.canvasBase,
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(
-            color: selected ? pack.accent : pack.cardBorder,
-            width: selected ? 1.0 : 0.6,
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: '$title，$subtitle',
+      child: SpringPressable(
+        onTap: () {
+          V3HapticsBridge.trigger('light_tap');
+          onTap();
+        },
+        borderRadius: 14,
+        rippleColor: pack.accent,
+        child: AnimatedContainer(
+          duration: AppMotion.quickSwitch,
+          curve: AppMotion.switchCurve,
+          constraints: const BoxConstraints(minHeight: 48),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          decoration: BoxDecoration(
+            color: selected ? pack.accent.withValues(alpha: 0.12) : pack.canvasBase,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(
+              color: selected ? pack.accent : pack.cardBorder,
+              width: selected ? 1.0 : 0.6,
+            ),
           ),
-        ),
-        child: Row(
-          children: <Widget>[
-            Icon(
-              selected
-                  ? Icons.radio_button_checked_rounded
-                  : Icons.radio_button_unchecked_rounded,
-              size: 18,
-              color: selected ? pack.accent : pack.textSecondary,
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  Text(
-                    title,
-                    style: ThemeTypography.bodyStyle(
-                      color: pack.textPrimary,
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  Text(
-                    subtitle,
-                    style: ThemeTypography.metaStyle(
-                      color: pack.textSecondary,
-                      fontSize: 11,
-                    ),
-                  ),
-                ],
+          child: Row(
+            children: <Widget>[
+              Icon(
+                selected
+                    ? Icons.radio_button_checked_rounded
+                    : Icons.radio_button_unchecked_rounded,
+                size: 18,
+                color: selected ? pack.accent : pack.textSecondary,
               ),
-            ),
-          ],
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      title,
+                      style: ThemeTypography.bodyStyle(
+                        color: pack.textPrimary,
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    Text(
+                      subtitle,
+                      style: ThemeTypography.metaStyle(
+                        color: pack.textSecondary,
+                        fontSize: 11,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );

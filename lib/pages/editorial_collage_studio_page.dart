@@ -10,6 +10,7 @@ import 'package:material_ui/material_ui.dart';
 import '../models/album_model.dart';
 import '../models/collage_template_model.dart';
 import '../services/album_library_store.dart';
+import '../services/haptics_service.dart';
 import '../services/media_import_service.dart';
 import '../services/overlay_camera_service.dart';
 import '../theme/app_motion.dart';
@@ -18,9 +19,60 @@ import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
 import '../widgets/album_action_sheets.dart';
+import '../widgets/gallery_modal_sheet.dart';
 import '../widgets/gallery_page_route.dart';
 import '../widgets/glass_toast.dart';
+import '../widgets/optical_surface_card.dart';
 import '../widgets/spring_pressable.dart';
+
+/// 拼图分格内的交互变换状态（双指自由缩放平移 + 居中磁吸计算，纯模型可单测）。
+@immutable
+class CollageSlotTransform {
+  const CollageSlotTransform({
+    this.scale = 1.0,
+    this.offset = Offset.zero,
+  });
+
+  static const CollageSlotTransform identity = CollageSlotTransform();
+  static const double minScale = 1.0;
+  static const double maxScale = 3.0;
+  static const double defaultSnapThreshold = 5.0;
+
+  final double scale;
+  final Offset offset;
+
+  bool get isIdentity =>
+      (scale - 1.0).abs() < 0.005 &&
+      offset.dx.abs() < 0.5 &&
+      offset.dy.abs() < 0.5;
+
+  /// 计算磁吸居中吸附结果：当平移偏移落入中心 `±threshold` 区间时自动吸附至 `0.0` 并返回辅助线状态。
+  static ({Offset offset, bool snappedX, bool snappedY}) applyMagneticSnap(
+    Offset raw, {
+    double maxOffset = 90.0,
+    double threshold = defaultSnapThreshold,
+  }) {
+    final double clampedX = raw.dx.clamp(-maxOffset, maxOffset);
+    final double clampedY = raw.dy.clamp(-maxOffset, maxOffset);
+    final bool snapX = clampedX.abs() <= threshold;
+    final bool snapY = clampedY.abs() <= threshold;
+    return (
+      offset: Offset(snapX ? 0.0 : clampedX, snapY ? 0.0 : clampedY),
+      snappedX: snapX,
+      snappedY: snapY,
+    );
+  }
+
+  CollageSlotTransform copyWith({
+    double? scale,
+    Offset? offset,
+  }) {
+    return CollageSlotTransform(
+      scale: (scale ?? this.scale).clamp(minScale, maxScale),
+      offset: offset ?? this.offset,
+    );
+  }
+}
 
 /// 打开 V8.0-M2「高定出片排版工坊」独立二级页。
 Future<void> openEditorialCollageStudioPage(
@@ -79,7 +131,42 @@ class _EditorialCollageStudioPageState
   final GlobalKey _canvasBoundaryKey = GlobalKey();
   late List<LibraryPhotoEntry> _selectedEntries;
   late CollageStudioConfig _config;
+  final Map<String, CollageSlotTransform> _slotTransforms =
+      <String, CollageSlotTransform>{};
   bool _exporting = false;
+  bool _remoteDraggingLeft = false;
+  bool _remoteDraggingRight = false;
+  bool _remoteSnapX = false;
+  bool _remoteSnapY = false;
+
+  CollageSlotTransform _transformForPhoto(String photoId) =>
+      _slotTransforms[photoId] ?? CollageSlotTransform.identity;
+
+  void _updateSlotTransform(String photoId, CollageSlotTransform next) {
+    setState(() {
+      if (next.isIdentity) {
+        _slotTransforms.remove(photoId);
+      } else {
+        _slotTransforms[photoId] = next;
+      }
+    });
+  }
+
+  void _swapPhotoSlots(int fromIndex, int toIndex) {
+    if (fromIndex == toIndex) return;
+    if (fromIndex < 0 ||
+        toIndex < 0 ||
+        fromIndex >= _selectedEntries.length ||
+        toIndex >= _selectedEntries.length) {
+      return;
+    }
+    unawaited(HapticsService.instance.trigger(HapticCue.magneticSnap));
+    setState(() {
+      final tmp = _selectedEntries[fromIndex];
+      _selectedEntries[fromIndex] = _selectedEntries[toIndex];
+      _selectedEntries[toIndex] = tmp;
+    });
+  }
 
   OverlayCameraService get _cameraService =>
       widget.cameraService ?? OverlayCameraService.instance;
@@ -163,11 +250,12 @@ class _EditorialCollageStudioPageState
       return;
     }
 
-    final picked = await showModalBottomSheet<List<LibraryPhotoEntry>>(
+    final picked = await showGalleryModalSheet<List<LibraryPhotoEntry>>(
       context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      barrierColor: const Color(0x661C1917),
+      theme: _canvasTheme,
+      sheetKey: const Key('collage_public_photo_picker'),
+      maxHeightFactor: 0.84,
+      contentPadding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
       builder: (sheetCtx) => _PublicLibraryPhotoPickerSheet(
         theme: _canvasTheme,
         libraryStore: widget.libraryStore,
@@ -200,14 +288,18 @@ class _EditorialCollageStudioPageState
   Future<void> _openTextWatermarkEditor() async {
     if (_exporting) return;
     V3HapticsBridge.trigger('light_tap');
-    final updated = await showModalBottomSheet<CollageStudioConfig>(
+    final updated = await showGalleryModalSheet<CollageStudioConfig>(
       context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      barrierColor: const Color(0x661C1917),
-      builder: (sheetCtx) => _CollageTextEditorSheet(
+      theme: _canvasTheme,
+      sheetKey: const Key('collage_text_editor_sheet'),
+      maxHeightFactor: 0.86,
+      contentPadding: const EdgeInsets.fromLTRB(18, 2, 18, 14),
+      builder: (sheetCtx) => KeyboardAwareSheetWrapper(
         theme: _canvasTheme,
-        initialConfig: _config,
+        child: _CollageTextEditorSheet(
+          theme: _canvasTheme,
+          initialConfig: _config,
+        ),
       ),
     );
     if (!mounted || updated == null) return;
@@ -916,17 +1008,12 @@ class _EditorialCollageStudioPageState
 
   Widget _buildNeedMorePhotosGuide(AdaptivePhotoTheme theme) {
     final needed = _config.template.minPhotos;
-    return Container(
+    return OpticalSurfaceCard(
       key: const Key('collage_empty_guide'),
+      theme: theme,
+      color: theme.paperFrameBg,
+      borderRadius: theme.cardRadius,
       padding: const EdgeInsets.fromLTRB(20, 28, 20, 28),
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(theme.cardRadius),
-        color: theme.paperFrameBg,
-        border: Border.all(
-          color: theme.cardBorderColor,
-          width: theme.cardBorderWidth,
-        ),
-      ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
@@ -1170,17 +1257,12 @@ class _EditorialCollageStudioPageState
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final isTriad = photos.length >= 3;
 
-    return Container(
+    return OpticalSurfaceCard(
       key: const Key('collage_canvas_editorial'),
+      theme: theme,
+      color: theme.paperFrameBg,
+      borderRadius: 18,
       padding: const EdgeInsets.fromLTRB(18, 22, 18, 20),
-      decoration: BoxDecoration(
-        color: theme.paperFrameBg,
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(
-          color: theme.cardBorderColor,
-          width: theme.cardBorderWidth,
-        ),
-      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         mainAxisSize: MainAxisSize.min,
@@ -1241,6 +1323,7 @@ class _EditorialCollageStudioPageState
                     aspectRatio: 0.78,
                     child: _buildCanvasImage(
                       photos[0].photo,
+                      slotIndex: 0,
                       theme: theme,
                       screenWidth: screenWidth * 0.5,
                       dpr: dpr,
@@ -1254,6 +1337,7 @@ class _EditorialCollageStudioPageState
                     aspectRatio: 0.78,
                     child: _buildCanvasImage(
                       photos[1].photo,
+                      slotIndex: 1,
                       theme: theme,
                       screenWidth: screenWidth * 0.5,
                       dpr: dpr,
@@ -1268,6 +1352,7 @@ class _EditorialCollageStudioPageState
               aspectRatio: 1.48,
               child: _buildCanvasImage(
                 photos[0].photo,
+                slotIndex: 0,
                 theme: theme,
                 screenWidth: screenWidth,
                 dpr: dpr,
@@ -1282,6 +1367,7 @@ class _EditorialCollageStudioPageState
                     aspectRatio: 1.0,
                     child: _buildCanvasImage(
                       photos[1].photo,
+                      slotIndex: 1,
                       theme: theme,
                       screenWidth: screenWidth * 0.5,
                       dpr: dpr,
@@ -1295,6 +1381,7 @@ class _EditorialCollageStudioPageState
                     aspectRatio: 1.0,
                     child: _buildCanvasImage(
                       photos[2].photo,
+                      slotIndex: 2,
                       theme: theme,
                       screenWidth: screenWidth * 0.5,
                       dpr: dpr,
@@ -1335,17 +1422,12 @@ class _EditorialCollageStudioPageState
     final screenWidth = MediaQuery.sizeOf(context).width;
     final dpr = MediaQuery.devicePixelRatioOf(context);
 
-    return Container(
+    return OpticalSurfaceCard(
       key: const Key('collage_canvas_film_roll'),
+      theme: theme,
+      color: theme.paperFrameBg,
+      borderRadius: 18,
       padding: const EdgeInsets.fromLTRB(16, 18, 16, 18),
-      decoration: BoxDecoration(
-        color: theme.paperFrameBg,
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(
-          color: theme.cardBorderColor,
-          width: theme.cardBorderWidth,
-        ),
-      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         mainAxisSize: MainAxisSize.min,
@@ -1417,6 +1499,7 @@ class _EditorialCollageStudioPageState
                     aspectRatio: 1.56,
                     child: _buildCanvasImage(
                       photos[i].photo,
+                      slotIndex: i,
                       theme: theme,
                       screenWidth: screenWidth,
                       dpr: dpr,
@@ -1507,6 +1590,7 @@ class _EditorialCollageStudioPageState
                 aspectRatio: 0.96,
                 child: _buildCanvasImage(
                   entry.photo,
+                  slotIndex: idx,
                   theme: theme,
                   screenWidth: screenWidth * 0.5,
                   dpr: dpr,
@@ -1529,17 +1613,12 @@ class _EditorialCollageStudioPageState
       );
     }
 
-    return Container(
+    return OpticalSurfaceCard(
       key: const Key('collage_canvas_polaroid'),
+      theme: theme,
+      color: theme.canvasBase,
+      borderRadius: 18,
       padding: const EdgeInsets.fromLTRB(16, 20, 16, 18),
-      decoration: BoxDecoration(
-        color: theme.canvasBase,
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(
-          color: theme.cardBorderColor,
-          width: theme.cardBorderWidth,
-        ),
-      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         mainAxisSize: MainAxisSize.min,
@@ -1626,50 +1705,109 @@ class _EditorialCollageStudioPageState
     final featherHalf = (_config.featherWidthRatio * 0.5).clamp(0.04, 0.18);
 
     Widget buildDraggableHalf({
+      required int slotIndex,
       required PhotoItem photo,
       required double offsetX,
       required double offsetY,
-      required void Function(double dx, double dy) onDelta,
+      required bool isLeft,
+      required void Function(Offset nextOffset, bool snapX, bool snapY)
+      onUpdate,
     }) {
+      final bool draggingThis =
+          isLeft ? _remoteDraggingLeft : _remoteDraggingRight;
       return GestureDetector(
+        onPanStart: (_) {
+          setState(() {
+            if (isLeft) {
+              _remoteDraggingLeft = true;
+            } else {
+              _remoteDraggingRight = true;
+            }
+          });
+        },
         onPanUpdate: (details) {
-          onDelta(details.delta.dx, details.delta.dy);
+          final snapped = CollageSlotTransform.applyMagneticSnap(
+            Offset(offsetX + details.delta.dx, offsetY + details.delta.dy),
+            maxOffset: 60.0,
+          );
+          if ((snapped.snappedX && !_remoteSnapX) ||
+              (snapped.snappedY && !_remoteSnapY)) {
+            V3HapticsBridge.trigger('light_tap');
+          }
+          onUpdate(snapped.offset, snapped.snappedX, snapped.snappedY);
+        },
+        onPanEnd: (_) {
+          setState(() {
+            _remoteDraggingLeft = false;
+            _remoteDraggingRight = false;
+            _remoteSnapX = false;
+            _remoteSnapY = false;
+          });
+        },
+        onPanCancel: () {
+          setState(() {
+            _remoteDraggingLeft = false;
+            _remoteDraggingRight = false;
+            _remoteSnapX = false;
+            _remoteSnapY = false;
+          });
         },
         child: ClipRect(
-          child: Transform.translate(
-            offset: Offset(offsetX, offsetY),
-            child: Image(
-              image: PhotoImageProviders.stillForTier(
-                photo.assetPath,
-                tier: PhotoDecodeTier.fullHero,
-                logicalScreenWidth: screenWidth * 0.6,
-                devicePixelRatio: dpr,
-                isAnimated: photo.isAnimatedImage,
+          child: Stack(
+            fit: StackFit.expand,
+            children: <Widget>[
+              Transform.translate(
+                offset: Offset(offsetX, offsetY),
+                child: Image(
+                  image: PhotoImageProviders.stillForTier(
+                    photo.assetPath,
+                    tier: PhotoDecodeTier.fullHero,
+                    logicalScreenWidth: screenWidth * 0.6,
+                    devicePixelRatio: dpr,
+                    isAnimated: photo.isAnimatedImage,
+                  ),
+                  fit: BoxFit.cover,
+                  alignment: photo.smartAlignment,
+                  width: double.infinity,
+                  height: double.infinity,
+                  gaplessPlayback: true,
+                  errorBuilder: (_, _, _) => ColoredBox(
+                    color: theme.surfaceSecondary,
+                  ),
+                ),
               ),
-              fit: BoxFit.cover,
-              width: double.infinity,
-              height: double.infinity,
-              gaplessPlayback: true,
-              errorBuilder: (_, _, _) => ColoredBox(
-                color: theme.surfaceSecondary,
-              ),
-            ),
+              if (draggingThis && _remoteSnapX)
+                IgnorePointer(
+                  child: Center(
+                    child: Container(
+                      key: ValueKey<String>('collage_remote_snap_v_$slotIndex'),
+                      width: 0.9,
+                      color: theme.accent.withValues(alpha: 0.85),
+                    ),
+                  ),
+                ),
+              if (draggingThis && _remoteSnapY)
+                IgnorePointer(
+                  child: Center(
+                    child: Container(
+                      key: ValueKey<String>('collage_remote_snap_h_$slotIndex'),
+                      height: 0.9,
+                      color: theme.accent.withValues(alpha: 0.85),
+                    ),
+                  ),
+                ),
+            ],
           ),
         ),
       );
     }
 
-    return Container(
+    return OpticalSurfaceCard(
       key: const Key('collage_canvas_remote_composite'),
+      theme: theme,
+      color: theme.paperFrameBg,
+      borderRadius: 18,
       padding: const EdgeInsets.fromLTRB(14, 14, 14, 16),
-      decoration: BoxDecoration(
-        color: theme.paperFrameBg,
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(
-          color: theme.cardBorderColor,
-          width: theme.cardBorderWidth,
-        ),
-      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         mainAxisSize: MainAxisSize.min,
@@ -1684,16 +1822,18 @@ class _EditorialCollageStudioPageState
                       children: <Widget>[
                         Positioned.fill(
                           child: buildDraggableHalf(
+                            slotIndex: 0,
                             photo: left.photo,
                             offsetX: _config.leftOffsetX,
                             offsetY: _config.leftOffsetY,
-                            onDelta: (dx, dy) {
+                            isLeft: true,
+                            onUpdate: (nextOffset, snapX, snapY) {
                               setState(() {
+                                _remoteSnapX = snapX;
+                                _remoteSnapY = snapY;
                                 _config = _config.copyWith(
-                                  leftOffsetX:
-                                      (_config.leftOffsetX + dx).clamp(-60, 60),
-                                  leftOffsetY:
-                                      (_config.leftOffsetY + dy).clamp(-60, 60),
+                                  leftOffsetX: nextOffset.dx,
+                                  leftOffsetY: nextOffset.dy,
                                 );
                               });
                             },
@@ -1717,16 +1857,18 @@ class _EditorialCollageStudioPageState
                               ).createShader(rect);
                             },
                             child: buildDraggableHalf(
+                              slotIndex: 1,
                               photo: right.photo,
                               offsetX: _config.rightOffsetX,
                               offsetY: _config.rightOffsetY,
-                              onDelta: (dx, dy) {
+                              isLeft: false,
+                              onUpdate: (nextOffset, snapX, snapY) {
                                 setState(() {
+                                  _remoteSnapX = snapX;
+                                  _remoteSnapY = snapY;
                                   _config = _config.copyWith(
-                                    rightOffsetX: (_config.rightOffsetX + dx)
-                                        .clamp(-60, 60),
-                                    rightOffsetY: (_config.rightOffsetY + dy)
-                                        .clamp(-60, 60),
+                                    rightOffsetX: nextOffset.dx,
+                                    rightOffsetY: nextOffset.dy,
                                   );
                                 });
                               },
@@ -1739,16 +1881,18 @@ class _EditorialCollageStudioPageState
                       children: <Widget>[
                         Expanded(
                           child: buildDraggableHalf(
+                            slotIndex: 0,
                             photo: left.photo,
                             offsetX: _config.leftOffsetX,
                             offsetY: _config.leftOffsetY,
-                            onDelta: (dx, dy) {
+                            isLeft: true,
+                            onUpdate: (nextOffset, snapX, snapY) {
                               setState(() {
+                                _remoteSnapX = snapX;
+                                _remoteSnapY = snapY;
                                 _config = _config.copyWith(
-                                  leftOffsetX:
-                                      (_config.leftOffsetX + dx).clamp(-60, 60),
-                                  leftOffsetY:
-                                      (_config.leftOffsetY + dy).clamp(-60, 60),
+                                  leftOffsetX: nextOffset.dx,
+                                  leftOffsetY: nextOffset.dy,
                                 );
                               });
                             },
@@ -1757,16 +1901,18 @@ class _EditorialCollageStudioPageState
                         Container(width: 1.5, color: theme.paperFrameBg),
                         Expanded(
                           child: buildDraggableHalf(
+                            slotIndex: 1,
                             photo: right.photo,
                             offsetX: _config.rightOffsetX,
                             offsetY: _config.rightOffsetY,
-                            onDelta: (dx, dy) {
+                            isLeft: false,
+                            onUpdate: (nextOffset, snapX, snapY) {
                               setState(() {
+                                _remoteSnapX = snapX;
+                                _remoteSnapY = snapY;
                                 _config = _config.copyWith(
-                                  rightOffsetX: (_config.rightOffsetX + dx)
-                                      .clamp(-60, 60),
-                                  rightOffsetY: (_config.rightOffsetY + dy)
-                                      .clamp(-60, 60),
+                                  rightOffsetX: nextOffset.dx,
+                                  rightOffsetY: nextOffset.dy,
                                 );
                               });
                             },
@@ -1817,32 +1963,235 @@ class _EditorialCollageStudioPageState
 
   Widget _buildCanvasImage(
     PhotoItem photo, {
+    required int slotIndex,
     required AdaptivePhotoTheme theme,
     required double screenWidth,
     required double dpr,
     required double radius,
   }) {
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(radius),
-      child: Image(
-        image: PhotoImageProviders.stillForTier(
-          photo.assetPath,
-          tier: PhotoDecodeTier.editorialCard,
-          logicalScreenWidth: screenWidth,
-          devicePixelRatio: dpr,
-          isAnimated: photo.isAnimatedImage,
-        ),
-        fit: BoxFit.cover,
-        gaplessPlayback: true,
-        errorBuilder: (_, _, _) => ColoredBox(
-          color: theme.surfaceSecondary,
-          child: Icon(
-            Icons.photo_outlined,
-            size: 24,
-            color: theme.textSecondary,
-          ),
+    return _InteractiveCollageSlot(
+      key: ValueKey<String>('collage_slot_$slotIndex'),
+      slotIndex: slotIndex,
+      photo: photo,
+      theme: theme,
+      screenWidth: screenWidth,
+      dpr: dpr,
+      radius: radius,
+      transform: _transformForPhoto(photo.id),
+      exporting: _exporting,
+      onTransformChanged: (next) => _updateSlotTransform(photo.id, next),
+      onSwapWithSlot: (fromIndex) => _swapPhotoSlots(fromIndex, slotIndex),
+    );
+  }
+}
+
+/// V10.0 拼图互动分格：
+/// - 初始默认以 AI 人脸锚点 `photo.smartAlignment` 构图防裁脸；
+/// - 支持格内双指自由缩放平移（双击复位）、居中磁吸极细参考线；
+/// - 支持长按分格拖放至另一分格互换位置。
+class _InteractiveCollageSlot extends StatefulWidget {
+  const _InteractiveCollageSlot({
+    super.key,
+    required this.slotIndex,
+    required this.photo,
+    required this.theme,
+    required this.screenWidth,
+    required this.dpr,
+    required this.radius,
+    required this.transform,
+    required this.exporting,
+    required this.onTransformChanged,
+    required this.onSwapWithSlot,
+  });
+
+  final int slotIndex;
+  final PhotoItem photo;
+  final AdaptivePhotoTheme theme;
+  final double screenWidth;
+  final double dpr;
+  final double radius;
+  final CollageSlotTransform transform;
+  final bool exporting;
+  final ValueChanged<CollageSlotTransform> onTransformChanged;
+  final ValueChanged<int> onSwapWithSlot;
+
+  @override
+  State<_InteractiveCollageSlot> createState() =>
+      _InteractiveCollageSlotState();
+}
+
+class _InteractiveCollageSlotState extends State<_InteractiveCollageSlot> {
+  double _startScale = 1.0;
+  Offset _startOffset = Offset.zero;
+  Offset _startFocal = Offset.zero;
+  bool _isInteracting = false;
+  bool _snappedX = false;
+  bool _snappedY = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = widget.theme;
+    final photo = widget.photo;
+    final transform = widget.transform;
+
+    final Widget imageWidget = Image(
+      image: PhotoImageProviders.stillForTier(
+        photo.assetPath,
+        tier: PhotoDecodeTier.editorialCard,
+        logicalScreenWidth: widget.screenWidth,
+        devicePixelRatio: widget.dpr,
+        isAnimated: photo.isAnimatedImage,
+      ),
+      fit: BoxFit.cover,
+      alignment: photo.smartAlignment,
+      gaplessPlayback: true,
+      errorBuilder: (_, _, _) => ColoredBox(
+        color: theme.surfaceSecondary,
+        child: Icon(
+          Icons.photo_outlined,
+          size: 24,
+          color: theme.textSecondary,
         ),
       ),
+    );
+
+    final Widget transformedContent = ClipRRect(
+      borderRadius: BorderRadius.circular(widget.radius),
+      child: Stack(
+        fit: StackFit.expand,
+        children: <Widget>[
+          Transform.translate(
+            offset: transform.offset,
+            child: Transform.scale(
+              scale: transform.scale,
+              child: imageWidget,
+            ),
+          ),
+          if (!widget.exporting && _isInteracting && _snappedX)
+            IgnorePointer(
+              child: Center(
+                child: Container(
+                  key: ValueKey<String>(
+                    'collage_snap_guide_v_${widget.slotIndex}',
+                  ),
+                  width: 0.9,
+                  color: theme.accent.withValues(alpha: 0.9),
+                ),
+              ),
+            ),
+          if (!widget.exporting && _isInteracting && _snappedY)
+            IgnorePointer(
+              child: Center(
+                child: Container(
+                  key: ValueKey<String>(
+                    'collage_snap_guide_h_${widget.slotIndex}',
+                  ),
+                  height: 0.9,
+                  color: theme.accent.withValues(alpha: 0.9),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+
+    if (widget.exporting) {
+      return transformedContent;
+    }
+
+    return DragTarget<int>(
+      onWillAcceptWithDetails: (details) => details.data != widget.slotIndex,
+      onAcceptWithDetails: (details) => widget.onSwapWithSlot(details.data),
+      builder: (context, candidateData, rejectedData) {
+        final bool isDropHovering = candidateData.isNotEmpty;
+        return LongPressDraggable<int>(
+          data: widget.slotIndex,
+          delay: const Duration(milliseconds: 360),
+          onDragStarted: () {
+            V3HapticsBridge.trigger('light_tap');
+          },
+          feedback: Material(
+            type: MaterialType.transparency,
+            child: Opacity(
+              opacity: 0.88,
+              child: Container(
+                width: 96,
+                height: 96,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: theme.accent, width: 1.8),
+                  boxShadow: theme.opticalCardShadows(elevation: 1.4),
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: imageWidget,
+              ),
+            ),
+          ),
+          childWhenDragging: Opacity(
+            opacity: 0.42,
+            child: transformedContent,
+          ),
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onDoubleTap: () {
+              if (!transform.isIdentity) {
+                V3HapticsBridge.trigger('light_tap');
+                widget.onTransformChanged(CollageSlotTransform.identity);
+              }
+            },
+            onScaleStart: (details) {
+              _startScale = transform.scale;
+              _startOffset = transform.offset;
+              _startFocal = details.localFocalPoint;
+              setState(() => _isInteracting = true);
+            },
+            onScaleUpdate: (details) {
+              final double nextScale = (_startScale * details.scale).clamp(
+                CollageSlotTransform.minScale,
+                CollageSlotTransform.maxScale,
+              );
+              final double maxPan = 48.0 + (nextScale - 1.0) * 60.0;
+              final Offset rawOffset =
+                  _startOffset + (details.localFocalPoint - _startFocal);
+              final snapped = CollageSlotTransform.applyMagneticSnap(
+                rawOffset,
+                maxOffset: maxPan,
+              );
+              if ((snapped.snappedX && !_snappedX) ||
+                  (snapped.snappedY && !_snappedY)) {
+                V3HapticsBridge.trigger('light_tap');
+              }
+              setState(() {
+                _snappedX = snapped.snappedX;
+                _snappedY = snapped.snappedY;
+              });
+              widget.onTransformChanged(
+                CollageSlotTransform(scale: nextScale, offset: snapped.offset),
+              );
+            },
+            onScaleEnd: (_) {
+              setState(() {
+                _isInteracting = false;
+                _snappedX = false;
+                _snappedY = false;
+              });
+            },
+            child: AnimatedContainer(
+              duration: AppMotion.reduceMotionOf(context)
+                  ? Duration.zero
+                  : AppMotion.quickSwitch,
+              curve: AppMotion.switchCurve,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(widget.radius),
+                border: isDropHovering
+                    ? Border.all(color: theme.accent, width: 2.0)
+                    : null,
+              ),
+              child: transformedContent,
+            ),
+          ),
+        );
+      },
     );
   }
 }
@@ -1956,30 +2305,13 @@ class _CollageTextEditorSheetState extends State<_CollageTextEditorSheet> {
   @override
   Widget build(BuildContext context) {
     final theme = widget.theme;
-    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
-    final safeBottom = MediaQuery.paddingOf(context).bottom;
 
-    return Padding(
-      padding: EdgeInsets.fromLTRB(12, 0, 12, bottomInset + safeBottom + 10),
-      child: Container(
-        key: const Key('collage_text_editor_sheet'),
-        padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
-        decoration: BoxDecoration(
-          color: theme.paperFrameBg,
-          borderRadius: BorderRadius.circular(24),
-          border: Border.all(
-            color: theme.cardBorderColor,
-            width: theme.cardBorderWidth,
-          ),
-        ),
-        child: Material(
-          type: MaterialType.transparency,
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                Row(
+    return SingleChildScrollView(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
                   children: <Widget>[
                     Expanded(
                       child: Text(
@@ -2109,14 +2441,11 @@ class _CollageTextEditorSheetState extends State<_CollageTextEditorSheet> {
                         ),
                       ),
                     ),
-                  ],
-                ),
-              ],
-            ),
+                ],
+              ),
+            ],
           ),
-        ),
-      ),
-    );
+        );
   }
 }
 
@@ -2184,7 +2513,6 @@ class _PublicLibraryPhotoPickerSheetState
     final theme = widget.theme;
     final screenSize = MediaQuery.sizeOf(context);
     final dpr = MediaQuery.devicePixelRatioOf(context);
-    final safeBottom = MediaQuery.paddingOf(context).bottom;
     final publicAlbums = widget.libraryStore.albums;
     final List<LibraryPhotoEntry> visibleEntries = _filterAlbumId == null
         ? widget.libraryStore.allPhotoEntries()
@@ -2202,29 +2530,12 @@ class _PublicLibraryPhotoPickerSheetState
 
     final canConfirm = _picked.length >= widget.minCount;
 
-    return Padding(
-      padding: EdgeInsets.fromLTRB(10, 0, 10, safeBottom > 0 ? 8 : 10),
-      child: ConstrainedBox(
-        constraints: BoxConstraints(
-          maxHeight: (screenSize.height * 0.80).clamp(320.0, 640.0),
-        ),
-        child: Container(
-          key: const Key('collage_public_photo_picker'),
-          padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
-          decoration: BoxDecoration(
-            color: theme.paperFrameBg,
-            borderRadius: BorderRadius.circular(24),
-            border: Border.all(
-              color: theme.cardBorderColor,
-              width: theme.cardBorderWidth,
-            ),
-          ),
-          child: Material(
-            type: MaterialType.transparency,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                Row(
+    return SizedBox(
+      height: (screenSize.height * 0.68).clamp(280.0, 560.0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
                   children: <Widget>[
                     Expanded(
                       child: Text(
@@ -2389,9 +2700,6 @@ class _PublicLibraryPhotoPickerSheetState
                   ),
                 ),
               ],
-            ),
-          ),
-        ),
       ),
     );
   }

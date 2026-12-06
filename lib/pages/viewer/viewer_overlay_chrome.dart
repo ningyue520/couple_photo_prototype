@@ -10,7 +10,7 @@ import '../../theme/theme_typography.dart';
 import '../../widgets/liquid_glass.dart';
 import '../../widgets/spring_pressable.dart';
 
-/// 全屏看图顶部悬浮透明栏（极净返回 / 翻回正面、页码与更多操作）。
+/// 全屏看图顶部悬浮透明栏（极净返回 / 翻回正面、页码、暗房参数与更多操作）。
 class ViewerTopOverlayBar extends StatelessWidget {
   const ViewerTopOverlayBar({
     super.key,
@@ -20,6 +20,7 @@ class ViewerTopOverlayBar extends StatelessWidget {
     required this.theme,
     required this.onBackTap,
     required this.onMoreTap,
+    this.onDarkroomInfoTap,
   });
 
   final bool visible;
@@ -28,6 +29,7 @@ class ViewerTopOverlayBar extends StatelessWidget {
   final AdaptivePhotoTheme theme;
   final VoidCallback onBackTap;
   final VoidCallback onMoreTap;
+  final VoidCallback? onDarkroomInfoTap;
 
   @override
   Widget build(BuildContext context) {
@@ -99,6 +101,36 @@ class ViewerTopOverlayBar extends StatelessWidget {
                                 ),
                               ),
                             ),
+                            if (onDarkroomInfoTap != null) ...<Widget>[
+                              const SizedBox(width: 6),
+                              SpringPressable(
+                                key: const Key('viewer_darkroom_info_btn'),
+                                onTap: onDarkroomInfoTap,
+                                borderRadius: 999,
+                                rippleColor: theme.accent,
+                                child: Semantics(
+                                  button: true,
+                                  excludeSemantics: true,
+                                  label: '查看照片暗房参数与色票',
+                                  child: Tooltip(
+                                    message: '暗房参数',
+                                    child: LiquidGlassContainer(
+                                      borderRadius: 999,
+                                      blurSigma: 0,
+                                      enableBlur: false,
+                                      fillColor: theme.glassFillElevated,
+                                      theme: theme,
+                                      padding: const EdgeInsets.all(9.5),
+                                      child: Icon(
+                                        Icons.info_outline_rounded,
+                                        size: 18,
+                                        color: theme.textPrimary,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
                             const SizedBox(width: 6),
                             SpringPressable(
                               onTap: onMoreTap,
@@ -157,6 +189,8 @@ class ViewerBottomOverlayBar extends StatelessWidget {
     this.hasVoiceNote = false,
     this.isVoicePlaying = false,
     this.onVoiceTap,
+    this.onInfoCardTap,
+    this.showFlipHint = true,
   });
 
   final bool visible;
@@ -171,6 +205,8 @@ class ViewerBottomOverlayBar extends StatelessWidget {
   final bool hasVoiceNote;
   final bool isVoicePlaying;
   final VoidCallback? onVoiceTap;
+  final VoidCallback? onInfoCardTap;
+  final bool showFlipHint;
 
   @override
   Widget build(BuildContext context) {
@@ -207,36 +243,42 @@ class ViewerBottomOverlayBar extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.center,
                     children: <Widget>[
                       Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: <Widget>[
-                            if (primaryLine.isNotEmpty)
-                              Text(
-                                primaryLine,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: AppTheme.captionLightStyle.copyWith(
-                                  fontSize: 14,
-                                  height: 1.25,
-                                  color: theme.textPrimary,
-                                  fontFeatures: ThemeTypography.tabularFigures,
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: onInfoCardTap,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: <Widget>[
+                              if (primaryLine.isNotEmpty)
+                                Text(
+                                  primaryLine,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.bodyStyle(
+                                    fontSize: 14,
+                                    height: 1.25,
+                                    color: theme.textPrimary,
+                                  ).copyWith(
+                                    fontFeatures:
+                                        ThemeTypography.tabularFigures,
+                                  ),
                                 ),
-                              ),
-                            if (primaryLine.isNotEmpty &&
-                                secondaryLine.isNotEmpty)
-                              const SizedBox(height: 2.5),
-                            if (secondaryLine.isNotEmpty)
-                              Text(
-                                secondaryLine,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: AppTheme.secondaryMetaStyle.copyWith(
-                                  fontSize: 11.5,
-                                  height: 1.25,
-                                  color: theme.textSecondary,
+                              if (primaryLine.isNotEmpty &&
+                                  secondaryLine.isNotEmpty)
+                                const SizedBox(height: 2.5),
+                              if (secondaryLine.isNotEmpty)
+                                Text(
+                                  secondaryLine,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.metaStyle(
+                                    fontSize: 11.5,
+                                    height: 1.25,
+                                    color: theme.textSecondary,
+                                  ),
                                 ),
-                              ),
-                          ],
+                            ],
+                          ),
                         ),
                       ),
                       const SizedBox(width: 6),
@@ -300,76 +342,86 @@ class ViewerBottomOverlayBar extends StatelessWidget {
                     ],
                   ),
                 ),
-                const SizedBox(height: 6),
-                Semantics(
-                  button: true,
-                  excludeSemantics: true,
-                  label: '上滑翻面查看悄悄话',
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTap: onFlipToBackTap,
-                    child: AnimatedBuilder(
-                      animation: flipHintAnimation ?? const AlwaysStoppedAnimation<double>(0.0),
-                      builder: (context, _) {
-                        final double hint =
-                            (flipHintAnimation?.value ?? 0.0).clamp(0.0, 1.0);
-                        return Transform.translate(
-                          offset: Offset(0, -4.0 * hint),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 14,
-                              vertical: 4,
-                            ),
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(999),
-                              color: theme.glassFill,
-                              border: Border.all(
-                                color: theme.cardBorderColor,
-                                width: 0.6,
+                if (showFlipHint) ...<Widget>[
+                  const SizedBox(height: 6),
+                  Semantics(
+                    button: true,
+                    excludeSemantics: true,
+                    label: '上滑翻面查看悄悄话',
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: onFlipToBackTap,
+                      child: AnimatedBuilder(
+                        animation:
+                            flipHintAnimation ??
+                            const AlwaysStoppedAnimation<double>(0.0),
+                        builder: (context, _) {
+                          final double hint = (flipHintAnimation?.value ?? 0.0)
+                              .clamp(0.0, 1.0);
+                          return Transform.translate(
+                            offset: Offset(0, -4.0 * hint),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 4,
+                              ),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(999),
+                                color: theme.glassFill,
+                                border: Border.all(
+                                  color: theme.cardBorderColor,
+                                  width: 0.6,
+                                ),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  Container(
+                                    width: 20 + 4 * hint,
+                                    height: 2.0 + 0.6 * hint,
+                                    decoration: BoxDecoration(
+                                      borderRadius: BorderRadius.circular(99),
+                                      color: theme.accent.withValues(
+                                        alpha: (0.72 + 0.28 * hint).clamp(
+                                          0.0,
+                                          1.0,
+                                        ),
+                                      ),
+                                      boxShadow: hint > 0.02
+                                          ? <BoxShadow>[
+                                              BoxShadow(
+                                                color: theme.accent.withValues(
+                                                  alpha: 0.42 * hint,
+                                                ),
+                                                blurRadius: 8 * hint,
+                                              ),
+                                            ]
+                                          : null,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Text(
+                                    '上滑翻面 ($whisperCount)',
+                                    style: ThemeTypography.monoMetaStyle(
+                                      color: theme.textPrimary.withValues(
+                                        alpha: (0.85 + 0.15 * hint).clamp(
+                                          0.0,
+                                          1.0,
+                                        ),
+                                      ),
+                                      fontSize: 11,
+                                      letterSpacing: 0.7,
+                                    ),
+                                  ),
+                                ],
                               ),
                             ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: <Widget>[
-                                Container(
-                                  width: 20 + 4 * hint,
-                                  height: 2.0 + 0.6 * hint,
-                                  decoration: BoxDecoration(
-                                    borderRadius: BorderRadius.circular(99),
-                                    color: theme.accent.withValues(
-                                      alpha: (0.72 + 0.28 * hint).clamp(0.0, 1.0),
-                                    ),
-                                    boxShadow: hint > 0.02
-                                        ? <BoxShadow>[
-                                            BoxShadow(
-                                              color: theme.accent.withValues(
-                                                alpha: 0.42 * hint,
-                                              ),
-                                              blurRadius: 8 * hint,
-                                            ),
-                                          ]
-                                        : null,
-                                  ),
-                                ),
-                                const SizedBox(width: 8),
-                                Text(
-                                  '上滑翻面 ($whisperCount)',
-                                  style: ThemeTypography.monoMetaStyle(
-                                    color: theme.textPrimary.withValues(
-                                      alpha: (0.85 + 0.15 * hint).clamp(0.0, 1.0),
-                                    ),
-                                    fontSize: 11,
-                                    letterSpacing: 0.7,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        );
-                      },
+                          );
+                        },
+                      ),
                     ),
                   ),
-                ),
+                ],
               ],
             ),
           ),
@@ -766,6 +818,112 @@ class _ViewerPureCornerBeaconState extends State<ViewerPureCornerBeacon>
           ),
         ),
       ),
+    );
+  }
+}
+
+/// 真·绝对纯净模式动态播放微标：
+/// - 静止看图态彻底不渲染（零黑圆点、零外阴影、100% 满屏纯照片）；
+/// - 仅在正在播放实况或正在播放留声的瞬间，柔和浮现细线半透明 `LIVE` 微标或 3 根动态声波，
+///   停止播放即彻底淡出归零。
+class ViewerPurePlaybackIndicator extends StatelessWidget {
+  const ViewerPurePlaybackIndicator({
+    super.key,
+    required this.theme,
+    required this.isLivePlaying,
+    required this.isVoicePlaying,
+    this.onStopVoiceTap,
+  });
+
+  final AdaptivePhotoTheme theme;
+  final bool isLivePlaying;
+  final bool isVoicePlaying;
+  final VoidCallback? onStopVoiceTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final bool active = isLivePlaying || isVoicePlaying;
+    final bool reduceMotion = AppMotion.reduceMotionOf(context);
+    final Color fg = theme.isLight ? theme.textPrimary : Colors.white;
+    final Color pillBg = theme.isLight
+        ? Colors.white.withValues(alpha: 0.72)
+        : const Color(0x66161412);
+    final Color borderColor = fg.withValues(alpha: theme.isLight ? 0.16 : 0.22);
+
+    Widget buildContent() {
+      if (!active) {
+        return const SizedBox.shrink(
+          key: ValueKey<String>('pure_playback_idle'),
+        );
+      }
+      if (isLivePlaying) {
+        return IgnorePointer(
+          key: const Key('viewer_pure_live_playing_indicator'),
+          child: Semantics(
+            liveRegion: true,
+            label: '正在播放实况画面',
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4.5),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(999),
+                color: pillBg,
+                border: Border.all(color: borderColor, width: 0.65),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Icon(
+                    Icons.motion_photos_on_rounded,
+                    size: 12,
+                    color: fg.withValues(alpha: 0.86),
+                  ),
+                  const SizedBox(width: 5),
+                  Text(
+                    'LIVE',
+                    style: ThemeTypography.monoMetaStyle(
+                      color: fg.withValues(alpha: 0.88),
+                      fontSize: 10,
+                      letterSpacing: 1.2,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      }
+      return Semantics(
+        key: const Key('viewer_pure_voice_playing_indicator'),
+        button: true,
+        excludeSemantics: true,
+        label: '正在播放照片留声，轻点停止',
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: onStopVoiceTap,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(999),
+              color: pillBg,
+              border: Border.all(color: borderColor, width: 0.65),
+            ),
+            child: MiniVoiceBarsIndicator(
+              key: const ValueKey<String>('pure_playing_voice_bars'),
+              color: theme.accent,
+              size: const Size(14, 11),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return AnimatedSwitcher(
+      duration: reduceMotion
+          ? Duration.zero
+          : const Duration(milliseconds: 180),
+      switchInCurve: Curves.easeOutCubic,
+      switchOutCurve: Curves.easeOutCubic,
+      child: buildContent(),
     );
   }
 }

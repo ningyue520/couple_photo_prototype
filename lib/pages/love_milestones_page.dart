@@ -18,6 +18,7 @@ import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
+import '../widgets/gallery_modal_sheet.dart';
 import '../widgets/gallery_page_route.dart';
 import '../widgets/glass_toast.dart';
 import '../widgets/optical_surface_card.dart';
@@ -287,11 +288,12 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
       );
       return;
     }
-    await showModalBottomSheet<void>(
+    await showGalleryModalSheet<void>(
       context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      barrierColor: const Color(0x661C1917),
+      theme: theme,
+      showDragHandle: false,
+      contentPadding: EdgeInsets.zero,
+      maxHeightFactor: 0.90,
       builder: (_) => _MilestonePosterExportSheet(
         initialThemeId: widget.libraryStore.effectiveGalleryTheme(),
         coupleLabel: widget.libraryStore.coupleLabel,

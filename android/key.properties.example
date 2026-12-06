@@ -1,0 +1,20 @@
+# 《与你同框》Android Release 正式签名配置示例
+#
+# 使用方式：
+# 1. 复制本文件为 android/key.properties（该文件已被 .gitignore 忽略，严禁提交到仓库）；
+# 2. 填入你的正式 JKS/Keystore 路径（支持绝对路径或相对 android/ 目录路径）与口令；
+# 3. 也可改由环境变量注入：
+#    - WITHYOU_KEYSTORE_PATH
+#    - WITHYOU_KEYSTORE_PASSWORD
+#    - WITHYOU_KEY_ALIAS
+#    - WITHYOU_KEY_PASSWORD
+#
+# 兼容性说明：
+# - 未配置 key.properties 与上述环境变量时，Gradle 会平滑回退至 debug 签名，
+#   保证已安装老版本（V3–V9）测试包的老实机可 100% 无损覆盖安装；
+# - 严禁修改 applicationId（保持 com.withyou.couple_photo_prototype）。
+
+storeFile=keystore/withyou-release.jks
+storePassword=CHANGE_ME_STORE_PASSWORD
+keyAlias=withyou_release
+keyPassword=CHANGE_ME_KEY_PASSWORD

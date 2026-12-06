@@ -21,6 +21,7 @@ import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
 import '../utils/couple_label_parser.dart';
 import '../utils/image_providers.dart';
+import 'gallery_modal_sheet.dart';
 import 'glass_toast.dart';
 import 'lazy_layout_helpers.dart';
 import 'pure_switch.dart';
@@ -42,11 +43,12 @@ Future<TimeCapsuleEntry?> showTimeCapsuleEditorSheet(
   WaxEnvelopeService? envelopeService,
 }) {
   V3HapticsBridge.trigger('light_tap');
-  return showModalBottomSheet<TimeCapsuleEntry>(
+  return showGalleryModalSheet<TimeCapsuleEntry>(
     context: context,
-    isScrollControlled: true,
-    backgroundColor: Colors.transparent,
-    barrierColor: const Color(0x661C1917),
+    theme: theme,
+    showDragHandle: false,
+    contentPadding: EdgeInsets.zero,
+    maxHeightFactor: 0.94,
     builder: (sheetCtx) => _TimeCapsuleEditorSheetBody(
       hostContext: context,
       theme: theme,
@@ -525,11 +527,12 @@ class _TimeCapsuleEditorSheetBodyState
   /// 弹出一体化阳光桌面极净纯色「日期 + 时:分」精密机械滚轮面板。
   Future<void> _openUnifiedWheelDateTimePicker() async {
     V3HapticsBridge.trigger('light_tap');
-    final picked = await showModalBottomSheet<DateTime>(
+    final picked = await showGalleryModalSheet<DateTime>(
       context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      barrierColor: const Color(0x661C1917),
+      theme: widget.theme,
+      showDragHandle: false,
+      contentPadding: EdgeInsets.zero,
+      maxHeightFactor: 0.90,
       builder: (sheetCtx) => _UnifiedMechanicalDateTimeWheelSheet(
         theme: widget.theme,
         initialDateTime: _unlockDateTime,

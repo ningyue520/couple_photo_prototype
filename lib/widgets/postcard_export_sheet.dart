@@ -9,10 +9,12 @@ import '../models/album_model.dart';
 import '../services/album_library_store.dart';
 import '../services/media_import_service.dart';
 import '../services/memory_interaction_store.dart';
+import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
+import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
+import 'gallery_modal_sheet.dart';
 import 'glass_toast.dart';
-import 'liquid_glass.dart';
 import 'spring_pressable.dart';
 
 /// 胶片明信片导出双版式：经典拍立得留白 / 杂志胶片长卡。
@@ -33,10 +35,11 @@ Future<void> showPostcardExportSheet(
   required AdaptivePhotoTheme theme,
 }) {
   V3HapticsBridge.trigger('light_tap');
-  return showModalBottomSheet<void>(
+  return showGalleryModalSheet<void>(
     context: context,
-    isScrollControlled: true,
-    backgroundColor: Colors.transparent,
+    theme: theme,
+    maxHeightFactor: 0.92,
+    contentPadding: const EdgeInsets.fromLTRB(18, 0, 18, 14),
     builder: (sheetCtx) {
       return _PostcardExportSheetBody(
         entry: entry,
@@ -257,51 +260,27 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
   Widget build(BuildContext context) {
     final theme = widget.theme;
     final media = MediaQuery.of(context);
-    final maxH = (media.size.height - media.padding.top - 24).clamp(
-      380.0,
-      media.size.height * 0.90,
-    );
     final whispers = widget.interactionStore.whispersFor(widget.entry.photo);
 
     return PopScope(
       canPop: !_exporting,
-      child: Padding(
-      padding: EdgeInsets.fromLTRB(10, 0, 10, media.padding.bottom + 10),
-      child: ConstrainedBox(
-        constraints: BoxConstraints(maxHeight: maxH),
-        child: LiquidGlassContainer(
-          theme: theme,
-          fillColor: theme.glassFillElevated,
-          borderRadius: 28,
-          blurSigma: 24,
-          padding: const EdgeInsets.fromLTRB(18, 14, 18, 16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              Center(
-                child: Container(
-                  width: 36,
-                  height: 3.5,
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(99),
-                    color: theme.textSecondary.withValues(alpha: 0.32),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 10),
-              Row(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
                 children: <Widget>[
                   Expanded(
                     child: Text(
                       '制作回忆明信片',
-                      style: AppTheme.albumTitleStyle.copyWith(
+                      style: ThemeTypography.titleStyle(
                         fontSize: 20,
                         color: theme.textPrimary,
                       ),
                     ),
                   ),
                   IconButton(
+                    tooltip: '关闭',
                     onPressed: _exporting ? null : _popSafely,
                     icon: Icon(
                       Icons.close_rounded,
@@ -336,8 +315,10 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
                                     }
                                   },
                                   child: AnimatedContainer(
-                                    duration: const Duration(milliseconds: 220),
-                                    curve: Curves.easeOutCubic,
+                                    duration: AppMotion.reduceMotionOf(context)
+                                        ? Duration.zero
+                                        : AppMotion.quickSwitch,
+                                    curve: AppMotion.switchCurve,
                                     padding: const EdgeInsets.symmetric(
                                       vertical: 7,
                                     ),
@@ -352,7 +333,7 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
                                       style.label,
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
+                                      style: ThemeTypography.metaStyle(
                                         fontSize: 12.5,
                                         fontWeight: active
                                             ? FontWeight.w600
@@ -392,7 +373,7 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
                         ),
                         child: Text(
                           '悄悄话',
-                          style: TextStyle(
+                          style: ThemeTypography.metaStyle(
                             fontSize: 12,
                             fontWeight: FontWeight.w500,
                             color: _includeWhispers
@@ -419,7 +400,11 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
                           child: AspectRatio(
                             aspectRatio: 3 / 4,
                             child: AnimatedSwitcher(
-                              duration: const Duration(milliseconds: 240),
+                              duration: AppMotion.reduceMotionOf(context)
+                                  ? Duration.zero
+                                  : AppMotion.quickSwitch,
+                              switchInCurve: AppMotion.switchCurve,
+                              switchOutCurve: AppMotion.switchCurve,
                               child: _style == PostcardStyle.polaroid
                                   ? _PolaroidPostcardCanvas(
                                       key: const ValueKey<String>(
@@ -490,7 +475,7 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
                                 _exporting ? '处理中…' : '保存到相册',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
+                                style: ThemeTypography.bodyStyle(
                                   fontSize: 13.5,
                                   fontWeight: FontWeight.w500,
                                   color: theme.textPrimary,
@@ -529,7 +514,7 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
                                 _exporting ? '导出中…' : '分享给 TA',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
+                                style: ThemeTypography.bodyStyle(
                                   fontSize: 13.5,
                                   fontWeight: FontWeight.w600,
                                   color: theme.controlActiveFg,
@@ -544,9 +529,6 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
                 ],
               ),
             ],
-          ),
-        ),
-      ),
       ),
     );
   }
@@ -708,7 +690,10 @@ class _PolaroidPostcardCanvas extends StatelessWidget {
               ),
               Text(
                 photo.dateLabel,
-                style: const TextStyle(fontSize: 10, color: Color(0xFF786E65)),
+                style: ThemeTypography.monoMetaStyle(
+                  fontSize: 10,
+                  color: const Color(0xFF786E65),
+                ),
               ),
             ],
           ),
@@ -767,7 +752,7 @@ class _EditorialFilmPostcardCanvas extends StatelessWidget {
                   'WITH YOU · ${photo.dateLabel}',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
+                  style: ThemeTypography.monoMetaStyle(
                     fontSize: 9.5,
                     letterSpacing: 1.2,
                     color: theme.accent,
@@ -782,9 +767,9 @@ class _EditorialFilmPostcardCanvas extends StatelessWidget {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   textAlign: TextAlign.right,
-                  style: const TextStyle(
+                  style: ThemeTypography.monoMetaStyle(
                     fontSize: 9,
-                    color: Color(0xFFA89E93),
+                    color: const Color(0xFFA89E93),
                     letterSpacing: 0.4,
                   ),
                 ),

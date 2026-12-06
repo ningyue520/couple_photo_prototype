@@ -79,7 +79,6 @@ internal object Wye1CryptoStream {
     private const val MAX_HEADER_BYTES = 64 * 1024
     private const val KEY_BITS = 256
     private val KEY_CHECK_PLAINTEXT = "WYE1_KEY_CHECK!!".toByteArray(StandardCharsets.US_ASCII)
-    private const val BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
     data class Wye1HeaderInfo(
         val version: Int,
@@ -536,14 +535,8 @@ internal object Wye1CryptoStream {
         }
     }
 
-    internal fun deriveChunkNonce(baseNonce: ByteArray, chunkIndex: Int): ByteArray {
-        val nonce = baseNonce.copyOf(NONCE_BYTES)
-        nonce[8] = (nonce[8].toInt() xor ((chunkIndex ushr 24) and 0xFF)).toByte()
-        nonce[9] = (nonce[9].toInt() xor ((chunkIndex ushr 16) and 0xFF)).toByte()
-        nonce[10] = (nonce[10].toInt() xor ((chunkIndex ushr 8) and 0xFF)).toByte()
-        nonce[11] = (nonce[11].toInt() xor (chunkIndex and 0xFF)).toByte()
-        return nonce
-    }
+    internal fun deriveChunkNonce(baseNonce: ByteArray, chunkIndex: Int): ByteArray =
+        BackupArchivePolicy.deriveChunkNonce(baseNonce, chunkIndex)
 
     private fun buildChunkAadSuffix(chunkIndex: Int, finalFlag: Int): ByteArray = byteArrayOf(
         ((chunkIndex ushr 24) and 0xFF).toByte(),
@@ -604,59 +597,9 @@ internal object Wye1CryptoStream {
         }
     }
 
-    internal fun base64Encode(data: ByteArray): String {
-        if (data.isEmpty()) return ""
-        val out = StringBuilder(((data.size + 2) / 3) * 4)
-        var i = 0
-        while (i < data.size) {
-            val b0 = data[i++].toInt() and 0xFF
-            val hasB1 = i < data.size
-            val b1 = if (hasB1) data[i++].toInt() and 0xFF else 0
-            val hasB2 = i < data.size
-            val b2 = if (hasB2) data[i++].toInt() and 0xFF else 0
-            out.append(BASE64_ALPHABET[b0 ushr 2])
-            out.append(BASE64_ALPHABET[((b0 and 0x03) shl 4) or (b1 ushr 4)])
-            out.append(if (hasB1) BASE64_ALPHABET[((b1 and 0x0F) shl 2) or (b2 ushr 6)] else '=')
-            out.append(if (hasB2) BASE64_ALPHABET[b2 and 0x3F] else '=')
-        }
-        return out.toString()
-    }
+    internal fun base64Encode(data: ByteArray): String = BackupArchivePolicy.base64Encode(data)
 
-    internal fun base64Decode(raw: String): ByteArray {
-        val clean = raw.filterNot { it == '\n' || it == '\r' || it == ' ' || it == '\t' }
-        if (clean.isEmpty()) return ByteArray(0)
-        if (clean.length % 4 != 0) throw IllegalArgumentException("Invalid base64 length")
-        val out = ByteArrayOutputStream((clean.length / 4) * 3)
-        var i = 0
-        while (i < clean.length) {
-            val c0 = decodeBase64Char(clean[i++])
-            val c1 = decodeBase64Char(clean[i++])
-            val ch2 = clean[i++]
-            val ch3 = clean[i++]
-            if (c0 < 0 || c1 < 0) throw IllegalArgumentException("Invalid base64 char")
-            out.write((c0 shl 2) or (c1 ushr 4))
-            if (ch2 != '=') {
-                val c2 = decodeBase64Char(ch2)
-                if (c2 < 0) throw IllegalArgumentException("Invalid base64 char")
-                out.write(((c1 and 0x0F) shl 4) or (c2 ushr 2))
-                if (ch3 != '=') {
-                    val c3 = decodeBase64Char(ch3)
-                    if (c3 < 0) throw IllegalArgumentException("Invalid base64 char")
-                    out.write(((c2 and 0x03) shl 6) or c3)
-                }
-            }
-        }
-        return out.toByteArray()
-    }
-
-    private fun decodeBase64Char(c: Char): Int = when (c) {
-        in 'A'..'Z' -> c.code - 'A'.code
-        in 'a'..'z' -> c.code - 'a'.code + 26
-        in '0'..'9' -> c.code - '0'.code + 52
-        '+' -> 62
-        '/' -> 63
-        else -> -1
-    }
+    internal fun base64Decode(raw: String): ByteArray = BackupArchivePolicy.base64Decode(raw)
 
     private fun jsonOptBoolean(obj: JSONObject, key: String, fallback: Boolean): Boolean {
         if (!obj.has(key) || obj.isNull(key)) return fallback
@@ -717,14 +660,9 @@ internal object BackupArchiveEngine {
     private const val IO_BUFFER_SIZE = 32 * 1024
     private const val MAX_ARCHIVE_ENTRIES = 50_000
     private val WYVM_MAGIC = byteArrayOf('W'.code.toByte(), 'Y'.code.toByte(), 'V'.code.toByte(), 'M'.code.toByte())
-    private val SAFE_MEDIA_NAME_REGEX = Regex("""^[A-Za-z0-9._-]+$""")
-    private val VALID_VOICE_NAME_REGEX = Regex("""^vn_[a-zA-Z0-9_-]{8,64}\.m4a$""")
     private val ALLOWED_VOICE_M4A_BRANDS = setOf(
         "m4a ", "m4b ", "m4p ", "m4v ", "mp4a", "mp41", "mp42",
         "isom", "iso2", "iso5", "iso6", "dash", "3gp4", "3gp5", "3gp6", "3g2a", "qt  ",
-    )
-    private val ALLOWED_AUDIO_EXTENSIONS = setOf(
-        "mp3", "m4a", "ogg", "aac", "flac", "wav", "opus", "audio",
     )
 
     private val osRenameMethod: Method? by lazy {
@@ -807,87 +745,21 @@ internal object BackupArchiveEngine {
         val trashCount: Int,
     )
 
-    fun isAllowedMediaFileName(name: String): Boolean {
-        if (name.isEmpty() || name == "." || name == "..") return false
-        if (name.contains('/') || name.contains('\\') || name.contains("..")) return false
-        if (!SAFE_MEDIA_NAME_REGEX.matches(name)) return false
-        return name.endsWith(".photo") || name.endsWith(".motion.mp4")
-    }
+    fun isAllowedMediaFileName(name: String): Boolean = BackupArchivePolicy.isAllowedMediaFileName(name)
 
-    fun isAllowedAudioFileName(name: String): Boolean {
-        if (name.isEmpty() || name == "." || name == "..") return false
-        if (name.contains('/') || name.contains('\\') || name.contains("..")) return false
-        if (!SAFE_MEDIA_NAME_REGEX.matches(name)) return false
-        val lower = name.lowercase()
-        if (lower.endsWith(".part") || lower.endsWith(".tmp")) return false
-        val dot = lower.lastIndexOf('.')
-        if (dot <= 0 || dot >= lower.length - 1) return false
-        return lower.substring(dot + 1) in ALLOWED_AUDIO_EXTENSIONS
-    }
+    fun isAllowedAudioFileName(name: String): Boolean = BackupArchivePolicy.isAllowedAudioFileName(name)
 
-    fun isAllowedVaultMediaFileName(name: String): Boolean {
-        if (name.isEmpty() || name == "." || name == "..") return false
-        if (name.contains('/') || name.contains('\\') || name.contains("..")) return false
-        if (!SAFE_MEDIA_NAME_REGEX.matches(name)) return false
-        return name.endsWith(".wyvm")
-    }
+    fun isAllowedVaultMediaFileName(name: String): Boolean = BackupArchivePolicy.isAllowedVaultMediaFileName(name)
 
-    fun isAllowedVoiceFileName(name: String): Boolean {
-        if (name.isEmpty() || name == "." || name == "..") return false
-        if (name.contains('/') || name.contains('\\') || name.contains("..") || name.indexOf('\u0000') >= 0) return false
-        return VALID_VOICE_NAME_REGEX.matches(name)
-    }
+    fun isAllowedVoiceFileName(name: String): Boolean = BackupArchivePolicy.isAllowedVoiceFileName(name)
 
     /**
      * 严防 Zip Slip 路径穿越与非法条目：仅放行白名单状态文件、`user_photos/`、`user_audio/`、`user_voice/` 与暗室密文条目。
      */
-    fun isSafeArchiveEntryPath(entryName: String): Boolean {
-        if (entryName.isEmpty()) return false
-        if (entryName.startsWith("/") || entryName.startsWith("\\")) return false
-        if (entryName.contains('\\') || entryName.contains("..") || entryName.contains(':')) return false
-        for (ch in entryName) {
-            if (ch.code < 0x20) return false
-        }
-        if (entryName == ENTRY_MANIFEST ||
-            entryName == ENTRY_LIBRARY ||
-            entryName == ENTRY_MEMORIES ||
-            entryName == ENTRY_RITUALS ||
-            entryName == ENTRY_VAULT_HEADER ||
-            entryName == ENTRY_VAULT_STATE_PRIMARY ||
-            entryName == ENTRY_VAULT_STATE_DECOY
-        ) {
-            return true
-        }
-        if (entryName.startsWith(USER_PHOTOS_PREFIX)) {
-            val fileName = entryName.removePrefix(USER_PHOTOS_PREFIX)
-            return isAllowedMediaFileName(fileName)
-        }
-        if (entryName.startsWith(USER_AUDIO_PREFIX)) {
-            val fileName = entryName.removePrefix(USER_AUDIO_PREFIX)
-            return isAllowedAudioFileName(fileName)
-        }
-        if (entryName.startsWith(USER_VOICE_PREFIX)) {
-            val fileName = entryName.removePrefix(USER_VOICE_PREFIX)
-            return isAllowedVoiceFileName(fileName)
-        }
-        if (entryName.startsWith(VAULT_MEDIA_PRIMARY_PREFIX)) {
-            val fileName = entryName.removePrefix(VAULT_MEDIA_PRIMARY_PREFIX)
-            return isAllowedVaultMediaFileName(fileName)
-        }
-        if (entryName.startsWith(VAULT_MEDIA_DECOY_PREFIX)) {
-            val fileName = entryName.removePrefix(VAULT_MEDIA_DECOY_PREFIX)
-            return isAllowedVaultMediaFileName(fileName)
-        }
-        return false
-    }
+    fun isSafeArchiveEntryPath(entryName: String): Boolean = BackupArchivePolicy.isSafeArchiveEntryPath(entryName)
 
     fun isSafeArchiveDirectoryPath(entryName: String): Boolean =
-        entryName == USER_PHOTOS_PREFIX ||
-            entryName == USER_AUDIO_PREFIX ||
-            entryName == USER_VOICE_PREFIX ||
-            entryName == VAULT_MEDIA_PREFIX ||
-            entryName == VAULT_MEDIA_PRIMARY_PREFIX ||
-            entryName == VAULT_MEDIA_DECOY_PREFIX
+        BackupArchivePolicy.isSafeArchiveDirectoryPath(entryName)
 
     /**
      * 严格读取状态 JSON：

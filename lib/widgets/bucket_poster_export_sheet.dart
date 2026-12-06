@@ -17,6 +17,7 @@ import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
+import 'gallery_modal_sheet.dart';
 import 'glass_toast.dart';
 import 'lazy_layout_helpers.dart';
 import 'spring_pressable.dart';
@@ -33,11 +34,12 @@ Future<void> showBucketPosterExportSheet(
   MediaImportService? mediaService,
 }) {
   V3HapticsBridge.trigger('light_tap');
-  return showModalBottomSheet<void>(
+  return showGalleryModalSheet<void>(
     context: context,
-    isScrollControlled: true,
-    backgroundColor: Colors.transparent,
-    barrierColor: const Color(0x661C1917),
+    theme: theme,
+    showDragHandle: false,
+    contentPadding: EdgeInsets.zero,
+    maxHeightFactor: 0.94,
     builder: (sheetCtx) {
       return _BucketPosterExportSheetBody(
         hostContext: context,

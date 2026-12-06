@@ -327,11 +327,18 @@ void main() {
         'glass_switch',
         'magnetic_snap',
         'polaroid_drop',
+        'pre_detent_tension',
+        'detent_snap',
+        'boundary_thud',
+        'paper_flip',
+        'wax_crack',
+        'brass_stamp',
+        'crown_tick',
       ]);
       await tester.pump(const Duration(milliseconds: 85));
       await service.trigger(HapticCue.sparkleCharge);
       expect(cues.last, 'sparkle_charge');
-      expect(cues, hasLength(6));
+      expect(cues, hasLength(HapticCue.values.length + 1));
 
       messenger.setMockMethodCallHandler(_haptics, (_) async {
         throw MissingPluginException();

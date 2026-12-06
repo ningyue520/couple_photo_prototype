@@ -7,6 +7,7 @@ import '../services/haptics_service.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
+import 'gallery_modal_sheet.dart';
 import 'optical_surface_card.dart';
 import 'spring_pressable.dart';
 
@@ -32,21 +33,41 @@ class AlbumCoverCropImage extends StatelessWidget {
     super.key,
     required this.image,
     required this.album,
+    this.coverPhotoOverride,
     this.defaultAlignment = const Alignment(0, -0.22),
     this.errorBuilder,
   });
 
   final ImageProvider image;
   final AlbumModel album;
+  final PhotoItem? coverPhotoOverride;
   final Alignment defaultAlignment;
   final ImageErrorWidgetBuilder? errorBuilder;
+
+  /// 解析最终构图对齐：严格遵守「用户手动裁切 > AI 人脸锚点 > 默认居中/构图」优先级。
+  static Alignment resolveEffectiveAlignment({
+    required AlbumModel album,
+    PhotoItem? coverPhoto,
+    Alignment defaultAlignment = Alignment.center,
+  }) {
+    if (album.hasCustomCoverCrop) {
+      return album.coverAlignment;
+    }
+    final resolvedPhoto = coverPhoto ?? album.coverPhotoOrNull;
+    if (resolvedPhoto != null && resolvedPhoto.hasFaceFocus) {
+      return resolvedPhoto.smartAlignment;
+    }
+    return defaultAlignment;
+  }
 
   @override
   Widget build(BuildContext context) {
     final bool hasCustom = album.hasCustomCoverCrop;
-    final Alignment effectiveAlignment = hasCustom
-        ? album.coverAlignment
-        : defaultAlignment;
+    final Alignment effectiveAlignment = resolveEffectiveAlignment(
+      album: album,
+      coverPhoto: coverPhotoOverride,
+      defaultAlignment: defaultAlignment,
+    );
     final double effectiveScale = hasCustom
         ? album.coverScale.clamp(1.0, 2.5)
         : 1.0;
@@ -77,11 +98,13 @@ Future<AlbumCoverCropResult?> showAlbumCoverCropSheet(
   final cover = coverPhotoOverride ?? album.coverPhotoOrNull;
   if (cover == null) return Future<AlbumCoverCropResult?>.value(null);
   HapticsService.instance.trigger(HapticCue.lightTap);
-  return showModalBottomSheet<AlbumCoverCropResult>(
+  return showGalleryModalSheet<AlbumCoverCropResult>(
     context: context,
-    isScrollControlled: true,
+    theme: theme,
     enableDrag: false,
-    backgroundColor: Colors.transparent,
+    showDragHandle: false,
+    contentPadding: EdgeInsets.zero,
+    maxHeightFactor: 0.94,
     builder: (sheetCtx) {
       return AlbumCoverCropSheet(
         theme: theme,

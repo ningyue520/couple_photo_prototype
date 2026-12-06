@@ -209,8 +209,12 @@ class OfflineVisionService {
           break;
         }
 
+        final pathByPhotoId = <String, String>{
+          for (final entry in chunk) entry.photo.id: entry.photo.assetPath,
+        };
         final updateMap =
             <String, ({List<String> autoTags, int faceCount, int? modelVersion})>{};
+        final focusByPath = <String, ({double focusX, double focusY})>{};
         var skippedBatch = false;
         for (final item in response.results) {
           if (item.skipped) {
@@ -222,11 +226,21 @@ class OfflineVisionService {
             faceCount: item.faceCount,
             modelVersion: currentModelVersion,
           );
+          if (item.hasFaceFocus) {
+            final key = pathByPhotoId[item.photoId] ?? item.photoId;
+            focusByPath[key] = (focusX: item.focusX!, focusY: item.focusY!);
+          }
         }
 
         if (updateMap.isNotEmpty) {
           final updated = libraryStore.applyPhotoVisionResults(updateMap);
           if (updated > 0) {
+            anyUpdated = true;
+          }
+        }
+        if (focusByPath.isNotEmpty) {
+          final focused = libraryStore.applyPhotoFaceFocusResults(focusByPath);
+          if (focused > 0) {
             anyUpdated = true;
           }
         }

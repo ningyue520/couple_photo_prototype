@@ -9,8 +9,10 @@ $motionControllerSource = Join-Path $kotlinDir 'MotionVideoPlayerController.kt'
 $errorClassifierSource = Join-Path $kotlinDir 'ErrorClassifier.kt'
 $storageGateSource = Join-Path $kotlinDir 'StorageMaintenanceGate.kt'
 $vaultDataSource = Join-Path $kotlinDir 'VaultMediaDataSource.kt'
+$vaultPrimitivesSource = Join-Path $kotlinDir 'VaultCryptoPrimitives.kt'
 $vaultControllerSource = Join-Path $kotlinDir 'VaultSecurityController.kt'
 $motionParserSource = Join-Path $kotlinDir 'MotionPhotoParser.kt'
+$backupPolicySource = Join-Path $kotlinDir 'BackupArchivePolicy.kt'
 $backupSource = Join-Path $kotlinDir 'BackupArchiveController.kt'
 $waxCryptoSource = Join-Path $kotlinDir 'WaxEnvelopeCrypto.kt'
 $waxControllerSource = Join-Path $kotlinDir 'WaxEnvelopeController.kt'
@@ -1507,8 +1509,10 @@ object V90VoiceNoteVaultAndArchiveTest {
         $errorClassifierSource,
         $storageGateSource,
         $vaultDataSource,
+        $vaultPrimitivesSource,
         $vaultControllerSource,
         $motionParserSource,
+        $backupPolicySource,
         $backupSource,
         $waxCryptoSource,
         $voiceSupportSource,

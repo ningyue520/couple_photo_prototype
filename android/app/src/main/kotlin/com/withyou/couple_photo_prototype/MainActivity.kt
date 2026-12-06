@@ -1,12 +1,11 @@
 package com.withyou.couple_photo_prototype
 
-import android.Manifest
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
+import android.content.pm.ActivityInfo
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -19,13 +18,7 @@ import android.media.SoundPool
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
-import android.os.VibrationAttributes
-import android.os.VibrationEffect
-import android.os.Vibrator
-import android.os.VibratorManager
-import android.provider.Settings
 import android.system.Os
-import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.WindowManager
 import io.flutter.FlutterInjector
@@ -86,6 +79,7 @@ class MainActivity : FlutterFragmentActivity() {
                 MediaFingerprintAndThumbEngine.clearThumbCache(this)
                 ritualsWidget.onBackupRestored()
                 offlineVision.clearSearchIndex()
+                try { libraryStateDb.clearAll() } catch (_: Throwable) {}
                 voiceNote.onVaultLocked()
                 VaultCryptoEngine.purgeVaultVoiceTemp(cacheDir)
             },
@@ -100,11 +94,17 @@ class MainActivity : FlutterFragmentActivity() {
     private val vaultController by lazy { VaultSecurityController(this, storageGate) }
     private val voiceNote by lazy { VoiceNoteController(this, storageGate, vaultController) }
     private val waxEnvelope by lazy { WaxEnvelopeController(this, storageGate, vaultController) }
+    private val libraryStateDb by lazy { LibraryStateDb(applicationContext) }
+    private val hapticEngine by lazy { HapticCompositionEngine(this) }
     private var motionPlayer: MotionVideoPlayerController? = null
 
     private var tiltEvents: EventChannel.EventSink? = null
     private var tiltListener: SensorEventListener? = null
     private var soundEvents: EventChannel.EventSink? = null
+    private var launchIntentEvents: EventChannel.EventSink? = null
+    @Volatile
+    private var pendingLaunchIntent: Map<String, Any?>? = null
+    private var currentColorMode: String = LaunchIntentRules.COLOR_MODE_DEFAULT
     private var resumed = false
     private var player: MediaPlayer? = null
     private var prepared = false
@@ -167,6 +167,7 @@ class MainActivity : FlutterFragmentActivity() {
                         MediaFingerprintAndThumbEngine.clearThumbCache(appContext)
                         WithYouWidgetRenderer.clearWidgetThumbs(appContext)
                         try { appContext.deleteDatabase(LibrarySearchIndexDb.DB_NAME) } catch (_: Exception) {}
+                        try { appContext.deleteDatabase(LibraryStateWalSpec.DB_NAME) } catch (_: Exception) {}
                     }
                     if (outcome.status == BackupArchiveEngine.TxRecoveryStatus.ROLLBACK_INCOMPLETE) {
                         ErrorClassifier.DiagnosticRing.record(
@@ -190,7 +191,10 @@ class MainActivity : FlutterFragmentActivity() {
             }
         }
         mediaImport.restore(savedInstanceState)
+        ritualsWidget.setOnDeepLinkConsumedListener { clearPendingWidgetDeepLink() }
+        captureLaunchIntent(intent, dispatchLive = false)
         ritualsWidget.captureDeepLinkFromIntent(intent)
+        LaunchIntentParser.clearConsumedExtras(intent)
         waxEnvelope.captureEnvelopeIntent(intent)
         waxEnvelope.purgeExpiredCaches()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
@@ -294,7 +298,12 @@ class MainActivity : FlutterFragmentActivity() {
                     val name = call.argument<String>("name")
                     if (!muted && resumed && name != null) sfxIds[name]?.let { sampleId ->
                         if (loadedSfxIds.contains(sampleId)) {
-                            val level = if (name == "glass_tap") 0.35f else 0.52f
+                            val level = when (name) {
+                                "detent_click", "glass_tap" -> 0.32f
+                                "paper_flip" -> 0.38f
+                                "wax_crack", "brass_stamp" -> 0.48f
+                                else -> 0.52f
+                            }
                             soundPool?.play(sampleId, level, level, 1, 0, 1f)
                         }
                     }
@@ -317,7 +326,7 @@ class MainActivity : FlutterFragmentActivity() {
                         val backup = File(filesDir, "$fileName.bak")
                         try {
                             val outcome = storageGate.withSharedAccess {
-                                readStateWithBackup(file, backup)
+                                readStateWithWalAndBackup(fileName, file, backup)
                             }
                             runOnUiThread {
                                 if (outcome.hasError) {
@@ -358,7 +367,7 @@ class MainActivity : FlutterFragmentActivity() {
                         val backup = File(filesDir, "$fileName.bak")
                         try {
                             val outcome = storageGate.withSharedAccess {
-                                readStateWithBackup(file, backup)
+                                readStateWithWalAndBackup(fileName, file, backup)
                             }
                             runOnUiThread {
                                 if (outcome.hasError) {
@@ -443,6 +452,22 @@ class MainActivity : FlutterFragmentActivity() {
                 "backfillPhotoGpsBatch" -> {
                     val paths = call.argument<List<*>>("paths")?.mapNotNull { it as? String } ?: emptyList()
                     mediaImport.backfillPhotoGpsBatch(paths, result)
+                }
+                "getStorageEngineStats" -> {
+                    storageExecutor.execute {
+                        val stats = try {
+                            storageGate.withSharedAccess {
+                                libraryStateDb.getEngineStats()
+                            }
+                        } catch (_: Throwable) {
+                            mapOf(
+                                "engine" to LibraryStateWalSpec.ENGINE_NAME_FALLBACK,
+                                "walEnabled" to false,
+                                "degraded" to true,
+                            )
+                        }
+                        runOnUiThread { result.success(stats) }
+                    }
                 }
                 else -> result.notImplemented()
             }
@@ -553,13 +578,54 @@ class MainActivity : FlutterFragmentActivity() {
                     val paths = call.argument<List<*>>("paths")?.mapNotNull { it as? String } ?: emptyList()
                     mediaImport.backfillPhotoGpsBatch(paths, result)
                 }
+                "getStorageEngineStats" -> {
+                    storageExecutor.execute {
+                        val stats = try {
+                            storageGate.withSharedAccess {
+                                libraryStateDb.getEngineStats()
+                            }
+                        } catch (_: Throwable) {
+                            mapOf(
+                                "engine" to LibraryStateWalSpec.ENGINE_NAME_FALLBACK,
+                                "walEnabled" to false,
+                                "degraded" to true,
+                            )
+                        }
+                        runOnUiThread { result.success(stats) }
+                    }
+                }
                 else -> result.notImplemented()
             }
         }
         MethodChannel(messenger, "couple_photo_prototype/haptics").setMethodCallHandler { call, result ->
-            if (call.method == "play") { playHaptic(call.argument<String>("cue")); result.success(null) }
-            else result.notImplemented()
+            if (call.method == "play") {
+                hapticEngine.play(call.argument<String>("cue"), window.decorView)
+                result.success(null)
+            } else {
+                result.notImplemented()
+            }
         }
+        MethodChannel(messenger, "couple_photo_prototype/system_ux").setMethodCallHandler { call, result ->
+            when (call.method) {
+                "setPreferredColorMode" -> {
+                    val requested = call.argument<String>("mode")
+                    result.success(applyPreferredColorMode(requested))
+                }
+                "consumePendingLaunchIntent" -> {
+                    val consumed = consumePendingLaunchIntent()
+                    result.success(consumed)
+                }
+                else -> result.notImplemented()
+            }
+        }
+        EventChannel(messenger, "couple_photo_prototype/launch_intents").setStreamHandler(object : EventChannel.StreamHandler {
+            override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                launchIntentEvents = events
+            }
+            override fun onCancel(arguments: Any?) {
+                launchIntentEvents = null
+            }
+        })
         MethodChannel(messenger, BackupArchiveController.METHOD_CHANNEL).setMethodCallHandler { call, result ->
             backupArchive.onMethodCall(call, result)
         }
@@ -708,6 +774,7 @@ class MainActivity : FlutterFragmentActivity() {
                     }
                 }
                 Os.rename(temporary.absolutePath, file.absolutePath)
+                libraryStateDb.upsertDocument(fileName, content, System.currentTimeMillis())
                 lastStorageError = null
             }
             null
@@ -803,10 +870,183 @@ class MainActivity : FlutterFragmentActivity() {
 
     private fun sanitizeStorageFileName(raw: String?): String? = validateStorageFileName(raw)
 
+    /**
+     * SQLite WAL 透明镜像读 + 原子 JSON 回退：
+     * - 优先命中 SHA-256 校验完整的 WAL 镜像（零大文件全量读盘）；
+     * - 若磁盘 JSON 被外部/整库恢复更新、或 WAL 缺失/受损，自动降级调用 [readStateWithBackup] 并将健康文档回灌 WAL。
+     */
+    private fun readStateWithWalAndBackup(fileName: String, file: File, backup: File): ReadOutcome {
+        val walDoc = libraryStateDb.readDocument(fileName)
+        if (walDoc != null) {
+            val fileExists = file.isFile
+            val fileLastMod = if (fileExists) file.lastModified() else 0L
+            val jsonLooksNewerExternally = fileExists &&
+                fileLastMod > walDoc.updatedAtMs + LibraryStateWalSpec.EXTERNAL_JSON_NEWER_TOLERANCE_MS
+            if (!jsonLooksNewerExternally) {
+                libraryStateDb.recordWalHit()
+                return ReadOutcome(
+                    content = walDoc.content,
+                    hasError = false,
+                    recoveredFromBackup = false,
+                )
+            }
+        }
+
+        val diskOutcome = readStateWithBackup(file, backup)
+        val diskValid = !diskOutcome.hasError &&
+            diskOutcome.content != null &&
+            isValidJsonObject(diskOutcome.content)
+        val decision = LibraryStateWalSpec.selectPreferredContent(
+            walContent = walDoc?.content,
+            walSha256 = walDoc?.sha256,
+            walUpdatedAtMs = walDoc?.updatedAtMs ?: 0L,
+            jsonContent = diskOutcome.content,
+            jsonValid = diskValid,
+            jsonLastModifiedMs = if (file.isFile) file.lastModified() else 0L,
+        )
+
+        return when (decision.source) {
+            LibraryStateWalSpec.ReadSource.SQLITE_WAL -> {
+                libraryStateDb.recordWalHit()
+                ReadOutcome(
+                    content = decision.content,
+                    hasError = false,
+                    recoveredFromBackup = false,
+                )
+            }
+            LibraryStateWalSpec.ReadSource.JSON_PRIMARY -> {
+                libraryStateDb.recordJsonFallback()
+                val healthyContent = decision.content
+                if (decision.needsWalBackfill && healthyContent != null) {
+                    val stamp = if (file.isFile && file.lastModified() > 0L) {
+                        file.lastModified()
+                    } else {
+                        System.currentTimeMillis()
+                    }
+                    libraryStateDb.upsertDocument(fileName, healthyContent, stamp)
+                }
+                diskOutcome
+            }
+            else -> {
+                libraryStateDb.recordJsonFallback()
+                diskOutcome
+            }
+        }
+    }
+
+    private fun captureLaunchIntent(intent: Intent?, dispatchLive: Boolean): Boolean {
+        val payload = LaunchIntentParser.extract(intent) ?: return false
+        if (dispatchLive) {
+            val sink = launchIntentEvents
+            if (sink != null) {
+                if (payload["type"] == LaunchIntentRules.TYPE_WIDGET_DEEPLINK) {
+                    ritualsWidget.clearPendingDeepLink()
+                    intent?.removeExtra(BaseWithYouAppWidgetProvider.EXTRA_DEEPLINK)
+                    intent?.removeExtra(BaseWithYouAppWidgetProvider.EXTRA_TAB)
+                    intent?.removeExtra(BaseWithYouAppWidgetProvider.EXTRA_ALBUM_ID)
+                    intent?.removeExtra(BaseWithYouAppWidgetProvider.EXTRA_PHOTO_ID)
+                }
+                pendingLaunchIntent = null
+                runOnUiThread {
+                    try {
+                        launchIntentEvents?.success(payload)
+                    } catch (_: Throwable) {
+                        pendingLaunchIntent = payload
+                    }
+                }
+                return true
+            }
+        }
+        pendingLaunchIntent = payload
+        return false
+    }
+
+    private fun consumePendingLaunchIntent(): Map<String, Any?>? {
+        val consumed = pendingLaunchIntent
+        pendingLaunchIntent = null
+        if (consumed?.get("type") == LaunchIntentRules.TYPE_WIDGET_DEEPLINK) {
+            ritualsWidget.clearPendingDeepLink()
+        }
+        return consumed
+    }
+
+    private fun clearPendingWidgetDeepLink() {
+        val current = pendingLaunchIntent
+        if (current?.get("type") == LaunchIntentRules.TYPE_WIDGET_DEEPLINK) {
+            pendingLaunchIntent = null
+        }
+    }
+
+    private fun applyPreferredColorMode(rawMode: String?): Map<String, Any> {
+        val requested = LaunchIntentRules.normalizeColorMode(rawMode)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            currentColorMode = LaunchIntentRules.COLOR_MODE_DEFAULT
+            return mapOf(
+                "ok" to true,
+                "mode" to currentColorMode,
+                "supported" to false,
+            )
+        }
+        return try {
+            val cfg = resources.configuration
+            val supportsWide = cfg.isScreenWideColorGamut
+            val supportsHdr = cfg.isScreenHdr
+            var supported = true
+            val appliedMode: String
+            val androidMode: Int = when (requested) {
+                LaunchIntentRules.COLOR_MODE_HDR -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && supportsHdr) {
+                        appliedMode = LaunchIntentRules.COLOR_MODE_HDR
+                        ActivityInfo.COLOR_MODE_HDR
+                    } else if (supportsWide) {
+                        appliedMode = LaunchIntentRules.COLOR_MODE_WIDE
+                        ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT
+                    } else {
+                        supported = false
+                        appliedMode = LaunchIntentRules.COLOR_MODE_DEFAULT
+                        ActivityInfo.COLOR_MODE_DEFAULT
+                    }
+                }
+                LaunchIntentRules.COLOR_MODE_WIDE -> {
+                    if (supportsWide) {
+                        appliedMode = LaunchIntentRules.COLOR_MODE_WIDE
+                        ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT
+                    } else {
+                        supported = false
+                        appliedMode = LaunchIntentRules.COLOR_MODE_DEFAULT
+                        ActivityInfo.COLOR_MODE_DEFAULT
+                    }
+                }
+                else -> {
+                    appliedMode = LaunchIntentRules.COLOR_MODE_DEFAULT
+                    ActivityInfo.COLOR_MODE_DEFAULT
+                }
+            }
+            window.colorMode = androidMode
+            currentColorMode = appliedMode
+            mapOf(
+                "ok" to true,
+                "mode" to appliedMode,
+                "supported" to supported,
+            )
+        } catch (_: Throwable) {
+            currentColorMode = LaunchIntentRules.COLOR_MODE_DEFAULT
+            mapOf(
+                "ok" to false,
+                "mode" to currentColorMode,
+                "supported" to false,
+            )
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        ritualsWidget.captureDeepLinkFromIntent(intent)
+        val dispatchedLive = captureLaunchIntent(intent, dispatchLive = true)
+        if (!dispatchedLive) {
+            ritualsWidget.captureDeepLinkFromIntent(intent)
+        }
+        LaunchIntentParser.clearConsumedExtras(intent)
         waxEnvelope.captureEnvelopeIntent(intent)
     }
 
@@ -845,24 +1085,33 @@ class MainActivity : FlutterFragmentActivity() {
         val sensor = manager.getDefaultSensor(Sensor.TYPE_GRAVITY) ?: manager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) ?: return
         var x = 0.0
         var y = 0.0
+        var z = 1.0
         var lastX = 0.0
         var lastY = 0.0
+        var lastZ = 1.0
         var lastTime = 0L
         val listener = object : SensorEventListener {
             override fun onSensorChanged(event: SensorEvent) {
                 val rawX = (-event.values[0] / 5.5).coerceIn(-1.0, 1.0)
                 val rawY = ((event.values[1] - 4.5) / 5.5).coerceIn(-1.0, 1.0)
+                val rawZ = if (event.values.size >= 3) {
+                    (event.values[2] / 9.81).coerceIn(-1.0, 1.0)
+                } else {
+                    1.0
+                }
                 val now = SystemClock.elapsedRealtime()
                 val first = lastTime == 0L
                 x = if (first) rawX else x * 0.84 + rawX * 0.16
                 y = if (first) rawY else y * 0.84 + rawY * 0.16
+                z = if (first) rawZ else z * 0.84 + rawZ * 0.16
                 if (first || (now - lastTime >= 33 &&
-                        (abs(x - lastX) > 0.018 || abs(y - lastY) > 0.018))
+                        (abs(x - lastX) > 0.018 || abs(y - lastY) > 0.018 || abs(z - lastZ) > 0.03))
                 ) {
                     lastX = x
                     lastY = y
+                    lastZ = z
                     lastTime = now
-                    tiltEvents?.success(listOf(x, y))
+                    tiltEvents?.success(listOf(x, y, z))
                 }
             }
             override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
@@ -881,7 +1130,7 @@ class MainActivity : FlutterFragmentActivity() {
         soundPool?.release()
         sfxIds.clear()
         loadedSfxIds.clear()
-        val pool = SoundPool.Builder().setMaxStreams(4).setAudioAttributes(
+        val pool = SoundPool.Builder().setMaxStreams(6).setAudioAttributes(
             AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
         ).build()
         pool.setOnLoadCompleteListener { _, sampleId, status ->
@@ -890,8 +1139,21 @@ class MainActivity : FlutterFragmentActivity() {
             }
         }
         soundPool = pool
-        for ((name, path) in mapOf("shutter" to "assets/audio/sfx_shutter.ogg", "sparkle" to "assets/audio/sfx_sparkle.ogg", "glass_tap" to "assets/audio/sfx_glass_tap.ogg")) {
-            try { assets.openFd(assetKey(path)).use { sfxIds[name] = pool.load(it, 1) } } catch (_: Exception) {}
+        val sfxAssets = linkedMapOf(
+            "shutter" to "assets/audio/sfx_shutter.ogg",
+            "sparkle" to "assets/audio/sfx_sparkle.ogg",
+            "glass_tap" to "assets/audio/sfx_glass_tap.ogg",
+            "detent_click" to "assets/audio/sfx_detent_click.ogg",
+            "paper_flip" to "assets/audio/sfx_paper_flip.ogg",
+            "wax_crack" to "assets/audio/sfx_wax_crack.ogg",
+            "brass_stamp" to "assets/audio/sfx_brass_stamp.ogg",
+        )
+        for ((name, path) in sfxAssets) {
+            try {
+                assets.openFd(assetKey(path)).use { sfxIds[name] = pool.load(it, 1) }
+            } catch (_: Exception) {
+                // 缺失可选音效资源时安全跳过降级，绝不崩溃
+            }
         }
     }
 
@@ -1118,45 +1380,6 @@ class MainActivity : FlutterFragmentActivity() {
         prepared = false
     }
 
-    private fun resolveVibrator(): Vibrator? =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            (getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
-        } else {
-            @Suppress("DEPRECATION")
-            getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
-        }
-
-    private fun playHaptic(cue: String?) {
-        if (cue !in setOf("light_tap", "glass_switch", "magnetic_snap", "sparkle_charge", "polaroid_drop")) return
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-            @Suppress("DEPRECATION")
-            if (Settings.System.getInt(contentResolver, Settings.System.HAPTIC_FEEDBACK_ENABLED, 1) == 0) return
-        }
-        val vibrator = resolveVibrator()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && vibrator?.hasVibrator() == true && checkSelfPermission(Manifest.permission.VIBRATE) == PackageManager.PERMISSION_GRANTED) {
-            try {
-                val effect = when (cue) {
-                    "magnetic_snap" -> VibrationEffect.createWaveform(longArrayOf(0, 14, 28, 20), intArrayOf(0, 140, 0, 210), -1)
-                    "glass_switch" -> VibrationEffect.createOneShot(12, 85)
-                    "sparkle_charge" -> VibrationEffect.createOneShot(12, 55)
-                    "polaroid_drop" -> VibrationEffect.createOneShot(22, 110)
-                    else -> VibrationEffect.createOneShot(10, 55)
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    val attrs = VibrationAttributes.Builder()
-                        .setUsage(VibrationAttributes.USAGE_TOUCH)
-                        .build()
-                    vibrator.vibrate(effect, attrs)
-                } else {
-                    @Suppress("DEPRECATION")
-                    vibrator.vibrate(effect)
-                }
-                return
-            } catch (_: SecurityException) {}
-        }
-        window.decorView.performHapticFeedback(if (cue == "magnetic_snap" || cue == "polaroid_drop") HapticFeedbackConstants.LONG_PRESS else HapticFeedbackConstants.KEYBOARD_TAP)
-    }
-
     override fun onResume() {
         super.onResume()
         resumed = true
@@ -1224,8 +1447,10 @@ class MainActivity : FlutterFragmentActivity() {
         vaultController.dispose()
         motionPlayer?.disposeAll()
         motionPlayer = null
+        launchIntentEvents = null
         soundEvents = null
         tiltEvents = null
+        try { libraryStateDb.close() } catch (_: Throwable) {}
         unregisterTilt()
         releasePlayer()
         soundPool?.release()

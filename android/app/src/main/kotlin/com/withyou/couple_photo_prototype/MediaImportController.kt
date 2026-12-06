@@ -616,8 +616,29 @@ class MediaImportController(
                     copyStreamSyncedAndHash(source, temporary)
                 }
             } else if (uri != null) {
-                mediaStoreTakenMs = queryMediaStoreDateTaken(uri)
                 error = "open_failed"
+                if (!LaunchIntentRules.isSafeSharedImageUri(uri.toString())) {
+                    return itemError(index, error)
+                }
+                if (uri.scheme.equals("file", ignoreCase = true)) {
+                    val rawPath = uri.path ?: return itemError(index, error)
+                    val canonicalTarget = try {
+                        File(rawPath).canonicalPath.replace('\\', '/')
+                    } catch (_: Exception) {
+                        return itemError(index, error)
+                    }
+                    val appSandboxRoot = try {
+                        activity.filesDir.parentFile?.canonicalPath?.replace('\\', '/')
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (appSandboxRoot != null &&
+                        (canonicalTarget == appSandboxRoot || canonicalTarget.startsWith("$appSandboxRoot/"))
+                    ) {
+                        return itemError(index, error)
+                    }
+                }
+                mediaStoreTakenMs = queryMediaStoreDateTaken(uri)
                 val input = activity.contentResolver.openInputStream(uri) ?: return itemError(index, error)
                 error = "copy_failed"
                 computedSha256 = input.use { source ->

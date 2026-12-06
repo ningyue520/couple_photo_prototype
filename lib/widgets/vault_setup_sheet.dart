@@ -7,6 +7,7 @@ import '../services/vault_service.dart';
 import '../services/vault_store.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
+import 'gallery_modal_sheet.dart';
 import 'glass_toast.dart';
 import 'pure_switch.dart';
 import 'spring_pressable.dart';
@@ -48,10 +49,12 @@ class VaultSetupSheet extends StatefulWidget {
     bool isChangeMode = false,
   }) {
     V3HapticsBridge.trigger('light_tap');
-    return showModalBottomSheet<bool>(
+    return showGalleryModalSheet<bool>(
       context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
+      theme: theme,
+      showDragHandle: false,
+      contentPadding: EdgeInsets.zero,
+      maxHeightFactor: 0.94,
       builder: (sheetCtx) => VaultSetupSheet(
         vaultStore: vaultStore,
         theme: theme,

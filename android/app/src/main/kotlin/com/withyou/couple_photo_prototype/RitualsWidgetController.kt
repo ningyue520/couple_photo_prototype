@@ -45,7 +45,17 @@ class RitualsWidgetController(
     @Volatile
     private var pendingDeepLink: Map<String, Any?>? = null
     @Volatile
+    private var onDeepLinkConsumedListener: (() -> Unit)? = null
+    @Volatile
     private var disposed = false
+
+    fun setOnDeepLinkConsumedListener(listener: (() -> Unit)?) {
+        onDeepLinkConsumedListener = listener
+    }
+
+    fun clearPendingDeepLink() {
+        pendingDeepLink = null
+    }
 
     fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
@@ -59,6 +69,9 @@ class RitualsWidgetController(
             "consumePendingDeepLink" -> {
                 val consumed = pendingDeepLink
                 pendingDeepLink = null
+                if (consumed != null) {
+                    onDeepLinkConsumedListener?.invoke()
+                }
                 result.success(consumed)
             }
             else -> result.notImplemented()

@@ -13,12 +13,14 @@ class PureSwitch extends StatelessWidget {
     required this.value,
     required this.theme,
     required this.onChanged,
+    this.semanticLabel,
   });
 
   final Key? switchKey;
   final bool value;
   final AdaptivePhotoTheme theme;
   final ValueChanged<bool>? onChanged;
+  final String? semanticLabel;
 
   @override
   Widget build(BuildContext context) {
@@ -36,7 +38,7 @@ class PureSwitch extends StatelessWidget {
         ? Colors.transparent
         : theme.cardBorderColor.withValues(alpha: theme.isLight ? 0.72 : 0.45);
 
-    return Switch(
+    final Widget switchWidget = Switch(
       key: switchKey,
       value: value,
       activeTrackColor: theme.accent,
@@ -47,6 +49,14 @@ class PureSwitch extends StatelessWidget {
       trackOutlineWidth: const WidgetStatePropertyAll<double>(0.8),
       materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
       onChanged: onChanged,
+    );
+    if (semanticLabel == null || semanticLabel!.trim().isEmpty) {
+      return switchWidget;
+    }
+    return Semantics(
+      label: semanticLabel,
+      toggled: value,
+      child: switchWidget,
     );
   }
 }

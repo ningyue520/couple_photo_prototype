@@ -18,13 +18,167 @@ import '../services/tilt_sensor_service.dart';
 import '../services/wakelock_service.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
+import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
+import '../widgets/gallery_modal_sheet.dart';
 import '../widgets/glass_toast.dart';
 import '../widgets/liquid_glass.dart';
 import '../widgets/photo_zoom_route.dart';
 import '../widgets/silk_shader_canvas.dart';
 import '../widgets/spring_pressable.dart';
+import 'viewer/viewer_display_controller.dart';
+
+/// V10.0 双人剧场电影级人脸感知 Ken Burns 运镜模式。
+enum KenBurnsCameraMode {
+  classicCenterPush,
+  faceZoomIn,
+  coupleGentlePan,
+}
+
+/// 电影级 Ken Burns 运镜轨迹规划快照（纯数学模型，支持单元测试直接验证边界与防出画）。
+@immutable
+class TheaterKenBurnsPlan {
+  const TheaterKenBurnsPlan({
+    required this.mode,
+    required this.alignment,
+    required this.startScale,
+    required this.endScale,
+    required this.startOffset,
+    required this.endOffset,
+    required this.focusX,
+    required this.focusY,
+    required this.hasFaceFocus,
+  });
+
+  final KenBurnsCameraMode mode;
+  final Alignment alignment;
+  final double startScale;
+  final double endScale;
+  final Offset startOffset;
+  final Offset endOffset;
+  final double focusX;
+  final double focusY;
+  final bool hasFaceFocus;
+
+  /// 按当前照片的 AI 人脸焦点与视口尺寸动态规划运镜轨迹，确保绝不把人脸推出画外。
+  factory TheaterKenBurnsPlan.forPhoto(
+    PhotoItem photo, {
+    required int index,
+    required Size viewportSize,
+  }) {
+    final double w = viewportSize.width.isFinite && viewportSize.width > 0
+        ? viewportSize.width
+        : 390.0;
+    final double h = viewportSize.height.isFinite && viewportSize.height > 0
+        ? viewportSize.height
+        : 844.0;
+
+    if (!photo.hasFaceFocus) {
+      final double dir = index.isEven ? 1.0 : -1.0;
+      return TheaterKenBurnsPlan(
+        mode: KenBurnsCameraMode.classicCenterPush,
+        alignment: Alignment.center,
+        startScale: 1.02,
+        endScale: 1.075,
+        startOffset: Offset.zero,
+        endOffset: Offset(dir * 6.0, -4.0),
+        focusX: 0.0,
+        focusY: 0.0,
+        hasFaceFocus: false,
+      );
+    }
+
+    final double fx = photo.focusX!.clamp(-1.0, 1.0).toDouble();
+    final double fy = photo.focusY!.clamp(-1.0, 1.0).toDouble();
+    final bool preferPan =
+        (photo.isCouplePhoto && index.isOdd) ||
+        (!photo.isCouplePhoto && index % 3 == 2);
+
+    if (preferPan) {
+      const double startScale = 1.08;
+      const double endScale = 1.14;
+      final double maxSafeStartDx = (startScale - 1.0) * 0.5 * w * 0.85;
+      final double maxSafeEndDx = (endScale - 1.0) * 0.5 * w * 0.85;
+      final double maxSafeDy = (startScale - 1.0) * 0.5 * h * 0.85;
+      final double targetCenterDx = (-fx * w * 0.16).clamp(
+        -maxSafeEndDx,
+        maxSafeEndDx,
+      );
+      final double targetCenterDy = (-fy * h * 0.14).clamp(
+        -maxSafeDy,
+        maxSafeDy,
+      );
+      final double panSpan = math.min(maxSafeStartDx * 0.55, 16.0);
+      final double dir = index.isEven ? 1.0 : -1.0;
+      final Offset startOff = Offset(
+        (targetCenterDx - dir * panSpan).clamp(-maxSafeStartDx, maxSafeStartDx),
+        targetCenterDy,
+      );
+      final Offset endOff = Offset(
+        (targetCenterDx + dir * panSpan).clamp(-maxSafeEndDx, maxSafeEndDx),
+        targetCenterDy,
+      );
+      return TheaterKenBurnsPlan(
+        mode: KenBurnsCameraMode.coupleGentlePan,
+        alignment: Alignment(fx * 0.65, fy * 0.65),
+        startScale: startScale,
+        endScale: endScale,
+        startOffset: startOff,
+        endOffset: endOff,
+        focusX: fx,
+        focusY: fy,
+        hasFaceFocus: true,
+      );
+    }
+
+    const double startScale = 1.03;
+    const double endScale = 1.15;
+    final double maxStartDx = (startScale - 1.0) * 0.5 * w * 0.80;
+    final double maxStartDy = (startScale - 1.0) * 0.5 * h * 0.80;
+    final double maxEndDx = (endScale - 1.0) * 0.5 * w * 0.85;
+    final double maxEndDy = (endScale - 1.0) * 0.5 * h * 0.85;
+
+    final Offset startOff = Offset(
+      (-fx * w * 0.03).clamp(-maxStartDx, maxStartDx),
+      (-fy * h * 0.03).clamp(-maxStartDy, maxStartDy),
+    );
+    final Offset endOff = Offset(
+      (-fx * w * 0.18).clamp(-maxEndDx, maxEndDx),
+      (-fy * h * 0.16).clamp(-maxEndDy, maxEndDy),
+    );
+    return TheaterKenBurnsPlan(
+      mode: KenBurnsCameraMode.faceZoomIn,
+      alignment: Alignment(fx * 0.72, fy * 0.72),
+      startScale: startScale,
+      endScale: endScale,
+      startOffset: startOff,
+      endOffset: endOff,
+      focusX: fx,
+      focusY: fy,
+      hasFaceFocus: true,
+    );
+  }
+
+  /// 计算进度 `t ∈ [0, 1]` 时的缩放与位移参数（采用电影级平滑缓动）。
+  ({double scale, Offset offset}) evaluate(double t) {
+    final double clamped = t.isFinite ? t.clamp(0.0, 1.0) : 0.0;
+    final double eased = Curves.easeInOutSine.transform(clamped);
+    final double scale = startScale + (endScale - startScale) * eased;
+    final Offset offset = Offset.lerp(startOffset, endOffset, eased)!;
+    return (scale: scale, offset: offset);
+  }
+
+  /// 计算归一化人脸质心在进度 `t` 变换后落于视口归一化坐标 `[-1, 1]` 的位置（用于防出画断言）。
+  Offset projectedFaceNormalizedAt(double t, Size viewportSize) {
+    final double w = viewportSize.width > 0 ? viewportSize.width : 390.0;
+    final double h = viewportSize.height > 0 ? viewportSize.height : 844.0;
+    final frame = evaluate(t);
+    final double xPx = focusX * (w * 0.5) * frame.scale + frame.offset.dx;
+    final double yPx = focusY * (h * 0.5) * frame.scale + frame.offset.dy;
+    return Offset(xPx / (w * 0.5), yPx / (h * 0.5));
+  }
+}
 
 enum _PlaybackStage { intro, playing, ending }
 
@@ -164,6 +318,8 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
   bool _backgroundPaused = false;
   bool _hudVisible = true;
   bool _pendingBgmSwitch = false;
+  ViewerOrientationLockMode _orientationLock =
+      ViewerOrientationLockMode.unlocked;
 
   bool get _isPaused => _userPaused || _holdPaused || _backgroundPaused;
 
@@ -224,6 +380,9 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
     );
     TiltSensorService.instance.attach();
     unawaited(WakelockService.enable(sessionToken: _wakelockToken));
+    unawaited(ViewerDisplayController.acquireHdrColorMode());
+    unawaited(ViewerDisplayController.acquireLandscapeSupport());
+    _orientationLock = ViewerDisplayController.orientationLockMode;
     unawaited(
       SoundService.instance.startAmbient(
         customAudioPath: _effectiveBgmPath,
@@ -297,8 +456,20 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
       SoundService.instance.stopAmbient(sessionToken: _ambientSessionToken),
     );
     unawaited(WakelockService.disable(sessionToken: _wakelockToken));
+    unawaited(ViewerDisplayController.releaseLandscapeSupport());
+    unawaited(ViewerDisplayController.releaseHdrColorMode());
     _restoreSystemUi();
     super.dispose();
+  }
+
+  Future<void> _toggleOrientationLock() async {
+    final orientation = MediaQuery.orientationOf(context);
+    final next = await ViewerDisplayController.toggleOrientationLock(
+      currentOrientation: orientation,
+    );
+    if (!mounted) return;
+    setState(() => _orientationLock = next);
+    _wakeHud();
   }
 
   @override
@@ -379,10 +550,16 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
     _hudHideTimer?.cancel();
     bool picking = false;
 
-    await showModalBottomSheet<void>(
+    final cinemaSheetTheme = AdaptivePhotoTheme.fromGalleryTheme(
+      themeId: GalleryThemeId.eveningCinema,
+    );
+
+    await showGalleryModalSheet<void>(
       context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
+      theme: cinemaSheetTheme,
+      sheetKey: const Key('theater_bgm_sheet'),
+      maxHeightFactor: 0.68,
+      contentPadding: const EdgeInsets.fromLTRB(20, 2, 20, 18),
       builder: (sheetCtx) {
         return StatefulBuilder(
           builder: (sheetCtx, setSheetState) {
@@ -397,47 +574,13 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                           ? latest.bgmTitle!.trim()
                           : '自定义配乐')
                     : '默认 · 海浪轻语';
-                final media = MediaQuery.of(sheetCtx);
-                final double maxH = (media.size.height * 0.65).clamp(
-                  240.0,
-                  520.0,
-                );
 
-                return Padding(
-                  padding: EdgeInsets.fromLTRB(
-                    14,
-                    0,
-                    14,
-                    media.padding.bottom + 14,
-                  ),
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(maxHeight: maxH),
-                    child: LiquidGlassContainer(
-                      key: const Key('theater_bgm_sheet'),
-                      theme: theme,
-                      isDark: true,
-                      fillColor: const Color(0xF21C1916),
-                      borderRadius: 26,
-                      blurSigma: 0,
-                      enableBlur: false,
-                      padding: const EdgeInsets.fromLTRB(20, 14, 20, 18),
-                      child: SingleChildScrollView(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: <Widget>[
-                            Center(
-                              child: Container(
-                                width: 34,
-                                height: 3.5,
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(99),
-                                  color: Colors.white.withValues(alpha: 0.28),
-                                ),
-                              ),
-                            ),
-                            const SizedBox(height: 12),
-                            Row(
+                return SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      Row(
                               children: <Widget>[
                                 Icon(
                                   Icons.music_note_rounded,
@@ -752,9 +895,6 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                             ],
                           ],
                         ),
-                      ),
-                    ),
-                  ),
                 );
               },
             );
@@ -1587,7 +1727,7 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                                             textScaler: MediaQuery.textScalerOf(
                                               context,
                                             ).clamp(maxScaleFactor: 1.15),
-                                            style: ThemeTypography.metaStyle(
+                                            style: ThemeTypography.monoMetaStyle(
                                               color: AppTheme.viewerFg,
                                               fontSize: 11.5,
                                               letterSpacing: 1.2,
@@ -1655,6 +1795,20 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                                     },
                                   ),
                                   const SizedBox(width: 4),
+                                  _HudIconButton(
+                                    key: const Key('theater_orientation_lock_btn'),
+                                    tooltip: _orientationLock.isLocked
+                                        ? '${_orientationLock.label}（点按解锁）'
+                                        : '锁定当前屏幕方向',
+                                    icon: _orientationLock.isLocked
+                                        ? Icons.screen_lock_rotation_rounded
+                                        : Icons.screen_rotation_rounded,
+                                    onPressed: () {
+                                      V3HapticsBridge.trigger('light_tap');
+                                      unawaited(_toggleOrientationLock());
+                                    },
+                                  ),
+                                  const SizedBox(width: 4),
                                   if (_stage == _PlaybackStage.playing) ...<Widget>[
                                     _HudIconButton(
                                       tooltip: _isPaused ? '继续' : '暂停',
@@ -1708,9 +1862,10 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                                   return GestureDetector(
                                     onTap: () => _switchStyle(preset),
                                     child: AnimatedContainer(
-                                      duration: const Duration(
-                                        milliseconds: 200,
-                                      ),
+                                      duration: reduceMotion
+                                          ? Duration.zero
+                                          : AppMotion.quickSwitch,
+                                      curve: AppMotion.switchCurve,
                                       padding: const EdgeInsets.symmetric(
                                         horizontal: 11,
                                         vertical: 6,
@@ -1726,10 +1881,10 @@ class _MemoryPlayerPageState extends State<MemoryPlayerPage>
                                         textScaler: MediaQuery.textScalerOf(
                                           context,
                                         ).clamp(maxScaleFactor: 1.2),
-                                        style: TextStyle(
+                                        style: ThemeTypography.metaStyle(
                                           fontSize: 11.8,
                                           fontWeight: selected
-                                              ? FontWeight.w500
+                                              ? FontWeight.w600
                                               : FontWeight.w400,
                                           color: selected
                                               ? theme.onAccent
@@ -2145,6 +2300,12 @@ class _CinemaMotionLayerState extends State<_CinemaMotionLayer>
 
     final BoxFit imageFit =
         widget.photo.isLandscape ? BoxFit.cover : BoxFit.contain;
+    final Size viewportSize = MediaQuery.sizeOf(context);
+    final TheaterKenBurnsPlan kenBurnsPlan = TheaterKenBurnsPlan.forPhoto(
+      widget.photo,
+      index: widget.index,
+      viewportSize: viewportSize,
+    );
 
     final Widget mediaContent = Stack(
       fit: StackFit.expand,
@@ -2153,6 +2314,9 @@ class _CinemaMotionLayerState extends State<_CinemaMotionLayer>
           child: Image(
             image: provider,
             fit: imageFit,
+            alignment: widget.photo.hasFaceFocus
+                ? widget.photo.smartAlignment
+                : Alignment.center,
             gaplessPlayback: true,
           ),
         ),
@@ -2207,11 +2371,11 @@ class _CinemaMotionLayerState extends State<_CinemaMotionLayer>
               if (!widget.reduceMotion) {
                 final double t = _motionController.value.clamp(0.0, 1.0);
                 final Offset tilt = TiltSensorService.instance.tilt.value;
-                // 稳定匀速慢推（1.02 → 1.075）+ 克制微移，不裁坏靠边人像
-                scale = 1.02 + 0.055 * t;
-                final double dir = widget.index.isEven ? 1.0 : -1.0;
-                driftX = dir * 6.0 * t + tilt.dx * 7.0;
-                driftY = -4.0 * t + tilt.dy * 4.5;
+                // V10.0 人脸感知电影级 Ken Burns 运镜（无焦点时平滑回退经典中心慢推，绝不把人脸推出画外）
+                final frame = kenBurnsPlan.evaluate(t);
+                scale = frame.scale;
+                driftX = frame.offset.dx + tilt.dx * 6.0;
+                driftY = frame.offset.dy + tilt.dy * 4.0;
               }
               return Transform.translate(
                 offset: Offset(driftX, driftY),
@@ -2628,6 +2792,7 @@ class _PolaroidPaperCard extends StatelessWidget {
                 Image(
                   image: provider,
                   fit: BoxFit.cover,
+                  alignment: photo.smartAlignment,
                   gaplessPlayback: true,
                 ),
                 if (motionStateListenable != null)
@@ -2684,7 +2849,7 @@ class _PolaroidPaperCard extends StatelessWidget {
                       '${photo.location} · ${FilmExifHelper.tagFor(photo)}',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
+                      style: ThemeTypography.monoMetaStyle(
                         fontSize: 10.5,
                         height: 1.2,
                         color: AppTheme.textInkMuted,

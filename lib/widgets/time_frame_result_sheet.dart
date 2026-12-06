@@ -10,6 +10,7 @@ import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
 import 'album_action_sheets.dart';
+import 'gallery_modal_sheet.dart';
 import 'spring_pressable.dart';
 
 /// 拍后仪式面板返回结果。
@@ -38,11 +39,12 @@ Future<TimeFrameSaveOutcome?> showTimeFrameResultSheet(
   OverlayCameraService? cameraService,
 }) {
   V3HapticsBridge.trigger('light_tap');
-  return showModalBottomSheet<TimeFrameSaveOutcome>(
+  return showGalleryModalSheet<TimeFrameSaveOutcome>(
     context: context,
-    isScrollControlled: true,
-    backgroundColor: Colors.transparent,
-    barrierColor: const Color(0x661C1917),
+    theme: theme,
+    showDragHandle: false,
+    contentPadding: EdgeInsets.zero,
+    maxHeightFactor: 0.94,
     builder: (sheetCtx) => _TimeFrameResultSheet(
       theme: theme,
       libraryStore: libraryStore,

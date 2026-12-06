@@ -12,6 +12,7 @@ import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
 import '../utils/couple_label_parser.dart';
+import '../widgets/gallery_modal_sheet.dart';
 import '../widgets/glass_toast.dart';
 import '../widgets/pure_switch.dart';
 import '../widgets/spring_pressable.dart';
@@ -25,10 +26,12 @@ Future<WaxEnvelopeExportResult?> showWaxEnvelopeExportSheet(
   required MemoryInteractionStore interactionStore,
   bool isVaultAlbum = false,
 }) {
-  return showModalBottomSheet<WaxEnvelopeExportResult>(
+  return showGalleryModalSheet<WaxEnvelopeExportResult>(
     context: context,
-    isScrollControlled: true,
-    backgroundColor: Colors.transparent,
+    theme: theme,
+    showDragHandle: false,
+    contentPadding: EdgeInsets.zero,
+    maxHeightFactor: 0.94,
     builder: (_) => WaxEnvelopeExportSheet(
       theme: theme,
       album: album,

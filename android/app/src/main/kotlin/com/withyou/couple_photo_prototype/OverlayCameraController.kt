@@ -39,6 +39,40 @@ import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.roundToInt
+
+/**
+ * 相机变焦与曝光补偿安全钳制纯函数数学层（零 Android 依赖，支持 JVM 单测）。
+ */
+object OverlayCameraMath {
+    fun clampZoomRatio(requested: Float, minZoom: Float, maxZoom: Float): Float {
+        val safeMin = if (minZoom.isFinite() && minZoom > 0f) minZoom else 1f
+        val safeMax = if (maxZoom.isFinite() && maxZoom >= safeMin) maxZoom else safeMin
+        if (!requested.isFinite() || requested <= 0f) return safeMin
+        return requested.coerceIn(safeMin, safeMax)
+    }
+
+    fun clampExposureIndex(requestedIndex: Int, minIndex: Int, maxIndex: Int): Int {
+        val lo = minOf(minIndex, maxIndex)
+        val hi = maxOf(minIndex, maxIndex)
+        return requestedIndex.coerceIn(lo, hi)
+    }
+
+    fun evToExposureIndex(ev: Double, step: Double, minIndex: Int, maxIndex: Int): Int {
+        val lo = minOf(minIndex, maxIndex)
+        val hi = maxOf(minIndex, maxIndex)
+        if (!ev.isFinite() || !step.isFinite() || step <= 0.0) {
+            return 0.coerceIn(lo, hi)
+        }
+        val rawIndex = (ev / step).roundToInt()
+        return rawIndex.coerceIn(lo, hi)
+    }
+
+    fun exposureIndexToEv(index: Int, step: Double): Double {
+        if (!step.isFinite() || step <= 0.0) return 0.0
+        return kotlin.math.round(index.toDouble() * step * 1000.0) / 1000.0
+    }
+}
 
 /**
  * 「跨时空同框」CameraX 1.4.2 原生叠影相机与合成通道控制器。
@@ -145,23 +179,186 @@ class OverlayCameraController(
                     result.success(mapOf("ok" to false))
                 }
             }
-            "setZoom" -> {
-                val ratio = call.argument<Number>("ratio")?.toFloat()
+            "setZoom", "setZoomRatio" -> {
+                val ratio = (call.argument<Number>("ratio") ?: call.argument<Number>("zoomRatio"))?.toFloat()
                 val camera = activeCamera
                 if (camera == null || ratio == null || !ratio.isFinite()) {
-                    result.success(mapOf("ok" to false))
+                    result.success(
+                        mapOf(
+                            "ok" to false,
+                            "zoomRatio" to 1.0,
+                            "minZoom" to 1.0,
+                            "maxZoom" to 1.0,
+                        ),
+                    )
                     return
                 }
                 val zoomState = camera.cameraInfo.zoomState.value
                 val minZ = zoomState?.minZoomRatio ?: 1f
-                val maxZ = zoomState?.maxZoomRatio ?: 1f
-                val clamped = ratio.coerceIn(minZ, maxZ)
+                val maxZ = (zoomState?.maxZoomRatio ?: 1f).coerceAtLeast(minZ)
+                val clamped = OverlayCameraMath.clampZoomRatio(ratio, minZ, maxZ)
                 try {
                     camera.cameraControl.setZoomRatio(clamped)
-                    result.success(mapOf("ok" to true))
+                    result.success(
+                        mapOf(
+                            "ok" to true,
+                            "zoomRatio" to clamped.toDouble(),
+                            "minZoom" to minZ.toDouble(),
+                            "maxZoom" to maxZ.toDouble(),
+                        ),
+                    )
                 } catch (_: Exception) {
-                    result.success(mapOf("ok" to false))
+                    result.success(
+                        mapOf(
+                            "ok" to false,
+                            "zoomRatio" to (zoomState?.zoomRatio ?: 1f).toDouble(),
+                            "minZoom" to minZ.toDouble(),
+                            "maxZoom" to maxZ.toDouble(),
+                        ),
+                    )
                 }
+            }
+            "setExposureCompensation" -> {
+                val camera = activeCamera
+                if (camera == null) {
+                    result.success(
+                        mapOf(
+                            "ok" to false,
+                            "index" to 0,
+                            "ev" to 0.0,
+                            "minIndex" to 0,
+                            "maxIndex" to 0,
+                            "step" to 0.0,
+                            "minEv" to 0.0,
+                            "maxEv" to 0.0,
+                        ),
+                    )
+                    return
+                }
+                val expState = camera.cameraInfo.exposureState
+                val range = expState.exposureCompensationRange
+                val minIdx = range.lower
+                val maxIdx = range.upper
+                val step = expState.exposureCompensationStep.toDouble()
+                val minEv = OverlayCameraMath.exposureIndexToEv(minIdx, step)
+                val maxEv = OverlayCameraMath.exposureIndexToEv(maxIdx, step)
+                if (!expState.isExposureCompensationSupported) {
+                    result.success(
+                        mapOf(
+                            "ok" to false,
+                            "index" to 0,
+                            "ev" to 0.0,
+                            "minIndex" to minIdx,
+                            "maxIndex" to maxIdx,
+                            "step" to step,
+                            "minEv" to minEv,
+                            "maxEv" to maxEv,
+                        ),
+                    )
+                    return
+                }
+                val explicitIndex = call.argument<Number>("index")?.toInt()
+                val explicitEv = call.argument<Number>("ev")?.toDouble()
+                if (explicitIndex == null && (explicitEv == null || !explicitEv.isFinite())) {
+                    result.success(
+                        mapOf(
+                            "ok" to false,
+                            "index" to expState.exposureCompensationIndex,
+                            "ev" to OverlayCameraMath.exposureIndexToEv(expState.exposureCompensationIndex, step),
+                            "minIndex" to minIdx,
+                            "maxIndex" to maxIdx,
+                            "step" to step,
+                            "minEv" to minEv,
+                            "maxEv" to maxEv,
+                        ),
+                    )
+                    return
+                }
+                val targetIndex = if (explicitIndex != null) {
+                    OverlayCameraMath.clampExposureIndex(explicitIndex, minIdx, maxIdx)
+                } else {
+                    OverlayCameraMath.evToExposureIndex(explicitEv!!, step, minIdx, maxIdx)
+                }
+                try {
+                    camera.cameraControl.setExposureCompensationIndex(targetIndex)
+                    result.success(
+                        mapOf(
+                            "ok" to true,
+                            "index" to targetIndex,
+                            "ev" to OverlayCameraMath.exposureIndexToEv(targetIndex, step),
+                            "minIndex" to minIdx,
+                            "maxIndex" to maxIdx,
+                            "step" to step,
+                            "minEv" to minEv,
+                            "maxEv" to maxEv,
+                        ),
+                    )
+                } catch (_: Exception) {
+                    val curIdx = expState.exposureCompensationIndex
+                    result.success(
+                        mapOf(
+                            "ok" to false,
+                            "index" to curIdx,
+                            "ev" to OverlayCameraMath.exposureIndexToEv(curIdx, step),
+                            "minIndex" to minIdx,
+                            "maxIndex" to maxIdx,
+                            "step" to step,
+                            "minEv" to minEv,
+                            "maxEv" to maxEv,
+                        ),
+                    )
+                }
+            }
+            "getCameraCapabilities" -> {
+                val camera = activeCamera
+                if (camera == null) {
+                    result.success(
+                        mapOf(
+                            "ok" to false,
+                            "minZoom" to 1.0,
+                            "maxZoom" to 1.0,
+                            "zoomRatio" to 1.0,
+                            "exposureSupported" to false,
+                            "minExposureIndex" to 0,
+                            "maxExposureIndex" to 0,
+                            "exposureIndex" to 0,
+                            "exposureStep" to 0.0,
+                            "minEv" to 0.0,
+                            "maxEv" to 0.0,
+                            "ev" to 0.0,
+                            "hasFlash" to false,
+                        ),
+                    )
+                    return
+                }
+                val zoomState = camera.cameraInfo.zoomState.value
+                val minZ = (zoomState?.minZoomRatio ?: 1f).toDouble()
+                val maxZ = (zoomState?.maxZoomRatio ?: 1f).toDouble().coerceAtLeast(minZ)
+                val curZ = (zoomState?.zoomRatio ?: 1f).toDouble().coerceIn(minZ, maxZ)
+                val expState = camera.cameraInfo.exposureState
+                val expSupported = expState.isExposureCompensationSupported
+                val expRange = expState.exposureCompensationRange
+                val minExpIdx = if (expSupported) expRange.lower else 0
+                val maxExpIdx = if (expSupported) expRange.upper else 0
+                val curExpIdx = if (expSupported) expState.exposureCompensationIndex else 0
+                val expStep = if (expSupported) expState.exposureCompensationStep.toDouble() else 0.0
+                result.success(
+                    mapOf(
+                        "ok" to true,
+                        "minZoom" to minZ,
+                        "maxZoom" to maxZ,
+                        "zoomRatio" to curZ,
+                        "exposureSupported" to expSupported,
+                        "minExposureIndex" to minExpIdx,
+                        "maxExposureIndex" to maxExpIdx,
+                        "exposureIndex" to curExpIdx,
+                        "exposureStep" to expStep,
+                        "minEv" to OverlayCameraMath.exposureIndexToEv(minExpIdx, expStep),
+                        "maxEv" to OverlayCameraMath.exposureIndexToEv(maxExpIdx, expStep),
+                        "ev" to OverlayCameraMath.exposureIndexToEv(curExpIdx, expStep),
+                        "hasFlash" to camera.cameraInfo.hasFlashUnit(),
+                    ),
+                )
             }
             "focusAt" -> {
                 val x = call.argument<Number>("x")?.toFloat()

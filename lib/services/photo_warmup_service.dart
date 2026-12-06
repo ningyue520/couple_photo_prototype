@@ -1,11 +1,131 @@
+import 'dart:async';
+import 'dart:math' as math;
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 
 import '../models/album_model.dart';
 import '../utils/image_providers.dart';
 
+/// 列表滚动速度分层（用于自适应控制预热节奏，消除高速甩滑解码抢占）。
+enum ScrollVelocityTier {
+  /// 静止或极慢微调：全速低优预热邻近窗口。
+  idle,
+
+  /// 平滑浏览：保持温和按帧预热。
+  smooth,
+
+  /// 高速甩滑：立即暂停昂贵预热解码，减速瞬间恢复。
+  fastFling,
+}
+
+/// 内存压力分级（对应系统 `didHaveMemoryPressure` / 主动降载策略）。
+enum MemoryPressureLevel {
+  moderate,
+  runningLow,
+  critical,
+}
+
 class PhotoWarmupService {
   PhotoWarmupService._();
+
+  static const double _fastFlingEnterPxPerSec = 2200.0;
+  static const double _fastFlingExitPxPerSec = 1500.0;
+  static const double _idlePxPerSec = 120.0;
+  static const int _fastFlingStaleMs = 220;
+
+  static final ValueNotifier<ScrollVelocityTier> _velocityTierNotifier =
+      ValueNotifier<ScrollVelocityTier>(ScrollVelocityTier.idle);
+  static double _lastVelocityPxPerSec = 0.0;
+  static int _lastVelocityUpdateMs = 0;
+
+  /// 当前列表滚动速度分档的可监听对象。
+  static ValueListenable<ScrollVelocityTier> get scrollVelocityTierListenable =>
+      _velocityTierNotifier;
+
+  /// 当前列表滚动速度分档（若长时间无新上报，自动按过期窗口衰减回 idle）。
+  static ScrollVelocityTier get currentScrollVelocityTier {
+    if (_velocityTierNotifier.value == ScrollVelocityTier.fastFling) {
+      final elapsed =
+          DateTime.now().millisecondsSinceEpoch - _lastVelocityUpdateMs;
+      if (elapsed > _fastFlingStaleMs) {
+        _velocityTierNotifier.value = ScrollVelocityTier.idle;
+      }
+    }
+    return _velocityTierNotifier.value;
+  }
+
+  static double get lastReportedScrollVelocity => _lastVelocityPxPerSec;
+
+  /// 向预热管线汇报实时滚动速度（单位：逻辑像素 / 秒），带迟滞防抖避免边界抖动。
+  static void reportScrollVelocity(double pixelsPerSecond) {
+    final absVel = pixelsPerSecond.isFinite ? pixelsPerSecond.abs() : 0.0;
+    _lastVelocityPxPerSec = absVel;
+    _lastVelocityUpdateMs = DateTime.now().millisecondsSinceEpoch;
+
+    final current = _velocityTierNotifier.value;
+    final ScrollVelocityTier next;
+    if (absVel >= _fastFlingEnterPxPerSec) {
+      next = ScrollVelocityTier.fastFling;
+    } else if (current == ScrollVelocityTier.fastFling &&
+        absVel >= _fastFlingExitPxPerSec) {
+      next = ScrollVelocityTier.fastFling;
+    } else if (absVel >= _idlePxPerSec) {
+      next = ScrollVelocityTier.smooth;
+    } else {
+      next = ScrollVelocityTier.idle;
+    }
+
+    if (next != current) {
+      _velocityTierNotifier.value = next;
+    }
+  }
+
+  /// 仅供测试重置速度状态。
+  static void resetScrollVelocityForTesting() {
+    _lastVelocityPxPerSec = 0.0;
+    _lastVelocityUpdateMs = 0;
+    _velocityTierNotifier.value = ScrollVelocityTier.idle;
+  }
+
+  /// 等待脱离高速甩滑态；若上下文销毁或任务失效则立即结束。
+  static Future<bool> _waitWhileFastFling(
+    BuildContext context, {
+    bool Function()? isCurrent,
+  }) async {
+    if (!context.mounted || !(isCurrent?.call() ?? true)) return false;
+    if (currentScrollVelocityTier != ScrollVelocityTier.fastFling) {
+      return true;
+    }
+    final completer = Completer<void>();
+    void onTierChanged() {
+      if (_velocityTierNotifier.value != ScrollVelocityTier.fastFling &&
+          !completer.isCompleted) {
+        completer.complete();
+      }
+    }
+
+    _velocityTierNotifier.addListener(onTierChanged);
+    try {
+      // 最长等待 260ms 安全兜底，防止外部忘记上报 ScrollEndNotification 导致挂起。
+      await completer.future.timeout(
+        const Duration(milliseconds: 260),
+        onTimeout: () {
+          if (_velocityTierNotifier.value == ScrollVelocityTier.fastFling) {
+            final elapsed =
+                DateTime.now().millisecondsSinceEpoch - _lastVelocityUpdateMs;
+            if (elapsed >= _fastFlingStaleMs) {
+              _velocityTierNotifier.value = ScrollVelocityTier.idle;
+            }
+          }
+        },
+      );
+    } finally {
+      _velocityTierNotifier.removeListener(onTierChanged);
+    }
+    return context.mounted && (isCurrent?.call() ?? true);
+  }
 
   static void configureImageCache() {
     final cache = PaintingBinding.instance.imageCache;
@@ -31,6 +151,40 @@ class PhotoWarmupService {
     }
   }
 
+  /// V10.0 内存压力分级优雅降载：按严重程度逐步收缩解码缓存并释放非活跃纹理。
+  static void handleMemoryPressure([
+    MemoryPressureLevel level = MemoryPressureLevel.moderate,
+  ]) {
+    try {
+      final cache = PaintingBinding.instance.imageCache;
+      switch (level) {
+        case MemoryPressureLevel.moderate:
+          cache.clear();
+          cache.maximumSize = math.max(64, (cache.maximumSize * 3) ~/ 4);
+          cache.maximumSizeBytes = math.max(
+            72 << 20,
+            (cache.maximumSizeBytes * 3) ~/ 4,
+          );
+        case MemoryPressureLevel.runningLow:
+          cache.clear();
+          PhotoImageProviders.clearProviderCache(clearImageCache: false);
+          cache.maximumSize = math.max(48, cache.maximumSize ~/ 2);
+          cache.maximumSizeBytes = math.max(
+            64 << 20,
+            cache.maximumSizeBytes ~/ 2,
+          );
+        case MemoryPressureLevel.critical:
+          cache.clear();
+          cache.clearLiveImages();
+          PhotoImageProviders.clearProviderCache(clearImageCache: true);
+          cache.maximumSize = 48;
+          cache.maximumSizeBytes = 56 << 20;
+      }
+    } catch (_) {
+      // 纯 Dart 无 Binding 环境下安全忽略。
+    }
+  }
+
   static Future<void> warmupEditorialBatch(
     BuildContext context,
     AlbumModel album, {
@@ -46,6 +200,7 @@ class PhotoWarmupService {
   );
 
   /// 针对任意照片切片在帧空闲期低优预热（用于时间线、看图邻近窗口，消除快速猛滑闪烁）。
+  /// 高速甩滑时自动暂停，减速后瞬间恢复。
   static Future<void> warmupPhotoSlice(
     BuildContext context,
     List<PhotoItem> photos, {
@@ -61,6 +216,16 @@ class PhotoWarmupService {
     final scheduler = SchedulerBinding.instance;
     for (var i = 0; i < photos.length; i++) {
       if (!context.mounted || !(isCurrent?.call() ?? true)) return;
+      if (currentScrollVelocityTier == ScrollVelocityTier.fastFling) {
+        final resumed = await _waitWhileFastFling(
+          context,
+          isCurrent: isCurrent,
+        );
+        if (!resumed) return;
+        if (currentScrollVelocityTier == ScrollVelocityTier.fastFling) {
+          return;
+        }
+      }
       final photo = photos[i];
       final provider = stillForAnimated
           ? PhotoImageProviders.stillForTier(
@@ -79,6 +244,9 @@ class PhotoWarmupService {
             );
       await Future<void>.delayed(Duration.zero);
       if (!context.mounted || !(isCurrent?.call() ?? true)) return;
+      if (currentScrollVelocityTier == ScrollVelocityTier.fastFling) {
+        continue;
+      }
       if (scheduler.transientCallbackCount != 0 ||
           scheduler.schedulerPhase != SchedulerPhase.idle) {
         await scheduler.endOfFrame;
@@ -131,6 +299,16 @@ class PhotoWarmupService {
     final end = (startingIndex + count).clamp(0, album.photos.length);
     for (var index = startingIndex; index < end; index++) {
       if (!context.mounted || !(isCurrent?.call() ?? true)) return;
+      if (currentScrollVelocityTier == ScrollVelocityTier.fastFling) {
+        final resumed = await _waitWhileFastFling(
+          context,
+          isCurrent: isCurrent,
+        );
+        if (!resumed) return;
+        if (currentScrollVelocityTier == ScrollVelocityTier.fastFling) {
+          return;
+        }
+      }
       final photo = album.photos[index];
       final provider = stillForAnimated
           ? PhotoImageProviders.stillForTier(

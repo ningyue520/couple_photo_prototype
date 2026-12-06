@@ -7,10 +7,24 @@ enum HapticCue {
   glassSwitch('glass_switch'),
   magneticSnap('magnetic_snap'),
   sparkleCharge('sparkle_charge'),
-  polaroidDrop('polaroid_drop');
+  polaroidDrop('polaroid_drop'),
+  preDetentTension('pre_detent_tension'),
+  detentSnap('detent_snap'),
+  boundaryThud('boundary_thud'),
+  paperFlip('paper_flip'),
+  waxCrack('wax_crack'),
+  brassStamp('brass_stamp'),
+  crownTick('crown_tick');
 
   const HapticCue(this.wireName);
   final String wireName;
+
+  static HapticCue? fromWireName(String raw) {
+    for (final cue in HapticCue.values) {
+      if (cue.wireName == raw) return cue;
+    }
+    return null;
+  }
 }
 
 class HapticsService {
@@ -46,10 +60,17 @@ class HapticsService {
     try {
       await switch (cue) {
         HapticCue.lightTap ||
-        HapticCue.sparkleCharge => HapticFeedback.lightImpact(),
-        HapticCue.glassSwitch => HapticFeedback.selectionClick(),
-        HapticCue.magneticSnap => HapticFeedback.heavyImpact(),
-        HapticCue.polaroidDrop => HapticFeedback.mediumImpact(),
+        HapticCue.sparkleCharge ||
+        HapticCue.preDetentTension ||
+        HapticCue.paperFlip => HapticFeedback.lightImpact(),
+        HapticCue.glassSwitch ||
+        HapticCue.crownTick => HapticFeedback.selectionClick(),
+        HapticCue.detentSnap ||
+        HapticCue.polaroidDrop ||
+        HapticCue.waxCrack => HapticFeedback.mediumImpact(),
+        HapticCue.magneticSnap ||
+        HapticCue.boundaryThud ||
+        HapticCue.brassStamp => HapticFeedback.heavyImpact(),
       };
     } on MissingPluginException {
       // The host does not provide haptics.

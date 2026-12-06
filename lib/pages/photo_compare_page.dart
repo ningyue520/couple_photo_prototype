@@ -7,13 +7,16 @@ import '../models/album_model.dart';
 import '../services/album_library_store.dart';
 import '../services/diagnostic_log_service.dart';
 import '../services/memory_interaction_store.dart';
+import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
 import '../widgets/glass_toast.dart';
+import '../widgets/optical_surface_card.dart';
 import '../widgets/spring_pressable.dart';
 import '../widgets/surface_texture_layer.dart';
+import 'viewer/viewer_display_controller.dart';
 
 /// V7.0 双图同步 5x 放大对比页。
 ///
@@ -50,9 +53,12 @@ class _PhotoComparePageState extends State<PhotoComparePage> {
   final ValueNotifier<double> _zoomScaleNotifier = ValueNotifier<double>(1.0);
 
   late bool _isTopBottomLayout;
+  bool _userChoseLayout = false;
   bool _syncZoom = true;
   bool _isSyncingTransform = false;
   bool _eliminating = false;
+  ViewerOrientationLockMode _orientationLock =
+      ViewerOrientationLockMode.unlocked;
 
   @override
   void initState() {
@@ -64,16 +70,30 @@ class _PhotoComparePageState extends State<PhotoComparePage> {
     _isTopBottomLayout = avgRatio > 1.05;
     _controllerA.addListener(_syncFromA);
     _controllerB.addListener(_syncFromB);
+    unawaited(ViewerDisplayController.acquireHdrColorMode());
+    unawaited(ViewerDisplayController.acquireLandscapeSupport());
+    _orientationLock = ViewerDisplayController.orientationLockMode;
   }
 
   @override
   void dispose() {
+    unawaited(ViewerDisplayController.releaseLandscapeSupport());
+    unawaited(ViewerDisplayController.releaseHdrColorMode());
     _controllerA.removeListener(_syncFromA);
     _controllerB.removeListener(_syncFromB);
     _controllerA.dispose();
     _controllerB.dispose();
     _zoomScaleNotifier.dispose();
     super.dispose();
+  }
+
+  Future<void> _toggleOrientationLock() async {
+    final orientation = MediaQuery.orientationOf(context);
+    final next = await ViewerDisplayController.toggleOrientationLock(
+      currentOrientation: orientation,
+    );
+    if (!mounted) return;
+    setState(() => _orientationLock = next);
   }
 
   double _estimatedAspectRatio(PhotoItem photo) {
@@ -148,6 +168,7 @@ class _PhotoComparePageState extends State<PhotoComparePage> {
   void _toggleLayout() {
     V3HapticsBridge.trigger('light_tap');
     setState(() {
+      _userChoseLayout = true;
       _isTopBottomLayout = !_isTopBottomLayout;
     });
   }
@@ -205,85 +226,53 @@ class _PhotoComparePageState extends State<PhotoComparePage> {
     return fallback;
   }
 
-  void _showTrashUndoBar({
-    required ScaffoldMessengerState? messenger,
+  void _showTrashUndoToast({
+    required BuildContext hostContext,
     required AdaptivePhotoTheme theme,
     required String message,
     required String batchId,
   }) {
-    if (messenger == null) return;
-    messenger.hideCurrentSnackBar();
-    final Color bg = theme.pack.paperSurface;
-    final Color fg = theme.pack.textPrimary;
-    final double safeBottom =
-        mounted ? MediaQuery.paddingOf(context).bottom : 0.0;
-    final EdgeInsets undoMargin = EdgeInsets.fromLTRB(16, 0, 16, safeBottom + 78);
-    final shape = RoundedRectangleBorder(
-      borderRadius: BorderRadius.circular(16),
-      side: BorderSide(
-        color: theme.pack.cardBorder,
-        width: theme.cardBorderWidth,
-      ),
-    );
     var undoRunning = false;
-    messenger.showSnackBar(
-      SnackBar(
-        key: const Key('trash_undo_snackbar'),
-        behavior: SnackBarBehavior.floating,
-        margin: undoMargin,
-        duration: const Duration(seconds: 5),
-        persist: false,
-        backgroundColor: bg,
-        shape: shape,
-        content: Text(
-          message,
-          maxLines: 2,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(color: fg, fontSize: 13),
-        ),
-        action: SnackBarAction(
-          key: const Key('trash_undo_action_btn'),
-          label: '撤销',
-          textColor: theme.accent,
-          onPressed: () {
-            if (undoRunning) return;
-            undoRunning = true;
-            V3HapticsBridge.trigger('light_tap');
-            unawaited(() async {
-              try {
-                final restored = await widget.libraryStore.restoreTrashBatch(
-                  batchId,
-                );
-                if (restored > 0) {
-                  V3HapticsBridge.trigger('heart_bloom');
-                }
-              } catch (error) {
-                messenger.hideCurrentSnackBar();
-                messenger.showSnackBar(
-                  SnackBar(
-                    behavior: SnackBarBehavior.floating,
-                    margin: undoMargin,
-                    duration: const Duration(seconds: 4),
-                    backgroundColor: bg,
-                    shape: shape,
-                    content: Text(
-                      _describeTrashFailure(
-                        error,
-                        fallback: '撤销恢复失败，请稍后重试或前往回收站恢复',
-                      ),
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(color: fg, fontSize: 13),
-                    ),
-                  ),
-                );
-              } finally {
-                undoRunning = false;
-              }
-            }());
-          },
-        ),
-      ),
+    GlassToast.show(
+      hostContext,
+      message,
+      theme: theme,
+      icon: Icons.delete_outline_rounded,
+      duration: const Duration(seconds: 5),
+      toastKey: const Key('trash_undo_snackbar'),
+      actionKey: const Key('trash_undo_action_btn'),
+      actionLabel: '撤销',
+      showProgressBar: true,
+      onAction: () {
+        if (undoRunning) return;
+        undoRunning = true;
+        V3HapticsBridge.trigger('light_tap');
+        unawaited(() async {
+          try {
+            final restored = await widget.libraryStore.restoreTrashBatch(
+              batchId,
+            );
+            if (restored > 0) {
+              V3HapticsBridge.trigger('heart_bloom');
+            }
+          } catch (error) {
+            if (hostContext.mounted) {
+              GlassToast.show(
+                hostContext,
+                _describeTrashFailure(
+                  error,
+                  fallback: '撤销恢复失败，请稍后重试或前往回收站恢复',
+                ),
+                theme: theme,
+                icon: Icons.error_outline_rounded,
+                duration: const Duration(seconds: 4),
+              );
+            }
+          } finally {
+            undoRunning = false;
+          }
+        }());
+      },
     );
   }
 
@@ -303,7 +292,6 @@ class _PhotoComparePageState extends State<PhotoComparePage> {
 
       final albumId = widget.albumId;
       if (albumId != null && albumId.isNotEmpty) {
-        final messenger = ScaffoldMessenger.maybeOf(context);
         final theme = _resolveTheme();
         final batchId = await widget.libraryStore.softDeletePhotos(
           albumId: albumId,
@@ -319,21 +307,12 @@ class _PhotoComparePageState extends State<PhotoComparePage> {
           );
           return;
         }
-        if (messenger != null) {
-          _showTrashUndoBar(
-            messenger: messenger,
-            theme: theme,
-            message: '已将淘汰照片移入 30 天回收站',
-            batchId: batchId,
-          );
-        } else {
-          GlassToast.show(
-            context,
-            '已移入 30 天回收站，可在回收站中随时恢复',
-            theme: theme,
-            icon: Icons.delete_outline_rounded,
-          );
-        }
+        _showTrashUndoToast(
+          hostContext: context,
+          theme: theme,
+          message: '已将淘汰照片移入 30 天回收站',
+          batchId: batchId,
+        );
         if (Navigator.of(context).canPop()) {
           Navigator.of(context).pop(target);
         }
@@ -394,6 +373,10 @@ class _PhotoComparePageState extends State<PhotoComparePage> {
         final theme = _resolveTheme();
         final media = MediaQuery.of(context);
         final bool compact = media.size.width <= 350;
+        final bool isLandscapeViewport =
+            media.size.width > media.size.height && media.size.width >= 540;
+        final bool effectiveTopBottom =
+            _userChoseLayout ? _isTopBottomLayout : (isLandscapeViewport ? false : _isTopBottomLayout);
 
         return AnnotatedRegion<SystemUiOverlayStyle>(
           value: SystemUiOverlayStyle(
@@ -420,7 +403,11 @@ class _PhotoComparePageState extends State<PhotoComparePage> {
                 SafeArea(
                   child: Column(
                     children: <Widget>[
-                      _buildTopBar(theme, compact: compact),
+                      _buildTopBar(
+                        theme,
+                        compact: compact,
+                        effectiveTopBottom: effectiveTopBottom,
+                      ),
                       Expanded(
                         child: Padding(
                           padding: EdgeInsets.fromLTRB(
@@ -429,7 +416,7 @@ class _PhotoComparePageState extends State<PhotoComparePage> {
                             compact ? 8 : 12,
                             compact ? 8 : 12,
                           ),
-                          child: _isTopBottomLayout
+                          child: effectiveTopBottom
                               ? Column(
                                   children: <Widget>[
                                     Expanded(
@@ -513,7 +500,11 @@ class _PhotoComparePageState extends State<PhotoComparePage> {
     );
   }
 
-  Widget _buildTopBar(AdaptivePhotoTheme theme, {required bool compact}) {
+  Widget _buildTopBar(
+    AdaptivePhotoTheme theme, {
+    required bool compact,
+    required bool effectiveTopBottom,
+  }) {
     return MediaQuery.withClampedTextScaling(
       maxScaleFactor: 1.15,
       child: Padding(
@@ -599,6 +590,37 @@ class _PhotoComparePageState extends State<PhotoComparePage> {
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: <Widget>[
+                    Semantics(
+                      button: true,
+                      toggled: _orientationLock.isLocked,
+                      label: _orientationLock.isLocked
+                          ? '${_orientationLock.label}，点按解除方向锁'
+                          : '自动旋转，点按锁定当前方向',
+                      child: SpringPressable(
+                        key: const Key('compare_orientation_lock_btn'),
+                        onTap: () => unawaited(_toggleOrientationLock()),
+                        borderRadius: 999,
+                        rippleColor: theme.accent,
+                        child: _buildPureSurface(
+                          theme: theme,
+                          borderRadius: 999,
+                          fillColor: _orientationLock.isLocked
+                              ? theme.pack.controlActiveBg
+                              : theme.glassFillElevated,
+                          padding: EdgeInsets.all(compact ? 6.5 : 7.5),
+                          child: Icon(
+                            _orientationLock.isLocked
+                                ? Icons.screen_lock_rotation_rounded
+                                : Icons.screen_rotation_rounded,
+                            size: 14,
+                            color: _orientationLock.isLocked
+                                ? theme.pack.controlActiveFg
+                                : theme.textPrimary,
+                          ),
+                        ),
+                      ),
+                    ),
+                    SizedBox(width: compact ? 5 : 7),
                     SpringPressable(
                       key: const Key('compare_layout_toggle_btn'),
                       onTap: _toggleLayout,
@@ -616,7 +638,7 @@ class _PhotoComparePageState extends State<PhotoComparePage> {
                           mainAxisSize: MainAxisSize.min,
                           children: <Widget>[
                             Icon(
-                              _isTopBottomLayout
+                              effectiveTopBottom
                                   ? Icons.splitscreen_rounded
                                   : Icons.view_column_rounded,
                               size: 14,
@@ -624,7 +646,7 @@ class _PhotoComparePageState extends State<PhotoComparePage> {
                             ),
                             const SizedBox(width: 4),
                             Text(
-                              _isTopBottomLayout ? '上下' : '左右',
+                              effectiveTopBottom ? '上下' : '左右',
                               style: ThemeTypography.metaStyle(
                                 fontSize: 11.5,
                                 color: theme.textPrimary,
@@ -713,15 +735,12 @@ class _PhotoComparePageState extends State<PhotoComparePage> {
     final double paneRadius = theme.pack.cardRadius.clamp(12.0, 22.0);
 
     return RepaintBoundary(
-      child: Container(
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(paneRadius),
-          color: theme.pack.cardSurface,
-          border: Border.all(
-            color: theme.pack.cardBorder,
-            width: 0.9,
-          ),
-        ),
+      child: OpticalSurfaceCard(
+        theme: theme,
+        color: theme.pack.cardSurface,
+        borderRadius: paneRadius,
+        borderColor: theme.pack.cardBorder,
+        borderWidth: 0.9,
         clipBehavior: Clip.antiAlias,
         child: Stack(
           fit: StackFit.expand,
@@ -899,25 +918,22 @@ class _PhotoComparePageState extends State<PhotoComparePage> {
     Color? borderColor,
     EdgeInsetsGeometry? padding,
   }) {
-    return Container(
+    return AnimatedContainer(
       key: key,
-      padding: padding,
-      decoration: BoxDecoration(
+      duration: AppMotion.reduceMotionOf(context)
+          ? Duration.zero
+          : AppMotion.quickSwitch,
+      curve: AppMotion.switchCurve,
+      child: OpticalSurfaceCard(
+        theme: theme,
         color: fillColor ?? theme.cardSurfaceBg,
-        borderRadius: BorderRadius.circular(borderRadius),
-        border: Border.all(
-          color: borderColor ?? theme.cardBorderColor,
-          width: theme.cardBorderWidth,
-        ),
-        boxShadow: <BoxShadow>[
-          BoxShadow(
-            color: theme.subtleShadowColor,
-            blurRadius: 18,
-            offset: const Offset(0, 6),
-          ),
-        ],
+        borderRadius: borderRadius,
+        borderColor: borderColor ?? theme.cardBorderColor,
+        borderWidth: theme.cardBorderWidth,
+        compact: true,
+        padding: padding,
+        child: Material(type: MaterialType.transparency, child: child),
       ),
-      child: Material(type: MaterialType.transparency, child: child),
     );
   }
 }

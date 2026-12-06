@@ -479,14 +479,32 @@ void main() {
     });
   });
 
-  group('V9.0-M4 PhotoViewerPage 纯净模式 + 角落微点与实况/语音不冲突', () {
-    testWidgets('轻点切换纯净模式隐藏顶底栏，静态带留声长按/轻点微点播语音，实况带留声双微点互不冲突', (
+  group('V9.0-M4 PhotoViewerPage 真·绝对纯净模式与实况/留声长按起播动态指示', () {
+    testWidgets('纯净静止态零静态黑点与零旋转胶囊，长按起播留声/实况仅播放瞬间浮现干净细线指示，停播彻底归零', (
       tester,
     ) async {
       tester.view.physicalSize = const Size(390, 844);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
+
+      messenger.setMockMethodCallHandler(_motionPlayerChannel, (call) async {
+        switch (call.method) {
+          case 'prepare':
+            return <String, Object?>{
+              'textureId': 501,
+              'width': 1080,
+              'height': 1440,
+              'durationMs': 1800,
+            };
+          case 'play':
+          case 'pause':
+          case 'dispose':
+            return true;
+          default:
+            return null;
+        }
+      });
 
       final fakeVoice = _FakeVoiceDelegate();
       VoiceNoteService.instance.testDelegate = fakeVoice;
@@ -568,37 +586,80 @@ void main() {
       );
       await tester.pump(const Duration(milliseconds: 300));
 
-      // 初始为非纯净模式：顶栏与底栏可见，角落纯净微点不展示
+      // 初始为非纯净模式：顶底栏与方向锁可见，零静态黑点
+      expect(find.byKey(const Key('viewer_orientation_lock_btn')), findsOneWidget);
       expect(find.byKey(const Key('viewer_pure_voice_dot')), findsNothing);
+      expect(find.byKey(const Key('viewer_pure_motion_dot')), findsNothing);
 
-      // 轻点屏幕中央进入纯净模式（避开双击延时后生效）
+      // 轻点屏幕中央进入绝对纯净模式
       await tester.tapAt(const Offset(195, 422));
       await tester.pump(const Duration(milliseconds: 320));
       await tester.pump(const Duration(milliseconds: 220));
 
-      // 纯净模式下露出右下角留声呼吸微点，轻点微点播起语音
-      final voiceDot = find.byKey(const Key('viewer_pure_voice_dot'));
-      expect(voiceDot, findsOneWidget);
-      await tester.tap(voiceDot);
-      await tester.pump(const Duration(milliseconds: 100));
+      // 静止纯净态：彻底零黑点、零旋转胶囊、零播放微标
+      expect(find.byKey(const Key('viewer_pure_voice_dot')), findsNothing);
+      expect(find.byKey(const Key('viewer_pure_motion_dot')), findsNothing);
+      expect(find.byKey(const Key('viewer_orientation_lock_pill')), findsNothing);
+      expect(find.byKey(const Key('viewer_orientation_lock_btn')), findsNothing);
+      expect(
+        find.byKey(const Key('viewer_pure_voice_playing_indicator')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const Key('viewer_pure_live_playing_indicator')),
+        findsNothing,
+      );
+
+      // 长按照片中央起播留声 -> 播放瞬间浮现 3 根动态声波，松手停止后彻底淡出归零
+      final voicePress = await tester.startGesture(const Offset(195, 422));
+      await tester.pump(const Duration(milliseconds: 650));
+      await tester.pump(const Duration(milliseconds: 120));
       expect(fakeVoice.playCalls, 1);
+      expect(
+        find.byKey(const Key('viewer_pure_voice_playing_indicator')),
+        findsOneWidget,
+      );
 
-      // 再次轻点微点暂停/停止，不退出纯净模式
-      await tester.tap(voiceDot);
-      await tester.pump(const Duration(milliseconds: 100));
-      expect(find.byKey(const Key('viewer_pure_voice_dot')), findsOneWidget);
+      await voicePress.up();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 260));
+      expect(
+        find.byKey(const Key('viewer_pure_voice_playing_indicator')),
+        findsNothing,
+      );
 
-      // 左滑切到第 2 张（实况 + 留声）：双微点同时存在且互不冲突
+      // 左滑切到第 2 张（实况 + 留声）：仍零静态黑点与零旋转胶囊
       await tester.dragFrom(const Offset(340, 422), const Offset(-300, 0));
+      await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
-      expect(find.byKey(const Key('viewer_pure_motion_dot')), findsOneWidget);
-      expect(find.byKey(const Key('viewer_pure_voice_dot')), findsOneWidget);
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byKey(const Key('viewer_pure_motion_dot')), findsNothing);
+      expect(find.byKey(const Key('viewer_pure_voice_dot')), findsNothing);
+      expect(find.byKey(const Key('viewer_orientation_lock_btn')), findsNothing);
 
-      // 再次轻点照片空白区退出纯净模式，角落微点消失
+      // 长按实况图重播 -> 正在播放实况瞬间浮现干净细线 LIVE 指示
+      final livePress = await tester.startGesture(const Offset(195, 422));
+      await tester.pump(const Duration(milliseconds: 650));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 120));
+      expect(
+        find.byKey(const Key('viewer_pure_live_playing_indicator')),
+        findsOneWidget,
+      );
+      await livePress.up();
+      await tester.pump(const Duration(milliseconds: 160));
+
+      // 再次轻点照片空白区退出纯净模式，顶底栏与方向锁恢复可见，播放指示消失
       await tester.tapAt(const Offset(195, 422));
       await tester.pump(const Duration(milliseconds: 320));
       await tester.pump(const Duration(milliseconds: 220));
-      expect(find.byKey(const Key('viewer_pure_voice_dot')), findsNothing);
+      expect(find.byKey(const Key('viewer_orientation_lock_btn')), findsOneWidget);
+      expect(
+        find.byKey(const Key('viewer_pure_live_playing_indicator')),
+        findsNothing,
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
       expect(tester.takeException(), isNull);
     });
   });

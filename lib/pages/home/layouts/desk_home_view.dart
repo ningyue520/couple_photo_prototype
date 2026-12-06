@@ -2,6 +2,7 @@ import 'dart:collection';
 import 'dart:math' as math;
 import 'dart:ui';
 
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../models/album_model.dart';
@@ -15,6 +16,7 @@ import '../../../utils/image_providers.dart';
 import '../../../widgets/album_cover_crop_sheet.dart';
 import '../../../widgets/card_swap_stack.dart';
 import '../../../widgets/framed_photo_shell.dart';
+import '../../../widgets/gallery_modal_sheet.dart';
 import '../../../widgets/lazy_layout_helpers.dart';
 import '../../../widgets/optical_surface_card.dart';
 import '../../../widgets/spring_pressable.dart';
@@ -157,6 +159,7 @@ class DeskHomeCategoryPage extends StatefulWidget {
     this.onSelectCategory,
     this.onBrowseCategoryPhotos,
     this.onHighlightNewConsumed,
+    this.scrollToTopSignal,
   });
 
   final String category;
@@ -193,12 +196,14 @@ class DeskHomeCategoryPage extends StatefulWidget {
   final ValueChanged<String>? onSelectCategory;
   final ValueChanged<List<LibraryPhotoEntry>>? onBrowseCategoryPhotos;
   final VoidCallback? onHighlightNewConsumed;
+  final ValueListenable<int>? scrollToTopSignal;
 
   @override
   State<DeskHomeCategoryPage> createState() => _DeskHomeCategoryPageState();
 }
 
 class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
+  final ScrollController _scrollController = ScrollController();
   final ValueNotifier<String?> _focusedAlbumId = ValueNotifier<String?>(null);
   final ValueNotifier<int> _deckGlintEpoch = ValueNotifier<int>(0);
   final ValueNotifier<bool> _mainFrameInView = ValueNotifier<bool>(true);
@@ -207,20 +212,43 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
   void initState() {
     super.initState();
     _syncFocusedAlbum(previousRecentId: null);
+    widget.scrollToTopSignal?.addListener(_onScrollToTopRequested);
   }
 
   @override
   void didUpdateWidget(covariant DeskHomeCategoryPage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.scrollToTopSignal, widget.scrollToTopSignal)) {
+      oldWidget.scrollToTopSignal?.removeListener(_onScrollToTopRequested);
+      widget.scrollToTopSignal?.addListener(_onScrollToTopRequested);
+    }
     _syncFocusedAlbum(previousRecentId: oldWidget.recentlyAddedAlbumId);
   }
 
   @override
   void dispose() {
+    widget.scrollToTopSignal?.removeListener(_onScrollToTopRequested);
+    _scrollController.dispose();
     _focusedAlbumId.dispose();
     _deckGlintEpoch.dispose();
     _mainFrameInView.dispose();
     super.dispose();
+  }
+
+  void _onScrollToTopRequested() {
+    if (!mounted || !widget.isPageActive || !_scrollController.hasClients) {
+      return;
+    }
+    if (_scrollController.offset <= 1.0) return;
+    if (AppMotion.reduceMotionOf(context)) {
+      _scrollController.jumpTo(0.0);
+    } else {
+      _scrollController.animateTo(
+        0.0,
+        duration: AppMotion.cardSwap,
+        curve: AppMotion.swapCurve,
+      );
+    }
   }
 
   void _setFocusedAlbumId(String? nextId) {
@@ -294,88 +322,58 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
     }
     final theme = widget.theme;
     V3HapticsBridge.trigger('light_tap');
-    final selected = await showModalBottomSheet<AlbumModel>(
+    final selected = await showGalleryModalSheet<AlbumModel>(
       context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
+      theme: theme,
+      sheetKey: const Key('desk_uncategorized_picker_sheet'),
+      title: '未分类相册（共 ${uncategorizedAlbums.length} 册）',
+      maxHeightFactor: 0.72,
+      contentPadding: EdgeInsets.zero,
       builder: (sheetCtx) {
-        final maxH =
-            (MediaQuery.sizeOf(sheetCtx).height * 0.72).clamp(240.0, 520.0);
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxHeight: maxH),
-              child: Container(
-                key: const Key('desk_uncategorized_picker_sheet'),
-                padding: const EdgeInsets.symmetric(vertical: 10),
-                decoration: BoxDecoration(
-                  color: theme.paperFrameBg,
-                  borderRadius: BorderRadius.circular(24),
-                  border: Border.all(
-                    color: theme.cardBorderColor,
-                    width: theme.cardBorderWidth,
-                  ),
-                ),
-                child: Material(
-                  type: MaterialType.transparency,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: <Widget>[
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(20, 6, 20, 10),
-                        child: Text(
-                          '未分类相册（共 ${uncategorizedAlbums.length} 册）',
-                          style: ThemeTypography.sectionHeadingStyle(
-                            color: theme.textPrimary,
-                            fontSize: 15.5,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Divider(height: 1, color: theme.dividerColor),
+            Flexible(
+              child: BoundedLazyList(
+                itemCount: uncategorizedAlbums.length,
+                estimatedItemExtent: 73.0,
+                child: ListView.separated(
+                  itemCount: uncategorizedAlbums.length,
+                  separatorBuilder: (_, _) =>
                       Divider(height: 1, color: theme.dividerColor),
-                      Flexible(
-                        child: BoundedLazyList(
-                          itemCount: uncategorizedAlbums.length,
-                          estimatedItemExtent: 73.0,
-                          child: ListView.separated(
-                            itemCount: uncategorizedAlbums.length,
-                            separatorBuilder: (_, _) =>
-                                Divider(height: 1, color: theme.dividerColor),
-                            itemBuilder: (ctx, idx) {
-                              final album = uncategorizedAlbums[idx];
-                              return ListTile(
-                                title: Text(
-                                  album.title,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(color: theme.textPrimary),
-                                ),
-                                subtitle: Text(
-                                  '${album.date} · ${album.photos.length} 帧',
-                                  style: ThemeTypography.monoMetaStyle(
-                                    fontSize: 12,
-                                    color: theme.textSecondary,
-                                  ),
-                                ),
-                                trailing: Icon(
-                                  Icons.chevron_right_rounded,
-                                  size: 18,
-                                  color: theme.textSecondary,
-                                ),
-                                onTap: () => Navigator.of(sheetCtx).pop(album),
-                              );
-                            },
-                          ),
+                  itemBuilder: (ctx, idx) {
+                    final album = uncategorizedAlbums[idx];
+                    return ListTile(
+                      title: Text(
+                        album.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: ThemeTypography.bodyStyle(
+                          color: theme.textPrimary,
+                          fontSize: 14.5,
                         ),
                       ),
-                    ],
-                  ),
+                      subtitle: Text(
+                        '${album.date} · ${album.photos.length} 帧',
+                        style: ThemeTypography.monoMetaStyle(
+                          fontSize: 12,
+                          color: theme.textSecondary,
+                        ),
+                      ),
+                      trailing: Icon(
+                        Icons.chevron_right_rounded,
+                        size: 18,
+                        color: theme.textSecondary,
+                      ),
+                      onTap: () => Navigator.of(sheetCtx).pop(album),
+                    );
+                  },
                 ),
               ),
             ),
-          ),
+          ],
         );
       },
     );
@@ -397,7 +395,10 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
     final bool isCompactHeight = screenHeight <= 620;
     final double hPad = isWide ? 24.0 : (screenWidth <= 340 ? 16.0 : 20.0);
     final double sectionGap = isCompactHeight ? 1.0 : 10.0;
-    final double maxStageWidth = isWide ? 540.0 : double.infinity;
+    final bool isTabletWide = screenWidth >= 600.0;
+    final double maxStageWidth = isTabletWide
+        ? math.min(screenWidth - 48.0, 920.0)
+        : (isWide ? 540.0 : double.infinity);
 
     Widget constrainStage(Widget child) {
       if (!isWide) return child;
@@ -427,6 +428,7 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
       },
       child: CustomScrollView(
         key: PageStorageKey<String>('cat_scroll_${widget.category}'),
+        controller: _scrollController,
         physics: const BouncingScrollPhysics(
           parent: AlwaysScrollableScrollPhysics(),
         ),
@@ -825,35 +827,97 @@ class _DeskCategoryFolderStacksSliver extends StatelessWidget {
         if (groups.isNotEmpty)
           SliverPadding(
             padding: EdgeInsets.symmetric(horizontal: hPad),
-            sliver: SliverList(
-              delegate: SliverChildBuilderDelegate(
-                (context, index) {
-                  final group = groups[index];
-                  return _constrainStage(
-                    Padding(
-                      padding: EdgeInsets.only(
-                        bottom: compactHeight ? 10 : 14,
-                      ),
-                      child: _DeskCategoryFolderStackCard(
-                        group: group,
-                        theme: theme,
-                        screenWidth: screenWidth,
-                        dpr: dpr,
-                        onTap: () {
-                          V3HapticsBridge.trigger('light_tap');
-                          if (group.isUncategorized) {
-                            onTapUncategorized(group.albums);
-                          } else {
-                            onSelectCategory(group.name);
-                          }
-                        },
-                      ),
+            sliver: screenWidth >= 600.0
+                ? SliverList(
+                    delegate: SliverChildBuilderDelegate(
+                      (context, rowIdx) {
+                        final int leftIdx = rowIdx * 2;
+                        final int rightIdx = leftIdx + 1;
+                        final leftGroup = groups[leftIdx];
+                        final rightGroup =
+                            rightIdx < groups.length ? groups[rightIdx] : null;
+                        return _constrainStage(
+                          Padding(
+                            padding: EdgeInsets.only(
+                              bottom: compactHeight ? 10 : 14,
+                            ),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: <Widget>[
+                                Expanded(
+                                  child: _DeskCategoryFolderStackCard(
+                                    group: leftGroup,
+                                    theme: theme,
+                                    screenWidth: screenWidth * 0.5,
+                                    dpr: dpr,
+                                    onTap: () {
+                                      V3HapticsBridge.trigger('light_tap');
+                                      if (leftGroup.isUncategorized) {
+                                        onTapUncategorized(leftGroup.albums);
+                                      } else {
+                                        onSelectCategory(leftGroup.name);
+                                      }
+                                    },
+                                  ),
+                                ),
+                                const SizedBox(width: 14),
+                                Expanded(
+                                  child: rightGroup == null
+                                      ? const SizedBox.shrink()
+                                      : _DeskCategoryFolderStackCard(
+                                          group: rightGroup,
+                                          theme: theme,
+                                          screenWidth: screenWidth * 0.5,
+                                          dpr: dpr,
+                                          onTap: () {
+                                            V3HapticsBridge.trigger('light_tap');
+                                            if (rightGroup.isUncategorized) {
+                                              onTapUncategorized(
+                                                rightGroup.albums,
+                                              );
+                                            } else {
+                                              onSelectCategory(rightGroup.name);
+                                            }
+                                          },
+                                        ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                      childCount: (groups.length + 1) ~/ 2,
                     ),
-                  );
-                },
-                childCount: groups.length,
-              ),
-            ),
+                  )
+                : SliverList(
+                    delegate: SliverChildBuilderDelegate(
+                      (context, index) {
+                        final group = groups[index];
+                        return _constrainStage(
+                          Padding(
+                            padding: EdgeInsets.only(
+                              bottom: compactHeight ? 10 : 14,
+                            ),
+                            child: _DeskCategoryFolderStackCard(
+                              group: group,
+                              theme: theme,
+                              screenWidth: screenWidth,
+                              dpr: dpr,
+                              onTap: () {
+                                V3HapticsBridge.trigger('light_tap');
+                                if (group.isUncategorized) {
+                                  onTapUncategorized(group.albums);
+                                } else {
+                                  onSelectCategory(group.name);
+                                }
+                              },
+                            ),
+                          ),
+                        );
+                      },
+                      childCount: groups.length,
+                    ),
+                  ),
           ),
         if (albums.length <= 2)
           SliverToBoxAdapter(
@@ -1533,9 +1597,10 @@ class _DeskSubcategoryAlbumsGridSliver extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // 总格数 = 所有分册 + 1 枚末尾虚线新建卡位，按 2 列逐行配对，IntrinsicHeight 保证左右完美配平零溢出
+    // 总格数 = 所有分册 + 1 枚末尾虚线新建卡位，宽屏（>=600dp）舒适扩展为 3 列，窄屏 2 列。
+    final int columns = screenWidth >= 600.0 ? 3 : 2;
     final int totalSlots = albums.length + 1;
-    final int rowCount = (totalSlots + 1) ~/ 2;
+    final int rowCount = (totalSlots + columns - 1) ~/ columns;
 
     Widget buildSlot(int slotIdx) {
       if (slotIdx >= totalSlots) {
@@ -1604,8 +1669,7 @@ class _DeskSubcategoryAlbumsGridSliver extends StatelessWidget {
           sliver: SliverList(
             delegate: SliverChildBuilderDelegate(
               (context, rowIdx) {
-                final leftIdx = rowIdx * 2;
-                final rightIdx = leftIdx + 1;
+                final int startIdx = rowIdx * columns;
                 return _constrainStage(
                   Padding(
                     padding: const EdgeInsets.only(bottom: 12),
@@ -1613,9 +1677,10 @@ class _DeskSubcategoryAlbumsGridSliver extends StatelessWidget {
                       child: Row(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: <Widget>[
-                          Expanded(child: buildSlot(leftIdx)),
-                          const SizedBox(width: 12),
-                          Expanded(child: buildSlot(rightIdx)),
+                          for (int col = 0; col < columns; col++) ...<Widget>[
+                            if (col > 0) const SizedBox(width: 12),
+                            Expanded(child: buildSlot(startIdx + col)),
+                          ],
                         ],
                       ),
                     ),
@@ -2595,6 +2660,7 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
         badgeText: badge,
         coverPath: cover?.assetPath,
         coverSha256: cover?.sha256,
+        coverAlignment: cover?.smartAlignment ?? Alignment.center,
         isAnimatedCover: cover?.isAnimatedImage ?? false,
         screenWidth: widget.screenWidth,
         dpr: widget.devicePixelRatio,
@@ -2920,6 +2986,7 @@ class _DeskPrintPaperSlab extends StatelessWidget {
     required this.badgeText,
     required this.coverPath,
     this.coverSha256,
+    this.coverAlignment = Alignment.center,
     required this.isAnimatedCover,
     required this.screenWidth,
     required this.dpr,
@@ -2932,6 +2999,7 @@ class _DeskPrintPaperSlab extends StatelessWidget {
   final String badgeText;
   final String? coverPath;
   final String? coverSha256;
+  final Alignment coverAlignment;
   final bool isAnimatedCover;
   final double screenWidth;
   final double dpr;
@@ -2979,7 +3047,7 @@ class _DeskPrintPaperSlab extends StatelessWidget {
                     sha256: coverSha256,
                   ),
                   fit: BoxFit.cover,
-                  alignment: const Alignment(0, -0.22),
+                  alignment: coverAlignment,
                   gaplessPlayback: true,
                   errorBuilder: (context, _, _) => ColoredBox(
                     color: theme.surfaceSecondary,

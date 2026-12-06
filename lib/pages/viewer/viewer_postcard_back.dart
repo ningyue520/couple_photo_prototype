@@ -36,6 +36,7 @@ class FloatingCrystalPostcard extends StatefulWidget {
     required this.onSubmit,
     required this.onFlipBack,
     required this.onExportPostcard,
+    this.onDarkroomInfoTap,
     this.voiceNote,
     this.voiceTargetKey,
     this.voiceNoteService,
@@ -45,6 +46,7 @@ class FloatingCrystalPostcard extends StatefulWidget {
     this.topHandleZoneKey,
     this.voiceBarZoneKey,
     this.inputBarZoneKey,
+    this.embeddedSpreadMode = false,
   });
 
   final PhotoItem photo;
@@ -61,6 +63,7 @@ class FloatingCrystalPostcard extends StatefulWidget {
   final VoidCallback onSubmit;
   final VoidCallback onFlipBack;
   final VoidCallback onExportPostcard;
+  final VoidCallback? onDarkroomInfoTap;
   final VoiceNoteAttachment? voiceNote;
   final String? voiceTargetKey;
   final VoiceNoteService? voiceNoteService;
@@ -70,6 +73,7 @@ class FloatingCrystalPostcard extends StatefulWidget {
   final GlobalKey? topHandleZoneKey;
   final GlobalKey? voiceBarZoneKey;
   final GlobalKey? inputBarZoneKey;
+  final bool embeddedSpreadMode;
 
   @override
   State<FloatingCrystalPostcard> createState() =>
@@ -424,19 +428,27 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
     return MediaQuery.withClampedTextScaling(
       maxScaleFactor: compactViewport ? 1.15 : 1.25,
       child: SafeArea(
+        left: !widget.embeddedSpreadMode,
         child: Center(
           child: Padding(
-            padding: EdgeInsets.fromLTRB(
-              compactViewport ? 14 : 20,
-              compactViewport ? 54 : 58,
-              compactViewport ? 14 : 20,
-              math.max(
-                compactViewport ? 10 : 14,
-                media.viewInsets.bottom > 0
-                    ? 8
-                    : (compactViewport ? 14 : 24),
-              ),
-            ),
+            padding: widget.embeddedSpreadMode
+                ? EdgeInsets.fromLTRB(
+                    12,
+                    12,
+                    14,
+                    math.max(10, media.viewInsets.bottom > 0 ? 8 : 14),
+                  )
+                : EdgeInsets.fromLTRB(
+                    compactViewport ? 14 : 20,
+                    compactViewport ? 54 : 58,
+                    compactViewport ? 14 : 20,
+                    math.max(
+                      compactViewport ? 10 : 14,
+                      media.viewInsets.bottom > 0
+                          ? 8
+                          : (compactViewport ? 14 : 24),
+                    ),
+                  ),
             child: Container(
               key: widget.cardContainerKey,
               decoration: BoxDecoration(
@@ -475,51 +487,78 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
                             key: widget.topHandleZoneKey,
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: <Widget>[
-                              Center(
-                                child: Semantics(
-                                  button: true,
-                                  excludeSemantics: true,
-                                  label: '下拉翻回正面',
-                                  child: GestureDetector(
-                                    behavior: HitTestBehavior.opaque,
-                                    onTap: widget.onFlipBack,
-                                    child: Padding(
-                                      padding: EdgeInsets.only(
-                                        bottom: compactViewport ? 6 : 10,
+                              if (widget.embeddedSpreadMode)
+                                Padding(
+                                  padding: const EdgeInsets.only(bottom: 10),
+                                  child: Row(
+                                    children: <Widget>[
+                                      Container(
+                                        width: 14,
+                                        height: 1.5,
+                                        color: theme.accent,
                                       ),
-                                      child: Column(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: <Widget>[
-                                          Container(
-                                            width: 34,
-                                            height: 3,
-                                            decoration: BoxDecoration(
-                                              borderRadius:
-                                                  BorderRadius.circular(99),
-                                              color: theme.accent.withValues(
-                                                alpha: 0.45,
+                                      const SizedBox(width: 7),
+                                      Expanded(
+                                        child: Text(
+                                          '明信片背面 · 悄悄话与留声',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: ThemeTypography.monoMetaStyle(
+                                            color: theme.textSecondary,
+                                            fontSize: 10.5,
+                                            letterSpacing: 0.9,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                )
+                              else
+                                Center(
+                                  child: Semantics(
+                                    button: true,
+                                    excludeSemantics: true,
+                                    label: '下拉翻回正面',
+                                    child: GestureDetector(
+                                      behavior: HitTestBehavior.opaque,
+                                      onTap: widget.onFlipBack,
+                                      child: Padding(
+                                        padding: EdgeInsets.only(
+                                          bottom: compactViewport ? 6 : 10,
+                                        ),
+                                        child: Column(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: <Widget>[
+                                            Container(
+                                              width: 34,
+                                              height: 3,
+                                              decoration: BoxDecoration(
+                                                borderRadius:
+                                                    BorderRadius.circular(99),
+                                                color: theme.accent.withValues(
+                                                  alpha: 0.45,
+                                                ),
                                               ),
                                             ),
-                                          ),
-                                          const SizedBox(height: 5),
-                                          Text(
-                                            '下拉翻回正面',
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: AppTheme.secondaryMetaStyle
-                                                .copyWith(
-                                                  fontSize: 10.5,
-                                                  letterSpacing: 1.0,
-                                                  color: theme.textSecondary
-                                                      .withValues(alpha: 0.72),
-                                                ),
-                                          ),
-                                        ],
+                                            const SizedBox(height: 5),
+                                            Text(
+                                              '下拉翻回正面',
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: AppTheme.secondaryMetaStyle
+                                                  .copyWith(
+                                                    fontSize: 10.5,
+                                                    letterSpacing: 1.0,
+                                                    color: theme.textSecondary
+                                                        .withValues(alpha: 0.72),
+                                                  ),
+                                            ),
+                                          ],
+                                        ),
                                       ),
                                     ),
                                   ),
                                 ),
-                              ),
                               Row(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: <Widget>[
@@ -575,6 +614,45 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
                                     ),
                                   ),
                                   const SizedBox(width: 8),
+                                  if (widget.onDarkroomInfoTap != null) ...<Widget>[
+                                    Semantics(
+                                      button: true,
+                                      excludeSemantics: true,
+                                      label: '查看照片暗房参数与色票',
+                                      child: Tooltip(
+                                        message: '暗房参数',
+                                        child: SpringPressable(
+                                          key: const Key(
+                                            'viewer_back_darkroom_info_btn',
+                                          ),
+                                          onTap: widget.onDarkroomInfoTap,
+                                          borderRadius: 999,
+                                          rippleColor: theme.accent,
+                                          child: Container(
+                                            padding: const EdgeInsets.all(7),
+                                            decoration: BoxDecoration(
+                                              shape: BoxShape.circle,
+                                              color: theme.accent.withValues(
+                                                alpha: theme.isLight ? 0.08 : 0.16,
+                                              ),
+                                              border: Border.all(
+                                                color: theme.accent.withValues(
+                                                  alpha: 0.24,
+                                                ),
+                                                width: 0.65,
+                                              ),
+                                            ),
+                                            child: Icon(
+                                              Icons.info_outline_rounded,
+                                              size: 15.5,
+                                              color: theme.textPrimary,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 6),
+                                  ],
                                   Semantics(
                                     button: true,
                                     excludeSemantics: true,

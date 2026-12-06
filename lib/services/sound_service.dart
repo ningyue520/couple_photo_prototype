@@ -8,7 +8,11 @@ import 'diagnostic_log_service.dart';
 enum AppSoundEffect {
   shutter('shutter'),
   sparkle('sparkle'),
-  glassTap('glass_tap');
+  glassTap('glass_tap'),
+  detentClick('detent_click'),
+  paperFlip('paper_flip'),
+  waxCrack('wax_crack'),
+  brassStamp('brass_stamp');
 
   const AppSoundEffect(this.wireName);
   final String wireName;

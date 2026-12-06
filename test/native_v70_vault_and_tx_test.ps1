@@ -5,8 +5,10 @@ $kotlinDir = Join-Path $root 'android/app/src/main/kotlin/com/withyou/couple_pho
 $errorClassifierSource = Join-Path $kotlinDir 'ErrorClassifier.kt'
 $storageGateSource = Join-Path $kotlinDir 'StorageMaintenanceGate.kt'
 $vaultDataSource = Join-Path $kotlinDir 'VaultMediaDataSource.kt'
+$vaultPrimitivesSource = Join-Path $kotlinDir 'VaultCryptoPrimitives.kt'
 $vaultControllerSource = Join-Path $kotlinDir 'VaultSecurityController.kt'
 $motionParserSource = Join-Path $kotlinDir 'MotionPhotoParser.kt'
+$backupPolicySource = Join-Path $kotlinDir 'BackupArchivePolicy.kt'
 $backupSource = Join-Path $kotlinDir 'BackupArchiveController.kt'
 $fingerprintSource = Join-Path $kotlinDir 'MediaFingerprintAndThumbEngine.kt'
 $mainActivitySource = Join-Path $kotlinDir 'MainActivity.kt'
@@ -3468,8 +3470,10 @@ object V70VaultAndTxTest {
         $errorClassifierSource,
         $storageGateSource,
         $vaultDataSource,
+        $vaultPrimitivesSource,
         $vaultControllerSource,
         $motionParserSource,
+        $backupPolicySource,
         $backupSource,
         $fingerprintSource,
         $testKt

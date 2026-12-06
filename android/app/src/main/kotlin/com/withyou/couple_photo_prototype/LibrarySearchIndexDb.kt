@@ -23,7 +23,7 @@ class LibrarySearchIndexDb(context: Context) : SQLiteOpenHelper(
 ) {
     companion object {
         const val DB_NAME = "withyou_index.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
         private const val META_ENGINE_KEY = "active_engine"
     }
 
@@ -268,12 +268,12 @@ class LibrarySearchIndexDb(context: Context) : SQLiteOpenHelper(
                             ftsInsertStmt.clearBindings()
                             ftsInsertStmt.bindString(1, safePhotoId)
                             ftsInsertStmt.bindString(2, safeAlbumId)
-                            ftsInsertStmt.bindString(3, SearchIndexTokenizer.tokenizeForIndex(doc.caption))
-                            ftsInsertStmt.bindString(4, SearchIndexTokenizer.tokenizeForIndex(doc.location))
-                            ftsInsertStmt.bindString(5, SearchIndexTokenizer.tokenizeForIndex(doc.weatherTag))
-                            ftsInsertStmt.bindString(6, SearchIndexTokenizer.tokenizeForIndex(doc.whispersText))
-                            ftsInsertStmt.bindString(7, SearchIndexTokenizer.tokenizeForIndex(doc.autoTagsText))
-                            ftsInsertStmt.bindString(8, SearchIndexTokenizer.tokenizeForIndex(doc.dateLabel))
+                            ftsInsertStmt.bindString(3, SearchIndexTokenizer.tokenizeForIndexWithPinyin(doc.caption))
+                            ftsInsertStmt.bindString(4, SearchIndexTokenizer.tokenizeForIndexWithPinyin(doc.location))
+                            ftsInsertStmt.bindString(5, SearchIndexTokenizer.tokenizeForIndexWithPinyin(doc.weatherTag))
+                            ftsInsertStmt.bindString(6, SearchIndexTokenizer.tokenizeForIndexWithPinyin(doc.whispersText))
+                            ftsInsertStmt.bindString(7, SearchIndexTokenizer.tokenizeForIndexWithPinyin(doc.autoTagsText))
+                            ftsInsertStmt.bindString(8, SearchIndexTokenizer.tokenizeForIndexWithPinyin(doc.dateLabel))
                             ftsInsertStmt.executeInsert()
                         }
                     }

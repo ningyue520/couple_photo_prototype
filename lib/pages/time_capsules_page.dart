@@ -11,10 +11,12 @@ import '../services/album_library_store.dart';
 import '../services/memory_interaction_store.dart';
 import '../services/rituals_store.dart';
 import '../services/wax_envelope_service.dart';
+import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
 import '../widgets/gallery_page_route.dart';
 import '../widgets/glass_toast.dart';
+import '../widgets/optical_surface_card.dart';
 import '../widgets/spring_pressable.dart';
 import '../widgets/time_capsule_editor_sheet.dart';
 import '../widgets/wax_envelope_reveal_dialog.dart';
@@ -457,26 +459,40 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
                   padding: EdgeInsets.fromLTRB(hPad, 8, hPad, 8),
                   child: Row(
                     children: <Widget>[
-                      SpringPressable(
-                        key: const Key('capsules_back_btn'),
-                        onTap: () => Navigator.of(context).pop(),
-                        borderRadius: 999,
-                        rippleColor: theme.accent,
-                        child: Container(
-                          width: 36,
-                          height: 36,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: theme.cardSurfaceBg,
-                            border: Border.all(
-                              color: theme.cardBorderColor,
-                              width: theme.cardBorderWidth,
+                      Semantics(
+                        button: true,
+                        label: '返回上一页',
+                        child: SpringPressable(
+                          key: const Key('capsules_back_btn'),
+                          onTap: () => Navigator.of(context).pop(),
+                          borderRadius: 999,
+                          rippleColor: theme.accent,
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(
+                              minWidth: 48,
+                              minHeight: 48,
                             ),
-                          ),
-                          child: Icon(
-                            Icons.arrow_back_ios_new_rounded,
-                            size: 16,
-                            color: theme.textPrimary,
+                            child: Center(
+                              widthFactor: 1.0,
+                              heightFactor: 1.0,
+                              child: Container(
+                                width: 36,
+                                height: 36,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: theme.cardSurfaceBg,
+                                  border: Border.all(
+                                    color: theme.cardBorderColor,
+                                    width: theme.cardBorderWidth,
+                                  ),
+                                ),
+                                child: Icon(
+                                  Icons.arrow_back_ios_new_rounded,
+                                  size: 16,
+                                  color: theme.textPrimary,
+                                ),
+                              ),
+                            ),
                           ),
                         ),
                       ),
@@ -512,38 +528,48 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
                         ),
                       ),
                       const SizedBox(width: 6),
-                      SpringPressable(
-                        key: const Key('capsules_compose_btn'),
-                        onTap: _composeNewCapsule,
-                        borderRadius: 999,
-                        rippleColor: theme.accent,
-                        child: Container(
-                          padding: EdgeInsets.symmetric(
-                            horizontal: compact ? 10 : 12,
-                            vertical: 7,
-                          ),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(999),
-                            color: theme.controlActiveBg,
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: <Widget>[
-                              Icon(
-                                Icons.edit_outlined,
-                                size: 14,
-                                color: theme.controlActiveFg,
-                              ),
-                              const SizedBox(width: 4),
-                              Text(
-                                '写一封',
-                                style: ThemeTypography.metaStyle(
-                                  color: theme.controlActiveFg,
-                                  fontSize: 11.8,
-                                  fontWeight: FontWeight.w600,
+                      Semantics(
+                        button: true,
+                        label: '写一封时光胶囊信',
+                        child: SpringPressable(
+                          key: const Key('capsules_compose_btn'),
+                          onTap: _composeNewCapsule,
+                          borderRadius: 999,
+                          rippleColor: theme.accent,
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(minHeight: 48),
+                            child: Center(
+                              widthFactor: 1.0,
+                              child: Container(
+                                padding: EdgeInsets.symmetric(
+                                  horizontal: compact ? 10 : 12,
+                                  vertical: 7,
+                                ),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(999),
+                                  color: theme.controlActiveBg,
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    Icon(
+                                      Icons.edit_outlined,
+                                      size: 14,
+                                      color: theme.controlActiveFg,
+                                    ),
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      '写一封',
+                                      style: ThemeTypography.metaStyle(
+                                        color: theme.controlActiveFg,
+                                        fontSize: 11.8,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
-                            ],
+                            ),
                           ),
                         ),
                       ),
@@ -605,29 +631,37 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
   }) {
     final active = _tabIndex == index;
     return Expanded(
-      child: GestureDetector(
-        key: key,
-        behavior: HitTestBehavior.opaque,
-        onTap: () {
-          V3HapticsBridge.trigger('light_tap');
-          setState(() => _tabIndex = index);
-        },
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7.5),
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(999),
-            color: active ? theme.paperFrameBg : Colors.transparent,
-          ),
-          child: Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: ThemeTypography.metaStyle(
-              color: active ? theme.textPrimary : theme.textSecondary,
-              fontSize: 12.2,
-              fontWeight: active ? FontWeight.w600 : FontWeight.w500,
-            ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+      child: Semantics(
+        button: true,
+        selected: active,
+        label: label,
+        child: GestureDetector(
+          key: key,
+          behavior: HitTestBehavior.opaque,
+          onTap: () {
+            V3HapticsBridge.trigger('light_tap');
+            setState(() => _tabIndex = index);
+          },
+          child: AnimatedContainer(
+            duration: AppMotion.quickSwitch,
+            curve: AppMotion.switchCurve,
+            constraints: const BoxConstraints(minHeight: 40),
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7.5),
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(999),
+              color: active ? theme.paperFrameBg : Colors.transparent,
+            ),
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: ThemeTypography.metaStyle(
+                color: active ? theme.textPrimary : theme.textSecondary,
+                fontSize: 12.2,
+                fontWeight: active ? FontWeight.w600 : FontWeight.w500,
+              ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+            ),
           ),
         ),
       ),
@@ -665,19 +699,17 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
         final countdownText = c.countdownLabelAt(now);
         final style = c.sealStyle;
 
-        return Container(
+        return OpticalSurfaceCard(
           key: ValueKey<String>('capsule_sealed_card_${c.id}'),
+          theme: theme,
+          color: theme.paperFrameBg,
+          borderRadius: theme.cardRadius,
+          borderColor: isDue
+              ? style.waxColor.withValues(alpha: 0.6)
+              : theme.cardBorderColor,
+          borderWidth: isDue ? 1.1 : theme.cardBorderWidth,
           padding: const EdgeInsets.all(15),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(theme.cardRadius),
-            color: theme.paperFrameBg,
-            border: Border.all(
-              color: isDue
-                  ? style.waxColor.withValues(alpha: 0.6)
-                  : theme.cardBorderColor,
-              width: isDue ? 1.1 : theme.cardBorderWidth,
-            ),
-          ),
+          compact: true,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
@@ -1034,16 +1066,12 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
       onTap: () => _openLetterForReading(c, isReplay: false),
       borderRadius: theme.cardRadius,
       rippleColor: theme.accent,
-      child: Container(
+      child: OpticalSurfaceCard(
+        theme: theme,
+        color: theme.paperFrameBg,
+        borderRadius: theme.cardRadius,
         padding: const EdgeInsets.all(15),
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(theme.cardRadius),
-          color: theme.paperFrameBg,
-          border: Border.all(
-            color: theme.cardBorderColor,
-            width: theme.cardBorderWidth,
-          ),
-        ),
+        compact: true,
         child: Stack(
           children: <Widget>[
             Positioned(
@@ -1216,16 +1244,11 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage> {
     return Center(
       child: SingleChildScrollView(
         padding: const EdgeInsets.all(24),
-        child: Container(
+        child: OpticalSurfaceCard(
+          theme: theme,
+          color: theme.paperFrameBg,
+          borderRadius: theme.cardRadius,
           padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(theme.cardRadius),
-            color: theme.paperFrameBg,
-            border: Border.all(
-              color: theme.cardBorderColor,
-              width: theme.cardBorderWidth,
-            ),
-          ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[

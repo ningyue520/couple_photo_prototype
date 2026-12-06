@@ -11,6 +11,7 @@ import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
 import 'album_action_sheets.dart';
+import 'gallery_modal_sheet.dart';
 import 'glass_toast.dart';
 import 'liquid_glass.dart';
 import 'spring_pressable.dart';
@@ -25,10 +26,12 @@ Future<AlbumModel?> showCreateOrEditAlbumSheet(
   String? initialCategory,
 }) {
   V3HapticsBridge.trigger('light_tap');
-  return showModalBottomSheet<AlbumModel>(
+  return showGalleryModalSheet<AlbumModel>(
     context: context,
-    isScrollControlled: true,
-    backgroundColor: Colors.transparent,
+    theme: theme,
+    showDragHandle: false,
+    contentPadding: EdgeInsets.zero,
+    maxHeightFactor: 0.94,
     builder: (sheetCtx) {
       return _CreateAlbumSheetContent(
         libraryStore: libraryStore,

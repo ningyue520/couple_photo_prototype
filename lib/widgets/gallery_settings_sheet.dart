@@ -15,11 +15,14 @@ import '../services/offline_vision_service.dart';
 import '../services/rituals_store.dart';
 import '../services/vault_store.dart';
 import '../services/voice_note_service.dart';
+import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
+import 'gallery_modal_sheet.dart';
 import 'gallery_page_route.dart';
 import 'glass_toast.dart';
+import 'optical_surface_card.dart';
 import 'pure_switch.dart';
 import 'spring_pressable.dart';
 import 'widget_studio_sheet.dart';
@@ -45,11 +48,12 @@ Future<void> showGallerySettingsSheet(
   VoidCallback? onOpenWaxEnvelopeUnseal,
 }) {
   V3HapticsBridge.trigger('light_tap');
-  return showModalBottomSheet<void>(
+  return showGalleryModalSheet<void>(
     context: context,
-    isScrollControlled: true,
-    backgroundColor: Colors.transparent,
-    barrierColor: const Color(0x661C1917),
+    theme: theme,
+    sheetKey: const Key('gallery_settings_modal_sheet'),
+    contentPadding: const EdgeInsets.fromLTRB(18, 2, 18, 8),
+    maxHeightFactor: 0.88,
     builder: (sheetCtx) {
       return _GallerySettingsSheetContent(
         hostContext: context,
@@ -115,6 +119,7 @@ class _GallerySettingsSheetContentState
   bool _encryptExport = false;
   bool _includeVaultInExport = false;
   bool _auditingStorage = false;
+  StorageHealthReport? _lastAuditReport;
   int _versionTapCount = 0;
   DateTime? _lastVersionTapAt;
   bool _copyingDiagnostics = false;
@@ -676,7 +681,10 @@ class _GallerySettingsSheetContentState
       return;
     }
     if (!mounted) return;
-    setState(() => _auditingStorage = false);
+    setState(() {
+      _auditingStorage = false;
+      _lastAuditReport = report;
+    });
 
     final theme = _liveTheme;
     final vaultStore = _resolveVaultStore(listen: false);
@@ -696,6 +704,10 @@ class _GallerySettingsSheetContentState
                 ? currentReport.totalBytes
                 : (currentReport.totalBytes - currentReport.vaultBytes)
                     .clamp(0, currentReport.totalBytes);
+            final dialogSnapshot = LibraryMaintenanceHelper.buildFromHealthReport(
+              currentReport,
+              includeVault: showVaultSize,
+            );
             return AlertDialog(
               key: const Key('storage_audit_dialog'),
               backgroundColor: theme.paperFrameBg,
@@ -719,6 +731,8 @@ class _GallerySettingsSheetContentState
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: <Widget>[
+                    _buildSegmentedStorageBar(dialogSnapshot, theme),
+                    const SizedBox(height: 12),
                     _buildAuditRow(
                       label: '照片原图（${currentReport.photoCount} 张）',
                       value: _formatBytes(currentReport.photoBytes),
@@ -770,14 +784,13 @@ class _GallerySettingsSheetContentState
                         ),
                       ),
                       child: Text(
-                        canPurge
-                            ? '检测到 ${currentReport.orphanCount} 个超过 7 天未被引用的孤儿媒体文件（可释放 ${_formatBytes(currentReport.orphanBytes)}），清理不会影响当前相册、回收站与暗室。'
-                            : '图库文件索引非常健康，未发现可清理的孤儿媒体残留。',
-                        style: AppTheme.secondaryMetaStyle.copyWith(
+                        LibraryMaintenanceHelper.buildSelfHealAdvice(
+                          currentReport,
+                        ),
+                        style: ThemeTypography.editorialCaptionStyle(
                           fontSize: 12,
                           height: 1.45,
                           color: theme.textSecondary,
-                          fontFeatures: ThemeTypography.tabularFigures,
                         ),
                       ),
                     ),
@@ -812,6 +825,11 @@ class _GallerySettingsSheetContentState
                                     activePaths: latestActive,
                                     dryRun: true,
                                   );
+                              if (mounted) {
+                                setState(() {
+                                  _lastAuditReport = refreshedReport;
+                                });
+                              }
                               if (!dCtx.mounted) return;
                               setDialogState(() {
                                 currentReport = refreshedReport;
@@ -884,17 +902,7 @@ class _GallerySettingsSheetContentState
     );
   }
 
-  String _formatBytes(int bytes) {
-    if (bytes <= 0) return '0 B';
-    if (bytes < 1024) return '$bytes B';
-    if (bytes < 1024 * 1024) {
-      return '${(bytes / 1024).toStringAsFixed(1)} KB';
-    }
-    if (bytes < 1024 * 1024 * 1024) {
-      return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
-    }
-    return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
-  }
+  String _formatBytes(int bytes) => LibraryMaintenanceHelper.formatBytes(bytes);
 
   Future<void> _handleVersionTap() async {
     if (_copyingDiagnostics) return;
@@ -1123,16 +1131,256 @@ class _GallerySettingsSheetContentState
     );
   }
 
+  Color _segmentColorFor(StorageSegmentKind kind, AdaptivePhotoTheme theme) {
+    return switch (kind) {
+      StorageSegmentKind.photos => theme.accent,
+      StorageSegmentKind.motion => const Color(0xFF5D8AA8),
+      StorageSegmentKind.audioAndVoice => const Color(0xFFD68C59),
+      StorageSegmentKind.vault => const Color(0xFF8B6E99),
+      StorageSegmentKind.cacheAndIndex => const Color(0xFF7D9A86),
+    };
+  }
+
+  Widget _buildSegmentedStorageBar(
+    StorageDashboardSnapshot snapshot,
+    AdaptivePhotoTheme theme,
+  ) {
+    final visibleSegments = snapshot.segments
+        .where((seg) => seg.bytes > 0)
+        .toList(growable: false);
+
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(999),
+      child: Container(
+        key: const Key('settings_storage_segmented_bar'),
+        height: 8,
+        color: theme.surfaceSecondary,
+        child: visibleSegments.isEmpty
+            ? const SizedBox.expand()
+            : Row(
+                children: <Widget>[
+                  for (var i = 0; i < visibleSegments.length; i++) ...<Widget>[
+                    if (i > 0)
+                      Container(
+                        width: 1.5,
+                        color: theme.paperFrameBg,
+                      ),
+                    Expanded(
+                      flex: (visibleSegments[i].ratio * 1000).round().clamp(
+                        18,
+                        1000,
+                      ),
+                      child: AnimatedContainer(
+                        duration: AppMotion.quickSwitch,
+                        curve: AppMotion.switchCurve,
+                        color: _segmentColorFor(visibleSegments[i].kind, theme),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+      ),
+    );
+  }
+
+  Widget _buildStorageDashboardCard(
+    AdaptivePhotoTheme theme,
+    VaultStore? vaultStore,
+  ) {
+    final showVaultSize =
+        vaultStore?.isUnlocked == true && !vaultStore!.isDecoyMode;
+    final voiceNotes = widget.interactionStore.voiceNotesSnapshot;
+    final voiceBytes = voiceNotes.values.fold<int>(
+      0,
+      (sum, item) => sum + item.fileSizeBytes,
+    );
+    final snapshot = _lastAuditReport != null
+        ? LibraryMaintenanceHelper.buildFromHealthReport(
+            _lastAuditReport!,
+            includeVault: showVaultSize,
+            voiceNoteCount: voiceNotes.length,
+            voiceNoteBytes: voiceBytes,
+          )
+        : LibraryMaintenanceHelper.buildLocalEstimate(
+            albums: widget.libraryStore.albums,
+            trashEstimatedBytes: widget.libraryStore.trashEstimatedBytes,
+            voiceNoteCount: voiceNotes.length,
+            voiceNoteBytes: voiceBytes,
+          );
+
+    return OpticalSurfaceCard(
+      key: const Key('settings_storage_dashboard_card'),
+      theme: theme,
+      borderRadius: 18,
+      compact: true,
+      suppressShadow: true,
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      '存储空间仪表盘',
+                      style: ThemeTypography.sectionHeadingStyle(
+                        color: theme.textPrimary,
+                        fontSize: 13.8,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      snapshot.isEstimated ? '本地元数据估算视图' : snapshot.healthLabel,
+                      style: ThemeTypography.editorialCaptionStyle(
+                        color: snapshot.hasOrphans
+                            ? theme.accent
+                            : theme.textSecondary,
+                        fontSize: 11.4,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Text(
+                _formatBytes(snapshot.visibleTotalBytes),
+                style: ThemeTypography.numeralStyle(
+                  color: theme.textPrimary,
+                  fontSize: 16.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          _buildSegmentedStorageBar(snapshot, theme),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 12,
+            runSpacing: 6,
+            children: snapshot.segments
+                .map((seg) {
+                  return Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Container(
+                        width: 7.5,
+                        height: 7.5,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: _segmentColorFor(seg.kind, theme),
+                        ),
+                      ),
+                      const SizedBox(width: 5),
+                      Text(
+                        '${seg.label} ${_formatBytes(seg.bytes)}',
+                        style: ThemeTypography.monoMetaStyle(
+                          color: theme.textSecondary,
+                          fontSize: 11.0,
+                        ),
+                      ),
+                    ],
+                  );
+                })
+                .toList(growable: false),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildV10ExperienceSection(AdaptivePhotoTheme theme) {
+    final store = widget.libraryStore;
+    return Column(
+      key: const Key('settings_v10_experience_section'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        _buildSwitchTile(
+          switchKey: const Key('settings_always_intro_switch'),
+          icon: Icons.auto_awesome_outlined,
+          title: '每次开场仪式',
+          subtitle: '关闭后日常 0 秒直入画廊，首装与纪念日仍自动呈献',
+          value: store.alwaysShowIntroRitual,
+          theme: theme,
+          disabled: _busy,
+          onChanged: (enabled) {
+            V3HapticsBridge.trigger('light_tap');
+            store.setAlwaysShowIntroRitual(enabled);
+          },
+        ),
+        const SizedBox(height: 8),
+        _buildSwitchTile(
+          switchKey: const Key('settings_pinch_sound_switch'),
+          icon: Icons.tune_rounded,
+          title: '缩放机械段落音效',
+          subtitle: '双指跨档切换网格时伴随极轻光学拨盘微响',
+          value: store.pinchDetentSoundEnabled,
+          theme: theme,
+          disabled: _busy,
+          onChanged: (enabled) {
+            V3HapticsBridge.trigger('light_tap');
+            store.setPinchDetentSoundEnabled(enabled);
+          },
+        ),
+        const SizedBox(height: 8),
+        _buildSwitchTile(
+          switchKey: const Key('settings_viewer_double_tap_zoom_switch'),
+          icon: Icons.zoom_in_rounded,
+          title: '看图双击精准缩放',
+          subtitle: '开启后双击画面以落点精准放大；关闭保持双击比心',
+          value: store.viewerDoubleTapZooms,
+          theme: theme,
+          disabled: _busy,
+          onChanged: (enabled) {
+            V3HapticsBridge.trigger('light_tap');
+            store.setViewerDoubleTapZooms(enabled);
+          },
+        ),
+        const SizedBox(height: 8),
+        _buildSwitchTile(
+          switchKey: const Key('settings_recents_blur_switch'),
+          icon: Icons.blur_on_rounded,
+          title: '多任务栏隐私模糊防窥',
+          subtitle: '切到系统多任务预览时自动覆上极净纯色模糊遮罩',
+          value: store.privacyRecentsBlurEnabled,
+          theme: theme,
+          disabled: _busy,
+          onChanged: (enabled) {
+            V3HapticsBridge.trigger('light_tap');
+            store.setPrivacyRecentsBlurEnabled(enabled);
+          },
+        ),
+        const SizedBox(height: 8),
+        _buildSwitchTile(
+          switchKey: const Key('settings_vault_facedown_lock_switch'),
+          icon: Icons.screen_lock_rotation_rounded,
+          title: '暗室扣桌翻转秒锁',
+          subtitle: '浏览暗室时将手机屏幕朝下扣放即刻无声上锁退出',
+          value: store.vaultFaceDownLockEnabled,
+          theme: theme,
+          disabled: _busy,
+          onChanged: (enabled) {
+            V3HapticsBridge.trigger('light_tap');
+            store.setVaultFaceDownLockEnabled(enabled);
+          },
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final screenHeight = MediaQuery.sizeOf(context).height;
-    final safeBottom = MediaQuery.paddingOf(context).bottom;
-    final maxSheetHeight = (screenHeight * 0.85).clamp(260.0, 680.0);
     final vaultStore = _resolveVaultStore(listen: true);
 
     final visionService = OfflineVisionService.instance;
     final listenables = <Listenable>[
       widget.libraryStore,
+      widget.interactionStore,
       visionService.enabledNotifier,
       visionService.progressNotifier,
       visionService.isRunningNotifier,
@@ -1154,330 +1402,273 @@ class _GallerySettingsSheetContentState
               ? (vaultUnlocked ? '已开启 · 当前已解锁' : '已开启 · 已锁定保护')
               : '未开启 · 本地加密私密相册分舱';
 
-          final Color shadowInk = theme.pack.opticalShadowInk;
-          return SafeArea(
-            top: false,
-            child: Padding(
-              padding: EdgeInsets.fromLTRB(12, 0, 12, safeBottom > 0 ? 8 : 12),
-              child: ConstrainedBox(
-                constraints: BoxConstraints(maxHeight: maxSheetHeight),
-                child: Container(
-                  padding: const EdgeInsets.fromLTRB(20, 14, 20, 10),
-                  decoration: BoxDecoration(
-                    color: theme.paperFrameBg,
-                    borderRadius: BorderRadius.circular(26),
-                    border: Border.all(
-                      color: theme.cardBorderColor,
-                      width: theme.cardBorderWidth,
-                    ),
-                    boxShadow: <BoxShadow>[
-                      BoxShadow(
-                        color: shadowInk.withValues(
-                          alpha: theme.isLight ? 0.08 : 0.32,
-                        ),
-                        blurRadius: 24,
-                        offset: const Offset(0, 8),
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Row(
+                children: <Widget>[
+                  Expanded(
+                    child: Text(
+                      '画廊设置与离线换机',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.sectionHeadingStyle(
+                        color: theme.textPrimary,
+                        fontSize: 17.5,
+                        fontWeight: FontWeight.w500,
                       ),
-                    ],
+                    ),
                   ),
-                  child: Material(
-                    type: MaterialType.transparency,
-                    child: Column(
+                  const SizedBox(width: 8),
+                  Semantics(
+                    button: true,
+                    label: '关闭设置',
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: _popSafely,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(
+                          minWidth: 44,
+                          minHeight: 44,
+                        ),
+                        child: Center(
+                          child: Container(
+                            width: 30,
+                            height: 30,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: theme.surfaceSecondary,
+                              border: Border.all(
+                                color: theme.cardBorderColor,
+                                width: theme.cardBorderWidth,
+                              ),
+                            ),
+                            child: Icon(
+                              Icons.close_rounded,
+                              size: 16,
+                              color: _busy
+                                  ? theme.textSecondary.withValues(alpha: 0.4)
+                                  : theme.textSecondary,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Flexible(
+                child: SingleChildScrollView(
+                  physics: const BouncingScrollPhysics(),
+                  child: Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: <Widget>[
-                      Center(
-                        child: Container(
-                          width: 36,
-                          height: 3.5,
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(99),
-                            color: theme.textSecondary.withValues(alpha: 0.35),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                      Row(
-                        children: <Widget>[
-                          Expanded(
-                            child: Text(
-                              '画廊设置与离线换机',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: AppTheme.chapterQuoteStyle.copyWith(
-                                fontSize: 17.5,
-                                fontWeight: FontWeight.w500,
-                                color: theme.textPrimary,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Semantics(
-                            button: true,
-                            label: '关闭设置',
-                            child: GestureDetector(
-                              behavior: HitTestBehavior.opaque,
-                              onTap: _popSafely,
-                              child: ConstrainedBox(
-                                constraints: const BoxConstraints(
-                                  minWidth: 44,
-                                  minHeight: 44,
-                                ),
-                                child: Center(
-                                  child: Container(
-                                    width: 30,
-                                    height: 30,
-                                    decoration: BoxDecoration(
-                                      shape: BoxShape.circle,
-                                      color: theme.surfaceSecondary,
-                                      border: Border.all(
-                                        color: theme.cardBorderColor,
-                                        width: theme.cardBorderWidth,
-                                      ),
-                                    ),
-                                    child: Icon(
-                                      Icons.close_rounded,
-                                      size: 16,
-                                      color: _busy
-                                          ? theme.textSecondary
-                                              .withValues(alpha: 0.4)
-                                          : theme.textSecondary,
+                      if (_busy) ...<Widget>[
+                        _buildProgressBanner(theme),
+                        const SizedBox(height: 12),
+                      ],
+                      _buildLibraryOverviewBar(theme),
+                      const SizedBox(height: 14),
+                      _buildSectionTitle('存储优化', theme),
+                      const SizedBox(height: 8),
+                      OpticalSurfaceCard(
+                        theme: theme,
+                        borderRadius: 18,
+                        compact: true,
+                        suppressShadow: true,
+                        padding: const EdgeInsets.fromLTRB(14, 10, 10, 10),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: <Widget>[
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: <Widget>[
+                                  Text(
+                                    '省空间高清模式（新导入超大图限边 3840px · Q92）',
+                                    style: ThemeTypography.bodyStyle(
+                                      fontSize: 13.5,
+                                      fontWeight: FontWeight.w500,
+                                      color: theme.textPrimary,
                                     ),
                                   ),
-                                ),
+                                  const SizedBox(height: 3),
+                                  Text(
+                                    '默认关闭保留原图；动态照片与动图自动原样无损保留',
+                                    style: ThemeTypography.editorialCaptionStyle(
+                                      fontSize: 11.8,
+                                      color: theme.textSecondary,
+                                    ),
+                                  ),
+                                ],
                               ),
                             ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 12),
-                      Flexible(
-                        child: SingleChildScrollView(
-                          physics: const BouncingScrollPhysics(),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: <Widget>[
-                              if (_busy) ...<Widget>[
-                                _buildProgressBanner(theme),
-                                const SizedBox(height: 12),
-                              ],
-                              _buildLibraryOverviewBar(theme),
-                              const SizedBox(height: 14),
-                              _buildSectionTitle('存储优化', theme),
-                              const SizedBox(height: 8),
-                              Container(
-                                padding: const EdgeInsets.fromLTRB(
-                                  14,
-                                  10,
-                                  10,
-                                  10,
-                                ),
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(18),
-                                  color: theme.cardSurfaceBg,
-                                  border: Border.all(
-                                    color: theme.cardBorderColor,
-                                    width: theme.cardBorderWidth,
-                                  ),
-                                ),
-                                child: Row(
-                                  crossAxisAlignment: CrossAxisAlignment.center,
-                                  children: <Widget>[
-                                    Expanded(
-                                      child: Column(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
-                                        children: <Widget>[
-                                          Text(
-                                            '省空间高清模式（新导入超大图限边 3840px · Q92）',
-                                            style: AppTheme.bodyStyle.copyWith(
-                                              fontSize: 13.5,
-                                              fontWeight: FontWeight.w500,
-                                              color: theme.textPrimary,
-                                            ),
-                                          ),
-                                          const SizedBox(height: 3),
-                                          Text(
-                                            '默认关闭保留原图；动态照片与动图自动原样无损保留',
-                                            style: AppTheme.secondaryMetaStyle
-                                                .copyWith(
-                                              fontSize: 11.8,
-                                              color: theme.textSecondary,
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                    const SizedBox(width: 8),
-                                    PureSwitch(
-                                      switchKey: const Key(
-                                        'settings_space_saver_switch',
-                                      ),
-                                      value: spaceSaver,
-                                      theme: theme,
-                                      onChanged: _busy
-                                          ? null
-                                          : (enabled) {
-                                              V3HapticsBridge.trigger(
-                                                'light_tap',
-                                              );
-                                              widget.libraryStore
-                                                  .setSpaceSaverEnabled(
-                                                enabled,
-                                              );
-                                            },
-                                    ),
-                                  ],
-                                ),
+                            const SizedBox(width: 8),
+                            PureSwitch(
+                              switchKey: const Key(
+                                'settings_space_saver_switch',
                               ),
-                              const SizedBox(height: 14),
-                              _buildSectionTitle('桌面与小组件', theme),
-                              const SizedBox(height: 8),
-                              _buildActionTile(
-                                key: const Key('settings_widget_studio_tile'),
-                                icon: Icons.widgets_outlined,
-                                title: '桌面杂志小组件',
-                                subtitle: '2×2 / 4×2 / 4×4 纯色皮肤预览、防窥纯字与一键添桌',
-                                theme: theme,
-                                disabled: _busy,
-                                onTap: _handleOpenWidgetStudio,
-                              ),
-                              const SizedBox(height: 14),
-                              _buildSectionTitle('离线换机与整库备份', theme),
-                              const SizedBox(height: 8),
-                              _buildActionTile(
-                                key: const Key('settings_export_backup_btn'),
-                                icon: Icons.archive_outlined,
-                                title: '导出整库备份',
-                                subtitle: '将相册与照片打包导出，支持密码加密保护',
-                                theme: theme,
-                                disabled: _busy,
-                                onTap: _handleExportBackup,
-                              ),
-                              const SizedBox(height: 8),
-                              _buildActionTile(
-                                key: const Key('settings_restore_backup_btn'),
-                                icon: Icons.restore_page_outlined,
-                                title: '从备份恢复',
-                                subtitle: '选择备份文件还原，支持加密包解锁与失败回滚',
-                                theme: theme,
-                                disabled: _busy,
-                                onTap: _handleRestoreBackup,
-                              ),
-                              const SizedBox(height: 8),
-                              _buildActionTile(
-                                key: const Key('settings_unseal_envelope_btn'),
-                                icon: Icons.mark_email_read_outlined,
-                                title: '拆封火漆信封',
-                                subtitle: '选择 .withyou-album 或 .withyou-capsule 破蜡收录',
-                                theme: theme,
-                                disabled: _busy,
-                                onTap: _handleOpenWaxEnvelopeUnseal,
-                              ),
-                              const SizedBox(height: 14),
-                              _buildSectionTitle('离线智能识图', theme),
-                              const SizedBox(height: 8),
-                              _buildOfflineVisionCard(theme, visionService),
-                              const SizedBox(height: 14),
-                              _buildSectionTitle('存储与隐私', theme),
-                              const SizedBox(height: 8),
-                              _buildActionTile(
-                                key: const Key('settings_trash_tile'),
-                                icon: Icons.auto_delete_outlined,
-                                title: '最近删除（30 天回收站）',
-                                subtitle: trashCount > 0
-                                    ? '已暂存 $trashCount 张回忆，可随时恢复或彻底清理'
-                                    : '删除的照片和相册会在此保留 30 天',
-                                trailingBadge: trashCount > 0
-                                    ? '$trashCount'
-                                    : null,
-                                theme: theme,
-                                disabled: _busy,
-                                onTap: _handleOpenTrashBin,
-                              ),
-                              const SizedBox(height: 8),
-                              _buildActionTile(
-                                key: const Key('settings_vault_tile'),
-                                icon: Icons.lock_outline_rounded,
-                                title: '隐私暗室',
-                                subtitle: vaultSubtitle,
-                                theme: theme,
-                                disabled: _busy,
-                                onTap: _handleOpenVaultGate,
-                              ),
-                              if (vaultStore != null) ...<Widget>[
-                                const SizedBox(height: 8),
-                                _buildSwitchTile(
-                                  switchKey: const Key(
-                                    'settings_screen_secure_switch',
-                                  ),
-                                  icon: Icons.phonelink_lock_outlined,
-                                  title: '防截屏保护',
-                                  subtitle: '禁止系统截屏与多任务预览泄露私密画面',
-                                  value: screenSecure,
-                                  theme: theme,
-                                  disabled: _busy,
-                                  onChanged: (enabled) {
-                                    V3HapticsBridge.trigger('light_tap');
-                                    unawaited(
-                                      vaultStore
-                                          .setScreenSecure(enabled)
-                                          .then<void>((_) {})
-                                          .catchError((Object _) {}),
-                                    );
-                                  },
-                                ),
-                              ],
-                              const SizedBox(height: 8),
-                              _buildActionTile(
-                                key: const Key('settings_storage_audit_tile'),
-                                icon: Icons.cleaning_services_outlined,
-                                title: '存储空间体检',
-                                subtitle: _auditingStorage
-                                    ? '正在统计媒体占用与孤儿残留…'
-                                    : '统计原图/实况/配乐占用并清理 7 天孤儿媒体',
-                                theme: theme,
-                                disabled: _busy || _auditingStorage,
-                                onTap: _handleStorageHealthAudit,
-                              ),
-                              const SizedBox(height: 8),
-                            ],
-                          ),
+                              value: spaceSaver,
+                              theme: theme,
+                              onChanged: _busy
+                                  ? null
+                                  : (enabled) {
+                                      V3HapticsBridge.trigger('light_tap');
+                                      widget.libraryStore.setSpaceSaverEnabled(
+                                        enabled,
+                                      );
+                                    },
+                            ),
+                          ],
                         ),
                       ),
-                      const SizedBox(height: 4),
-                      Center(
-                        child: GestureDetector(
-                          key: const Key('settings_version_footer'),
-                          behavior: HitTestBehavior.opaque,
-                          onTap: _handleVersionTap,
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 16,
-                              vertical: 6,
-                            ),
-                            child: Text(
-                              '与你同框 · V9.0',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: AppTheme.secondaryMetaStyle.copyWith(
-                                fontSize: 11.5,
-                                letterSpacing: 1.0,
-                                color: theme.textSecondary.withValues(
-                                  alpha: 0.72,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
+                      const SizedBox(height: 14),
+                      _buildSectionTitle('桌面与小组件', theme),
+                      const SizedBox(height: 8),
+                      _buildActionTile(
+                        key: const Key('settings_widget_studio_tile'),
+                        icon: Icons.widgets_outlined,
+                        title: '桌面杂志小组件',
+                        subtitle: '2×2 / 4×2 / 4×4 纯色皮肤预览、防窥纯字与一键添桌',
+                        theme: theme,
+                        disabled: _busy,
+                        onTap: _handleOpenWidgetStudio,
                       ),
+                      const SizedBox(height: 14),
+                      _buildSectionTitle('离线换机与整库备份', theme),
+                      const SizedBox(height: 8),
+                      _buildActionTile(
+                        key: const Key('settings_export_backup_btn'),
+                        icon: Icons.archive_outlined,
+                        title: '导出整库备份',
+                        subtitle: '将相册与照片打包导出，支持密码加密保护',
+                        theme: theme,
+                        disabled: _busy,
+                        onTap: _handleExportBackup,
+                      ),
+                      const SizedBox(height: 8),
+                      _buildActionTile(
+                        key: const Key('settings_restore_backup_btn'),
+                        icon: Icons.restore_page_outlined,
+                        title: '从备份恢复',
+                        subtitle: '选择备份文件还原，支持加密包解锁与失败回滚',
+                        theme: theme,
+                        disabled: _busy,
+                        onTap: _handleRestoreBackup,
+                      ),
+                      const SizedBox(height: 8),
+                      _buildActionTile(
+                        key: const Key('settings_unseal_envelope_btn'),
+                        icon: Icons.mark_email_read_outlined,
+                        title: '拆封火漆信封',
+                        subtitle: '选择 .withyou-album 或 .withyou-capsule 破蜡收录',
+                        theme: theme,
+                        disabled: _busy,
+                        onTap: _handleOpenWaxEnvelopeUnseal,
+                      ),
+                      const SizedBox(height: 14),
+                      _buildSectionTitle('体验精修与隐私防窥', theme),
+                      const SizedBox(height: 8),
+                      _buildV10ExperienceSection(theme),
+                      const SizedBox(height: 14),
+                      _buildSectionTitle('离线智能识图', theme),
+                      const SizedBox(height: 8),
+                      _buildOfflineVisionCard(theme, visionService),
+                      const SizedBox(height: 14),
+                      _buildSectionTitle('存储与隐私', theme),
+                      const SizedBox(height: 8),
+                      _buildStorageDashboardCard(theme, vaultStore),
+                      const SizedBox(height: 8),
+                      _buildActionTile(
+                        key: const Key('settings_trash_tile'),
+                        icon: Icons.auto_delete_outlined,
+                        title: '最近删除（30 天回收站）',
+                        subtitle: trashCount > 0
+                            ? '已暂存 $trashCount 张回忆，可随时恢复或彻底清理'
+                            : '删除的照片和相册会在此保留 30 天',
+                        trailingBadge: trashCount > 0 ? '$trashCount' : null,
+                        theme: theme,
+                        disabled: _busy,
+                        onTap: _handleOpenTrashBin,
+                      ),
+                      const SizedBox(height: 8),
+                      _buildActionTile(
+                        key: const Key('settings_vault_tile'),
+                        icon: Icons.lock_outline_rounded,
+                        title: '隐私暗室',
+                        subtitle: vaultSubtitle,
+                        theme: theme,
+                        disabled: _busy,
+                        onTap: _handleOpenVaultGate,
+                      ),
+                      if (vaultStore != null) ...<Widget>[
+                        const SizedBox(height: 8),
+                        _buildSwitchTile(
+                          switchKey: const Key(
+                            'settings_screen_secure_switch',
+                          ),
+                          icon: Icons.phonelink_lock_outlined,
+                          title: '防截屏保护',
+                          subtitle: '禁止系统截屏与多任务预览泄露私密画面',
+                          value: screenSecure,
+                          theme: theme,
+                          disabled: _busy,
+                          onChanged: (enabled) {
+                            V3HapticsBridge.trigger('light_tap');
+                            unawaited(
+                              vaultStore
+                                  .setScreenSecure(enabled)
+                                  .then<void>((_) {})
+                                  .catchError((Object _) {}),
+                            );
+                          },
+                        ),
+                      ],
+                      const SizedBox(height: 8),
+                      _buildActionTile(
+                        key: const Key('settings_storage_audit_tile'),
+                        icon: Icons.cleaning_services_outlined,
+                        title: '一键深度自愈体检',
+                        subtitle: _auditingStorage
+                            ? '正在统计媒体占用与孤儿残留…'
+                            : '精确盘点原图/实况/配乐/缓存占用并清理 7 天孤儿媒体',
+                        theme: theme,
+                        disabled: _busy || _auditingStorage,
+                        onTap: _handleStorageHealthAudit,
+                      ),
+                      const SizedBox(height: 8),
                     ],
-                  ),
                   ),
                 ),
               ),
-            ),
+              const SizedBox(height: 4),
+              Center(
+                child: GestureDetector(
+                  key: const Key('settings_version_footer'),
+                  behavior: HitTestBehavior.opaque,
+                  onTap: _handleVersionTap,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 6,
+                    ),
+                    child: Text(
+                      '与你同框 · V10.0',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.monoMetaStyle(
+                        fontSize: 11.4,
+                        letterSpacing: 1.0,
+                        color: theme.textSecondary.withValues(alpha: 0.72),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
           );
         },
       ),
@@ -1506,17 +1697,13 @@ class _GallerySettingsSheetContentState
       statusText = '空闲时自动为公开照片生成场景标签与搜索索引';
     }
 
-    return Container(
+    return OpticalSurfaceCard(
       key: const Key('settings_offline_vision_card'),
+      theme: theme,
+      borderRadius: 18,
+      compact: true,
+      suppressShadow: true,
       padding: const EdgeInsets.fromLTRB(14, 11, 12, 11),
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(18),
-        color: theme.cardSurfaceBg,
-        border: Border.all(
-          color: theme.cardBorderColor,
-          width: theme.cardBorderWidth,
-        ),
-      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         mainAxisSize: MainAxisSize.min,
@@ -1669,16 +1856,12 @@ class _GallerySettingsSheetContentState
     required bool disabled,
     required ValueChanged<bool> onChanged,
   }) {
-    return Container(
+    return OpticalSurfaceCard(
+      theme: theme,
+      borderRadius: 18,
+      compact: true,
+      suppressShadow: true,
       padding: const EdgeInsets.fromLTRB(14, 10, 10, 10),
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(18),
-        color: theme.cardSurfaceBg,
-        border: Border.all(
-          color: theme.cardBorderColor,
-          width: theme.cardBorderWidth,
-        ),
-      ),
       child: Row(
         children: <Widget>[
           Container(
@@ -1699,7 +1882,7 @@ class _GallerySettingsSheetContentState
               children: <Widget>[
                 Text(
                   title,
-                  style: AppTheme.bodyStyle.copyWith(
+                  style: ThemeTypography.bodyStyle(
                     fontSize: 14,
                     fontWeight: FontWeight.w500,
                     color: theme.textPrimary,
@@ -1708,7 +1891,7 @@ class _GallerySettingsSheetContentState
                 const SizedBox(height: 2),
                 Text(
                   subtitle,
-                  style: AppTheme.secondaryMetaStyle.copyWith(
+                  style: ThemeTypography.editorialCaptionStyle(
                     fontSize: 11.6,
                     color: theme.textSecondary,
                   ),
@@ -1732,16 +1915,15 @@ class _GallerySettingsSheetContentState
     final albumCount = widget.libraryStore.albums.length;
     final photoCount = widget.libraryStore.allPhotoEntries().length;
     final motionCount = widget.libraryStore.motionPhotoCount;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(16),
-        color: theme.paperFrameBg,
-        border: Border.all(
-          color: theme.cardBorderColor,
-          width: theme.cardBorderWidth,
-        ),
+    return OpticalSurfaceCard(
+      theme: theme,
+      borderRadius: 16,
+      compact: true,
+      suppressShadow: true,
+      color: theme.surfaceSecondary.withValues(
+        alpha: theme.isLight ? 0.65 : 0.72,
       ),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
       child: Row(
         children: <Widget>[
           Icon(Icons.auto_stories_outlined, size: 16, color: theme.accent),
@@ -1751,10 +1933,9 @@ class _GallerySettingsSheetContentState
               '$albumCount 本影集 · $photoCount 帧回忆 · $motionCount 帧动态',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: AppTheme.secondaryMetaStyle.copyWith(
+              style: ThemeTypography.monoMetaStyle(
                 fontSize: 12,
                 color: theme.textPrimary,
-                fontFeatures: ThemeTypography.tabularFigures,
               ),
             ),
           ),
@@ -1858,16 +2039,12 @@ class _GallerySettingsSheetContentState
         borderRadius: 18,
         pressedScale: 0.985,
         rippleColor: theme.accent,
-        child: Container(
+        child: OpticalSurfaceCard(
+          theme: theme,
+          borderRadius: 18,
+          compact: true,
+          suppressShadow: true,
           padding: const EdgeInsets.fromLTRB(14, 12, 12, 12),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(18),
-            color: theme.cardSurfaceBg,
-            border: Border.all(
-          color: theme.cardBorderColor,
-          width: theme.cardBorderWidth,
-        ),
-          ),
           child: Row(
             children: <Widget>[
               Container(

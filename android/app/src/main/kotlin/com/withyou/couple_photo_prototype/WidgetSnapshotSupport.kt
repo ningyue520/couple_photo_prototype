@@ -66,7 +66,41 @@ object WidgetSnapshotSupport {
         val path: String,
         val caption: String,
         val dateLabel: String,
+        val focusX: Float? = null,
+        val focusY: Float? = null,
     )
+
+    /**
+     * 基于人脸焦点 `(focusX, focusY) ∈ [-1, 1]` 计算铺满圆角画框的目标绘制矩形 `[left, top, right, bottom]`。
+     * 始终保证铺满目标框无白边，`(0, 0)` 等价于经典 Center-Crop。
+     */
+    fun computeFocalCropRect(
+        srcWidth: Float,
+        srcHeight: Float,
+        dstLeft: Float,
+        dstTop: Float,
+        dstRight: Float,
+        dstBottom: Float,
+        focusX: Float?,
+        focusY: Float?,
+    ): FloatArray {
+        val bw = srcWidth.coerceAtLeast(1f)
+        val bh = srcHeight.coerceAtLeast(1f)
+        val dstW = (dstRight - dstLeft).coerceAtLeast(1f)
+        val dstH = (dstBottom - dstTop).coerceAtLeast(1f)
+        val scale = maxOf(dstW / bw, dstH / bh)
+        val drawW = bw * scale
+        val drawH = bh * scale
+        val overflowX = (drawW - dstW).coerceAtLeast(0f)
+        val overflowY = (drawH - dstH).coerceAtLeast(0f)
+        val fx = if (focusX != null && focusX.isFinite()) focusX.coerceIn(-1f, 1f) else 0f
+        val fy = if (focusY != null && focusY.isFinite()) focusY.coerceIn(-1f, 1f) else 0f
+        val fracX = (fx + 1f) * 0.5f
+        val fracY = (fy + 1f) * 0.5f
+        val left = dstLeft - overflowX * fracX
+        val top = dstTop - overflowY * fracY
+        return floatArrayOf(left, top, left + drawW, top + drawH)
+    }
 
     data class WidgetSnapshotData(
         val coupleLabel: String,
@@ -317,15 +351,16 @@ object WidgetSnapshotSupport {
                     val path = item.optString("path", "").trim()
                     if (id.isEmpty() || !seenIds.add(id)) continue
                     if (!isPublicSafePhotoPath(path)) continue
-                    cleanPhotos.put(
-                        JSONObject().apply {
-                            put("id", id)
-                            put("albumId", albumId)
-                            put("path", path)
-                            put("caption", item.optString("caption", "").trim().take(80))
-                            put("dateLabel", item.optString("dateLabel", "").trim().take(24))
-                        },
-                    )
+                    val cleanItem = JSONObject().apply {
+                        put("id", id)
+                        put("albumId", albumId)
+                        put("path", path)
+                        put("caption", item.optString("caption", "").trim().take(80))
+                        put("dateLabel", item.optString("dateLabel", "").trim().take(24))
+                    }
+                    optClampedFocus(item, "focusX")?.let { cleanItem.put("focusX", it.toDouble()) }
+                    optClampedFocus(item, "focusY")?.let { cleanItem.put("focusY", it.toDouble()) }
+                    cleanPhotos.put(cleanItem)
                 }
             }
         }
@@ -398,6 +433,8 @@ object WidgetSnapshotSupport {
                         path = path,
                         caption = obj.optString("caption", "").trim(),
                         dateLabel = obj.optString("dateLabel", "").trim(),
+                        focusX = optClampedFocus(obj, "focusX"),
+                        focusY = optClampedFocus(obj, "focusY"),
                     ),
                 )
             }
@@ -536,6 +573,14 @@ object WidgetSnapshotSupport {
             }
         }
         return due.sortedBy { it.daysUntil }
+    }
+
+    private fun optClampedFocus(obj: JSONObject, key: String): Float? {
+        if (!obj.has(key) || obj.isNull(key)) return null
+        val raw = obj.optString(key, "").trim()
+        val parsed = raw.toDoubleOrNull() ?: return null
+        if (!parsed.isFinite()) return null
+        return parsed.toFloat().coerceIn(-1f, 1f)
     }
 
     private fun optClampedMinutesOfDay(obj: JSONObject, key: String, fallback: Int): Int {

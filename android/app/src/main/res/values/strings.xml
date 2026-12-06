@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="shortcut_quick_import_short">快速导入</string>
+    <string name="shortcut_quick_import_long">导入新照片到与你同框</string>
+    <string name="shortcut_time_frame_short">时光重拍</string>
+    <string name="shortcut_time_frame_long">打开跨时空叠影重拍相机</string>
+    <string name="shortcut_private_vault_short">隐私暗室</string>
+    <string name="shortcut_private_vault_long">安全进入私密暗室</string>
+    <string name="shortcut_time_capsule_short">时光胶囊</string>
+    <string name="shortcut_time_capsule_long">写一封未来的时光胶囊信</string>
+</resources>

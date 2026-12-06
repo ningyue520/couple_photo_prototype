@@ -31,6 +31,18 @@ object VisionLabelMapper {
         val confidence: Float,
     )
 
+    data class FaceBox(
+        val left: Int,
+        val top: Int,
+        val right: Int,
+        val bottom: Int,
+    )
+
+    data class FaceFocusAnchor(
+        val focusX: Double,
+        val focusY: Double,
+    )
+
     val ALL_CLUSTER_KEYS: List<String> = listOf(
         TAG_COUPLE,
         TAG_SCENERY,
@@ -351,5 +363,53 @@ object VisionLabelMapper {
             return true
         }
         return false
+    }
+
+    /**
+     * 基于所有人脸联合包围盒质心计算归一化人像构图焦点 `(focusX, focusY) ∈ [-1.0, 1.0]`。
+     *
+     * - X 轴取所有人脸联合包围盒水平中心，确保双人合照并肩居中；
+     * - Y 轴相对联合包围盒几何中心向上微移 12%（取 `top + height * 0.38`），保留柔和头顶呼吸感防裁额头；
+     * - 坐标越界或图像尺寸无效时安全返回 `null` 或自动钳制至 `[-1.0, 1.0]`。
+     */
+    fun computeFaceFocusAnchor(
+        boxes: List<FaceBox>,
+        imageWidth: Int,
+        imageHeight: Int,
+    ): FaceFocusAnchor? {
+        if (boxes.isEmpty() || imageWidth <= 0 || imageHeight <= 0) return null
+        var unionLeft = imageWidth.toDouble()
+        var unionTop = imageHeight.toDouble()
+        var unionRight = 0.0
+        var unionBottom = 0.0
+        var validCount = 0
+
+        for (box in boxes) {
+            val l = box.left.toDouble().coerceIn(0.0, imageWidth.toDouble())
+            val t = box.top.toDouble().coerceIn(0.0, imageHeight.toDouble())
+            val r = box.right.toDouble().coerceIn(0.0, imageWidth.toDouble())
+            val b = box.bottom.toDouble().coerceIn(0.0, imageHeight.toDouble())
+            if (r <= l || b <= t) continue
+            if (l < unionLeft) unionLeft = l
+            if (t < unionTop) unionTop = t
+            if (r > unionRight) unionRight = r
+            if (b > unionBottom) unionBottom = b
+            validCount++
+        }
+        if (validCount == 0 || unionRight <= unionLeft || unionBottom <= unionTop) return null
+
+        val centerX = (unionLeft + unionRight) * 0.5
+        // 相对几何中心向上微移 12%（0.50 -> 0.38），保留头顶呼吸空间
+        val centerY = (unionTop + (unionBottom - unionTop) * 0.38).coerceIn(0.0, imageHeight.toDouble())
+
+        val rawFocusX = ((centerX / imageWidth.toDouble()) * 2.0 - 1.0).coerceIn(-1.0, 1.0)
+        val rawFocusY = ((centerY / imageHeight.toDouble()) * 2.0 - 1.0).coerceIn(-1.0, 1.0)
+
+        val roundedX = kotlin.math.round(rawFocusX * 10000.0) / 10000.0
+        val roundedY = kotlin.math.round(rawFocusY * 10000.0) / 10000.0
+        return FaceFocusAnchor(
+            focusX = roundedX.coerceIn(-1.0, 1.0),
+            focusY = roundedY.coerceIn(-1.0, 1.0),
+        )
     }
 }

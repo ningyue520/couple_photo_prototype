@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -10,6 +11,7 @@ import '../models/voice_note_model.dart';
 import '../services/album_library_store.dart';
 import '../services/diagnostic_log_service.dart';
 import '../services/memory_interaction_store.dart';
+import '../services/tilt_sensor_service.dart';
 import '../services/vault_service.dart';
 import '../services/vault_store.dart';
 import '../services/voice_note_service.dart';
@@ -19,7 +21,9 @@ import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
 import '../utils/vault_image_provider.dart';
 import '../widgets/framed_photo_shell.dart';
+import '../widgets/gallery_modal_sheet.dart';
 import '../widgets/glass_toast.dart';
+import '../widgets/optical_surface_card.dart';
 import '../widgets/spring_pressable.dart';
 import '../widgets/surface_texture_layer.dart';
 import '../widgets/vault_setup_sheet.dart';
@@ -37,11 +41,19 @@ class VaultHomePage extends StatefulWidget {
     required this.libraryStore,
     required this.interactionStore,
     this.vaultStore,
+    this.gravityZListenable,
+    this.faceDownHoldDuration = const Duration(milliseconds: 400),
   });
 
   final AlbumLibraryStore libraryStore;
   final MemoryInteractionStore interactionStore;
   final VaultStore? vaultStore;
+
+  /// 可选注入归一化重力 Z 轴监听源（测试环境模拟扣桌翻转信号；默认绑定 [TiltSensorService.instance.gravityZ]）。
+  final ValueListenable<double>? gravityZListenable;
+
+  /// 扣桌翻转触发无声锁定的最小持续时长（默认 400ms）。
+  final Duration faceDownHoldDuration;
 
   @override
   State<VaultHomePage> createState() => _VaultHomePageState();
@@ -49,6 +61,7 @@ class VaultHomePage extends StatefulWidget {
 
 class _VaultHomePageState extends State<VaultHomePage> {
   VaultStore? _boundVaultStore;
+  FaceDownLockMonitor? _faceDownMonitor;
   bool _syncedScreenSecure = false;
   bool _exitingOnLock = false;
   bool _isSelecting = false;
@@ -60,6 +73,37 @@ class _VaultHomePageState extends State<VaultHomePage> {
   void initState() {
     super.initState();
     widget.libraryStore.addListener(_onLibraryChanged);
+    _startFaceDownMonitor();
+  }
+
+  void _startFaceDownMonitor() {
+    _faceDownMonitor?.stop();
+    _faceDownMonitor = FaceDownLockMonitor(
+      gravityZListenable: widget.gravityZListenable,
+      holdDuration: widget.faceDownHoldDuration,
+      isEnabled: () =>
+          mounted &&
+          !_exitingOnLock &&
+          widget.libraryStore.vaultFaceDownLockEnabled &&
+          (_boundVaultStore?.isUnlocked ?? false),
+      onFaceDownLock: _handleFaceDownSilentLock,
+    )..start();
+  }
+
+  Future<void> _handleFaceDownSilentLock() async {
+    final store = _boundVaultStore;
+    if (!mounted || store == null || _exitingOnLock || !store.isUnlocked) {
+      return;
+    }
+    // 物理防窥：扣桌翻转超过 400ms 时零声音、零震动，瞬间锁定并退出回阳光桌面。
+    _exitingOnLock = true;
+    setState(() {
+      _isSelecting = false;
+      _selectedIds.clear();
+    });
+    await store.lock();
+    if (!mounted) return;
+    _popOrReplaceWithGate(store);
   }
 
   @override
@@ -106,10 +150,16 @@ class _VaultHomePageState extends State<VaultHomePage> {
         _boundVaultStore?.addListener(_onVaultChanged);
       }
     }
+    if (!identical(oldWidget.gravityZListenable, widget.gravityZListenable) ||
+        oldWidget.faceDownHoldDuration != widget.faceDownHoldDuration) {
+      _startFaceDownMonitor();
+    }
   }
 
   @override
   void dispose() {
+    _faceDownMonitor?.stop();
+    _faceDownMonitor = null;
     widget.libraryStore.removeListener(_onLibraryChanged);
     _boundVaultStore?.removeListener(_onVaultChanged);
     super.dispose();
@@ -802,24 +852,12 @@ class _VaultHomePageState extends State<VaultHomePage> {
             child: Center(
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 380),
-                child: Container(
+                child: OpticalSurfaceCard(
                   key: const Key('vault_home_empty_state'),
+                  theme: theme,
+                  borderRadius: pack.cardRadius,
+                  color: theme.cardSurfaceBg,
                   padding: EdgeInsets.all(compact ? 18 : 26),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(pack.cardRadius),
-                    color: theme.cardSurfaceBg,
-                    border: Border.all(
-                      color: theme.cardBorderColor,
-                      width: theme.cardBorderWidth,
-                    ),
-                    boxShadow: <BoxShadow>[
-                      BoxShadow(
-                        color: theme.subtleShadowColor,
-                        blurRadius: 18,
-                        offset: const Offset(0, 8),
-                      ),
-                    ],
-                  ),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1994,161 +2032,95 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage>
     final String sheetTitle = allWhispers.isNotEmpty
         ? '私密悄悄话（${allWhispers.length}）'
         : '私密留声';
-    await showModalBottomSheet<void>(
+    await showGalleryModalSheet<void>(
       context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
+      theme: theme,
+      title: sheetTitle,
+      trailing: IconButton(
+        tooltip: '关闭',
+        onPressed: () => Navigator.of(context).pop(),
+        icon: Icon(
+          Icons.close_rounded,
+          size: 18,
+          color: theme.textSecondary,
+        ),
+      ),
+      maxHeightFactor: 0.68,
+      contentPadding: const EdgeInsets.fromLTRB(18, 0, 18, 16),
       builder: (sheetCtx) {
-        final media = MediaQuery.of(sheetCtx);
-        final compact = media.size.width <= 345;
-        final maxHeight = (media.size.height * 0.65).clamp(220.0, 520.0);
-        return SafeArea(
-          top: false,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxHeight: maxHeight),
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(theme.cardRadius + 4),
-                  color: theme.glassFillElevated,
-                  border: Border.all(
-                    color: theme.cardBorderColor,
-                    width: theme.cardBorderWidth,
-                  ),
+        final compact = MediaQuery.sizeOf(sheetCtx).width <= 345;
+        return SingleChildScrollView(
+          physics: const BouncingScrollPhysics(),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              if (voiceNote != null) ...<Widget>[
+                VoiceNoteRecorderPlayerBar(
+                  key: const Key('vault_whispers_voice_bar'),
+                  theme: theme,
+                  targetKey: _voiceTargetKeyFor(item.id),
+                  note: voiceNote,
+                  readOnly: true,
+                  compact: compact,
+                  isVault: true,
+                  vaultId: item.id,
                 ),
-                child: Material(
-                  type: MaterialType.transparency,
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(18, 12, 18, 16),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: <Widget>[
-                        Center(
-                          child: Container(
-                            width: 34,
-                            height: 3.5,
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(99),
-                              color: theme.textSecondary.withValues(alpha: 0.35),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(height: 10),
-                        Row(
-                          children: <Widget>[
-                            Expanded(
-                              child: Text(
-                                sheetTitle,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: ThemeTypography.sectionHeadingStyle(
-                                  color: theme.textPrimary,
-                                  fontSize: 16,
-                                ).copyWith(
-                                  fontFeatures: ThemeTypography.tabularFigures,
-                                ),
-                              ),
-                            ),
-                            IconButton(
-                              onPressed: () => Navigator.of(sheetCtx).pop(),
-                              icon: Icon(
-                                Icons.close_rounded,
-                                size: 18,
-                                color: theme.textSecondary,
-                              ),
-                            ),
-                          ],
-                        ),
-                        Flexible(
-                          child: SingleChildScrollView(
-                            physics: const BouncingScrollPhysics(),
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: <Widget>[
-                                if (voiceNote != null) ...<Widget>[
-                                  VoiceNoteRecorderPlayerBar(
-                                    key: const Key('vault_whispers_voice_bar'),
-                                    theme: theme,
-                                    targetKey: _voiceTargetKeyFor(item.id),
-                                    note: voiceNote,
-                                    readOnly: true,
-                                    compact: compact,
-                                    isVault: true,
-                                    vaultId: item.id,
-                                  ),
-                                  if (allWhispers.isNotEmpty)
-                                    const SizedBox(height: 10),
-                                ],
-                                for (final note in allWhispers)
-                                  Container(
-                                    margin: const EdgeInsets.only(bottom: 8),
-                                    padding: const EdgeInsets.all(12),
-                                    decoration: BoxDecoration(
-                                      borderRadius: BorderRadius.circular(14),
-                                      color: theme.cardSurfaceBg,
-                                      border: Border.all(
-                                        color: theme.cardBorderColor,
-                                        width: theme.cardBorderWidth,
-                                      ),
-                                    ),
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: <Widget>[
-                                        Row(
-                                          children: <Widget>[
-                                            Expanded(
-                                              child: Text(
-                                                note.author,
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
-                                                style:
-                                                    ThemeTypography.metaStyle(
-                                                      color: theme.accent,
-                                                      fontSize: 12,
-                                                      fontWeight:
-                                                          FontWeight.w500,
-                                                    ),
-                                              ),
-                                            ),
-                                            if (note.timeLabel.isNotEmpty)
-                                              Text(
-                                                note.timeLabel,
-                                                style:
-                                                    ThemeTypography.metaStyle(
-                                                      color:
-                                                          theme.textSecondary,
-                                                      fontSize: 11,
-                                                    ),
-                                              ),
-                                          ],
-                                        ),
-                                        const SizedBox(height: 4),
-                                        Text(
-                                          note.text,
-                                          style: ThemeTypography.bodyStyle(
-                                            color: theme.textPrimary,
-                                            fontSize: 13.5,
-                                            height: 1.45,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ],
+                if (allWhispers.isNotEmpty) const SizedBox(height: 10),
+              ],
+              for (final note in allWhispers)
+                Container(
+                  margin: const EdgeInsets.only(bottom: 8),
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(14),
+                    color: theme.cardSurfaceBg,
+                    border: Border.all(
+                      color: theme.cardBorderColor,
+                      width: theme.cardBorderWidth,
                     ),
                   ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Row(
+                        children: <Widget>[
+                          Expanded(
+                            child: Text(
+                              note.author,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: ThemeTypography.metaStyle(
+                                color: theme.accent,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ),
+                          if (note.timeLabel.isNotEmpty)
+                            Text(
+                              note.timeLabel,
+                              style: ThemeTypography.metaStyle(
+                                color: theme.textSecondary,
+                                fontSize: 11,
+                              ),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        note.text,
+                        style: ThemeTypography.bodyStyle(
+                          color: theme.textPrimary,
+                          fontSize: 13.5,
+                          height: 1.45,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
-              ),
-            ),
+            ],
           ),
         );
       },

@@ -154,12 +154,27 @@ class PhotoVisionResult {
     required this.autoTags,
     required this.faceCount,
     this.skipped = false,
+    this.focusX,
+    this.focusY,
   });
 
   final String photoId;
   final List<String> autoTags;
   final int faceCount;
   final bool skipped;
+  final double? focusX;
+  final double? focusY;
+
+  bool get hasFaceFocus =>
+      focusX != null &&
+      focusY != null &&
+      focusX!.isFinite &&
+      focusY!.isFinite;
+
+  static double? _parseNormalizedFocus(Object? raw) {
+    if (raw is! num || !raw.isFinite) return null;
+    return raw.toDouble().clamp(-1.0, 1.0).toDouble();
+  }
 
   static PhotoVisionResult? fromRaw(Object? raw) {
     if (raw is! Map) return null;
@@ -183,11 +198,15 @@ class PhotoVisionResult {
     if (faceCount >= 2) {
       tags.add(VisionCategory.couple.storageKey);
     }
+    final focusX = _parseNormalizedFocus(raw['focusX']);
+    final focusY = _parseNormalizedFocus(raw['focusY']);
     return PhotoVisionResult(
       photoId: photoId,
       autoTags: List<String>.unmodifiable(tags),
       faceCount: faceCount,
       skipped: raw['skipped'] == true,
+      focusX: focusX,
+      focusY: focusY,
     );
   }
 }

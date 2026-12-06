@@ -8,6 +8,7 @@ import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
 import '../utils/album_day_chapters.dart';
 import '../utils/image_providers.dart';
+import 'gallery_modal_sheet.dart';
 import 'optical_surface_card.dart';
 import 'spring_pressable.dart';
 
@@ -21,10 +22,12 @@ Future<AlbumDayChapter?> showAlbumChapterTocSheet(
 }) {
   if (chapters.isEmpty) return Future<AlbumDayChapter?>.value(null);
   HapticsService.instance.trigger(HapticCue.lightTap);
-  return showModalBottomSheet<AlbumDayChapter>(
+  return showGalleryModalSheet<AlbumDayChapter>(
     context: context,
-    isScrollControlled: true,
-    backgroundColor: Colors.transparent,
+    theme: theme,
+    showDragHandle: false,
+    contentPadding: EdgeInsets.zero,
+    maxHeightFactor: 0.90,
     builder: (sheetCtx) {
       return AlbumChapterTocSheet(
         theme: theme,

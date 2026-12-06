@@ -17,8 +17,11 @@ import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
+import '../widgets/gallery_modal_sheet.dart';
+import '../widgets/gallery_page_route.dart';
 import '../widgets/glass_toast.dart';
 import '../widgets/lazy_layout_helpers.dart';
+import '../widgets/optical_surface_card.dart';
 import '../widgets/spring_pressable.dart';
 import 'photo_viewer_page.dart';
 
@@ -31,7 +34,7 @@ Future<void> openFootprintAndAnnualPage(
   RitualsStore? ritualsStore,
 }) {
   return Navigator.of(context).push<void>(
-    MaterialPageRoute<void>(
+    GalleryPageRoute<void>(
       builder: (_) => FootprintAndAnnualPage(
         theme: theme,
         libraryStore: libraryStore,
@@ -395,10 +398,13 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
 
   Future<void> _openAssignCitySheet(_PublicPhotoFootprint entry) async {
     V3HapticsBridge.trigger('light_tap');
-    final picked = await showModalBottomSheet<OfflineGeoCity>(
+    final picked = await showGalleryModalSheet<OfflineGeoCity>(
       context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
+      theme: _liveTheme,
+      sheetKey: const Key('footprint_city_picker_sheet'),
+      title: '为这张回忆补选城市',
+      maxHeightFactor: 0.72,
+      contentPadding: EdgeInsets.zero,
       builder: (sheetCtx) => _CityPickerBottomSheet(theme: _liveTheme),
     );
     if (picked == null || !mounted) return;
@@ -552,7 +558,7 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
         ),
     };
     Navigator.of(context).push<void>(
-      MaterialPageRoute<void>(
+      GalleryPageRoute<void>(
         builder: (_) => PhotoViewerPage(
           entries: viewerEntries,
           initialIndex: index,
@@ -1873,98 +1879,64 @@ class _CityPickerBottomSheetState extends State<_CityPickerBottomSheet> {
   Widget build(BuildContext context) {
     final pack = widget.theme.pack;
     final matches = OfflineGeoCatalog.searchCities(_query, limit: 30);
-    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
 
-    return Padding(
-      padding: EdgeInsets.only(bottom: bottomInset),
-      child: Container(
-        key: const Key('footprint_city_picker_sheet'),
-        constraints: BoxConstraints(
-          maxHeight: MediaQuery.sizeOf(context).height * 0.68,
-        ),
-        decoration: BoxDecoration(
-          color: pack.cardSurface,
-          borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
-          border: Border.all(color: pack.cardBorder, width: 0.6),
-        ),
-        child: SafeArea(
-          top: false,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              const SizedBox(height: 10),
-              Container(
-                width: 36,
-                height: 4,
-                decoration: BoxDecoration(
-                  color: pack.cardBorder,
-                  borderRadius: BorderRadius.circular(999),
+    return KeyboardAwareSheetWrapper(
+      theme: widget.theme,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 2, 16, 10),
+            child: OpticalSurfaceCard(
+              theme: widget.theme,
+              borderRadius: 12,
+              elevation: 0.15,
+              color: pack.canvasBase,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: TextField(
+                key: const Key('footprint_city_search_input'),
+                controller: _controller,
+                onChanged: (v) => setState(() => _query = v),
+                style: ThemeTypography.bodyStyle(
+                  color: pack.textPrimary,
+                  fontSize: 14,
+                ),
+                decoration: InputDecoration(
+                  border: InputBorder.none,
+                  hintText: '搜索城市、景点或国家（如 大理、京都、三亚）',
+                  hintStyle: ThemeTypography.metaStyle(
+                    color: pack.textSecondary,
+                    fontSize: 13,
+                  ),
+                  icon: Icon(
+                    Icons.search_rounded,
+                    size: 18,
+                    color: pack.textSecondary,
+                  ),
                 ),
               ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 10),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Text(
-                      '为这张回忆补选城市',
-                      style: ThemeTypography.sectionHeadingStyle(
-                        color: pack.textPrimary,
-                        fontSize: 16,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 12),
-                      decoration: BoxDecoration(
-                        color: pack.canvasBase,
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: pack.cardBorder, width: 0.6),
-                      ),
-                      child: TextField(
-                        key: const Key('footprint_city_search_input'),
-                        controller: _controller,
-                        onChanged: (v) => setState(() => _query = v),
-                        style: ThemeTypography.bodyStyle(
-                          color: pack.textPrimary,
-                          fontSize: 14,
-                        ),
-                        decoration: InputDecoration(
-                          border: InputBorder.none,
-                          hintText: '搜索城市、景点或国家（如 大理、京都、三亚）',
-                          hintStyle: ThemeTypography.metaStyle(
-                            color: pack.textSecondary,
-                            fontSize: 13,
-                          ),
-                          icon: Icon(
-                            Icons.search_rounded,
-                            size: 18,
-                            color: pack.textSecondary,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              Flexible(
-                child: BoundedLazyList(
-                  itemCount: matches.length,
-                  estimatedItemExtent: 46,
-                  verticalPadding: 16,
-                  child: ListView.separated(
-                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                    itemCount: matches.length,
-                    separatorBuilder: (_, _) =>
-                        Container(height: 0.6, color: pack.cardBorder),
-                    itemBuilder: (context, index) {
-                    final city = matches[index];
-                    return InkWell(
+            ),
+          ),
+          Flexible(
+            child: BoundedLazyList(
+              itemCount: matches.length,
+              estimatedItemExtent: 46,
+              verticalPadding: 16,
+              child: ListView.separated(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                itemCount: matches.length,
+                separatorBuilder: (_, _) =>
+                    Container(height: 0.6, color: pack.cardBorder),
+                itemBuilder: (context, index) {
+                  final city = matches[index];
+                  return Semantics(
+                    button: true,
+                    label: '选择城市 ${city.displayLabel}',
+                    child: InkWell(
                       key: Key('footprint_city_option_${city.name}'),
                       onTap: () => Navigator.of(context).pop(city),
                       child: Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 11),
+                        padding: const EdgeInsets.symmetric(vertical: 12),
                         child: Row(
                           children: <Widget>[
                             Icon(
@@ -1994,14 +1966,13 @@ class _CityPickerBottomSheetState extends State<_CityPickerBottomSheet> {
                           ],
                         ),
                       ),
-                    );
-                  },
-                ),
-                ),
+                    ),
+                  );
+                },
               ),
-            ],
+            ),
           ),
-        ),
+        ],
       ),
     );
   }

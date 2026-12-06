@@ -256,9 +256,12 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final screenWidth = MediaQuery.sizeOf(context).width;
+    final screenSize = MediaQuery.sizeOf(context);
+    final screenWidth = screenSize.width;
+    final screenHeight = screenSize.height;
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final reduceMotion = AppMotion.reduceMotionOf(context);
+    final bool isTabletSpread = screenWidth >= 600.0 && screenHeight >= 640.0;
     final bool isWide = screenWidth >= 520;
     final double maxContentWidth = isWide ? 560.0 : double.infinity;
 
@@ -288,6 +291,185 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
         lastChapterTag = photo.chapterTag;
         chapterStarts.add(i);
       }
+    }
+
+    // 宽屏/折叠屏展开态（>= 600dp）：呈现精装对开双栏画册排版（按章自动分行配对，零拉伸变形）。
+    if (isTabletSpread) {
+      final rows = <({AlbumDayChapter? dayHeader, int? legacyHeaderIdx, int leftIdx, int? rightIdx})>[];
+      var cursor = 0;
+      while (cursor < photos.length) {
+        final dayHeader = dayChapterStarts[cursor];
+        final int? legacyHeader =
+            dayHeader == null && chapterStarts.contains(cursor) ? cursor : null;
+        final int leftIdx = cursor;
+        int? rightIdx;
+        if (cursor + 1 < photos.length &&
+            !dayChapterStarts.containsKey(cursor + 1) &&
+            !chapterStarts.contains(cursor + 1)) {
+          rightIdx = cursor + 1;
+          cursor += 2;
+        } else {
+          cursor += 1;
+        }
+        rows.add((
+          dayHeader: dayHeader,
+          legacyHeaderIdx: legacyHeader,
+          leftIdx: leftIdx,
+          rightIdx: rightIdx,
+        ));
+      }
+
+      Widget buildSpreadCard(int i) {
+        final photo = photos[i];
+        final ratio = _aspectRatioForHint(photo.aspectHint).clamp(0.75, 1.5);
+        final isCover = photo.id == album.coverPhotoId;
+        final String frameIndexStr = (i + 1).toString().padLeft(2, '0');
+        final pack = theme.pack;
+        final provider = PhotoImageProviders.stillForTier(
+          photo.assetPath,
+          tier: PhotoDecodeTier.editorialCard,
+          logicalScreenWidth: (screenWidth.clamp(600.0, 960.0)) * 0.46,
+          devicePixelRatio: dpr,
+          isAnimated: photo.isAnimatedImage,
+          sha256: photo.sha256,
+        );
+        final String metaLine = photo.dateLabel.isNotEmpty
+            ? '${photo.dateLabel} · ${photo.timeLabel}${photo.location.isNotEmpty ? ' · ${photo.location}' : ''}'
+            : '${photo.timeLabel}${photo.location.isNotEmpty ? ' · ${photo.location}' : ''}';
+        return FramedPhotoShell(
+          theme: theme,
+          compact: false,
+          animateThemeTransition: false,
+          suppressShadow: true,
+          borderRadius: pack.cardRadius,
+          photoRadius: pack.photoRadius,
+          footer: Padding(
+            padding: const EdgeInsets.fromLTRB(14, 10, 14, 13),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Row(
+                  children: <Widget>[
+                    Text(
+                      frameIndexStr,
+                      style: ThemeTypography.numeralStyle(
+                        color: theme.accent,
+                        fontSize: 13.0,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        metaLine,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: ThemeTypography.monoMetaStyle(
+                          color: theme.textSecondary,
+                          fontSize: 11.2,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                if (photo.caption.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 6),
+                  Text(
+                    photo.caption,
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.bodyStyle(
+                      color: theme.textPrimary,
+                      fontSize: 13.5,
+                      height: 1.48,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          child: GalleryPhotoCard(
+            photo: photo,
+            provider: provider,
+            theme: theme,
+            lightweight: true,
+            suppressShadow: true,
+            imageAlignment: photo.smartAlignment,
+            sourceKey: keyForPhoto(photo.id),
+            hiddenPhotoIdListenable: hiddenSourcePhotoId,
+            borderRadius: pack.photoRadius,
+            aspectRatio: ratio,
+            selectionMode: isSelecting,
+            isSelected: selectedPhotoIds.contains(photo.id),
+            badgeText: isCover ? '封面' : null,
+            onTap: () => onPhotoTap(i),
+            onLongPress: () => onPhotoLongPress(photo),
+          ),
+        );
+      }
+
+      return SliverList.builder(
+        itemCount: rows.length,
+        itemBuilder: (context, rowIdx) {
+          final row = rows[rowIdx];
+          final int? legacyIdx = row.legacyHeaderIdx;
+          return Center(
+            key: ValueKey<String>('album_wide_spread_row_$rowIdx'),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 960.0),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  if (row.dayHeader != null)
+                    AlbumDayChapterHeader(
+                      chapter: row.dayHeader!,
+                      theme: theme,
+                      anchorKey: keyForChapter?.call(row.dayHeader!.dateKey),
+                      onEditTitle: onEditChapterTitle,
+                      horizontalPadding: 28,
+                      topPadding: rowIdx == 0 ? 18 : 26,
+                      bottomPadding: 12,
+                    )
+                  else if (legacyIdx != null)
+                    Padding(
+                      padding: EdgeInsets.fromLTRB(
+                        28,
+                        rowIdx == 0 ? 18 : 28,
+                        28,
+                        12,
+                      ),
+                      child: _DeskChapterHeading(
+                        eyebrow: photos[legacyIdx].chapterTag,
+                        quote: photos[legacyIdx].chapterNote.isNotEmpty
+                            ? photos[legacyIdx].chapterNote
+                            : photos[legacyIdx].caption,
+                        theme: theme,
+                      ),
+                    )
+                  else if (rowIdx == 0)
+                    const SizedBox(height: 18),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(28, 4, 28, 22),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Expanded(child: buildSpreadCard(row.leftIdx)),
+                        const SizedBox(width: 20),
+                        Expanded(
+                          child: row.rightIdx != null
+                              ? buildSpreadCard(row.rightIdx!)
+                              : const SizedBox.shrink(),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      );
     }
 
     return SliverList.builder(
@@ -403,6 +585,7 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
             theme: theme,
             lightweight: true,
             suppressShadow: true,
+            imageAlignment: photo.smartAlignment,
             sourceKey: keyForPhoto(photo.id),
             hiddenPhotoIdListenable: hiddenSourcePhotoId,
             borderRadius: pack.photoRadius,

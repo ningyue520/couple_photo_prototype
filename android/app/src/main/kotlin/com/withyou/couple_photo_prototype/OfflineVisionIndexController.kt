@@ -293,28 +293,51 @@ class OfflineVisionIndexController(
                 emptyList()
             }
 
-            val faceCount = try {
-                val faces = Tasks.await(detector.process(inputImage), MLKIT_TASK_TIMEOUT_SEC, TimeUnit.SECONDS)
-                faces.size
+            val faces = try {
+                Tasks.await(detector.process(inputImage), MLKIT_TASK_TIMEOUT_SEC, TimeUnit.SECONDS)
             } catch (error: Throwable) {
                 if (isFatalMlKitUnavailableError(error)) {
                     mlKitSupported = false
                     return skippedPayload(item.photoId)
                 }
-                0
+                emptyList()
             }
+            val faceCount = faces.size
+            val uprightWidth = if (decoded.rotationDegrees == 90 || decoded.rotationDegrees == 270) {
+                bitmap.height
+            } else {
+                bitmap.width
+            }
+            val uprightHeight = if (decoded.rotationDegrees == 90 || decoded.rotationDegrees == 270) {
+                bitmap.width
+            } else {
+                bitmap.height
+            }
+            val faceFocus = VisionLabelMapper.computeFaceFocusAnchor(
+                boxes = faces.map { face ->
+                    val b = face.boundingBox
+                    VisionLabelMapper.FaceBox(b.left, b.top, b.right, b.bottom)
+                },
+                imageWidth = uprightWidth,
+                imageHeight = uprightHeight,
+            )
 
             val autoTags = VisionLabelMapper.mapLabelsToClusterTags(
                 labels = rawLabels,
                 faceCount = faceCount,
                 confidenceThreshold = VisionLabelMapper.DEFAULT_CONFIDENCE_THRESHOLD,
             )
-            return mapOf(
+            val resultMap = linkedMapOf<String, Any>(
                 "photoId" to item.photoId,
                 "autoTags" to autoTags,
                 "faceCount" to faceCount,
                 "skipped" to false,
             )
+            if (faceFocus != null) {
+                resultMap["focusX"] = faceFocus.focusX
+                resultMap["focusY"] = faceFocus.focusY
+            }
+            return resultMap
         } catch (error: Throwable) {
             if (isFatalMlKitUnavailableError(error)) {
                 mlKitSupported = false

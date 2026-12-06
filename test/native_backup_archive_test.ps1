@@ -1,8 +1,10 @@
 ﻿$ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+$backupPolicySource = Join-Path $root 'android/app/src/main/kotlin/com/withyou/couple_photo_prototype/BackupArchivePolicy.kt'
 $backupSource = Join-Path $root 'android/app/src/main/kotlin/com/withyou/couple_photo_prototype/BackupArchiveController.kt'
 $parserSource = Join-Path $root 'android/app/src/main/kotlin/com/withyou/couple_photo_prototype/MotionPhotoParser.kt'
 $errorClassifierSource = Join-Path $root 'android/app/src/main/kotlin/com/withyou/couple_photo_prototype/ErrorClassifier.kt'
+if (!(Test-Path $backupPolicySource)) { throw "BackupArchivePolicy.kt not found at $backupPolicySource" }
 if (!(Test-Path $backupSource)) { throw "BackupArchiveController.kt not found at $backupSource" }
 if (!(Test-Path $parserSource)) { throw "MotionPhotoParser.kt not found at $parserSource" }
 if (!(Test-Path $errorClassifierSource)) { throw "ErrorClassifier.kt not found at $errorClassifierSource" }
@@ -1047,7 +1049,7 @@ object BackupArchiveTest {
     [IO.File]::WriteAllText($testKt, $testSource, [Text.UTF8Encoding]::new($false))
 
     $classesDir = Join-Path $temp 'classes'
-    $compileArgs = @('-cp', $compiler, 'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler', '-no-stdlib', '-no-reflect', '-classpath', $stdlib, '-d', $classesDir, $jsonStubKt) + $stubFiles + @($errorClassifierSource, $parserSource, $backupSource, $testKt)
+    $compileArgs = @('-cp', $compiler, 'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler', '-no-stdlib', '-no-reflect', '-classpath', $stdlib, '-d', $classesDir, $jsonStubKt) + $stubFiles + @($errorClassifierSource, $parserSource, $backupPolicySource, $backupSource, $testKt)
     & java @compileArgs
     if ($LASTEXITCODE -ne 0) { throw 'Kotlin compilation failed' }
 

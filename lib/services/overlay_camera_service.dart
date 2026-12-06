@@ -226,6 +226,89 @@ class CameraTransformEvent {
   }
 }
 
+/// 相机硬件能力快照（变焦范围、曝光补偿步长与 EV 区间）。
+@immutable
+class CameraCapabilities {
+  const CameraCapabilities({
+    this.minZoom = 0.5,
+    this.maxZoom = 4.0,
+    this.zoomRatio = 1.0,
+    this.exposureSupported = true,
+    this.minExposureIndex = -12,
+    this.maxExposureIndex = 12,
+    this.exposureIndex = 0,
+    this.exposureStep = 1 / 6,
+    this.minEv = -2.0,
+    this.maxEv = 2.0,
+    this.ev = 0.0,
+    this.hasFlash = false,
+  });
+
+  static const CameraCapabilities defaults = CameraCapabilities();
+
+  final double minZoom;
+  final double maxZoom;
+  final double zoomRatio;
+  final bool exposureSupported;
+  final int minExposureIndex;
+  final int maxExposureIndex;
+  final int exposureIndex;
+  final double exposureStep;
+  final double minEv;
+  final double maxEv;
+  final double ev;
+  final bool hasFlash;
+
+  static CameraCapabilities fromRaw(Object? raw) {
+    if (raw is! Map) return defaults;
+    final minZoom = _safeDouble(raw['minZoom'], fallback: 1.0, min: 0.4);
+    final maxZoom = _safeDouble(raw['maxZoom'], fallback: 4.0, min: minZoom);
+    final zoomRatio = _safeDouble(
+      raw['zoomRatio'],
+      fallback: 1.0,
+      min: minZoom,
+    ).clamp(minZoom, maxZoom);
+    final minIndex = _safeInt(raw['minExposureIndex'], fallback: -12);
+    final maxIndex = _safeInt(
+      raw['maxExposureIndex'],
+      fallback: 12,
+      min: minIndex,
+    );
+    final expIndex = _safeInt(raw['exposureIndex'], fallback: 0).clamp(
+      minIndex,
+      maxIndex,
+    );
+    final step = _safeDouble(raw['exposureStep'], fallback: 1 / 6, min: 0.01);
+    final double rawMinEv = raw['minEv'] is num && (raw['minEv'] as num).isFinite
+        ? (raw['minEv'] as num).toDouble()
+        : (minIndex * step);
+    final double rawMaxEv = raw['maxEv'] is num && (raw['maxEv'] as num).isFinite
+        ? (raw['maxEv'] as num).toDouble()
+        : (maxIndex * step);
+    final double safeMinEv = rawMinEv <= rawMaxEv ? rawMinEv : -2.0;
+    final double safeMaxEv = rawMaxEv >= safeMinEv ? rawMaxEv : 2.0;
+    final double rawEv = raw['ev'] is num && (raw['ev'] as num).isFinite
+        ? (raw['ev'] as num).toDouble()
+        : (expIndex * step);
+    return CameraCapabilities(
+      minZoom: minZoom,
+      maxZoom: maxZoom,
+      zoomRatio: zoomRatio,
+      exposureSupported: raw['exposureSupported'] is bool
+          ? raw['exposureSupported'] as bool
+          : (maxIndex > minIndex),
+      minExposureIndex: minIndex,
+      maxExposureIndex: maxIndex,
+      exposureIndex: expIndex,
+      exposureStep: step,
+      minEv: safeMinEv,
+      maxEv: safeMaxEv,
+      ev: rawEv.clamp(safeMinEv, safeMaxEv),
+      hasFlash: raw['hasFlash'] == true,
+    );
+  }
+}
+
 /// 叠影相机拍照落盘结果。
 @immutable
 class CameraCaptureResult {
@@ -433,10 +516,101 @@ class OverlayCameraService {
     return _invokeOkBool('setFlashMode', <String, dynamic>{'mode': normalized});
   }
 
-  /// 设置线性变焦倍率。
+  /// 设置线性变焦倍率（旧接口保持向下兼容）。
   Future<bool> setZoom({required double ratio}) async {
     if (!ratio.isFinite || ratio <= 0) return false;
     return _invokeOkBool('setZoom', <String, dynamic>{'ratio': ratio});
+  }
+
+  /// V10.0 设置平滑变焦倍率，返回硬件钳制后的实际倍率。
+  Future<({bool ok, double zoomRatio, double minZoom, double maxZoom})>
+  setZoomRatio({required double ratio}) async {
+    if (!ratio.isFinite || ratio <= 0) {
+      return (ok: false, zoomRatio: 1.0, minZoom: 1.0, maxZoom: 4.0);
+    }
+    try {
+      final raw = await _channel.invokeMethod<Object?>(
+        'setZoomRatio',
+        <String, dynamic>{'ratio': ratio},
+      );
+      if (raw is Map) {
+        final ok = raw['ok'] == true;
+        final minZ = _safeDouble(raw['minZoom'], fallback: 0.5, min: 0.4);
+        final maxZ = _safeDouble(raw['maxZoom'], fallback: 4.0, min: minZ);
+        final applied = _safeDouble(
+          raw['zoomRatio'],
+          fallback: ratio,
+          min: minZ,
+        ).clamp(minZ, maxZ);
+        return (ok: ok, zoomRatio: applied, minZoom: minZ, maxZoom: maxZ);
+      }
+      if (raw is bool) {
+        return (ok: raw, zoomRatio: ratio, minZoom: 0.5, maxZoom: 4.0);
+      }
+      return (ok: false, zoomRatio: ratio, minZoom: 0.5, maxZoom: 4.0);
+    } on MissingPluginException {
+      final ok = await setZoom(ratio: ratio);
+      return (ok: ok, zoomRatio: ratio, minZoom: 0.5, maxZoom: 4.0);
+    } on PlatformException {
+      return (ok: false, zoomRatio: ratio, minZoom: 0.5, maxZoom: 4.0);
+    } on TypeError {
+      return (ok: false, zoomRatio: ratio, minZoom: 0.5, maxZoom: 4.0);
+    }
+  }
+
+  /// V10.0 设置相机曝光补偿（支持传入 EV 浮点值或离散硬件 index）。
+  Future<({bool ok, double ev, int index})> setExposureCompensation({
+    double? ev,
+    int? index,
+  }) async {
+    final Map<String, dynamic> args = <String, dynamic>{};
+    if (ev != null && ev.isFinite) {
+      args['ev'] = ev;
+    } else if (index != null) {
+      args['index'] = index;
+    } else {
+      return (ok: false, ev: 0.0, index: 0);
+    }
+    try {
+      final raw = await _channel.invokeMethod<Object?>(
+        'setExposureCompensation',
+        args,
+      );
+      if (raw is Map) {
+        final ok = raw['ok'] == true;
+        final appliedEv = raw['ev'] is num && (raw['ev'] as num).isFinite
+            ? (raw['ev'] as num).toDouble()
+            : (ev ?? 0.0);
+        final appliedIdx = _safeInt(raw['index'], fallback: index ?? 0);
+        return (ok: ok, ev: appliedEv, index: appliedIdx);
+      }
+      if (raw is bool) {
+        return (ok: raw, ev: ev ?? 0.0, index: index ?? 0);
+      }
+      return (ok: false, ev: ev ?? 0.0, index: index ?? 0);
+    } on MissingPluginException {
+      return (ok: false, ev: ev ?? 0.0, index: index ?? 0);
+    } on PlatformException {
+      return (ok: false, ev: ev ?? 0.0, index: index ?? 0);
+    } on TypeError {
+      return (ok: false, ev: ev ?? 0.0, index: index ?? 0);
+    }
+  }
+
+  /// V10.0 查询当前相机的变焦与曝光硬件能力。
+  Future<CameraCapabilities> getCameraCapabilities() async {
+    try {
+      final raw = await _channel.invokeMethod<Object?>(
+        'getCameraCapabilities',
+      );
+      return CameraCapabilities.fromRaw(raw);
+    } on MissingPluginException {
+      return CameraCapabilities.defaults;
+    } on PlatformException {
+      return CameraCapabilities.defaults;
+    } on TypeError {
+      return CameraCapabilities.defaults;
+    }
   }
 
   /// 点按对焦与测光（归一化坐标 `0.0–1.0`）。

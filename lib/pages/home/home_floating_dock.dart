@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../theme/app_motion.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/theme_typography.dart';
+import '../../widgets/gallery_modal_sheet.dart';
 import '../../widgets/glass_toast.dart';
 import '../../widgets/optical_surface_card.dart';
 import '../../widgets/spring_pressable.dart';
@@ -24,6 +25,7 @@ class HomeFloatingDock extends StatefulWidget {
     required this.dimmed,
     required this.onSelectTab,
     required this.onPlusPressed,
+    this.onActiveTabDoubleTap,
   });
 
   final AdaptivePhotoTheme theme;
@@ -32,6 +34,9 @@ class HomeFloatingDock extends StatefulWidget {
   final bool dimmed;
   final ValueChanged<HomeTab> onSelectTab;
   final VoidCallback onPlusPressed;
+
+  /// 双击当前高亮 Tab 时触发（用于当前页面列表临界阻尼丝滑回顶）。
+  final ValueChanged<HomeTab>? onActiveTabDoubleTap;
 
   @override
   State<HomeFloatingDock> createState() => _HomeFloatingDockState();
@@ -71,6 +76,31 @@ class _HomeFloatingDockState extends State<HomeFloatingDock>
   );
 
   late final AnimationController _pillCtrl;
+  HomeTab? _lastActiveTabTapped;
+  DateTime? _lastActiveTabTapAt;
+
+  void _handleTabTap(HomeTab tab) {
+    if (widget.activeTab != tab) {
+      _lastActiveTabTapped = null;
+      _lastActiveTabTapAt = null;
+      V3HapticsBridge.trigger('light_tap');
+      widget.onSelectTab(tab);
+      return;
+    }
+    final now = DateTime.now();
+    if (_lastActiveTabTapped == tab &&
+        _lastActiveTabTapAt != null &&
+        now.difference(_lastActiveTabTapAt!) <=
+            const Duration(milliseconds: 460)) {
+      _lastActiveTabTapped = null;
+      _lastActiveTabTapAt = null;
+      V3HapticsBridge.trigger('light_tap');
+      widget.onActiveTabDoubleTap?.call(tab);
+    } else {
+      _lastActiveTabTapped = tab;
+      _lastActiveTabTapAt = now;
+    }
+  }
 
   static int _indexForTab(HomeTab tab) => switch (tab) {
     HomeTab.albums => 0,
@@ -288,7 +318,7 @@ class _HomeFloatingDockState extends State<HomeFloatingDock>
                       highlightProgress:
                           (1.0 - (pos - i).abs()).clamp(0.0, 1.0),
                       theme: theme,
-                      onTap: () => widget.onSelectTab(_tabs[i].tab),
+                      onTap: () => _handleTabTap(_tabs[i].tab),
                     ),
                   ],
                 ],
@@ -319,7 +349,7 @@ class _HomeFloatingDockState extends State<HomeFloatingDock>
           theme: theme,
           pillRadius: innerRadius,
           switchDuration: switchDuration,
-          onTap: () => widget.onSelectTab(spec.tab),
+          onTap: () => _handleTabTap(spec.tab),
         ),
       );
     }
@@ -384,12 +414,7 @@ class _SlidingDockTabSlot extends StatelessWidget {
       label: spec.label,
       excludeSemantics: true,
       child: SpringPressable(
-        onTap: () {
-          if (!selected) {
-            V3HapticsBridge.trigger('light_tap');
-            onTap();
-          }
-        },
+        onTap: onTap,
         borderRadius: pillRadius,
         rippleColor: theme.accent,
         child: SizedBox(
@@ -458,12 +483,7 @@ class _NarrowDockTabButton extends StatelessWidget {
       label: spec.label,
       excludeSemantics: true,
       child: SpringPressable(
-        onTap: () {
-          if (!active) {
-            V3HapticsBridge.trigger('light_tap');
-            onTap();
-          }
-        },
+        onTap: onTap,
         borderRadius: pillRadius,
         rippleColor: theme.accent,
         child: TweenAnimationBuilder<double>(
@@ -568,157 +588,126 @@ class HomeTimelineSelectionBar extends StatelessWidget {
     final bool canCompare = selectedCount == 2 && onComparePressed != null;
     final bool hasSelection = selectedCount > 0;
 
-    final action = await showModalBottomSheet<String>(
+    final action = await showGalleryModalSheet<String>(
       context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
+      theme: theme,
+      sheetKey: const Key('timeline_selection_more_sheet'),
+      maxHeightFactor: 0.70,
+      contentPadding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
       builder: (sheetCtx) {
-        final maxSheetHeight =
-            (MediaQuery.sizeOf(sheetCtx).height * 0.85).clamp(220.0, 440.0);
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxHeight: maxSheetHeight),
-              child: Container(
-                key: const Key('timeline_selection_more_sheet'),
-                padding: const EdgeInsets.symmetric(vertical: 8),
-                decoration: BoxDecoration(
-                  color: theme.paperFrameBg,
-                  borderRadius: BorderRadius.circular(24),
-                  border: Border.all(
-                    color: theme.cardBorderColor,
-                    width: theme.cardBorderWidth,
+        return SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              if (onComparePressed != null) ...<Widget>[
+                ListTile(
+                  key: const Key('timeline_compare_btn'),
+                  leading: Icon(
+                    Icons.compare_rounded,
+                    color: canCompare
+                        ? theme.accent
+                        : theme.textSecondary.withValues(alpha: 0.48),
                   ),
-                  boxShadow: <BoxShadow>[
-                    BoxShadow(
-                      color: theme.subtleShadowColor,
-                      blurRadius: 24,
-                      offset: const Offset(0, 8),
-                    ),
-                  ],
-                ),
-                child: Material(
-                  type: MaterialType.transparency,
-                  child: SingleChildScrollView(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: <Widget>[
-                        if (onComparePressed != null) ...<Widget>[
-                          ListTile(
-                            key: const Key('timeline_compare_btn'),
-                            leading: Icon(
-                              Icons.compare_rounded,
-                              color: canCompare
-                                  ? theme.accent
-                                  : theme.textSecondary.withValues(alpha: 0.48),
-                            ),
-                            title: Text(
-                              '双图对比',
-                              style: TextStyle(
-                                color: canCompare
-                                    ? theme.textPrimary
-                                    : theme.textSecondary
-                                        .withValues(alpha: 0.55),
-                                fontWeight: canCompare
-                                    ? FontWeight.w600
-                                    : FontWeight.w400,
-                              ),
-                            ),
-                            subtitle: Text(
-                              canCompare
-                                  ? '同步 5× 放大对比所选 2 张照片'
-                                  : '请正好选中 2 张照片以开启对比',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: theme.textSecondary,
-                              ),
-                            ),
-                            onTap: () => Navigator.of(sheetCtx).pop(
-                              canCompare ? 'compare' : 'compare_disabled',
-                            ),
-                          ),
-                          if (onBatchEditPressed != null ||
-                              onMoveToVaultPressed != null)
-                            Divider(height: 1, color: theme.dividerColor),
-                        ],
-                        if (onBatchEditPressed != null) ...<Widget>[
-                          ListTile(
-                            key: const Key('timeline_batch_edit_tile'),
-                            leading: Icon(
-                              Icons.edit_note_rounded,
-                              color: hasSelection
-                                  ? theme.accent
-                                  : theme.textSecondary.withValues(alpha: 0.48),
-                            ),
-                            title: Text(
-                              '批量整理',
-                              style: TextStyle(
-                                color: hasSelection
-                                    ? theme.textPrimary
-                                    : theme.textSecondary
-                                        .withValues(alpha: 0.55),
-                              ),
-                            ),
-                            subtitle: Text(
-                              hasSelection
-                                  ? '统一修改所选 $selectedCount 张照片的地点与日期'
-                                  : '请先选中至少 1 张照片',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: theme.textSecondary,
-                              ),
-                            ),
-                            onTap: () => Navigator.of(sheetCtx).pop(
-                              hasSelection ? 'batch_edit' : 'none_selected',
-                            ),
-                          ),
-                          if (onMoveToVaultPressed != null)
-                            Divider(height: 1, color: theme.dividerColor),
-                        ],
-                        if (onMoveToVaultPressed != null)
-                          ListTile(
-                            key: const Key('timeline_vault_btn'),
-                            leading: Icon(
-                              Icons.lock_outline_rounded,
-                              color: hasSelection
-                                  ? theme.accent
-                                  : theme.textSecondary.withValues(alpha: 0.48),
-                            ),
-                            title: Text(
-                              '移入隐私暗室',
-                              style: TextStyle(
-                                color: hasSelection
-                                    ? theme.textPrimary
-                                    : theme.textSecondary
-                                        .withValues(alpha: 0.55),
-                              ),
-                            ),
-                            subtitle: Text(
-                              hasSelection
-                                  ? '硬件级加密迁移所选 $selectedCount 张照片'
-                                  : '请先选中至少 1 张照片',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: theme.textSecondary,
-                              ),
-                            ),
-                            onTap: () => Navigator.of(sheetCtx).pop(
-                              hasSelection ? 'vault' : 'none_selected',
-                            ),
-                          ),
-                      ],
+                  title: Text(
+                    '双图对比',
+                    style: ThemeTypography.bodyStyle(
+                      color: canCompare
+                          ? theme.textPrimary
+                          : theme.textSecondary.withValues(alpha: 0.55),
+                      fontSize: 14.5,
+                      fontWeight: canCompare
+                          ? FontWeight.w600
+                          : FontWeight.w400,
                     ),
                   ),
+                  subtitle: Text(
+                    canCompare
+                        ? '同步 5× 放大对比所选 2 张照片'
+                        : '请正好选中 2 张照片以开启对比',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.metaStyle(
+                      fontSize: 12,
+                      color: theme.textSecondary,
+                    ),
+                  ),
+                  onTap: () => Navigator.of(sheetCtx).pop(
+                    canCompare ? 'compare' : 'compare_disabled',
+                  ),
                 ),
-              ),
-            ),
+                if (onBatchEditPressed != null || onMoveToVaultPressed != null)
+                  Divider(height: 1, color: theme.dividerColor),
+              ],
+              if (onBatchEditPressed != null) ...<Widget>[
+                ListTile(
+                  key: const Key('timeline_batch_edit_tile'),
+                  leading: Icon(
+                    Icons.edit_note_rounded,
+                    color: hasSelection
+                        ? theme.accent
+                        : theme.textSecondary.withValues(alpha: 0.48),
+                  ),
+                  title: Text(
+                    '批量整理',
+                    style: ThemeTypography.bodyStyle(
+                      color: hasSelection
+                          ? theme.textPrimary
+                          : theme.textSecondary.withValues(alpha: 0.55),
+                      fontSize: 14.5,
+                    ),
+                  ),
+                  subtitle: Text(
+                    hasSelection
+                        ? '统一修改所选 $selectedCount 张照片的地点与日期'
+                        : '请先选中至少 1 张照片',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.metaStyle(
+                      fontSize: 12,
+                      color: theme.textSecondary,
+                    ),
+                  ),
+                  onTap: () => Navigator.of(sheetCtx).pop(
+                    hasSelection ? 'batch_edit' : 'none_selected',
+                  ),
+                ),
+                if (onMoveToVaultPressed != null)
+                  Divider(height: 1, color: theme.dividerColor),
+              ],
+              if (onMoveToVaultPressed != null)
+                ListTile(
+                  key: const Key('timeline_vault_btn'),
+                  leading: Icon(
+                    Icons.lock_outline_rounded,
+                    color: hasSelection
+                        ? theme.accent
+                        : theme.textSecondary.withValues(alpha: 0.48),
+                  ),
+                  title: Text(
+                    '移入隐私暗室',
+                    style: ThemeTypography.bodyStyle(
+                      color: hasSelection
+                          ? theme.textPrimary
+                          : theme.textSecondary.withValues(alpha: 0.55),
+                      fontSize: 14.5,
+                    ),
+                  ),
+                  subtitle: Text(
+                    hasSelection
+                        ? '硬件级加密迁移所选 $selectedCount 张照片'
+                        : '请先选中至少 1 张照片',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.metaStyle(
+                      fontSize: 12,
+                      color: theme.textSecondary,
+                    ),
+                  ),
+                  onTap: () => Navigator.of(sheetCtx).pop(
+                    hasSelection ? 'vault' : 'none_selected',
+                  ),
+                ),
+            ],
           ),
         );
       },

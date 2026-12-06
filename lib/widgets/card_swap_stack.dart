@@ -146,6 +146,7 @@ class _CardSwapStackState extends State<CardSwapStack>
           sha256: photo.sha256,
         ),
         fit: BoxFit.cover,
+        alignment: photo.smartAlignment,
         gaplessPlayback: true,
       );
       return RepaintBoundary(

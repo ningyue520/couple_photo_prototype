@@ -9,12 +9,16 @@ import '../services/album_library_store.dart';
 import '../services/burst_similarity_helper.dart';
 import '../services/diagnostic_log_service.dart';
 import '../services/memory_interaction_store.dart';
+import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
 import '../widgets/framed_photo_shell.dart';
+import '../widgets/gallery_modal_sheet.dart';
+import '../widgets/gallery_page_route.dart';
 import '../widgets/glass_toast.dart';
+import '../widgets/optical_surface_card.dart';
 import '../widgets/spring_pressable.dart';
 import '../widgets/surface_texture_layer.dart';
 import 'photo_compare_page.dart';
@@ -91,10 +95,11 @@ class _QuickTriagePageState extends State<QuickTriagePage>
   late int _currentIndex;
   final Set<String> _pendingDeleteIds = <String>{};
   final Set<String> _preEliminatedIds = <String>{};
-  final Set<String> _precachedIds = <String>{};
+  final Set<String> _precachedKeys = <String>{};
   final Map<String, int> _pendingHeartAdds = <String, int>{};
   final List<_TriageStep> _undoStack = <_TriageStep>[];
 
+  Set<String> _burstBestFrameIds = const <String>{};
   PhotoItem? _similarCandidate;
   bool _isAnimatingOut = false;
   bool _isCommittingExit = false;
@@ -102,6 +107,43 @@ class _QuickTriagePageState extends State<QuickTriagePage>
   bool _autoPromptedFinishSheet = false;
   bool _didInitialPrecache = false;
   bool _heartsCommitted = false;
+
+  // 高频推进热路径缓存：主题与未变静态子树按引用复用，命中 Flutter Element identical O(1) 短路。
+  AlbumModel? _cachedThemeAlbum;
+  GalleryThemeId? _cachedThemeId;
+  bool? _cachedThemeAmbientTint;
+  AdaptivePhotoTheme? _cachedTheme;
+
+  AdaptivePhotoTheme? _cachedOverlayStyleTheme;
+  SystemUiOverlayStyle? _cachedOverlayStyle;
+
+  AdaptivePhotoTheme? _cachedTextureTheme;
+  Widget? _cachedTextureLayer;
+
+  AdaptivePhotoTheme? _cachedCloseTheme;
+  bool? _cachedCloseCompact;
+  Widget? _cachedCloseButton;
+
+  String? _cachedTitleText;
+  AdaptivePhotoTheme? _cachedTitleTheme;
+  bool? _cachedTitleCompact;
+  Widget? _cachedTitleWidget;
+
+  AdaptivePhotoTheme? _cachedBurstBadgeTheme;
+  Widget? _cachedBurstBestBadge;
+
+  AdaptivePhotoTheme? _cachedCompareTheme;
+  bool? _cachedCompareCompact;
+  Widget? _cachedCompareCapsule;
+
+  AdaptivePhotoTheme? _cachedDockTheme;
+  bool? _cachedDockCompact;
+  bool? _cachedDockFinished;
+  bool? _cachedDockCanUndo;
+  Widget? _cachedActionDock;
+
+  // 背景叠卡轻量缓存（容量上限 4），当 depth=2 推进到 depth=1 时命中 identical 零重建短路。
+  final Map<String, Widget> _bgCardCache = <String, Widget>{};
 
   @override
   void initState() {
@@ -119,6 +161,7 @@ class _QuickTriagePageState extends State<QuickTriagePage>
     _cardAnimCtrl.addListener(_onCardAnimTick);
     _cardAnimCtrl.addStatusListener(_onCardAnimStatus);
 
+    _recomputeBurstRecommendations();
     _recomputeSimilarCandidate();
   }
 
@@ -144,15 +187,33 @@ class _QuickTriagePageState extends State<QuickTriagePage>
           : widget.initialIndex.clamp(0, _photos.length - 1);
       _pendingDeleteIds.clear();
       _preEliminatedIds.clear();
-      _precachedIds.clear();
+      _precachedKeys.clear();
       _pendingHeartAdds.clear();
       _undoStack.clear();
+      _bgCardCache.clear();
       _autoPromptedFinishSheet = false;
       _heartsCommitted = false;
       _dragOffset.value = Offset.zero;
+      _recomputeBurstRecommendations();
       _recomputeSimilarCandidate();
       _precacheUpcoming();
     }
+  }
+
+  void _recomputeBurstRecommendations() {
+    final groups = BurstSimilarityHelper.groupBurstRuns(_photos);
+    if (groups.isEmpty) {
+      _burstBestFrameIds = const <String>{};
+      return;
+    }
+    final bestIds = <String>{};
+    for (final group in groups) {
+      final best = BurstSimilarityHelper.pickBestFrameInBurst(group);
+      if (best != null) {
+        bestIds.add(best.id);
+      }
+    }
+    _burstBestFrameIds = Set<String>.unmodifiable(bestIds);
   }
 
   @override
@@ -222,7 +283,8 @@ class _QuickTriagePageState extends State<QuickTriagePage>
     while (cursor < _photos.length && cachedCount < 2) {
       final photo = _photos[cursor];
       cachedCount++;
-      if (_precachedIds.add(photo.id)) {
+      final cacheKey = '${photo.assetPath}|${photo.sha256 ?? ''}';
+      if (_precachedKeys.add(cacheKey)) {
         final provider = PhotoImageProviders.stillForTier(
           photo.assetPath,
           tier: PhotoDecodeTier.editorialCard,
@@ -247,6 +309,9 @@ class _QuickTriagePageState extends State<QuickTriagePage>
       math.max(0, _photos.length - _preEliminatedIds.length);
 
   int get _reviewedCount {
+    if (_preEliminatedIds.isEmpty) {
+      return _currentIndex < _photos.length ? _currentIndex : _photos.length;
+    }
     var reviewed = 0;
     for (var i = 0; i < _currentIndex && i < _photos.length; i++) {
       if (!_preEliminatedIds.contains(_photos[i].id)) {
@@ -314,18 +379,18 @@ class _QuickTriagePageState extends State<QuickTriagePage>
   }
 
   void _springBackToCenter() {
-    final bool reduceMotion = MediaQuery.disableAnimationsOf(context);
+    final bool reduceMotion = AppMotion.reduceMotionOf(context);
     if (reduceMotion) {
       _dragOffset.value = Offset.zero;
       return;
     }
     _cardAnimCtrl.stop();
-    _cardAnimCtrl.duration = const Duration(milliseconds: 180);
+    _cardAnimCtrl.duration = AppMotion.quickSwitch;
     _cardOffsetAnim = Tween<Offset>(
       begin: _dragOffset.value,
       end: Offset.zero,
     ).animate(
-      CurvedAnimation(parent: _cardAnimCtrl, curve: Curves.easeOutCubic),
+      CurvedAnimation(parent: _cardAnimCtrl, curve: AppMotion.switchCurve),
     );
     _onCardAnimDone = () {
       _dragOffset.value = Offset.zero;
@@ -476,7 +541,7 @@ class _QuickTriagePageState extends State<QuickTriagePage>
     V3HapticsBridge.trigger('light_tap');
 
     await Navigator.of(context).push<PhotoItem?>(
-      MaterialPageRoute<PhotoItem?>(
+      GalleryPageRoute<PhotoItem?>(
         builder: (_) => PhotoComparePage(
           photoA: current,
           photoB: similar,
@@ -581,31 +646,20 @@ class _QuickTriagePageState extends State<QuickTriagePage>
     final int pendingCount = _pendingDeleteIds.length;
     final int estimatedBytes = _estimatePendingDeleteBytes();
 
-    final choice = await showModalBottomSheet<String>(
+    final choice = await showGalleryModalSheet<String>(
       context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
+      theme: theme,
+      sheetKey: const Key('triage_exit_confirm_sheet'),
+      maxHeightFactor: 0.78,
+      contentPadding: const EdgeInsets.fromLTRB(20, 6, 20, 18),
       builder: (sheetCtx) {
-        final double maxSheetHeight =
-            (MediaQuery.sizeOf(sheetCtx).height * 0.85).clamp(240.0, 520.0);
         return MediaQuery.withClampedTextScaling(
           maxScaleFactor: 1.2,
-          child: SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-              child: ConstrainedBox(
-                constraints: BoxConstraints(maxHeight: maxSheetHeight),
-                child: _buildPureSurface(
-                  key: const Key('triage_exit_confirm_sheet'),
-                  theme: theme,
-                  fillColor: theme.paperFrameBg,
-                  borderRadius: 24,
-                  padding: const EdgeInsets.fromLTRB(20, 18, 20, 18),
-                  child: SingleChildScrollView(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: <Widget>[
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
                         Row(
                           children: <Widget>[
                             Container(
@@ -753,10 +807,6 @@ class _QuickTriagePageState extends State<QuickTriagePage>
                         ),
                       ],
                     ),
-                  ),
-                ),
-              ),
-            ),
           ),
         );
       },
@@ -818,17 +868,109 @@ class _QuickTriagePageState extends State<QuickTriagePage>
     final album = widget.libraryStore.albumById(widget.albumId);
     final GalleryThemeId effectiveThemeId =
         widget.libraryStore.effectiveGalleryTheme();
-    if (album != null) {
-      return AdaptivePhotoTheme.fromAlbumWithPack(
-        album,
-        themeId: effectiveThemeId,
-        ambientTintEnabled: widget.libraryStore.ambientTintEnabled,
-      );
+    final bool ambientTint = widget.libraryStore.ambientTintEnabled;
+    if (_cachedTheme != null &&
+        identical(_cachedThemeAlbum, album) &&
+        _cachedThemeId == effectiveThemeId &&
+        _cachedThemeAmbientTint == ambientTint) {
+      return _cachedTheme!;
     }
-    return AdaptivePhotoTheme.fromGalleryTheme(
-      themeId: effectiveThemeId,
-      ambientTintEnabled: widget.libraryStore.ambientTintEnabled,
+    final AdaptivePhotoTheme resolved = album != null
+        ? AdaptivePhotoTheme.fromAlbumWithPack(
+            album,
+            themeId: effectiveThemeId,
+            ambientTintEnabled: ambientTint,
+          )
+        : AdaptivePhotoTheme.fromGalleryTheme(
+            themeId: effectiveThemeId,
+            ambientTintEnabled: ambientTint,
+          );
+    _cachedThemeAlbum = album;
+    _cachedThemeId = effectiveThemeId;
+    _cachedThemeAmbientTint = ambientTint;
+    _cachedTheme = resolved;
+    return resolved;
+  }
+
+  SystemUiOverlayStyle _resolveOverlayStyle(AdaptivePhotoTheme theme) {
+    if (_cachedOverlayStyle != null &&
+        identical(_cachedOverlayStyleTheme, theme)) {
+      return _cachedOverlayStyle!;
+    }
+    _cachedOverlayStyleTheme = theme;
+    _cachedOverlayStyle = SystemUiOverlayStyle(
+      statusBarColor: Colors.transparent,
+      statusBarIconBrightness: theme.isLight
+          ? Brightness.dark
+          : Brightness.light,
+      statusBarBrightness: theme.isLight
+          ? Brightness.light
+          : Brightness.dark,
+      systemNavigationBarColor: theme.pack.canvasBase,
+      systemNavigationBarIconBrightness: theme.isLight
+          ? Brightness.dark
+          : Brightness.light,
     );
+    return _cachedOverlayStyle!;
+  }
+
+  Widget _resolveBurstBestBadge(AdaptivePhotoTheme theme) {
+    if (_cachedBurstBestBadge != null &&
+        identical(_cachedBurstBadgeTheme, theme)) {
+      return _cachedBurstBestBadge!;
+    }
+    _cachedBurstBadgeTheme = theme;
+    _cachedBurstBestBadge = Positioned(
+      top: 10,
+      right: 10,
+      child: Container(
+        key: const Key('triage_burst_best_badge'),
+        padding: const EdgeInsets.symmetric(
+          horizontal: 9,
+          vertical: 4.5,
+        ),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(999),
+          color: theme.paperFrameBg.withValues(alpha: 0.92),
+          border: Border.all(
+            color: theme.accent.withValues(alpha: 0.55),
+            width: 0.8,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(
+              Icons.auto_awesome_rounded,
+              size: 12.5,
+              color: theme.accent,
+            ),
+            const SizedBox(width: 4),
+            Text(
+              '清晰最佳帧',
+              semanticsLabel: '连拍清晰最佳帧推荐',
+              style: ThemeTypography.metaStyle(
+                fontSize: 11,
+                color: theme.textPrimary,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    return _cachedBurstBestBadge!;
+  }
+
+  Widget _resolveTextureLayer(AdaptivePhotoTheme theme) {
+    if (_cachedTextureLayer != null && identical(_cachedTextureTheme, theme)) {
+      return _cachedTextureLayer!;
+    }
+    _cachedTextureTheme = theme;
+    _cachedTextureLayer = RepaintBoundary(
+      child: SurfaceTextureLayer(theme: theme),
+    );
+    return _cachedTextureLayer!;
   }
 
   @override
@@ -850,26 +992,14 @@ class _QuickTriagePageState extends State<QuickTriagePage>
             }
           },
           child: AnnotatedRegion<SystemUiOverlayStyle>(
-            value: SystemUiOverlayStyle(
-              statusBarColor: Colors.transparent,
-              statusBarIconBrightness: theme.isLight
-                  ? Brightness.dark
-                  : Brightness.light,
-              statusBarBrightness: theme.isLight
-                  ? Brightness.light
-                  : Brightness.dark,
-              systemNavigationBarColor: theme.pack.canvasBase,
-              systemNavigationBarIconBrightness: theme.isLight
-                  ? Brightness.dark
-                  : Brightness.light,
-            ),
+            value: _resolveOverlayStyle(theme),
             child: Scaffold(
               backgroundColor: theme.pack.canvasBase,
               body: Stack(
                 fit: StackFit.expand,
                 children: <Widget>[
                   Positioned.fill(
-                    child: SurfaceTextureLayer(theme: theme),
+                    child: _resolveTextureLayer(theme),
                   ),
                   SafeArea(
                     child: Column(
@@ -891,8 +1021,13 @@ class _QuickTriagePageState extends State<QuickTriagePage>
                                   devicePixelRatio: media.devicePixelRatio,
                                 ),
                         ),
-                        if (!isFinished && _similarCandidate != null)
-                          _buildCompareCapsule(theme, compact: compact),
+                        if (_photos.isNotEmpty && !isFinished)
+                          SizedBox(
+                            height: compact ? 36 : 42,
+                            child: _similarCandidate != null
+                                ? _buildCompareCapsule(theme, compact: compact)
+                                : null,
+                          ),
                         if (_photos.isNotEmpty)
                           _buildActionDock(
                             theme: theme,
@@ -921,22 +1056,28 @@ class _QuickTriagePageState extends State<QuickTriagePage>
         ? 0
         : math.min(_reviewedCount + 1, total);
 
-    return MediaQuery.withClampedTextScaling(
-      maxScaleFactor: 1.15,
-      child: Padding(
-        padding: EdgeInsets.fromLTRB(
-          compact ? 10 : 16,
-          compact ? 4 : 8,
-          compact ? 10 : 16,
-          compact ? 4 : 6,
-        ),
-        child: Row(
-          children: <Widget>[
-            SpringPressable(
-              key: const Key('triage_close_btn'),
-              onTap: () => unawaited(_handleAttemptExit()),
-              borderRadius: 999,
-              rippleColor: theme.accent,
+    Widget closeBtn;
+    if (_cachedCloseButton != null &&
+        identical(_cachedCloseTheme, theme) &&
+        _cachedCloseCompact == compact) {
+      closeBtn = _cachedCloseButton!;
+    } else {
+      closeBtn = Semantics(
+        button: true,
+        label: '退出闪电筛图',
+        child: SpringPressable(
+          key: const Key('triage_close_btn'),
+          onTap: () => unawaited(_handleAttemptExit()),
+          borderRadius: 999,
+          rippleColor: theme.accent,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(
+              minWidth: 48,
+              minHeight: 48,
+            ),
+            child: Center(
+              widthFactor: 1.0,
+              heightFactor: 1.0,
               child: _buildPureSurface(
                 theme: theme,
                 borderRadius: 999,
@@ -949,21 +1090,55 @@ class _QuickTriagePageState extends State<QuickTriagePage>
                 ),
               ),
             ),
+          ),
+        ),
+      );
+      _cachedCloseTheme = theme;
+      _cachedCloseCompact = compact;
+      _cachedCloseButton = closeBtn;
+    }
+
+    Widget titleWidget;
+    if (_cachedTitleWidget != null &&
+        _cachedTitleText == albumTitle &&
+        identical(_cachedTitleTheme, theme) &&
+        _cachedTitleCompact == compact) {
+      titleWidget = _cachedTitleWidget!;
+    } else {
+      titleWidget = Text(
+        albumTitle,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: ThemeTypography.sectionHeadingStyle(
+          color: theme.textPrimary,
+          fontSize: compact ? 13.5 : 15,
+        ),
+      );
+      _cachedTitleText = albumTitle;
+      _cachedTitleTheme = theme;
+      _cachedTitleCompact = compact;
+      _cachedTitleWidget = titleWidget;
+    }
+
+    return MediaQuery.withClampedTextScaling(
+      maxScaleFactor: 1.15,
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          compact ? 10 : 16,
+          compact ? 4 : 8,
+          compact ? 10 : 16,
+          compact ? 4 : 6,
+        ),
+        child: Row(
+          children: <Widget>[
+            closeBtn,
             SizedBox(width: compact ? 8 : 12),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
                 children: <Widget>[
-                  Text(
-                    albumTitle,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: ThemeTypography.sectionHeadingStyle(
-                      color: theme.textPrimary,
-                      fontSize: compact ? 13.5 : 15,
-                    ),
-                  ),
+                  titleWidget,
                   Text(
                     total == 0
                         ? '暂无照片'
@@ -1122,22 +1297,77 @@ class _QuickTriagePageState extends State<QuickTriagePage>
   }) {
     final double scale = 1.0 - depth * 0.045;
     final double dy = depth * (compact ? 8.0 : 12.0);
+    final String cacheKey =
+        '${photo.id}|${cardWidth.round()}|${photoHeight.round()}|$compact|${theme.pack.id.name}';
+    Widget? cachedSurface = _bgCardCache[cacheKey];
+    if (cachedSurface == null) {
+      final pack = theme.pack;
+      final double outerRadius = compact
+          ? (pack.cardRadius * 0.78).clamp(10.0, 18.0)
+          : pack.cardRadius;
+      final double innerRadius = compact
+          ? (pack.photoRadius * 0.78).clamp(6.0, 12.0)
+          : pack.photoRadius;
+      final double framePad = compact ? 6.0 : 10.0;
+      final ImageProvider provider = PhotoImageProviders.stillForTier(
+        photo.assetPath,
+        tier: PhotoDecodeTier.editorialCard,
+        logicalScreenWidth: logicalScreenWidth,
+        devicePixelRatio: devicePixelRatio,
+        isAnimated: photo.isAnimatedImage,
+        sha256: photo.sha256,
+      );
+      cachedSurface = SizedBox(
+        width: cardWidth,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(outerRadius),
+            color: theme.paperFrameBg,
+            border: Border.all(
+              color: theme.cardBorderColor,
+              width: pack.cardBorderWidth,
+            ),
+          ),
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(
+              framePad,
+              framePad,
+              framePad,
+              compact ? 48.0 : 58.0,
+            ),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(innerRadius),
+              child: ColoredBox(
+                color: pack.cardSurface,
+                child: Image(
+                  image: provider,
+                  fit: BoxFit.cover,
+                  alignment: photo.smartAlignment,
+                  width: double.infinity,
+                  height: photoHeight,
+                  gaplessPlayback: true,
+                  errorBuilder: (_, _, _) => SizedBox(height: photoHeight),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      if (_bgCardCache.length >= 4) {
+        _bgCardCache.remove(_bgCardCache.keys.first);
+      }
+      _bgCardCache[cacheKey] = cachedSurface;
+    }
+
     return IgnorePointer(
+      key: ValueKey<String>('triage_bg_${photo.id}'),
       child: Transform.translate(
         offset: Offset(0, dy),
         child: Transform.scale(
           scale: scale,
           child: Opacity(
             opacity: (1.0 - depth * 0.22).clamp(0.45, 1.0),
-            child: _buildPhotoCardSurface(
-              photo: photo,
-              cardWidth: cardWidth,
-              photoHeight: photoHeight,
-              theme: theme,
-              compact: compact,
-              logicalScreenWidth: logicalScreenWidth,
-              devicePixelRatio: devicePixelRatio,
-            ),
+            child: cachedSurface,
           ),
         ),
       ),
@@ -1164,6 +1394,7 @@ class _QuickTriagePageState extends State<QuickTriagePage>
       compact: compact,
       logicalScreenWidth: logicalScreenWidth,
       devicePixelRatio: devicePixelRatio,
+      showBurstBadges: true,
     );
 
     return RepaintBoundary(
@@ -1298,6 +1529,7 @@ class _QuickTriagePageState extends State<QuickTriagePage>
     required bool compact,
     required double logicalScreenWidth,
     required double devicePixelRatio,
+    bool showBurstBadges = false,
   }) {
     final ImageProvider provider = PhotoImageProviders.stillForTier(
       photo.assetPath,
@@ -1314,6 +1546,7 @@ class _QuickTriagePageState extends State<QuickTriagePage>
         key: key,
         theme: theme,
         compact: compact,
+        animateThemeTransition: false,
         framePadding: EdgeInsets.fromLTRB(
           compact ? 6 : 10,
           compact ? 6 : 10,
@@ -1418,38 +1651,51 @@ class _QuickTriagePageState extends State<QuickTriagePage>
         child: SizedBox(
           width: double.infinity,
           height: photoHeight,
-          child: ColoredBox(
-            color: theme.pack.cardSurface,
-            child: Image(
-              image: provider,
-              fit: BoxFit.cover,
-              width: double.infinity,
-              height: photoHeight,
-              gaplessPlayback: true,
-              errorBuilder: (context, error, stackTrace) {
-                return Center(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      Icon(
-                        Icons.photo_outlined,
-                        size: 32,
-                        color: theme.textSecondary,
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        photo.dateLabel,
-                        style: ThemeTypography.metaStyle(
+          child: () {
+            final Widget imageBox = ColoredBox(
+              color: theme.pack.cardSurface,
+              child: Image(
+                image: provider,
+                fit: BoxFit.cover,
+                alignment: photo.smartAlignment,
+                width: double.infinity,
+                height: photoHeight,
+                gaplessPlayback: true,
+                errorBuilder: (context, error, stackTrace) {
+                  return Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Icon(
+                          Icons.photo_outlined,
+                          size: 32,
                           color: theme.textSecondary,
-                          fontSize: 11.5,
                         ),
-                      ),
-                    ],
-                  ),
-                );
-              },
-            ),
-          ),
+                        const SizedBox(height: 6),
+                        Text(
+                          photo.dateLabel,
+                          style: ThemeTypography.metaStyle(
+                            color: theme.textSecondary,
+                            fontSize: 11.5,
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                },
+              ),
+            );
+            if (!showBurstBadges || !_burstBestFrameIds.contains(photo.id)) {
+              return imageBox;
+            }
+            return Stack(
+              fit: StackFit.expand,
+              children: <Widget>[
+                imageBox,
+                _resolveBurstBestBadge(theme),
+              ],
+            );
+          }(),
         ),
       ),
     );
@@ -1459,7 +1705,12 @@ class _QuickTriagePageState extends State<QuickTriagePage>
     AdaptivePhotoTheme theme, {
     required bool compact,
   }) {
-    return MediaQuery.withClampedTextScaling(
+    if (_cachedCompareCapsule != null &&
+        identical(_cachedCompareTheme, theme) &&
+        _cachedCompareCompact == compact) {
+      return _cachedCompareCapsule!;
+    }
+    final widgetTree = MediaQuery.withClampedTextScaling(
       maxScaleFactor: 1.15,
       child: Padding(
         padding: EdgeInsets.fromLTRB(
@@ -1516,6 +1767,10 @@ class _QuickTriagePageState extends State<QuickTriagePage>
         ),
       ),
     );
+    _cachedCompareTheme = theme;
+    _cachedCompareCompact = compact;
+    _cachedCompareCapsule = widgetTree;
+    return widgetTree;
   }
 
   Widget _buildActionDock({
@@ -1524,7 +1779,14 @@ class _QuickTriagePageState extends State<QuickTriagePage>
     required bool isFinished,
   }) {
     final bool canUndo = _undoStack.isNotEmpty;
-    return MediaQuery.withClampedTextScaling(
+    if (_cachedActionDock != null &&
+        identical(_cachedDockTheme, theme) &&
+        _cachedDockCompact == compact &&
+        _cachedDockFinished == isFinished &&
+        _cachedDockCanUndo == canUndo) {
+      return _cachedActionDock!;
+    }
+    final dockTree = MediaQuery.withClampedTextScaling(
       maxScaleFactor: 1.15,
       child: Padding(
         padding: EdgeInsets.fromLTRB(
@@ -1599,6 +1861,12 @@ class _QuickTriagePageState extends State<QuickTriagePage>
         ),
       ),
     );
+    _cachedDockTheme = theme;
+    _cachedDockCompact = compact;
+    _cachedDockFinished = isFinished;
+    _cachedDockCanUndo = canUndo;
+    _cachedActionDock = dockTree;
+    return dockTree;
   }
 
   Widget _buildDockButton({
@@ -1614,39 +1882,48 @@ class _QuickTriagePageState extends State<QuickTriagePage>
     final Color effectiveColor = enabled
         ? color
         : theme.textSecondary.withValues(alpha: 0.42);
-    return SpringPressable(
-      key: key,
-      onTap: enabled ? onTap : () {},
-      borderRadius: 999,
-      rippleColor: color,
-      child: Container(
-        padding: EdgeInsets.symmetric(
-          horizontal: compact ? 4 : 8,
-          vertical: compact ? 6 : 8,
-        ),
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(999),
-          color: enabled
-              ? color.withValues(alpha: 0.12)
-              : Colors.transparent,
-        ),
-        child: FittedBox(
-          fit: BoxFit.scaleDown,
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              Icon(icon, size: compact ? 15 : 17, color: effectiveColor),
-              const SizedBox(width: 4),
-              Text(
-                label,
-                maxLines: 1,
-                style: ThemeTypography.metaStyle(
-                  fontSize: compact ? 11.5 : 12.5,
-                  color: effectiveColor,
-                  fontWeight: FontWeight.w600,
-                ),
+    return Semantics(
+      button: true,
+      enabled: enabled,
+      label: label,
+      child: SpringPressable(
+        key: key,
+        onTap: enabled ? onTap : () {},
+        borderRadius: 999,
+        rippleColor: color,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 44),
+          child: Container(
+            alignment: Alignment.center,
+            padding: EdgeInsets.symmetric(
+              horizontal: compact ? 4 : 8,
+              vertical: compact ? 6 : 8,
+            ),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(999),
+              color: enabled
+                  ? color.withValues(alpha: 0.12)
+                  : Colors.transparent,
+            ),
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Icon(icon, size: compact ? 15 : 17, color: effectiveColor),
+                  const SizedBox(width: 4),
+                  Text(
+                    label,
+                    maxLines: 1,
+                    style: ThemeTypography.metaStyle(
+                      fontSize: compact ? 11.5 : 12.5,
+                      color: effectiveColor,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
               ),
-            ],
+            ),
           ),
         ),
       ),
@@ -1662,6 +1939,7 @@ class _QuickTriagePageState extends State<QuickTriagePage>
           borderRadius: 24,
           fillColor: theme.paperFrameBg,
           padding: const EdgeInsets.all(24),
+          useOpticalCard: true,
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
@@ -1723,6 +2001,7 @@ class _QuickTriagePageState extends State<QuickTriagePage>
           borderRadius: 24,
           fillColor: theme.paperFrameBg,
           padding: EdgeInsets.all(compact ? 18 : 24),
+          useOpticalCard: true,
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
@@ -1803,7 +2082,20 @@ class _QuickTriagePageState extends State<QuickTriagePage>
     Color? fillColor,
     Color? borderColor,
     EdgeInsetsGeometry? padding,
+    bool useOpticalCard = false,
   }) {
+    if (useOpticalCard) {
+      return OpticalSurfaceCard(
+        key: key,
+        theme: theme,
+        color: fillColor ?? theme.cardSurfaceBg,
+        borderRadius: borderRadius,
+        borderColor: borderColor ?? theme.cardBorderColor,
+        padding: padding,
+        compact: true,
+        child: Material(type: MaterialType.transparency, child: child),
+      );
+    }
     return Container(
       key: key,
       padding: padding,
@@ -1814,13 +2106,6 @@ class _QuickTriagePageState extends State<QuickTriagePage>
           color: borderColor ?? theme.cardBorderColor,
           width: theme.cardBorderWidth,
         ),
-        boxShadow: <BoxShadow>[
-          BoxShadow(
-            color: theme.subtleShadowColor,
-            blurRadius: 18,
-            offset: const Offset(0, 6),
-          ),
-        ],
       ),
       child: Material(type: MaterialType.transparency, child: child),
     );

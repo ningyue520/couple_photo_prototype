@@ -17,20 +17,29 @@ import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../utils/image_providers.dart';
 import '../utils/lunar_calendar.dart';
+import '../utils/offline_pinyin_helper.dart';
 import 'diagnostic_log_service.dart';
+import 'library_query_selector.dart';
+import 'library_theme_preferences.dart';
 import 'media_import_service.dart';
 import 'memory_interaction_store.dart';
 import 'photo_palette_extractor.dart';
 
 export '../models/anniversary_item.dart';
-
-/// 全库照片时间流条目，附带所属相册引用以便看图页与操作面板复用。
-class LibraryPhotoEntry {
-  const LibraryPhotoEntry({required this.album, required this.photo});
-
-  final AlbumModel album;
-  final PhotoItem photo;
-}
+export 'library_maintenance_helper.dart'
+    show
+        LibraryMaintenanceHelper,
+        StorageBreakdownSegment,
+        StorageDashboardSnapshot,
+        StorageSegmentKind;
+export 'library_query_selector.dart'
+    show
+        LibraryHealthSnapshot,
+        LibraryPhotoEntry,
+        LibraryQuerySelector,
+        PhotoColorTone,
+        PhotoSearchFilter;
+export 'library_theme_preferences.dart' show LibraryThemePreferences;
 
 /// 首页「往年今日 / 相爱里程碑」时光胶囊类型。
 enum MemoriesCapsuleKind { onThisDay, milestone, combined }
@@ -308,20 +317,8 @@ class AlbumLibraryStore extends ChangeNotifier {
   String _anniversaryDate = '';
   final List<AnniversaryItem> _anniversaries = <AnniversaryItem>[];
   String _coupleSignature = '把并肩看过的光影，都收进私人画册';
-  ThemeAtmosphere _themeAtmosphere = ThemeAtmosphere.adaptive;
-  GalleryThemeId _galleryTheme = GalleryThemeId.warmPaper;
-  GalleryThemeId _lastLightGalleryTheme = GalleryThemeId.warmPaper;
-  ThemeScheduleMode _themeScheduleMode = ThemeScheduleMode.manual;
-  GalleryThemeId _dayThemeId = GalleryThemeId.warmPaper;
-  GalleryThemeId _nightThemeId = GalleryThemeId.eveningCinema;
-  int _dayStartMinutes = ThemeScheduleResolver.defaultDayStartMinutes;
-  int _nightStartMinutes = ThemeScheduleResolver.defaultNightStartMinutes;
+  LibraryThemePreferences _prefs = const LibraryThemePreferences();
   bool _lastPlatformIsDark = false;
-  bool _ambientTintEnabled = true;
-  bool _hasSeenIntro = false;
-  bool _motionSoundEnabled = false;
-  bool _spaceSaverEnabled = false;
-  String? _dismissedCapsuleDate;
   bool _loaded = false;
   bool _loadFailed = false;
   bool _storageFrozen = false;
@@ -416,13 +413,14 @@ class AlbumLibraryStore extends ChangeNotifier {
     return resolved;
   }
   String get coupleSignature => _coupleSignature;
-  ThemeAtmosphere get themeAtmosphere => _themeAtmosphere;
-  GalleryThemeId get galleryTheme => _galleryTheme;
-  ThemeScheduleMode get themeScheduleMode => _themeScheduleMode;
-  GalleryThemeId get dayThemeId => _dayThemeId;
-  GalleryThemeId get nightThemeId => _nightThemeId;
-  int get dayStartMinutes => _dayStartMinutes;
-  int get nightStartMinutes => _nightStartMinutes;
+  LibraryThemePreferences get themePreferences => _prefs;
+  ThemeAtmosphere get themeAtmosphere => _prefs.themeAtmosphere;
+  GalleryThemeId get galleryTheme => _prefs.galleryTheme;
+  ThemeScheduleMode get themeScheduleMode => _prefs.themeScheduleMode;
+  GalleryThemeId get dayThemeId => _prefs.dayThemeId;
+  GalleryThemeId get nightThemeId => _prefs.nightThemeId;
+  int get dayStartMinutes => _prefs.dayStartMinutes;
+  int get nightStartMinutes => _prefs.nightStartMinutes;
 
   /// 解析当前有效主题：统一汇总手动、跟随系统与定时昼夜策略。
   GalleryThemeId effectiveGalleryTheme({
@@ -432,28 +430,96 @@ class AlbumLibraryStore extends ChangeNotifier {
     final isSystemDark = platformBrightness != null
         ? platformBrightness == Brightness.dark
         : _lastPlatformIsDark;
-    final currentTime = now ?? DateTime.now();
-    final currentMinutes = currentTime.hour * 60 + currentTime.minute;
-    return ThemeScheduleResolver.resolve(
-      mode: _themeScheduleMode,
-      manualThemeId: _galleryTheme,
-      dayThemeId: _dayThemeId,
-      nightThemeId: _nightThemeId,
+    return _prefs.effectiveGalleryTheme(
       isSystemDark: isSystemDark,
-      currentMinutesOfDay: currentMinutes,
-      dayStartMinutes: _dayStartMinutes,
-      nightStartMinutes: _nightStartMinutes,
+      now: now,
     );
   }
 
   GalleryThemePack get activeThemePack =>
       GalleryThemePack.of(effectiveGalleryTheme());
-  bool get ambientTintEnabled => _ambientTintEnabled;
-  bool get hasSeenIntro => _hasSeenIntro;
-  bool get motionSoundEnabled => _motionSoundEnabled;
-  bool get spaceSaverEnabled => _spaceSaverEnabled;
-  String? get dismissedCapsuleDate => _dismissedCapsuleDate;
+  bool get ambientTintEnabled => _prefs.ambientTintEnabled;
+  bool get hasSeenIntro => _prefs.hasSeenIntro;
+  bool get motionSoundEnabled => _prefs.motionSoundEnabled;
+  bool get spaceSaverEnabled => _prefs.spaceSaverEnabled;
+  String? get dismissedCapsuleDate => _prefs.dismissedCapsuleDate;
+  bool get alwaysShowIntroRitual => _prefs.alwaysShowIntroRitual;
+  String? get lastAnniversaryIntroDate => _prefs.lastAnniversaryIntroDate;
+  bool get pinchDetentSoundEnabled => _prefs.pinchDetentSoundEnabled;
+  bool get viewerDoubleTapZooms => _prefs.viewerDoubleTapZooms;
+  bool get privacyRecentsBlurEnabled => _prefs.privacyRecentsBlurEnabled;
+  bool get vaultFaceDownLockEnabled => _prefs.vaultFaceDownLockEnabled;
   String? get recentlyAddedAlbumId => _recentlyAddedAlbumId;
+
+  /// 判断今天是否命中纪念日且当日尚未展示过开场仪式。
+  bool shouldShowAnniversaryIntroToday([DateTime? now]) {
+    final today = now ?? DateTime.now();
+    var hasAnniversaryToday = resolveAnniversariesOn(
+      today,
+    ).any((resolved) => resolved.daysUntil == 0);
+    if (!hasAnniversaryToday && _anniversaryDate.isNotEmpty) {
+      final start = _parseDate(_anniversaryDate);
+      if (start != null) {
+        final targetDay =
+            (!_isLeapYear(today.year) && start.month == 2 && start.day == 29)
+            ? 28
+            : start.day;
+        if (today.year >= start.year &&
+            today.month == start.month &&
+            today.day == targetDay) {
+          hasAnniversaryToday = true;
+        }
+      }
+    }
+    return _prefs.shouldShowAnniversaryIntroToday(
+      hasAnniversaryToday: hasAnniversaryToday,
+      now: today,
+    );
+  }
+
+  /// 记录今日纪念日开场仪式已播毕并持久化。
+  void markAnniversaryIntroShownToday([DateTime? now]) {
+    final next = _prefs.markAnniversaryIntroShownToday(now);
+    if (identical(next, _prefs)) return;
+    _prefs = next;
+    _notifyPreferencesChanged();
+    _scheduleWrite();
+  }
+
+  void setAlwaysShowIntroRitual(bool enabled) {
+    if (_prefs.alwaysShowIntroRitual == enabled) return;
+    _prefs = _prefs.copyWith(alwaysShowIntroRitual: enabled);
+    _notifyPreferencesChanged();
+    _scheduleWrite();
+  }
+
+  void setPinchDetentSoundEnabled(bool enabled) {
+    if (_prefs.pinchDetentSoundEnabled == enabled) return;
+    _prefs = _prefs.copyWith(pinchDetentSoundEnabled: enabled);
+    _notifyPreferencesChanged();
+    _scheduleWrite();
+  }
+
+  void setViewerDoubleTapZooms(bool enabled) {
+    if (_prefs.viewerDoubleTapZooms == enabled) return;
+    _prefs = _prefs.copyWith(viewerDoubleTapZooms: enabled);
+    _notifyPreferencesChanged();
+    _scheduleWrite();
+  }
+
+  void setPrivacyRecentsBlurEnabled(bool enabled) {
+    if (_prefs.privacyRecentsBlurEnabled == enabled) return;
+    _prefs = _prefs.copyWith(privacyRecentsBlurEnabled: enabled);
+    _notifyPreferencesChanged();
+    _scheduleWrite();
+  }
+
+  void setVaultFaceDownLockEnabled(bool enabled) {
+    if (_prefs.vaultFaceDownLockEnabled == enabled) return;
+    _prefs = _prefs.copyWith(vaultFaceDownLockEnabled: enabled);
+    _notifyPreferencesChanged();
+    _scheduleWrite();
+  }
 
   void clearPersistenceError() {
     if (!_disposed) {
@@ -1073,19 +1139,7 @@ class AlbumLibraryStore extends ChangeNotifier {
     _anniversaryDate = '';
     _anniversaries.clear();
     _coupleSignature = '把并肩看过的光影，都收进私人画册';
-    _themeAtmosphere = ThemeAtmosphere.adaptive;
-    _galleryTheme = GalleryThemeId.warmPaper;
-    _lastLightGalleryTheme = GalleryThemeId.warmPaper;
-    _themeScheduleMode = ThemeScheduleMode.manual;
-    _dayThemeId = GalleryThemeId.warmPaper;
-    _nightThemeId = GalleryThemeId.eveningCinema;
-    _dayStartMinutes = ThemeScheduleResolver.defaultDayStartMinutes;
-    _nightStartMinutes = ThemeScheduleResolver.defaultNightStartMinutes;
-    _ambientTintEnabled = true;
-    _hasSeenIntro = false;
-    _motionSoundEnabled = false;
-    _spaceSaverEnabled = false;
-    _dismissedCapsuleDate = null;
+    _prefs = const LibraryThemePreferences();
     _priorityAlbumId = null;
     _version = 0;
     _persistedVersion = 0;
@@ -1383,71 +1437,10 @@ class AlbumLibraryStore extends ChangeNotifier {
       if (savedSignature is String && savedSignature.trim().isNotEmpty) {
         _coupleSignature = savedSignature.trim();
       }
-      final savedAtmosphere = decoded['themeAtmosphere'];
-      if (savedAtmosphere is String) {
-        _themeAtmosphere = ThemeAtmosphere.fromStorage(savedAtmosphere);
-      }
-      final savedGalleryTheme = decoded['galleryTheme'];
-      if (savedGalleryTheme is String) {
-        _galleryTheme = GalleryThemeId.fromStorage(savedGalleryTheme);
-        if (!_galleryTheme.isDark) {
-          _lastLightGalleryTheme = _galleryTheme;
-          _dayThemeId = _galleryTheme;
-        } else {
-          _nightThemeId = _galleryTheme;
-        }
-      } else if (_themeAtmosphere == ThemeAtmosphere.velvetDark) {
-        _galleryTheme = GalleryThemeId.eveningCinema;
-      }
-      final savedScheduleMode = decoded['themeScheduleMode'];
-      if (savedScheduleMode is String) {
-        _themeScheduleMode = ThemeScheduleMode.fromStorage(savedScheduleMode);
-      }
-      final savedDayTheme = decoded['dayThemeId'];
-      if (savedDayTheme is String) {
-        _dayThemeId = ThemeScheduleResolver.normalizeDayTheme(
-          GalleryThemeId.fromStorage(savedDayTheme),
-        );
-        _lastLightGalleryTheme = _dayThemeId;
-      }
-      final savedNightTheme = decoded['nightThemeId'];
-      if (savedNightTheme is String) {
-        _nightThemeId = ThemeScheduleResolver.normalizeNightTheme(
-          GalleryThemeId.fromStorage(savedNightTheme),
-        );
-      }
-      final savedDayStartMinutes = decoded['dayStartMinutes'];
-      if (savedDayStartMinutes is num && savedDayStartMinutes.isFinite) {
-        _dayStartMinutes = ThemeScheduleResolver.normalizeMinutesOfDay(
-          savedDayStartMinutes.toInt(),
-          fallback: ThemeScheduleResolver.defaultDayStartMinutes,
-        );
-      }
-      final savedNightStartMinutes = decoded['nightStartMinutes'];
-      if (savedNightStartMinutes is num && savedNightStartMinutes.isFinite) {
-        _nightStartMinutes = ThemeScheduleResolver.normalizeMinutesOfDay(
-          savedNightStartMinutes.toInt(),
-          fallback: ThemeScheduleResolver.defaultNightStartMinutes,
-        );
-      }
-      final savedAmbientTint = decoded['ambientTintEnabled'];
-      if (savedAmbientTint is bool) {
-        _ambientTintEnabled = savedAmbientTint;
-      }
-      final savedMotionSound = decoded['motionSoundEnabled'];
-      if (savedMotionSound is bool) {
-        _motionSoundEnabled = savedMotionSound;
-      }
-      final savedSpaceSaver = decoded['spaceSaverEnabled'];
-      if (savedSpaceSaver is bool) {
-        _spaceSaverEnabled = savedSpaceSaver;
-      }
-      final savedDismissedCapsuleDate = decoded['dismissedCapsuleDate'];
-      if (savedDismissedCapsuleDate is String &&
-          savedDismissedCapsuleDate.trim().isNotEmpty) {
-        _dismissedCapsuleDate = savedDismissedCapsuleDate.trim();
-      }
-      _hasSeenIntro = _hasSeenIntro || decoded['hasSeenIntro'] == true;
+      _prefs = LibraryThemePreferences.fromJson(
+        decoded,
+        preserveHasSeenIntro: _prefs.hasSeenIntro,
+      );
     } else if (_albums.isEmpty && initialSeedAlbum != null) {
       _coupleLabel = initialSeedAlbum.coupleLabel.trim().isNotEmpty
           ? initialSeedAlbum.coupleLabel
@@ -1698,6 +1691,103 @@ class AlbumLibraryStore extends ChangeNotifier {
       }
     }
     return updatedCount;
+  }
+
+  /// 批量原地回填端侧 AI 人脸构图焦点 `(focusX, focusY) ∈ [-1.0, 1.0]`：
+  /// 支持按照片路径或 photoId 匹配，严格跳过暗室路径，且不清空排序/胶囊缓存。
+  int applyPhotoFaceFocusResults(
+    Map<String, ({double focusX, double focusY})> focusByPath, {
+    bool notify = true,
+  }) {
+    if (focusByPath.isEmpty) return 0;
+    var updatedCount = 0;
+    for (var albumIdx = 0; albumIdx < _albums.length; albumIdx++) {
+      final album = _albums[albumIdx];
+      List<PhotoItem>? nextPhotos;
+      final updatedPhotosInAlbum = <PhotoItem>[];
+      for (var photoIdx = 0; photoIdx < album.photos.length; photoIdx++) {
+        final photo = album.photos[photoIdx];
+        if (!_isPublicSafeAssetPath(photo.assetPath)) continue;
+        final incoming = focusByPath[photo.assetPath] ?? focusByPath[photo.id];
+        if (incoming == null) continue;
+        if (!incoming.focusX.isFinite || !incoming.focusY.isFinite) continue;
+        final nextX = incoming.focusX.clamp(-1.0, 1.0).toDouble();
+        final nextY = incoming.focusY.clamp(-1.0, 1.0).toDouble();
+        final unchanged =
+            photo.focusX != null &&
+            photo.focusY != null &&
+            (photo.focusX! - nextX).abs() < 1e-4 &&
+            (photo.focusY! - nextY).abs() < 1e-4;
+        if (unchanged) continue;
+        nextPhotos ??= List<PhotoItem>.of(album.photos);
+        final updatedPhoto = photo.copyWith(focusX: nextX, focusY: nextY);
+        nextPhotos[photoIdx] = updatedPhoto;
+        updatedPhotosInAlbum.add(updatedPhoto);
+        updatedCount++;
+      }
+      if (nextPhotos != null) {
+        final updatedAlbum = album.copyWith(
+          photos: List<PhotoItem>.unmodifiable(nextPhotos),
+        );
+        _albums[albumIdx] = updatedAlbum;
+        for (final p in updatedPhotosInAlbum) {
+          _syncAlbumPaletteSnapshotInPlace(updatedAlbum, p);
+        }
+      }
+    }
+    if (updatedCount > 0) {
+      _scheduleWrite();
+      if (notify && !_disposed) {
+        super.notifyListeners();
+      }
+    }
+    return updatedCount;
+  }
+
+  /// 查询「那年今日」静默回忆（严格排除回收站与暗室，支持平年 2/28 承接 2/29）。
+  List<LibraryPhotoEntry> findOnThisDayMemories([DateTime? now]) {
+    final trashedIds = _trashItems
+        .expand((item) => item.allPhotos)
+        .map((photo) => photo.id)
+        .toSet();
+    return LibraryQuerySelector.findOnThisDayMemories(
+      orderedPhotoEntries,
+      trashedPhotoIds: trashedIds,
+      now: now,
+    );
+  }
+
+  /// 按莫兰迪/自然主色调筛选公开活跃照片（零额外解码，排除回收站与暗室）。
+  List<LibraryPhotoEntry> filterPublicPhotosByColorTone(PhotoColorTone tone) {
+    final trashedIds = _trashItems
+        .expand((item) => item.allPhotos)
+        .map((photo) => photo.id)
+        .toSet();
+    return LibraryQuerySelector.filterByColorTone(
+      orderedPhotoEntries,
+      tone,
+      trashedPhotoIds: trashedIds,
+    );
+  }
+
+  /// 单遍统计 7 枚主色调各自命中的公开照片数量。
+  Map<PhotoColorTone, int> publicColorToneCounts() {
+    final trashedIds = _trashItems
+        .expand((item) => item.allPhotos)
+        .map((photo) => photo.id)
+        .toSet();
+    return LibraryQuerySelector.countByColorTone(
+      orderedPhotoEntries,
+      trashedPhotoIds: trashedIds,
+    );
+  }
+
+  /// 构建图库多维统计与健康快照。
+  LibraryHealthSnapshot buildHealthSnapshot() {
+    return LibraryQuerySelector.buildHealthSnapshot(
+      albums: _albums,
+      trashItems: _trashItems,
+    );
   }
 
   /// 将单张照片从指定 AI 视觉分类永久移出（写入 `mutedAutoTags`）。
@@ -2046,15 +2136,8 @@ class AlbumLibraryStore extends ChangeNotifier {
     );
   }
 
-  static bool _isPublicSafeAssetPath(String path) {
-    final normalized = path.trim().replaceAll('\\', '/').toLowerCase();
-    if (normalized.isEmpty) return false;
-    return !normalized.contains('/private_vault/') &&
-        !normalized.contains('/vault_media/') &&
-        !normalized.contains('/vault_thumbs/') &&
-        !normalized.endsWith('.wyv') &&
-        !normalized.endsWith('.wyvm');
-  }
+  static bool _isPublicSafeAssetPath(String path) =>
+      LibraryQuerySelector.isPublicSafeAssetPath(path);
 
   /// 查询命中指定端侧智能视觉聚落的公开活跃照片（严禁包含回收站与暗室）。
   List<LibraryPhotoEntry> publicPhotosForVisionCategory(
@@ -2650,52 +2733,52 @@ class AlbumLibraryStore extends ChangeNotifier {
   }
 
   bool isCapsuleDismissedOn(DateTime now) =>
-      _dismissedCapsuleDate == _formatDate(now);
+      _prefs.dismissedCapsuleDate == _formatDate(now);
 
   void dismissCapsuleForDate([DateTime? now]) {
     final key = _formatDate(now ?? DateTime.now());
-    if (_dismissedCapsuleDate == key) return;
-    _dismissedCapsuleDate = key;
+    if (_prefs.dismissedCapsuleDate == key) return;
+    _prefs = _prefs.copyWith(dismissedCapsuleDate: key);
     _notifyPreferencesChanged();
     _scheduleWrite();
   }
 
   void expandCapsule() {
-    if (_dismissedCapsuleDate == null) return;
-    _dismissedCapsuleDate = null;
+    if (_prefs.dismissedCapsuleDate == null) return;
+    _prefs = _prefs.copyWith(clearDismissedCapsuleDate: true);
     _notifyPreferencesChanged();
     _scheduleWrite();
   }
 
   void markIntroSeen() {
-    if (_hasSeenIntro) return;
-    _hasSeenIntro = true;
+    if (_prefs.hasSeenIntro) return;
+    _prefs = _prefs.copyWith(hasSeenIntro: true);
     _notifyPreferencesChanged();
     _scheduleWrite();
   }
 
   void setMotionSoundEnabled(bool enabled) {
-    if (_motionSoundEnabled == enabled) return;
-    _motionSoundEnabled = enabled;
+    if (_prefs.motionSoundEnabled == enabled) return;
+    _prefs = _prefs.copyWith(motionSoundEnabled: enabled);
     _notifyPreferencesChanged();
     _scheduleWrite();
   }
 
   bool toggleMotionSound() {
-    final next = !_motionSoundEnabled;
+    final next = !_prefs.motionSoundEnabled;
     setMotionSoundEnabled(next);
     return next;
   }
 
   void setSpaceSaverEnabled(bool enabled) {
-    if (_spaceSaverEnabled == enabled) return;
-    _spaceSaverEnabled = enabled;
+    if (_prefs.spaceSaverEnabled == enabled) return;
+    _prefs = _prefs.copyWith(spaceSaverEnabled: enabled);
     _notifyPreferencesChanged();
     _scheduleWrite();
   }
 
   bool toggleSpaceSaver() {
-    final next = !_spaceSaverEnabled;
+    final next = !_prefs.spaceSaverEnabled;
     setSpaceSaverEnabled(next);
     return next;
   }
@@ -2707,7 +2790,7 @@ class AlbumLibraryStore extends ChangeNotifier {
     final isDark = brightness == Brightness.dark;
     if (_lastPlatformIsDark == isDark) return;
     _lastPlatformIsDark = isDark;
-    if (notify && _themeScheduleMode == ThemeScheduleMode.system) {
+    if (notify && _prefs.themeScheduleMode == ThemeScheduleMode.system) {
       _notifyPreferencesChanged();
     }
   }
@@ -2718,27 +2801,25 @@ class AlbumLibraryStore extends ChangeNotifier {
   }
 
   void setThemeScheduleMode(ThemeScheduleMode mode) {
-    if (_themeScheduleMode == mode) return;
-    _themeScheduleMode = mode;
+    final next = _prefs.withThemeScheduleMode(mode);
+    if (identical(next, _prefs)) return;
+    _prefs = next;
     _notifyPreferencesChanged();
     _scheduleWrite();
   }
 
   void setDayThemeId(GalleryThemeId id) {
-    final normalized = ThemeScheduleResolver.normalizeDayTheme(id);
-    if (_dayThemeId == normalized && _lastLightGalleryTheme == normalized) {
-      return;
-    }
-    _dayThemeId = normalized;
-    _lastLightGalleryTheme = normalized;
+    final next = _prefs.withDayThemeId(id);
+    if (identical(next, _prefs)) return;
+    _prefs = next;
     _notifyPreferencesChanged();
     _scheduleWrite();
   }
 
   void setNightThemeId(GalleryThemeId id) {
-    final normalized = ThemeScheduleResolver.normalizeNightTheme(id);
-    if (_nightThemeId == normalized) return;
-    _nightThemeId = normalized;
+    final next = _prefs.withNightThemeId(id);
+    if (identical(next, _prefs)) return;
+    _prefs = next;
     _notifyPreferencesChanged();
     _scheduleWrite();
   }
@@ -2747,87 +2828,41 @@ class AlbumLibraryStore extends ChangeNotifier {
     int? dayStartMinutes,
     int? nightStartMinutes,
   }) {
-    final nextDay = dayStartMinutes == null
-        ? _dayStartMinutes
-        : ThemeScheduleResolver.normalizeMinutesOfDay(
-            dayStartMinutes,
-            fallback: _dayStartMinutes,
-          );
-    final nextNight = nightStartMinutes == null
-        ? _nightStartMinutes
-        : ThemeScheduleResolver.normalizeMinutesOfDay(
-            nightStartMinutes,
-            fallback: _nightStartMinutes,
-          );
-    if (_dayStartMinutes == nextDay && _nightStartMinutes == nextNight) {
-      return;
-    }
-    _dayStartMinutes = nextDay;
-    _nightStartMinutes = nextNight;
+    final next = _prefs.withThemeScheduleMinutes(
+      dayStartMinutes: dayStartMinutes,
+      nightStartMinutes: nightStartMinutes,
+    );
+    if (identical(next, _prefs)) return;
+    _prefs = next;
     _notifyPreferencesChanged();
     _scheduleWrite();
   }
 
   void setThemeAtmosphere(ThemeAtmosphere mode) {
-    if (_themeAtmosphere == mode &&
-        _themeScheduleMode == ThemeScheduleMode.manual) {
-      return;
-    }
-    _themeAtmosphere = mode;
-    _themeScheduleMode = ThemeScheduleMode.manual;
-    if (mode == ThemeAtmosphere.velvetDark) {
-      if (!_galleryTheme.isDark) {
-        _lastLightGalleryTheme = _galleryTheme;
-        _galleryTheme = _nightThemeId;
-      }
-    } else if ((mode == ThemeAtmosphere.morningLight ||
-            mode == ThemeAtmosphere.adaptive) &&
-        _galleryTheme.isDark) {
-      _galleryTheme = _lastLightGalleryTheme;
-    }
+    final next = _prefs.withThemeAtmosphere(mode);
+    if (identical(next, _prefs)) return;
+    _prefs = next;
     _notifyPreferencesChanged();
     _scheduleWrite();
   }
 
   void setGalleryTheme(GalleryThemeId id) {
-    final nextAtmosphere = id.isDark
-        ? ThemeAtmosphere.velvetDark
-        : ThemeAtmosphere.morningLight;
-    final nextDayTheme = id.isDark ? _dayThemeId : id;
-    final nextNightTheme = id.isDark ? id : _nightThemeId;
-    if (_galleryTheme == id &&
-        _themeAtmosphere == nextAtmosphere &&
-        _themeScheduleMode == ThemeScheduleMode.manual &&
-        _dayThemeId == nextDayTheme &&
-        _nightThemeId == nextNightTheme) {
-      return;
-    }
-    _galleryTheme = id;
-    if (id.isDark) {
-      _nightThemeId = id;
-    } else {
-      _lastLightGalleryTheme = id;
-      _dayThemeId = id;
-    }
-    _themeAtmosphere = nextAtmosphere;
-    _themeScheduleMode = ThemeScheduleMode.manual;
+    final next = _prefs.withGalleryTheme(id);
+    if (identical(next, _prefs)) return;
+    _prefs = next;
     _notifyPreferencesChanged();
     _scheduleWrite();
   }
 
   void setAmbientTintEnabled(bool enabled) {
-    if (_ambientTintEnabled == enabled) return;
-    _ambientTintEnabled = enabled;
+    if (_prefs.ambientTintEnabled == enabled) return;
+    _prefs = _prefs.copyWith(ambientTintEnabled: enabled);
     _notifyPreferencesChanged();
     _scheduleWrite();
   }
 
   ThemeAtmosphere cycleThemeAtmosphere() {
-    final next = switch (_themeAtmosphere) {
-      ThemeAtmosphere.adaptive => ThemeAtmosphere.morningLight,
-      ThemeAtmosphere.morningLight => ThemeAtmosphere.velvetDark,
-      ThemeAtmosphere.velvetDark => ThemeAtmosphere.adaptive,
-    };
+    final next = _prefs.nextCycledAtmosphere();
     setThemeAtmosphere(next);
     return next;
   }
@@ -3116,27 +3151,28 @@ class AlbumLibraryStore extends ChangeNotifier {
     return true;
   }
 
-  /// 全局搜索匹配的影集。
+  /// 全局搜索匹配的影集（支持精确子串、全拼、首字母与中英混合容错匹配）。
   List<AlbumModel> searchAlbums(String query) {
-    final q = query.trim().toLowerCase();
-    if (q.isEmpty) return const <AlbumModel>[];
+    final trimmed = query.trim();
+    if (trimmed.isEmpty) return const <AlbumModel>[];
     return albums
         .where((album) {
-          return album.title.toLowerCase().contains(q) ||
-              album.subtitle.toLowerCase().contains(q) ||
-              album.category.toLowerCase().contains(q) ||
-              album.date.toLowerCase().contains(q);
+          return OfflinePinyinHelper.matches(album.title, trimmed) ||
+              OfflinePinyinHelper.matches(album.subtitle, trimmed) ||
+              OfflinePinyinHelper.matches(album.category, trimmed) ||
+              OfflinePinyinHelper.matches(album.date, trimmed);
         })
         .toList(growable: false);
   }
 
-  /// 全局搜索匹配的照片瞬间与悄悄话，返回照片条目及命中原因摘要。
+  /// 全局搜索匹配的照片瞬间与悄悄话，返回照片条目及命中原因摘要（支持全拼/首字母/中英混合）。
   List<({LibraryPhotoEntry entry, String matchHint})> searchPhotos(
     String query, {
     Map<String, List<WhisperNote>>? userWhispersByPhotoId,
     Iterable<WhisperNote> Function(PhotoItem photo)? userWhispersFor,
   }) {
-    final q = query.trim().toLowerCase();
+    final trimmed = query.trim();
+    final q = trimmed.toLowerCase();
     if (q.isEmpty) {
       return const <({LibraryPhotoEntry entry, String matchHint})>[];
     }
@@ -3144,13 +3180,16 @@ class AlbumLibraryStore extends ChangeNotifier {
     for (final entry in orderedPhotoEntries) {
       final p = entry.photo;
       String? hint;
-      if (p.caption.toLowerCase().contains(q)) {
+      if (OfflinePinyinHelper.matches(p.caption, trimmed)) {
         hint = p.caption;
-      } else if (p.location.toLowerCase().contains(q)) {
+      } else if (OfflinePinyinHelper.matches(p.location, trimmed)) {
         hint = '地点 · ${p.location}';
-      } else if (p.dateLabel.toLowerCase().contains(q)) {
+      } else if (p.resolvedCity != null &&
+          OfflinePinyinHelper.matches(p.resolvedCity!, trimmed)) {
+        hint = '城市 · ${p.resolvedCity!}';
+      } else if (OfflinePinyinHelper.matches(p.dateLabel, trimmed)) {
         hint = '日期 · ${p.dateLabel}';
-      } else if (p.weatherTag.toLowerCase().contains(q)) {
+      } else if (OfflinePinyinHelper.matches(p.weatherTag, trimmed)) {
         hint = '天气 · ${p.weatherTag}';
       } else if (p.isLivePhoto && _matchesLiveSearch(q)) {
         hint = '动态照片 · LIVE';
@@ -3162,8 +3201,8 @@ class AlbumLibraryStore extends ChangeNotifier {
           userWhispersFor?.call(p) ?? userWhispersByPhotoId?[p.id],
         );
         for (final w in allWhispers) {
-          if (w.text.toLowerCase().contains(q) ||
-              w.author.toLowerCase().contains(q)) {
+          if (OfflinePinyinHelper.matches(w.text, trimmed) ||
+              OfflinePinyinHelper.matches(w.author, trimmed)) {
             hint = '悄悄话 · ${w.author}：${w.text}';
             break;
           }
@@ -3682,6 +3721,90 @@ class AlbumLibraryStore extends ChangeNotifier {
     _albums[ai] = album.copyWith(photos: photos);
     notifyListeners();
     _scheduleWrite();
+  }
+
+  /// 一键校正单张照片的拍摄时间戳（供看图页 EXIF 暗房卡调用），
+  /// 同步更新 `dateLabel` / `timeLabel` / `takenAtMs` / `capturedAtEpochMs` 并标记 `takenTimeSource = 'manual'`。
+  bool updatePhotoTakenAt(String albumId, String photoId, int takenAtMs) {
+    if (takenAtMs <= 0) return false;
+    final ai = _albums.indexWhere((a) => a.albumId == albumId);
+    if (ai < 0) return false;
+    final album = _albums[ai];
+    final pi = album.photos.indexWhere((p) => p.id == photoId);
+    if (pi < 0) return false;
+    final dt = DateTime.fromMillisecondsSinceEpoch(takenAtMs);
+    final nextDateLabel = _formatDate(dt);
+    final nextTimeLabel =
+        '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
+    final photos = List<PhotoItem>.of(album.photos);
+    photos[pi] = photos[pi].copyWith(
+      dateLabel: nextDateLabel,
+      timeLabel: nextTimeLabel,
+      takenAtMs: takenAtMs,
+      capturedAtEpochMs: takenAtMs,
+      takenTimeSource: 'manual',
+    );
+    _albums[ai] = album.copyWith(photos: List<PhotoItem>.unmodifiable(photos));
+    notifyListeners();
+    _scheduleWrite();
+    return true;
+  }
+
+  /// 相册内照片拖拽排序：将 [oldIndex] 处的照片移动至目标槽位 [newIndex]（超出长度自动钳位至末尾），
+  /// 并标记 `AlbumModel.customOrderEnabled = true` 持久化保存。
+  bool reorderAlbumPhotos(String albumId, int oldIndex, int newIndex) {
+    final ai = _albums.indexWhere((a) => a.albumId == albumId);
+    if (ai < 0) return false;
+    final album = _albums[ai];
+    final count = album.photos.length;
+    if (count < 2 || oldIndex < 0 || oldIndex >= count) return false;
+    final targetIndex = newIndex.clamp(0, count - 1);
+    if (oldIndex == targetIndex && album.customOrderEnabled) return false;
+    final photos = List<PhotoItem>.of(album.photos);
+    final moved = photos.removeAt(oldIndex);
+    photos.insert(targetIndex, moved);
+    _albums[ai] = album.copyWith(
+      photos: List<PhotoItem>.unmodifiable(photos),
+      customOrderEnabled: true,
+    );
+    notifyListeners();
+    _scheduleWrite();
+    return true;
+  }
+
+  /// 将相册照片恢复为按拍摄时间排序并关闭 `customOrderEnabled`（默认正序讲述完整画册故事线）。
+  bool resetAlbumPhotoOrderToChronological(
+    String albumId, {
+    bool ascending = true,
+  }) {
+    final ai = _albums.indexWhere((a) => a.albumId == albumId);
+    if (ai < 0) return false;
+    final album = _albums[ai];
+    final sorted = List<PhotoItem>.of(album.photos)
+      ..sort((a, b) {
+        final tsA = _sortTimestampFor(a);
+        final tsB = _sortTimestampFor(b);
+        var cmp = tsA.compareTo(tsB);
+        if (cmp == 0) cmp = a.dateLabel.compareTo(b.dateLabel);
+        if (cmp == 0) cmp = a.timeLabel.compareTo(b.timeLabel);
+        if (cmp == 0) cmp = a.id.compareTo(b.id);
+        return ascending ? cmp : -cmp;
+      });
+    var orderChanged = false;
+    for (var i = 0; i < sorted.length; i++) {
+      if (sorted[i].id != album.photos[i].id) {
+        orderChanged = true;
+        break;
+      }
+    }
+    if (!orderChanged && !album.customOrderEnabled) return false;
+    _albums[ai] = album.copyWith(
+      photos: List<PhotoItem>.unmodifiable(sorted),
+      customOrderEnabled: false,
+    );
+    notifyListeners();
+    _scheduleWrite();
+    return true;
   }
 
   /// 批量更新多张照片的地点与/或拍摄日期（留空字段不覆盖原值；修改日期时保留各自时刻并记为 manual）。
@@ -5559,18 +5682,7 @@ class AlbumLibraryStore extends ChangeNotifier {
       'anniversaryDate': _anniversaryDate,
       'anniversaries': _anniversaries.map((e) => e.toJson()).toList(),
       'coupleSignature': _coupleSignature,
-      'themeAtmosphere': _themeAtmosphere.storageValue,
-      'galleryTheme': _galleryTheme.storageValue,
-      'themeScheduleMode': _themeScheduleMode.storageValue,
-      'dayThemeId': _dayThemeId.storageValue,
-      'nightThemeId': _nightThemeId.storageValue,
-      'dayStartMinutes': _dayStartMinutes,
-      'nightStartMinutes': _nightStartMinutes,
-      'ambientTintEnabled': _ambientTintEnabled,
-      'hasSeenIntro': _hasSeenIntro,
-      'motionSoundEnabled': _motionSoundEnabled,
-      'spaceSaverEnabled': _spaceSaverEnabled,
-      'dismissedCapsuleDate': ?_dismissedCapsuleDate,
+      ..._prefs.toJsonFields(),
       'pendingFileDeletions': _pendingFileDeletions.keys.toList(),
       'pendingInteractionCleanups': _pendingInteractionCleanups.entries
           .map(

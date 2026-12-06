@@ -12,6 +12,7 @@ import '../../widgets/album_cover_crop_sheet.dart';
 import '../../widgets/card_swap_stack.dart';
 import '../../widgets/framed_photo_shell.dart';
 import '../../widgets/liquid_glass.dart';
+import '../../widgets/optical_surface_card.dart';
 import '../../widgets/spring_pressable.dart';
 
 /// 分类空画廊引导状态：默认包裹随五套主题换装的实体空白装裱卡 [HomeEmptyGalleryCard]，
@@ -594,6 +595,8 @@ class HomeFeaturedAlbumCard extends StatelessWidget {
                   if (cover != null)
                     AlbumCoverCropImage(
                       album: album,
+                      coverPhotoOverride: cover,
+                      defaultAlignment: Alignment.center,
                       image: PhotoImageProviders.stillForTier(
                         cover.assetPath,
                         tier: PhotoDecodeTier.fullHero,
@@ -833,7 +836,11 @@ class _HomeHorizontalAlbumCardState extends State<HomeHorizontalAlbumCard> {
     final Color shadowInk = pageTheme.pack.opticalShadowInk;
     final bool hasCategory = album.category.trim().isNotEmpty;
 
-    Widget card = GestureDetector(
+    Widget card = OpticalRimOverlay(
+      theme: pageTheme,
+      borderRadius: cardRadius,
+      inset: pageTheme.cardBorderWidth,
+      child: GestureDetector(
       behavior: HitTestBehavior.opaque,
       onLongPress: widget.onLongPress,
       child: AnimatedContainer(
@@ -1057,6 +1064,7 @@ class _HomeHorizontalAlbumCardState extends State<HomeHorizontalAlbumCard> {
             ),
           ],
         ),
+      ),
       ),
     );
 

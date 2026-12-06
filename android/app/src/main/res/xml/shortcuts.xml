@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="quick_import"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_quick_import_short"
+        android:shortcutLongLabel="@string/shortcut_quick_import_long">
+        <intent
+            android:action="com.withyou.couple_photo_prototype.SHORTCUT_QUICK_IMPORT"
+            android:targetPackage="com.withyou.couple_photo_prototype"
+            android:targetClass="com.withyou.couple_photo_prototype.MainActivity">
+            <extra android:name="withyou_shortcut_id" android:value="quick_import" />
+        </intent>
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="time_frame_camera"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_time_frame_short"
+        android:shortcutLongLabel="@string/shortcut_time_frame_long">
+        <intent
+            android:action="com.withyou.couple_photo_prototype.SHORTCUT_TIME_FRAME_CAMERA"
+            android:targetPackage="com.withyou.couple_photo_prototype"
+            android:targetClass="com.withyou.couple_photo_prototype.MainActivity">
+            <extra android:name="withyou_shortcut_id" android:value="time_frame_camera" />
+        </intent>
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="private_vault"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_private_vault_short"
+        android:shortcutLongLabel="@string/shortcut_private_vault_long">
+        <intent
+            android:action="com.withyou.couple_photo_prototype.SHORTCUT_PRIVATE_VAULT"
+            android:targetPackage="com.withyou.couple_photo_prototype"
+            android:targetClass="com.withyou.couple_photo_prototype.MainActivity">
+            <extra android:name="withyou_shortcut_id" android:value="private_vault" />
+        </intent>
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="time_capsule"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_time_capsule_short"
+        android:shortcutLongLabel="@string/shortcut_time_capsule_long">
+        <intent
+            android:action="com.withyou.couple_photo_prototype.SHORTCUT_TIME_CAPSULE"
+            android:targetPackage="com.withyou.couple_photo_prototype"
+            android:targetClass="com.withyou.couple_photo_prototype.MainActivity">
+            <extra android:name="withyou_shortcut_id" android:value="time_capsule" />
+        </intent>
+    </shortcut>
+</shortcuts>

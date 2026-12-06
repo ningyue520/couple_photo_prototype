@@ -355,15 +355,42 @@ class PhotoImageProviders {
     return FileImage(File(path));
   }
 
-  static int _resolveWidthForTier(
-    PhotoDecodeTier tier,
+  static const List<int> microGridBuckets = <int>[240, 360, 480];
+
+  /// V10.0 共享标准网格离散像素解码桶：
+  /// 无论 2 列 / 3 列 / 4 列或轻微屏幕宽差异，均收敛到标准离散桶 `[240, 360, 480]`，
+  /// 切列与连续双指段落缩放时 100% 命中同一解码缓存键，根治重解码闪烁与掉帧。
+  static int microGridBucketWidth(
     double logicalScreenWidth,
     double devicePixelRatio,
   ) {
     final width = logicalScreenWidth.isNaN || devicePixelRatio.isNaN
         ? 0.0
         : logicalScreenWidth * devicePixelRatio;
-    final safeWidth = width.isNaN ? 0.0 : width;
+    final safeWidth = width.isNaN || !width.isFinite || width < 0.0
+        ? 0.0
+        : width;
+    final double raw = safeWidth / 3.0;
+    for (final bucket in microGridBuckets) {
+      if (raw <= bucket) return bucket;
+    }
+    return microGridBuckets.last;
+  }
+
+  static int _resolveWidthForTier(
+    PhotoDecodeTier tier,
+    double logicalScreenWidth,
+    double devicePixelRatio,
+  ) {
+    if (tier == PhotoDecodeTier.microGrid) {
+      return microGridBucketWidth(logicalScreenWidth, devicePixelRatio);
+    }
+    final width = logicalScreenWidth.isNaN || devicePixelRatio.isNaN
+        ? 0.0
+        : logicalScreenWidth * devicePixelRatio;
+    final safeWidth = width.isNaN || !width.isFinite || width < 0.0
+        ? 0.0
+        : width;
     final (scale, minimum, maximum) = switch (tier) {
       PhotoDecodeTier.microGrid => (1 / 3, 240.0, 480.0),
       PhotoDecodeTier.editorialCard => (1.0, 480.0, 1080.0),
@@ -521,6 +548,26 @@ class PhotoImageProviders {
     }
     return null;
   }
+
+  /// V10.0 共享标准网格缩略图入口：
+  /// 传入整屏 [logicalScreenWidth] 与 [devicePixelRatio]，在 2 列 / 3 列 / 4 列及月视图之间
+  /// 100% 复用同一离散标准像素桶，彻底消除双指段落缩放切列时的重解码卡顿与闪烁。
+  static ImageProvider sharedGridTile(
+    String assetPath, {
+    required double logicalScreenWidth,
+    required double devicePixelRatio,
+    bool isAnimated = false,
+    String? diskThumbnailPath,
+    String? sha256,
+  }) => stillForTier(
+    assetPath,
+    tier: PhotoDecodeTier.microGrid,
+    logicalScreenWidth: logicalScreenWidth,
+    devicePixelRatio: devicePixelRatio,
+    isAnimated: isAnimated,
+    diskThumbnailPath: diskThumbnailPath,
+    sha256: sha256,
+  );
 
   static ImageProvider thumbnail(String assetPath, {required int cacheWidth}) =>
       _provider(assetPath, cacheWidth.clamp(240, 1200));

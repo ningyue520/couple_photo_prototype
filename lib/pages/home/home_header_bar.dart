@@ -22,6 +22,7 @@ class HomeMagazineHeader extends StatelessWidget {
     this.onSettingsTap,
     this.onVaultSecretTrigger,
     this.onTitleLongPress,
+    this.onHeaderTap,
   });
 
   final AdaptivePhotoTheme theme;
@@ -36,6 +37,9 @@ class HomeMagazineHeader extends StatelessWidget {
   final VoidCallback? onSettingsTap;
   final VoidCallback? onVaultSecretTrigger;
   final VoidCallback? onTitleLongPress;
+
+  /// 轻点顶栏标题时触发（平滑回顶）。
+  final VoidCallback? onHeaderTap;
 
   @override
   Widget build(BuildContext context) {
@@ -72,30 +76,41 @@ class HomeMagazineHeader extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.center,
                   children: <Widget>[
                     Expanded(
-                      child: GestureDetector(
-                        key: const Key('home_vault_secret_title'),
-                        behavior: HitTestBehavior.opaque,
-                        onLongPress:
-                            (onVaultSecretTrigger ?? onTitleLongPress) == null
-                            ? null
-                            : () {
-                                V3HapticsBridge.trigger('glass_switch');
-                                (onVaultSecretTrigger ?? onTitleLongPress)!();
-                              },
-                        child: Align(
-                          alignment: Alignment.centerLeft,
-                          child: FittedBox(
-                            fit: BoxFit.scaleDown,
+                      child: Semantics(
+                        header: true,
+                        button: onHeaderTap != null,
+                        label: '与你同框，轻点返回顶部',
+                        child: GestureDetector(
+                          key: const Key('home_vault_secret_title'),
+                          behavior: HitTestBehavior.opaque,
+                          onTap: onHeaderTap == null
+                              ? null
+                              : () {
+                                  V3HapticsBridge.trigger('light_tap');
+                                  onHeaderTap!();
+                                },
+                          onLongPress:
+                              (onVaultSecretTrigger ?? onTitleLongPress) == null
+                              ? null
+                              : () {
+                                  V3HapticsBridge.trigger('glass_switch');
+                                  (onVaultSecretTrigger ?? onTitleLongPress)!();
+                                },
+                          child: Align(
                             alignment: Alignment.centerLeft,
-                            child: Text(
-                              '与你同框',
-                              maxLines: 1,
-                              softWrap: false,
-                              style: ThemeTypography.titleStyle(
-                                fontSize: 27,
-                                letterSpacing: pack.titleLetterSpacing,
-                                fontWeight: FontWeight.w600,
-                                color: theme.textPrimary,
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              alignment: Alignment.centerLeft,
+                              child: Text(
+                                '与你同框',
+                                maxLines: 1,
+                                softWrap: false,
+                                style: ThemeTypography.titleStyle(
+                                  fontSize: 27,
+                                  letterSpacing: pack.titleLetterSpacing,
+                                  fontWeight: FontWeight.w600,
+                                  color: theme.textPrimary,
+                                ),
                               ),
                             ),
                           ),

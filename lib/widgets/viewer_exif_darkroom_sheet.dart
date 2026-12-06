@@ -1,0 +1,1133 @@
+import 'dart:async';
+
+import 'package:material_ui/material_ui.dart';
+
+import '../models/album_model.dart';
+import '../models/voice_note_model.dart';
+import '../services/album_library_store.dart';
+import '../services/photo_palette_extractor.dart';
+import '../theme/app_motion.dart';
+import '../theme/app_theme.dart';
+import '../theme/theme_typography.dart';
+import 'gallery_modal_sheet.dart';
+import 'optical_surface_card.dart';
+import 'spring_pressable.dart';
+
+/// 单枚暗房主色色票模型（携带十六进制编码、色调名称与跨模块色系检索键）。
+@immutable
+class DarkroomColorSwatch {
+  const DarkroomColorSwatch({
+    required this.color,
+    required this.hex,
+    required this.label,
+    required this.toneKey,
+  });
+
+  final Color color;
+  final String hex;
+  final String label;
+
+  /// 与全局搜图 7 色色系对齐的色调键（如 `sunset_orange` / `coastal_blue` / `forest_green` / `night_indigo` / `snow_white` / `sakura_pink` / `film_brown`）。
+  final String toneKey;
+}
+
+/// 暗房 5 色主色调提取与色系归类纯工具类（支持单元测试）。
+class DarkroomPaletteHelper {
+  DarkroomPaletteHelper._();
+
+  /// 从照片已有自适应调色板及可选缓存提取结果稳定生成 5 枚去重主色色票圆点。
+  static List<DarkroomColorSwatch> extractFiveSwatches(
+    PhotoItem photo, {
+    ExtractedPhotoPalette? extractedOverride,
+  }) {
+    final ExtractedPhotoPalette? cached =
+        extractedOverride ?? PhotoPaletteExtractor.cachedFor(photo.assetPath);
+
+    final Color primary = cached != null
+        ? _parseHex(cached.primaryHex, photo.primaryAuraColor)
+        : photo.primaryAuraColor;
+    final Color secondary = cached != null
+        ? _parseHex(cached.secondaryHex, photo.secondaryAuraColor)
+        : photo.secondaryAuraColor;
+    final Color highlight = cached != null
+        ? _parseHex(cached.highlightHex, photo.highlightAuraColor)
+        : photo.highlightAuraColor;
+    final Color ambient = photo.ambientColor;
+
+    // 第 5 色：融合主色与高光色的中性影调，保证 5 枚色票呈现完整暗房色带层次
+    final Color midtone = Color.lerp(primary, highlight, 0.52) ?? highlight;
+
+    final List<Color> rawCandidates = <Color>[
+      primary,
+      secondary,
+      highlight,
+      midtone,
+      ambient,
+    ];
+
+    final List<Color> distinct = <Color>[];
+    for (final c in rawCandidates) {
+      final opaque = c.withValues(alpha: 1.0);
+      if (distinct.every((d) => _colorDistance(d, opaque) >= 18.0)) {
+        distinct.add(opaque);
+      } else {
+        // 若某两色过于接近，沿明度/饱和度温和拉阶，保证 5 枚色票均有清晰区分度
+        final hsl = HSLColor.fromColor(opaque);
+        final shifted = hsl
+            .withLightness(
+              (hsl.lightness > 0.5 ? hsl.lightness - 0.16 : hsl.lightness + 0.16)
+                  .clamp(0.14, 0.90),
+            )
+            .withSaturation((hsl.saturation + 0.08).clamp(0.12, 0.78))
+            .toColor();
+        distinct.add(shifted);
+      }
+    }
+
+    return List<DarkroomColorSwatch>.generate(5, (i) {
+      final Color c = distinct[i];
+      final ({String toneKey, String label}) classified = classifyColorTone(c);
+      return DarkroomColorSwatch(
+        color: c,
+        hex: toHexString(c),
+        label: classified.label,
+        toneKey: classified.toneKey,
+      );
+    }, growable: false);
+  }
+
+  /// 将任意颜色稳定归类到全站 7 大莫兰迪/自然主色系，供色票一键联动相似色调搜图。
+  static ({String toneKey, String label}) classifyColorTone(Color color) {
+    final hsl = HSLColor.fromColor(color.withValues(alpha: 1.0));
+    final double h = hsl.hue;
+    final double s = hsl.saturation;
+    final double l = hsl.lightness;
+
+    if (l >= 0.80 && s <= 0.24) {
+      return (toneKey: 'snow_white', label: '雪地纯白');
+    }
+    if (l <= 0.22 && (s <= 0.28 || (h >= 195 && h <= 275))) {
+      return (toneKey: 'night_indigo', label: '夜色深蓝');
+    }
+    if (s <= 0.18) {
+      return l >= 0.58
+          ? (toneKey: 'snow_white', label: '雪地纯白')
+          : (toneKey: 'film_brown', label: '胶片暖棕');
+    }
+    if (h >= 325 || h < 12) {
+      return l >= 0.56
+          ? (toneKey: 'sakura_pink', label: '樱花粉红')
+          : (toneKey: 'sunset_orange', label: '日落暖橙');
+    }
+    if (h >= 12 && h < 48) {
+      if (l < 0.42 || s < 0.34) {
+        return (toneKey: 'film_brown', label: '胶片暖棕');
+      }
+      return (toneKey: 'sunset_orange', label: '日落暖橙');
+    }
+    if (h >= 48 && h < 85) {
+      return s < 0.36
+          ? (toneKey: 'film_brown', label: '胶片暖棕')
+          : (toneKey: 'sunset_orange', label: '日落暖橙');
+    }
+    if (h >= 85 && h < 172) {
+      return (toneKey: 'forest_green', label: '林间青绿');
+    }
+    if (h >= 172 && h < 238) {
+      return l < 0.30
+          ? (toneKey: 'night_indigo', label: '夜色深蓝')
+          : (toneKey: 'coastal_blue', label: '海岸湛蓝');
+    }
+    if (h >= 238 && h < 292) {
+      return (toneKey: 'night_indigo', label: '夜色深蓝');
+    }
+    return (toneKey: 'sakura_pink', label: '樱花粉红');
+  }
+
+  static String toHexString(Color color) {
+    final int r = (color.r * 255.0).round().clamp(0, 255);
+    final int g = (color.g * 255.0).round().clamp(0, 255);
+    final int b = (color.b * 255.0).round().clamp(0, 255);
+    return '#${r.toRadixString(16).padLeft(2, '0')}'
+            '${g.toRadixString(16).padLeft(2, '0')}'
+            '${b.toRadixString(16).padLeft(2, '0')}'
+        .toUpperCase();
+  }
+
+  static double _colorDistance(Color a, Color b) {
+    final dr = (a.r - b.r) * 255.0;
+    final dg = (a.g - b.g) * 255.0;
+    final db = (a.b - b.b) * 255.0;
+    return dr * dr + dg * dg + db * db;
+  }
+
+  static Color _parseHex(String hex, Color fallback) {
+    final cleaned = hex.replaceFirst('#', '').trim();
+    if (cleaned.length == 6) {
+      final parsed = int.tryParse('FF$cleaned', radix: 16);
+      if (parsed != null) return Color(parsed);
+    }
+    return fallback;
+  }
+}
+
+/// 弹出 V10.0 看图页上滑「EXIF 暗房信息卡」。
+Future<void> showViewerExifDarkroomSheet(
+  BuildContext context, {
+  required LibraryPhotoEntry entry,
+  required AdaptivePhotoTheme theme,
+  required List<WhisperNote> whispers,
+  VoiceNoteAttachment? voiceNote,
+  bool hdrActive = true,
+  Future<void> Function(DateTime calibratedDateTime)? onCalibrateTakenAt,
+  ValueChanged<DarkroomColorSwatch>? onColorSwatchTap,
+  VoidCallback? onOpenAlbumTap,
+  VoidCallback? onFlipToPostcardTap,
+}) {
+  V3HapticsBridge.trigger('light_tap');
+  return showGalleryModalSheet<void>(
+    context: context,
+    theme: theme,
+    sheetKey: const Key('viewer_exif_darkroom_sheet'),
+    maxHeightFactor: 0.86,
+    contentPadding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
+    builder: (sheetCtx) {
+      return ViewerExifDarkroomSheet(
+        entry: entry,
+        theme: theme,
+        whispers: whispers,
+        voiceNote: voiceNote,
+        hdrActive: hdrActive,
+        embeddedInModalShell: true,
+        onCalibrateTakenAt: onCalibrateTakenAt,
+        onColorSwatchTap: (swatch) {
+          Navigator.of(sheetCtx).pop();
+          onColorSwatchTap?.call(swatch);
+        },
+        onOpenAlbumTap: onOpenAlbumTap == null
+            ? null
+            : () {
+                Navigator.of(sheetCtx).pop();
+                onOpenAlbumTap();
+              },
+        onFlipToPostcardTap: onFlipToPostcardTap == null
+            ? null
+            : () {
+                Navigator.of(sheetCtx).pop();
+                onFlipToPostcardTap();
+              },
+      );
+    },
+  );
+}
+
+/// V10.0 上滑 EXIF 暗房信息卡主体组件：
+/// - `WithYouMono` 精密排印拍摄日期（支持一键校准拍摄时间）、离线地名/GPS、尺寸、媒体类型、P3/HDR 色彩徽章；
+/// - 所属相册芯片、悄悄话/留声摘要预览；
+/// - 5 枚主色色票圆点（点击联动全库相似色调搜图）。
+class ViewerExifDarkroomSheet extends StatefulWidget {
+  const ViewerExifDarkroomSheet({
+    super.key,
+    required this.entry,
+    required this.theme,
+    this.whispers = const <WhisperNote>[],
+    this.voiceNote,
+    this.hdrActive = true,
+    this.embeddedInModalShell = false,
+    this.onCalibrateTakenAt,
+    this.onColorSwatchTap,
+    this.onOpenAlbumTap,
+    this.onFlipToPostcardTap,
+  });
+
+  final LibraryPhotoEntry entry;
+  final AdaptivePhotoTheme theme;
+  final List<WhisperNote> whispers;
+  final VoiceNoteAttachment? voiceNote;
+  final bool hdrActive;
+  final bool embeddedInModalShell;
+  final Future<void> Function(DateTime calibratedDateTime)? onCalibrateTakenAt;
+  final ValueChanged<DarkroomColorSwatch>? onColorSwatchTap;
+  final VoidCallback? onOpenAlbumTap;
+  final VoidCallback? onFlipToPostcardTap;
+
+  @override
+  State<ViewerExifDarkroomSheet> createState() =>
+      _ViewerExifDarkroomSheetState();
+}
+
+class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
+  late DateTime _displayedDateTime;
+  late String _displayedDateLabel;
+  late String _displayedTimeLabel;
+  late String? _displayedTimeSource;
+  bool _calibrating = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncTimeFieldsFromPhoto(widget.entry.photo);
+  }
+
+  @override
+  void didUpdateWidget(covariant ViewerExifDarkroomSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.entry.photo.id != widget.entry.photo.id ||
+        oldWidget.entry.photo.effectiveTakenAtMs !=
+            widget.entry.photo.effectiveTakenAtMs) {
+      _syncTimeFieldsFromPhoto(widget.entry.photo);
+    }
+  }
+
+  void _syncTimeFieldsFromPhoto(PhotoItem photo) {
+    final int ms = photo.effectiveTakenAtMs;
+    if (ms > 0) {
+      _displayedDateTime = DateTime.fromMillisecondsSinceEpoch(ms);
+    } else {
+      _displayedDateTime = _parseFallbackDate(photo.dateLabel, photo.timeLabel);
+    }
+    _displayedDateLabel = photo.dateLabel.trim().isNotEmpty
+        ? photo.dateLabel.trim()
+        : _formatDate(_displayedDateTime);
+    _displayedTimeLabel = photo.timeLabel.trim().isNotEmpty
+        ? photo.timeLabel.trim()
+        : _formatTime(_displayedDateTime);
+    _displayedTimeSource = photo.takenTimeSource;
+  }
+
+  static DateTime _parseFallbackDate(String dateLabel, String timeLabel) {
+    final parts = dateLabel.split(RegExp(r'[.\-/]'));
+    final now = DateTime.now();
+    final int y = parts.isNotEmpty ? (int.tryParse(parts[0]) ?? now.year) : now.year;
+    final int m = parts.length > 1 ? (int.tryParse(parts[1]) ?? now.month) : now.month;
+    final int d = parts.length > 2 ? (int.tryParse(parts[2]) ?? now.day) : now.day;
+    final tParts = timeLabel.split(':');
+    final int hh = tParts.isNotEmpty ? (int.tryParse(tParts[0]) ?? 12) : 12;
+    final int mm = tParts.length > 1 ? (int.tryParse(tParts[1]) ?? 0) : 0;
+    return DateTime(
+      y.clamp(1990, 2100),
+      m.clamp(1, 12),
+      d.clamp(1, 28),
+      hh.clamp(0, 23),
+      mm.clamp(0, 59),
+    );
+  }
+
+  static String _formatDate(DateTime dt) =>
+      '${dt.year.toString().padLeft(4, '0')}.'
+      '${dt.month.toString().padLeft(2, '0')}.'
+      '${dt.day.toString().padLeft(2, '0')}';
+
+  static String _formatTime(DateTime dt) =>
+      '${dt.hour.toString().padLeft(2, '0')}:'
+      '${dt.minute.toString().padLeft(2, '0')}';
+
+  Future<void> _handleCalibrateTime() async {
+    if (_calibrating || widget.onCalibrateTakenAt == null) return;
+    V3HapticsBridge.trigger('light_tap');
+    final DateTime? pickedDate = await showDatePicker(
+      context: context,
+      initialDate: _displayedDateTime,
+      firstDate: DateTime(1990, 1, 1),
+      lastDate: DateTime(2100, 12, 31),
+      confirmText: '下一步',
+      cancelText: '取消',
+    );
+    if (!mounted || pickedDate == null) return;
+    final TimeOfDay? pickedTime = await showTimePicker(
+      context: context,
+      initialTime: TimeOfDay.fromDateTime(_displayedDateTime),
+      confirmText: '校准保存',
+      cancelText: '跳过时间',
+    );
+    if (!mounted) return;
+    final DateTime nextDt = DateTime(
+      pickedDate.year,
+      pickedDate.month,
+      pickedDate.day,
+      pickedTime?.hour ?? _displayedDateTime.hour,
+      pickedTime?.minute ?? _displayedDateTime.minute,
+    );
+    setState(() => _calibrating = true);
+    try {
+      await widget.onCalibrateTakenAt!(nextDt);
+      if (!mounted) return;
+      setState(() {
+        _displayedDateTime = nextDt;
+        _displayedDateLabel = _formatDate(nextDt);
+        _displayedTimeLabel = _formatTime(nextDt);
+        _displayedTimeSource = 'manual';
+      });
+    } finally {
+      if (mounted) {
+        setState(() => _calibrating = false);
+      }
+    }
+  }
+
+  String _formatFileSize(int? bytes) {
+    if (bytes == null || bytes <= 0) return '本地原图';
+    if (bytes >= 1024 * 1024) {
+      return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
+    }
+    if (bytes >= 1024) {
+      return '${(bytes / 1024).round()} KB';
+    }
+    return '$bytes B';
+  }
+
+  String _dimensionText(PhotoItem photo) {
+    final int? w = photo.motionWidth;
+    final int? h = photo.motionHeight;
+    if (w != null && h != null && w > 0 && h > 0) {
+      final int rot = (photo.motionRotation ?? 0) % 360;
+      if (rot == 90 || rot == 270) {
+        return '$h × $w px';
+      }
+      return '$w × $h px';
+    }
+    return switch (photo.aspectHint) {
+      'landscape' => '横幅 · 4:3',
+      'square' => '方幅 · 1:1',
+      _ => '竖幅 · 3:4',
+    };
+  }
+
+  String _mediaTypeLabel(PhotoItem photo) {
+    if (photo.isLivePhoto) {
+      final int? dur = photo.motionDurationMs;
+      if (dur != null && dur > 0) {
+        return '实况照片 LIVE · ${(dur / 1000).toStringAsFixed(1)}s';
+      }
+      return '实况照片 LIVE';
+    }
+    if (photo.resolvedMediaType == PhotoMediaType.animatedGif) {
+      return '多帧动图 GIF';
+    }
+    if (photo.resolvedMediaType == PhotoMediaType.animatedWebp) {
+      return '动态 WebP';
+    }
+    if (photo.resolvedMediaType == PhotoMediaType.animatedPng) {
+      return '动态 APNG';
+    }
+    return '静态影像 STILL';
+  }
+
+  String _locationHeadline(PhotoItem photo) {
+    final List<String> parts = <String>[];
+    final province = photo.resolvedProvince?.trim();
+    final city = photo.resolvedCity?.trim();
+    final loc = photo.location.trim();
+    if (province != null && province.isNotEmpty) {
+      parts.add(province);
+    }
+    if (city != null && city.isNotEmpty && !parts.contains(city)) {
+      parts.add(city);
+    }
+    if (loc.isNotEmpty && !parts.contains(loc)) {
+      parts.add(loc);
+    }
+    return parts.isEmpty ? '离线珍藏 · 未标注地点' : parts.join(' · ');
+  }
+
+  String _timeSourceLabel(String? source) {
+    return switch (source) {
+      'exif' => 'EXIF 原始快门',
+      'media_store' => '系统媒体记录',
+      'manual' => '已手动校准',
+      'unknown' => '时间待校准',
+      _ => '离线记录',
+    };
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = widget.theme;
+    final photo = widget.entry.photo;
+    final album = widget.entry.album;
+    final media = MediaQuery.of(context);
+    final bool compact = media.size.width <= 350;
+    final double maxH = (media.size.height * 0.84).clamp(320.0, 680.0);
+    final List<DarkroomColorSwatch> swatches =
+        DarkroomPaletteHelper.extractFiveSwatches(photo);
+
+    final String gpsText = photo.hasGpsCoordinates
+        ? '${photo.latitude!.abs().toStringAsFixed(4)}°${photo.latitude! >= 0 ? 'N' : 'S'} · '
+              '${photo.longitude!.abs().toStringAsFixed(4)}°${photo.longitude! >= 0 ? 'E' : 'W'}'
+        : '';
+
+    final Widget scrollContent = SingleChildScrollView(
+      physics: const BouncingScrollPhysics(),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          if (!widget.embeddedInModalShell) ...<Widget>[
+            // 顶部抓手
+            Center(
+              child: Container(
+                width: 36,
+                height: 3.5,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(99),
+                  color: theme.textSecondary.withValues(alpha: 0.34),
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+          ],
+
+          // 标题行 + 广色域/HDR 徽章
+          Row(
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: <Widget>[
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: <Widget>[
+                              Text(
+                                '暗房参数 · EXIF',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ThemeTypography.sectionHeadingStyle(
+                                  color: theme.textPrimary,
+                                  fontSize: compact ? 15.5 : 16.5,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                photo.displayExifTag,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ThemeTypography.monoMetaStyle(
+                                  color: theme.accent,
+                                  fontSize: 11.2,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        _ColorSpaceBadge(
+                          key: const Key('darkroom_color_space_badge'),
+                          label: widget.hdrActive ? 'P3 · HDR' : 'Display P3',
+                          theme: theme,
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 14),
+
+                    // 1. 拍摄时间（WithYouMono + 一键校准拍摄时间）
+                    OpticalSurfaceCard(
+                      theme: theme,
+                      color: theme.cardSurfaceBg,
+                      borderRadius: 16,
+                      compact: true,
+                      suppressShadow: true,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 13,
+                        vertical: 11,
+                      ),
+                      child: Row(
+                        children: <Widget>[
+                          Icon(
+                            Icons.schedule_rounded,
+                            size: 18,
+                            color: theme.accent,
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: <Widget>[
+                                Text(
+                                  '$_displayedDateLabel  $_displayedTimeLabel',
+                                  key: const Key('darkroom_taken_at_text'),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.numeralStyle(
+                                    color: theme.textPrimary,
+                                    fontSize: compact ? 14 : 15,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  _timeSourceLabel(_displayedTimeSource),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.metaStyle(
+                                    color: theme.textSecondary,
+                                    fontSize: 11,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          if (widget.onCalibrateTakenAt != null) ...<Widget>[
+                            const SizedBox(width: 8),
+                            Semantics(
+                              button: true,
+                              label: '校准拍摄时间',
+                              child: SpringPressable(
+                                key: const Key('darkroom_calibrate_time_btn'),
+                                onTap: _calibrating
+                                    ? null
+                                    : () => unawaited(_handleCalibrateTime()),
+                                borderRadius: 999,
+                                rippleColor: theme.accent,
+                                child: ConstrainedBox(
+                                  constraints: const BoxConstraints(
+                                    minHeight: 36,
+                                  ),
+                                  child: Container(
+                                    alignment: Alignment.center,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 11,
+                                      vertical: 6,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      borderRadius: BorderRadius.circular(999),
+                                      color: theme.accent.withValues(
+                                        alpha: theme.isLight ? 0.12 : 0.22,
+                                      ),
+                                      border: Border.all(
+                                        color: theme.accent.withValues(
+                                          alpha: 0.35,
+                                        ),
+                                        width: 0.65,
+                                      ),
+                                    ),
+                                    child: Text(
+                                      _calibrating ? '保存中…' : '校准时间',
+                                      style: ThemeTypography.metaStyle(
+                                        color: theme.accent,
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+
+                    // 2. 离线地名 + 规格矩阵（2 列自适应防溢出）
+                    Row(
+                      children: <Widget>[
+                        Expanded(
+                          child: _DarkroomMetricTile(
+                            theme: theme,
+                            icon: Icons.place_outlined,
+                            title: '离线地名',
+                            value: _locationHeadline(photo),
+                            subValue: gpsText.isNotEmpty
+                                ? gpsText
+                                : (photo.weatherTag.trim().isNotEmpty
+                                      ? photo.weatherTag.trim()
+                                      : null),
+                            monoSubValue: gpsText.isNotEmpty,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: _DarkroomMetricTile(
+                            theme: theme,
+                            icon: Icons.aspect_ratio_rounded,
+                            title: '画幅与规格',
+                            value: _dimensionText(photo),
+                            subValue:
+                                '${_mediaTypeLabel(photo)} · ${_formatFileSize(photo.fileSizeBytes)}',
+                            monoValue: true,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+
+                    // 3. 5 枚主色色票圆点（点击联动相似色调搜图）
+                    OpticalSurfaceCard(
+                      theme: theme,
+                      color: theme.cardSurfaceBg,
+                      borderRadius: 16,
+                      compact: true,
+                      suppressShadow: true,
+                      padding: const EdgeInsets.fromLTRB(13, 11, 13, 11),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: <Widget>[
+                          Row(
+                            children: <Widget>[
+                              Expanded(
+                                child: Text(
+                                  '画面五色色票',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.metaStyle(
+                                    color: theme.textPrimary,
+                                    fontSize: 12.2,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                              Text(
+                                '轻点按同色调搜图',
+                                style: ThemeTypography.metaStyle(
+                                  color: theme.textSecondary,
+                                  fontSize: 10.8,
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 10),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: <Widget>[
+                              for (int i = 0; i < swatches.length; i++)
+                                Expanded(
+                                  child: _ColorSwatchDot(
+                                    key: ValueKey<String>(
+                                      'darkroom_swatch_$i',
+                                    ),
+                                    swatch: swatches[i],
+                                    theme: theme,
+                                    compact: compact,
+                                    onTap: widget.onColorSwatchTap == null
+                                        ? null
+                                        : () {
+                                            V3HapticsBridge.trigger('light_tap');
+                                            widget.onColorSwatchTap!(swatches[i]);
+                                          },
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+
+                    // 4. 所属相册芯片 + 悄悄话/留声摘要预览
+                    Row(
+                      children: <Widget>[
+                        Flexible(
+                          child: Semantics(
+                            button: widget.onOpenAlbumTap != null,
+                            label: '所属相册：${album.title}',
+                            child: GestureDetector(
+                              key: const Key('darkroom_album_chip'),
+                              onTap: widget.onOpenAlbumTap,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 11,
+                                  vertical: 7,
+                                ),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(999),
+                                  color: theme.cardSurfaceBg,
+                                  border: Border.all(
+                                    color: theme.cardBorderColor,
+                                    width: theme.cardBorderWidth,
+                                  ),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    Icon(
+                                      Icons.photo_album_outlined,
+                                      size: 14,
+                                      color: theme.accent,
+                                    ),
+                                    const SizedBox(width: 6),
+                                    Flexible(
+                                      child: Text(
+                                        album.title,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: ThemeTypography.metaStyle(
+                                          color: theme.textPrimary,
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w500,
+                                        ),
+                                      ),
+                                    ),
+                                    if (album.category.trim().isNotEmpty) ...<Widget>[
+                                      const SizedBox(width: 5),
+                                      Text(
+                                        '· ${album.category.trim()}',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: ThemeTypography.metaStyle(
+                                          color: theme.textSecondary,
+                                          fontSize: 11,
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        if (widget.voiceNote != null) ...<Widget>[
+                          const SizedBox(width: 8),
+                          Container(
+                            key: const Key('darkroom_voice_chip'),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 7,
+                            ),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(999),
+                              color: theme.accent.withValues(
+                                alpha: theme.isLight ? 0.10 : 0.18,
+                              ),
+                              border: Border.all(
+                                color: theme.accent.withValues(alpha: 0.30),
+                                width: 0.65,
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                Icon(
+                                  Icons.graphic_eq_rounded,
+                                  size: 14,
+                                  color: theme.accent,
+                                ),
+                                const SizedBox(width: 4),
+                                Text(
+                                  '留声 ${widget.voiceNote!.formattedDuration}',
+                                  style: ThemeTypography.monoMetaStyle(
+                                    color: theme.accent,
+                                    fontSize: 11,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+
+                    if (widget.whispers.isNotEmpty ||
+                        widget.onFlipToPostcardTap != null) ...<Widget>[
+                      const SizedBox(height: 10),
+                      OpticalSurfaceCard(
+                        theme: theme,
+                        color: theme.cardSurfaceBg,
+                        borderRadius: 16,
+                        compact: true,
+                        suppressShadow: true,
+                        padding: const EdgeInsets.fromLTRB(13, 10, 13, 10),
+                        child: Row(
+                          children: <Widget>[
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: <Widget>[
+                                  Text(
+                                    widget.whispers.isNotEmpty
+                                        ? '悄悄话（${widget.whispers.length}）'
+                                        : '明信片背面 · 悄悄话与留声',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: ThemeTypography.metaStyle(
+                                      color: theme.textSecondary,
+                                      fontSize: 11,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 3),
+                                  Text(
+                                    widget.whispers.isNotEmpty
+                                        ? '“${widget.whispers.first.text}”'
+                                        : '翻至背面写下一句悄悄话或录一段留声',
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: ThemeTypography.bodyStyle(
+                                      color: theme.textPrimary,
+                                      fontSize: 13,
+                                      height: 1.4,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            if (widget.onFlipToPostcardTap != null) ...<Widget>[
+                              const SizedBox(width: 8),
+                              SpringPressable(
+                                key: const Key('darkroom_flip_postcard_btn'),
+                                onTap: widget.onFlipToPostcardTap,
+                                borderRadius: 999,
+                                rippleColor: theme.accent,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 11,
+                                    vertical: 7,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    borderRadius: BorderRadius.circular(999),
+                                    color: theme.controlActiveBg,
+                                  ),
+                                  child: Text(
+                                    '翻面',
+                                    style: ThemeTypography.metaStyle(
+                                      color: theme.controlActiveFg,
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ],
+                  ],
+      ),
+    );
+
+    if (widget.embeddedInModalShell) {
+      return MediaQuery.withClampedTextScaling(
+        maxScaleFactor: compact ? 1.2 : 1.3,
+        child: scrollContent,
+      );
+    }
+
+    return MediaQuery.withClampedTextScaling(
+      maxScaleFactor: compact ? 1.2 : 1.3,
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          compact ? 10 : 14,
+          0,
+          compact ? 10 : 14,
+          media.padding.bottom + 10,
+        ),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: maxH, maxWidth: 540),
+          child: OpticalSurfaceCard(
+            key: const Key('viewer_exif_darkroom_sheet'),
+            theme: theme,
+            color: theme.paperFrameBg,
+            borderRadius: 24,
+            elevation: 1.2,
+            padding: EdgeInsets.fromLTRB(
+              compact ? 14 : 18,
+              10,
+              compact ? 14 : 18,
+              16,
+            ),
+            child: Material(
+              type: MaterialType.transparency,
+              child: scrollContent,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ColorSpaceBadge extends StatelessWidget {
+  const _ColorSpaceBadge({
+    super.key,
+    required this.label,
+    required this.theme,
+  });
+
+  final String label;
+  final AdaptivePhotoTheme theme;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(999),
+        color: theme.accent.withValues(alpha: theme.isLight ? 0.12 : 0.22),
+        border: Border.all(
+          color: theme.accent.withValues(alpha: 0.36),
+          width: 0.65,
+        ),
+      ),
+      child: Text(
+        label,
+        maxLines: 1,
+        softWrap: false,
+        style: ThemeTypography.monoMetaStyle(
+          color: theme.accent,
+          fontSize: 10.5,
+          fontWeight: FontWeight.w600,
+          letterSpacing: 0.6,
+        ),
+      ),
+    );
+  }
+}
+
+class _DarkroomMetricTile extends StatelessWidget {
+  const _DarkroomMetricTile({
+    required this.theme,
+    required this.icon,
+    required this.title,
+    required this.value,
+    this.subValue,
+    this.monoValue = false,
+    this.monoSubValue = false,
+  });
+
+  final AdaptivePhotoTheme theme;
+  final IconData icon;
+  final String title;
+  final String value;
+  final String? subValue;
+  final bool monoValue;
+  final bool monoSubValue;
+
+  @override
+  Widget build(BuildContext context) {
+    return OpticalSurfaceCard(
+      theme: theme,
+      color: theme.cardSurfaceBg,
+      borderRadius: 16,
+      compact: true,
+      suppressShadow: true,
+      padding: const EdgeInsets.fromLTRB(11, 10, 11, 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Icon(icon, size: 13.5, color: theme.accent),
+              const SizedBox(width: 5),
+              Expanded(
+                child: Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.metaStyle(
+                    color: theme.textSecondary,
+                    fontSize: 10.8,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 5),
+          Text(
+            value,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: monoValue
+                ? ThemeTypography.monoMetaStyle(
+                    color: theme.textPrimary,
+                    fontSize: 12.2,
+                    fontWeight: FontWeight.w600,
+                  )
+                : ThemeTypography.bodyStyle(
+                    color: theme.textPrimary,
+                    fontSize: 12.6,
+                    fontWeight: FontWeight.w600,
+                    height: 1.25,
+                  ),
+          ),
+          if (subValue != null && subValue!.trim().isNotEmpty) ...<Widget>[
+            const SizedBox(height: 2),
+            Text(
+              subValue!,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: monoSubValue
+                  ? ThemeTypography.monoMetaStyle(
+                      color: theme.textSecondary,
+                      fontSize: 10,
+                    )
+                  : ThemeTypography.metaStyle(
+                      color: theme.textSecondary,
+                      fontSize: 10.5,
+                    ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _ColorSwatchDot extends StatelessWidget {
+  const _ColorSwatchDot({
+    super.key,
+    required this.swatch,
+    required this.theme,
+    required this.compact,
+    this.onTap,
+  });
+
+  final DarkroomColorSwatch swatch;
+  final AdaptivePhotoTheme theme;
+  final bool compact;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final double dotSize = compact ? 28.0 : 32.0;
+    return Semantics(
+      button: onTap != null,
+      excludeSemantics: true,
+      label: '主色色票 ${swatch.label} ${swatch.hex}，轻点按相似色调搜图',
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 2, horizontal: 2),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              AnimatedContainer(
+                duration: AppMotion.reduceMotionOf(context)
+                    ? Duration.zero
+                    : AppMotion.quickSwitch,
+                width: dotSize,
+                height: dotSize,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: swatch.color,
+                  border: Border.all(
+                    color: theme.isLight
+                        ? Colors.black.withValues(alpha: 0.14)
+                        : Colors.white.withValues(alpha: 0.24),
+                    width: 0.8,
+                  ),
+                  boxShadow: <BoxShadow>[
+                    BoxShadow(
+                      color: swatch.color.withValues(alpha: 0.26),
+                      blurRadius: 6,
+                      offset: const Offset(0, 2),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 5),
+              Text(
+                swatch.hex,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: ThemeTypography.monoMetaStyle(
+                  color: theme.textSecondary,
+                  fontSize: compact ? 8.8 : 9.4,
+                  letterSpacing: 0.1,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

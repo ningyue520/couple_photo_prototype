@@ -11,6 +11,8 @@ import '../services/rituals_store.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
+import '../widgets/gallery_modal_sheet.dart';
+import '../widgets/gallery_page_route.dart';
 import '../widgets/glass_toast.dart';
 import '../widgets/spring_pressable.dart';
 import 'photo_viewer_page.dart';
@@ -25,7 +27,7 @@ Future<void> openVisionClusterPage(
   RitualsStore? ritualsStore,
 }) {
   return Navigator.of(context).push<void>(
-    MaterialPageRoute<void>(
+    GalleryPageRoute<void>(
       builder: (_) => VisionClusterPage(
         theme: theme,
         libraryStore: libraryStore,
@@ -72,7 +74,7 @@ class VisionClusterPage extends StatelessWidget {
         ),
     };
     Navigator.of(context).push<void>(
-      MaterialPageRoute<void>(
+      GalleryPageRoute<void>(
         builder: (_) => PhotoViewerPage(
           entries: entries,
           initialIndex: index,
@@ -90,89 +92,71 @@ class VisionClusterPage extends StatelessWidget {
     LibraryPhotoEntry entry,
   ) async {
     V3HapticsBridge.trigger('light_tap');
-    final confirmed = await showModalBottomSheet<bool>(
+    final confirmed = await showGalleryModalSheet<bool>(
       context: context,
-      backgroundColor: Colors.transparent,
-      barrierColor: const Color(0x521C1917),
+      theme: theme,
+      sheetKey: const Key('vision_cluster_mute_sheet'),
+      title: '移出「${category.label}」？',
       builder: (sheetCtx) {
         final pack = theme.pack;
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-            child: Container(
-              key: const Key('vision_cluster_mute_sheet'),
-              decoration: BoxDecoration(
-                color: pack.cardSurface,
-                borderRadius: BorderRadius.circular(22),
-                border: Border.all(color: pack.cardBorder, width: 0.6),
-              ),
-              padding: const EdgeInsets.fromLTRB(18, 16, 18, 14),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: <Widget>[
-                  Text(
-                    '移出「${category.label}」？',
-                    style: ThemeTypography.sectionHeadingStyle(
-                      color: pack.textPrimary,
-                      fontSize: 16,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    '仅从该智能聚落中移除，不会删除原照片，且后续重新识图不会再次误归入此分类。',
-                    style: ThemeTypography.metaStyle(
-                      color: pack.textSecondary,
-                      fontSize: 12.5,
-                      height: 1.45,
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.end,
-                    children: <Widget>[
-                      TextButton(
-                        onPressed: () => Navigator.of(sheetCtx).pop(false),
-                        child: Text(
-                          '取消',
-                          style: ThemeTypography.bodyStyle(
-                            color: pack.textSecondary,
-                            fontSize: 13.5,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      SpringPressable(
-                        key: const Key('vision_cluster_mute_confirm_btn'),
-                        onTap: () => Navigator.of(sheetCtx).pop(true),
-                        borderRadius: 999,
-                        rippleColor: pack.accent,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 18,
-                            vertical: 9,
-                          ),
-                          decoration: BoxDecoration(
-                            color: pack.controlActiveBg,
-                            borderRadius: BorderRadius.circular(999),
-                          ),
-                          child: Text(
-                            '移出此分类',
-                            style: ThemeTypography.bodyStyle(
-                              color: pack.controlActiveFg,
-                              fontSize: 13.5,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Text(
+              '仅从该智能聚落中移除，不会删除原照片，且后续重新识图不会再次误归入此分类。',
+              style: ThemeTypography.metaStyle(
+                color: pack.textSecondary,
+                fontSize: 12.5,
+                height: 1.45,
               ),
             ),
-          ),
+            const SizedBox(height: 16),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: <Widget>[
+                TextButton(
+                  onPressed: () => Navigator.of(sheetCtx).pop(false),
+                  child: Text(
+                    '取消',
+                    style: ThemeTypography.bodyStyle(
+                      color: pack.textSecondary,
+                      fontSize: 13.5,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Semantics(
+                  button: true,
+                  label: '移出此分类',
+                  child: SpringPressable(
+                    key: const Key('vision_cluster_mute_confirm_btn'),
+                    onTap: () => Navigator.of(sheetCtx).pop(true),
+                    borderRadius: 999,
+                    rippleColor: pack.accent,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 18,
+                        vertical: 11,
+                      ),
+                      decoration: BoxDecoration(
+                        color: pack.controlActiveBg,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        '移出此分类',
+                        style: ThemeTypography.bodyStyle(
+                          color: pack.controlActiveFg,
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
         );
       },
     );
@@ -205,7 +189,7 @@ class VisionClusterPage extends StatelessWidget {
   Widget build(BuildContext context) {
     final screenWidth = MediaQuery.sizeOf(context).width;
     final dpr = MediaQuery.devicePixelRatioOf(context);
-    final crossAxisCount = screenWidth >= 540 ? 4 : 3;
+    final crossAxisCount = screenWidth >= 820 ? 5 : (screenWidth >= 540 ? 4 : 3);
 
     return AnimatedBuilder(
       animation: libraryStore,
@@ -300,31 +284,10 @@ class VisionClusterPage extends StatelessWidget {
                 ),
                 Expanded(
                   child: entries.isEmpty
-                      ? Center(
-                          child: Padding(
-                            padding: const EdgeInsets.all(28),
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: <Widget>[
-                                Icon(
-                                  category.icon,
-                                  size: 38,
-                                  color: pack.textSecondary.withValues(
-                                    alpha: 0.5,
-                                  ),
-                                ),
-                                const SizedBox(height: 12),
-                                Text(
-                                  '「${category.label}」暂无公开照片',
-                                  textAlign: TextAlign.center,
-                                  style: ThemeTypography.bodyStyle(
-                                    color: pack.textSecondary,
-                                    fontSize: 14,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
+                      ? GalleryEmptyState(
+                          theme: liveTheme,
+                          icon: category.icon,
+                          title: '「${category.label}」暂无公开照片',
                         )
                       : GridView.builder(
                           key: const Key('vision_cluster_grid'),
@@ -348,65 +311,74 @@ class VisionClusterPage extends StatelessWidget {
                               sha256: photo.sha256,
                             );
                             final badge = photo.motionBadgeLabel;
-                            return GestureDetector(
-                              key: ValueKey<String>(
-                                'vision_cluster_photo_${photo.id}',
-                              ),
-                              onTap: () => _openViewer(
-                                context,
-                                entries,
-                                index,
-                                screenWidth,
-                                dpr,
-                              ),
-                              onLongPress: () =>
-                                  unawaited(_showMuteSheet(context, entry)),
-                              child: ClipRRect(
-                                borderRadius: BorderRadius.circular(6),
-                                child: Stack(
-                                  fit: StackFit.expand,
-                                  children: <Widget>[
-                                    ColoredBox(
-                                      color: pack.surfaceSecondary,
-                                      child: Image(
-                                        image: provider,
-                                        fit: BoxFit.cover,
-                                        errorBuilder: (_, _, _) => Center(
-                                          child: Icon(
-                                            Icons.image_outlined,
-                                            size: 20,
-                                            color: pack.textSecondary
-                                                .withValues(alpha: 0.4),
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                    if (badge != null)
-                                      Positioned(
-                                        right: 5,
-                                        bottom: 5,
-                                        child: Container(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 5,
-                                            vertical: 2,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            color: const Color(0xB8171615),
-                                            borderRadius: BorderRadius.circular(
-                                              5,
-                                            ),
-                                          ),
-                                          child: Text(
-                                            badge,
-                                            style: ThemeTypography.numeralStyle(
-                                              color: const Color(0xFFFAF8F5),
-                                              fontSize: 9.5,
-                                              fontWeight: FontWeight.w700,
+                            return Semantics(
+                              button: true,
+                              label: photo.caption.isNotEmpty
+                                  ? '${photo.caption}，点击查看大图，长按移出分类'
+                                  : '查看照片，长按移出分类',
+                              child: GestureDetector(
+                                key: ValueKey<String>(
+                                  'vision_cluster_photo_${photo.id}',
+                                ),
+                                onTap: () => _openViewer(
+                                  context,
+                                  entries,
+                                  index,
+                                  screenWidth,
+                                  dpr,
+                                ),
+                                onLongPress: () =>
+                                    unawaited(_showMuteSheet(context, entry)),
+                                child: ClipRRect(
+                                  borderRadius: BorderRadius.circular(6),
+                                  child: Stack(
+                                    fit: StackFit.expand,
+                                    children: <Widget>[
+                                      ColoredBox(
+                                        color: pack.surfaceSecondary,
+                                        child: Image(
+                                          image: provider,
+                                          fit: BoxFit.cover,
+                                          alignment: photo.smartAlignment,
+                                          errorBuilder: (_, _, _) => Center(
+                                            child: Icon(
+                                              Icons.image_outlined,
+                                              size: 20,
+                                              color: pack.textSecondary
+                                                  .withValues(alpha: 0.4),
                                             ),
                                           ),
                                         ),
                                       ),
-                                  ],
+                                      if (badge != null)
+                                        Positioned(
+                                          right: 5,
+                                          bottom: 5,
+                                          child: Container(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 5,
+                                              vertical: 2,
+                                            ),
+                                            decoration: BoxDecoration(
+                                              color: const Color(0xB8171615),
+                                              borderRadius:
+                                                  BorderRadius.circular(5),
+                                            ),
+                                            child: Text(
+                                              badge,
+                                              style:
+                                                  ThemeTypography.numeralStyle(
+                                                    color: const Color(
+                                                      0xFFFAF8F5,
+                                                    ),
+                                                    fontSize: 9.5,
+                                                    fontWeight: FontWeight.w700,
+                                                  ),
+                                            ),
+                                          ),
+                                        ),
+                                    ],
+                                  ),
                                 ),
                               ),
                             );
