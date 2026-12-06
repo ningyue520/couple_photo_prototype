@@ -177,6 +177,84 @@ class _DelayedVoiceDelegate implements VoiceNoteServiceDelegate {
   Future<int> pruneOrphanVoiceFiles(Set<String> referencedFileNames) async => 0;
 }
 
+class _PostcardVoiceAuditDelegate implements VoiceNoteServiceDelegate {
+  bool permissionGranted = true;
+  bool stopTooShort = false;
+  VoiceNoteAttachment? nextSavedNote;
+  int playCalls = 0;
+  int stopCalls = 0;
+  final List<String> deletedFiles = <String>[];
+
+  @override
+  Future<bool> checkPermission() async => permissionGranted;
+
+  @override
+  Future<bool> requestPermission() async => permissionGranted;
+
+  @override
+  Future<({bool ok, String? errorCode})> startRecording({
+    required String targetKey,
+    required int maxDurationMs,
+  }) async => (ok: true, errorCode: null);
+
+  @override
+  Future<({bool ok, VoiceNoteAttachment? note, String? errorCode})>
+  stopRecording({required String authorLabel}) async {
+    if (stopTooShort) {
+      return (ok: false, note: null, errorCode: 'too_short');
+    }
+    return (
+      ok: true,
+      note:
+          nextSavedNote ??
+          VoiceNoteAttachment(
+            voiceFileName: 'vn_audit_vp_001.m4a',
+            durationMs: 8200,
+            waveformBars: List<double>.filled(28, 0.52),
+            recordedAtMs: 1747700000000,
+            authorLabel: authorLabel,
+            fileSizeBytes: 64000,
+          ),
+      errorCode: null,
+    );
+  }
+
+  @override
+  Future<void> cancelRecording() async {}
+
+  @override
+  Future<bool> play(
+    VoiceNoteAttachment note, {
+    required String targetKey,
+    int? startPositionMs,
+    bool isVault = false,
+    String? vaultId,
+  }) async {
+    playCalls++;
+    return true;
+  }
+
+  @override
+  Future<void> pause() async {}
+
+  @override
+  Future<void> seek(int positionMs) async {}
+
+  @override
+  Future<void> stopPlayback() async {
+    stopCalls++;
+  }
+
+  @override
+  Future<bool> deleteVoiceFile(String voiceFileName) async {
+    deletedFiles.add(voiceFileName);
+    return true;
+  }
+
+  @override
+  Future<int> pruneOrphanVoiceFiles(Set<String> referencedFileNames) async => 0;
+}
+
 void main() {
   final binding = TestWidgetsFlutterBinding.ensureInitialized();
   final messenger = binding.defaultBinaryMessenger;
@@ -834,20 +912,211 @@ void main() {
         GalleryThemePack.graphiteSlate.canvasBase,
       );
 
-      // 翻面至明信片背面，核验在 320x568 下不溢出且留声条/内容区位于顶部安全区之下
+      // 翻面至明信片背面，核验未录态恢复极净留白（无中央大胶囊）、底栏小按钮就位且内容避让顶部返回键
       await tester.tap(find.bySemanticsLabel('上滑翻面查看悄悄话'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 700));
 
-      final voiceBar = find.byKey(const Key('viewer_postcard_voice_bar'));
-      expect(voiceBar, findsOneWidget);
+      expect(find.byKey(const Key('viewer_postcard_voice_bar')), findsNothing);
+      expect(find.text('录一段留声（最长 60 秒）'), findsNothing);
       expect(
-        tester.getTopLeft(voiceBar).dy,
+        find.byKey(const Key('viewer_postcard_voice_toggle_btn')),
+        findsOneWidget,
+      );
+      final locationTitle = find.text(album.photos.first.location);
+      expect(locationTitle, findsOneWidget);
+      expect(
+        tester.getTopLeft(locationTitle).dy,
         greaterThanOrEqualTo(60.0),
-        reason: '背面内容不得被顶部返回键压盖',
+        reason: '背面地点标题不得被顶部返回键压盖',
+      );
+      final emptyHint = find.text('写下这一刻想告诉对方的话吧');
+      expect(emptyHint, findsOneWidget);
+      expect(
+        tester.getTopLeft(emptyHint).dy,
+        greaterThanOrEqualTo(60.0),
+        reason: '背面空态留白文案不得被顶部返回键压盖',
       );
       expect(tester.takeException(), isNull);
     });
+
+    testWidgets(
+      '明信片底部一键留声四态（未录/提示/录音/已录播放）在 320x568@1.5x 与 360x780@1.35x 及浅色+石墨深灰 0 溢出',
+      (tester) async {
+        final errors = <FlutterErrorDetails>[];
+        final prevOnError = FlutterError.onError;
+        FlutterError.onError = (details) => errors.add(details);
+
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final fakeVoice = _PostcardVoiceAuditDelegate();
+        VoiceNoteService.instance.testDelegate = fakeVoice;
+
+        final libraryStore = AlbumLibraryStore();
+        final interactionStore = MemoryInteractionStore();
+        final ritualsStore = RitualsStore();
+        addTearDown(libraryStore.dispose);
+        addTearDown(interactionStore.dispose);
+        addTearDown(ritualsStore.dispose);
+
+        final album = _makeTestAlbum('alb_postcard_vp', count: 1);
+        await libraryStore.load(initialSeedAlbum: album);
+        await interactionStore.load();
+        await ritualsStore.load();
+
+        final photo = album.photos.first;
+        final entries = <LibraryPhotoEntry>[
+          LibraryPhotoEntry(album: album, photo: photo),
+        ];
+        final thumbs = <String, ImageProvider>{
+          photo.id: MemoryImage(_kTinyPng),
+        };
+
+        try {
+          for (final themeId in const <GalleryThemeId>[
+            GalleryThemeId.warmPaper,
+            GalleryThemeId.graphiteSlate,
+          ]) {
+            libraryStore.setThemeScheduleMode(ThemeScheduleMode.manual);
+            libraryStore.setGalleryTheme(themeId);
+
+            for (final vp in const <(Size, double)>[
+              (Size(320, 568), 1.5),
+              (Size(360, 780), 1.35),
+            ]) {
+              VoiceNoteService.instance.resetForTesting();
+              VoiceNoteService.instance.testDelegate = fakeVoice;
+              fakeVoice.permissionGranted = true;
+              fakeVoice.stopTooShort = false;
+              interactionStore.removeVoiceNote(
+                photo.id,
+                deleteFileIfUnreferenced: false,
+              );
+
+              tester.view.physicalSize = vp.$1;
+              tester.view.devicePixelRatio = 1.0;
+
+              await tester.pumpWidget(
+                MediaQuery(
+                  key: ValueKey<String>(
+                    'pv_voice_media_${themeId.name}_${vp.$1.width}',
+                  ),
+                  data: MediaQueryData(
+                    size: vp.$1,
+                    textScaler: TextScaler.linear(vp.$2),
+                    disableAnimations: true,
+                  ),
+                  child: MaterialApp(
+                    key: ValueKey<String>(
+                      'pv_voice_app_${themeId.name}_${vp.$1.width}',
+                    ),
+                    home: PhotoViewerPage(
+                      entries: entries,
+                      initialIndex: 0,
+                      interactionStore: interactionStore,
+                      libraryStore: libraryStore,
+                      ritualsStore: ritualsStore,
+                      thumbnailProviders: thumbs,
+                    ),
+                  ),
+                ),
+              );
+              await tester.pump(const Duration(milliseconds: 220));
+
+              // 翻到背面明信片
+              await tester.tap(find.bySemanticsLabel('上滑翻面查看悄悄话'));
+              await tester.pump();
+              await tester.pump(const Duration(milliseconds: 420));
+
+              final toggleBtn = find.byKey(
+                const Key('viewer_postcard_voice_toggle_btn'),
+              );
+
+              // 1) 未录态
+              expect(
+                find.byKey(const Key('viewer_postcard_voice_bar')),
+                findsNothing,
+              );
+              expect(toggleBtn, findsOneWidget);
+
+              // 2) 提示态（权限拒绝）
+              fakeVoice.permissionGranted = false;
+              await tester.tap(toggleBtn);
+              await tester.pump(const Duration(milliseconds: 120));
+              expect(
+                find.byKey(const Key('viewer_postcard_voice_notice')),
+                findsOneWidget,
+              );
+
+              // 3) 录音态 + 不足 1 秒提示态
+              fakeVoice.permissionGranted = true;
+              fakeVoice.stopTooShort = true;
+              await tester.tap(toggleBtn);
+              await tester.pump(const Duration(milliseconds: 120));
+              expect(
+                find.byKey(const Key('viewer_postcard_recording_strip')),
+                findsOneWidget,
+              );
+
+              await tester.tap(toggleBtn);
+              await tester.pump(const Duration(milliseconds: 140));
+              expect(
+                find.byKey(const Key('viewer_postcard_voice_notice')),
+                findsOneWidget,
+              );
+              expect(find.text('录制满 1 秒即可留存'), findsOneWidget);
+
+              // 4) 录音保存 -> 已录播放态（含点击播放 + 删除回未录态）
+              fakeVoice.stopTooShort = false;
+              fakeVoice.nextSavedNote = VoiceNoteAttachment(
+                voiceFileName:
+                    'vn_vp_${themeId.index}_${vp.$1.width.toInt()}.m4a',
+                durationMs: 9100,
+                waveformBars: List<double>.filled(28, 0.58),
+                recordedAtMs: 1747700000000,
+                authorLabel: '林深',
+              );
+              await tester.tap(toggleBtn);
+              await tester.pump(const Duration(milliseconds: 120));
+              expect(
+                find.byKey(const Key('viewer_postcard_recording_strip')),
+                findsOneWidget,
+              );
+              await tester.tap(toggleBtn);
+              await tester.pump(const Duration(milliseconds: 180));
+
+              expect(
+                find.byKey(const Key('viewer_postcard_voice_bar')),
+                findsOneWidget,
+              );
+              await tester.tap(find.byKey(const Key('voice_note_play_btn')));
+              await tester.pump(const Duration(milliseconds: 120));
+
+              await tester.tap(find.byKey(const Key('voice_note_delete_btn')));
+              await tester.pump(const Duration(milliseconds: 180));
+              expect(
+                find.byKey(const Key('viewer_postcard_voice_bar')),
+                findsNothing,
+              );
+
+              await tester.pumpWidget(const SizedBox.shrink());
+              await tester.pump(const Duration(milliseconds: 100));
+            }
+          }
+        } finally {
+          FlutterError.onError = prevOnError;
+        }
+
+        expect(tester.takeException(), isNull);
+        expect(
+          errors,
+          isEmpty,
+          reason:
+              '明信片底部留声四态在 320x568@1.5x 与 360x780@1.35x 及浅色/石墨深灰下严禁任何溢出或 FlutterError: ${errors.map((e) => e.exceptionAsString()).join('; ')}',
+        );
+      },
+    );
   });
 
   group('7. VaultHomePage 暗室看图器展示并播放暗室密文留声（仅有留声无文字）', () {

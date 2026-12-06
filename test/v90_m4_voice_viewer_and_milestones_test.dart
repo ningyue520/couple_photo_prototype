@@ -603,6 +603,541 @@ void main() {
     });
   });
 
+  group('V9.0-M4 明信片背面底部一键留声、全链路删除与边界保护', () {
+    Future<
+      ({
+        AlbumLibraryStore libraryStore,
+        MemoryInteractionStore interactionStore,
+        RitualsStore ritualsStore,
+        PhotoItem photo,
+        _FakeVoiceDelegate fakeVoice,
+      })
+    >
+    pumpPostcardBackViewer(
+      WidgetTester tester, {
+      Size viewport = const Size(390, 844),
+      double textScale = 1.0,
+      GalleryThemeId themeId = GalleryThemeId.warmPaper,
+      VoiceNoteAttachment? initialVoice,
+      bool shareVoiceInCapsule = false,
+      bool disableAnimations = true,
+    }) async {
+      tester.view.physicalSize = viewport;
+      tester.view.devicePixelRatio = 1.0;
+
+      final fakeVoice = _FakeVoiceDelegate();
+      VoiceNoteService.instance.testDelegate = fakeVoice;
+
+      final libraryStore = AlbumLibraryStore();
+      final interactionStore = MemoryInteractionStore();
+      final ritualsStore = RitualsStore();
+      addTearDown(libraryStore.dispose);
+      addTearDown(interactionStore.dispose);
+      addTearDown(ritualsStore.dispose);
+
+      const photo = PhotoItem(
+        id: 'pv_postcard_voice_01',
+        assetPath: 'assets/photos/seaside_01.jpg',
+        timeLabel: '18:20',
+        caption: '黄昏海风',
+        aspectHint: 'portrait',
+        dateLabel: '2025.10.05',
+        location: '大理洱海边',
+      );
+      final album = AlbumModel(
+        albumId: 'alb_postcard_voice',
+        title: '明信片留声专项',
+        date: '2025.10.05',
+        subtitle: '',
+        coupleLabel: '林深 · 初夏',
+        coverPhotoId: photo.id,
+        closingLine: '',
+        photos: const <PhotoItem>[photo],
+      );
+
+      await libraryStore.load(initialSeedAlbum: album);
+      libraryStore.setGalleryTheme(themeId);
+      await interactionStore.load();
+      await ritualsStore.load();
+
+      if (initialVoice != null) {
+        interactionStore.setVoiceNote(photo.id, initialVoice);
+        if (shareVoiceInCapsule) {
+          await ritualsStore.createTimeCapsule(
+            title: '共享留声胶囊',
+            body: '保留同一段海边录音',
+            unlockAt: DateTime(2027, 5, 20),
+            voiceNote: initialVoice,
+            createdAt: DateTime(2025, 10, 5),
+          );
+        }
+      }
+
+      final entries = <LibraryPhotoEntry>[
+        LibraryPhotoEntry(album: album, photo: photo),
+      ];
+      final thumbs = <String, ImageProvider>{photo.id: MemoryImage(_kTinyPng)};
+
+      await tester.pumpWidget(
+        MediaQuery(
+          data: MediaQueryData(
+            size: viewport,
+            textScaler: TextScaler.linear(textScale),
+            disableAnimations: disableAnimations,
+          ),
+          child: MaterialApp(
+            home: PhotoViewerPage(
+              entries: entries,
+              initialIndex: 0,
+              interactionStore: interactionStore,
+              libraryStore: libraryStore,
+              ritualsStore: ritualsStore,
+              thumbnailProviders: thumbs,
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 220));
+
+      // 翻至背面明信片
+      await tester.tap(find.bySemanticsLabel('上滑翻面查看悄悄话'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 750));
+
+      return (
+        libraryStore: libraryStore,
+        interactionStore: interactionStore,
+        ritualsStore: ritualsStore,
+        photo: photo,
+        fakeVoice: fakeVoice,
+      );
+    }
+
+    testWidgets('未录态信纸纯净留白 + 底部小按钮一键录存持久化 + 录音中屏蔽下拉翻面 + 播放暂停', (
+      tester,
+    ) async {
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final ctx = await pumpPostcardBackViewer(tester, disableAnimations: false);
+      final toggleBtn = find.byKey(const Key('viewer_postcard_voice_toggle_btn'));
+      final whisperInput = find.byKey(const Key('viewer_whisper_input'));
+      final submitBtn = find.byKey(const Key('viewer_whisper_submit_btn'));
+
+      // 先输入一段未提交草稿，验证进入/退出录音态不卸载 TextField、不丢失草稿
+      await tester.enterText(whisperInput, '半句未发出的草稿');
+      await tester.pump();
+      final editableStateBefore = tester.state<EditableTextState>(
+        find.descendant(of: whisperInput, matching: find.byType(EditableText)),
+      );
+
+      // 1) 未录态位置与极净留白校验：信纸正中央绝不渲染旧的大横条胶囊
+      expect(find.byKey(const Key('viewer_postcard_voice_bar')), findsNothing);
+      expect(find.byKey(const Key('voice_note_record_btn')), findsNothing);
+      expect(find.text('录一段留声（最长 60 秒）'), findsNothing);
+      expect(find.text('写下这一刻想告诉对方的话吧'), findsOneWidget);
+
+      // 底部输入栏存在麦克风小按钮，热区 >= 40x40dp，且位于输入框与「记下」之间
+      expect(toggleBtn, findsOneWidget);
+      final toggleSize = tester.getSize(toggleBtn);
+      expect(toggleSize.width, greaterThanOrEqualTo(40.0));
+      expect(toggleSize.height, greaterThanOrEqualTo(40.0));
+      expect(
+        tester.getCenter(toggleBtn).dx,
+        greaterThan(tester.getCenter(whisperInput).dx),
+      );
+      expect(
+        tester.getCenter(toggleBtn).dx,
+        lessThan(tester.getCenter(submitBtn).dx),
+      );
+      expect(find.bySemanticsLabel('开始录制留声'), findsOneWidget);
+
+      // 2) 第一次点击底部小按钮进入录音态
+      final savedNote = VoiceNoteAttachment(
+        voiceFileName: 'vn_postcard_oneclick01.m4a',
+        durationMs: 9600,
+        waveformBars: List<double>.filled(28, 0.55),
+        recordedAtMs: 1747700000000,
+        authorLabel: '林深',
+        fileSizeBytes: 65536,
+      );
+      ctx.fakeVoice.nextSavedNote = savedNote;
+
+      await tester.tap(toggleBtn);
+      await tester.pump(const Duration(milliseconds: 240));
+
+      expect(
+        VoiceNoteService.instance.recordStateNotifier.value.isRecording,
+        isTrue,
+      );
+      expect(
+        find.byKey(const Key('viewer_postcard_recording_strip')),
+        findsOneWidget,
+      );
+      expect(find.text('再点麦克风即保存'), findsOneWidget);
+      expect(find.bySemanticsLabel('停止并保存留声'), findsOneWidget);
+
+      // 验证切入录音态不卸载 TextField 且草稿完整保留
+      final editableStateRecording = tester.state<EditableTextState>(
+        find.descendant(of: whisperInput, matching: find.byType(EditableText)),
+      );
+      expect(identical(editableStateBefore, editableStateRecording), isTrue);
+      expect(editableStateRecording.widget.controller.text, '半句未发出的草稿');
+
+      // 录音中下拉翻面手势必须被安全屏蔽，绝不误翻回正面中断录音
+      final dragGesture = await tester.startGesture(const Offset(195, 190));
+      await dragGesture.moveBy(const Offset(0, 240));
+      await tester.pump(const Duration(milliseconds: 120));
+      await dragGesture.up();
+      await tester.pump(const Duration(milliseconds: 260));
+      expect(
+        find.byKey(const Key('viewer_postcard_recording_strip')),
+        findsOneWidget,
+      );
+      expect(
+        VoiceNoteService.instance.recordStateNotifier.value.isRecording,
+        isTrue,
+      );
+
+      // 3) 再次点击同一个小按钮立即停止并保存落盘
+      await tester.tap(toggleBtn);
+      await tester.pump(const Duration(milliseconds: 180));
+
+      final editableStateSaved = tester.state<EditableTextState>(
+        find.descendant(of: whisperInput, matching: find.byType(EditableText)),
+      );
+      expect(identical(editableStateBefore, editableStateSaved), isTrue);
+      expect(editableStateSaved.widget.controller.text, '半句未发出的草稿');
+
+      expect(
+        VoiceNoteService.instance.recordStateNotifier.value.isRecording,
+        isFalse,
+      );
+      expect(
+        find.byKey(const Key('viewer_postcard_recording_strip')),
+        findsNothing,
+      );
+      expect(ctx.interactionStore.hasVoiceNote(ctx.photo.id), isTrue);
+      expect(
+        ctx.interactionStore.voiceNoteFor(ctx.photo.id)?.voiceFileName,
+        'vn_postcard_oneclick01.m4a',
+      );
+
+      // 校验真正持久化到存储层
+      await ctx.interactionStore.flush();
+      final reloadedStore = MemoryInteractionStore();
+      addTearDown(reloadedStore.dispose);
+      await reloadedStore.load();
+      expect(
+        reloadedStore.voiceNoteFor(ctx.photo.id)?.voiceFileName,
+        'vn_postcard_oneclick01.m4a',
+      );
+
+      // 4) 信纸区出现声波播放条并支持正常播放与暂停
+      expect(
+        find.byKey(const Key('viewer_postcard_voice_bar')),
+        findsOneWidget,
+      );
+      final playBtn = find.byKey(const Key('voice_note_play_btn'));
+      expect(playBtn, findsOneWidget);
+
+      await tester.tap(playBtn);
+      await tester.pump(const Duration(milliseconds: 120));
+      expect(ctx.fakeVoice.playCalls, 1);
+      expect(
+        VoiceNoteService.instance.playbackStateNotifier.value.isPlaying,
+        isTrue,
+      );
+
+      await tester.tap(playBtn);
+      await tester.pump(const Duration(milliseconds: 120));
+      expect(ctx.fakeVoice.pauseCalls, 1);
+      expect(
+        VoiceNoteService.instance.playbackStateNotifier.value.isPlaying,
+        isFalse,
+      );
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('删除录音全链路：播放态即刻停播 + 清理 Store 与 .m4a + 胶囊共享防误删 + 删后可重录', (
+      tester,
+    ) async {
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final initialVoice = VoiceNoteAttachment(
+        voiceFileName: 'vn_delete_target_01.m4a',
+        durationMs: 11200,
+        waveformBars: List<double>.filled(28, 0.62),
+        recordedAtMs: 1747700000000,
+        authorLabel: '林深',
+        fileSizeBytes: 81920,
+      );
+      final ctx = await pumpPostcardBackViewer(
+        tester,
+        initialVoice: initialVoice,
+      );
+
+      expect(
+        find.byKey(const Key('viewer_postcard_voice_bar')),
+        findsOneWidget,
+      );
+
+      // 1) 先点击播放进入正在播放态
+      await tester.tap(find.byKey(const Key('voice_note_play_btn')));
+      await tester.pump(const Duration(milliseconds: 120));
+      expect(
+        VoiceNoteService.instance.playbackStateNotifier.value.isPlaying,
+        isTrue,
+      );
+
+      // 2) 正在播放态下点击删除按钮
+      final deleteBtn = find.byKey(const Key('voice_note_delete_btn'));
+      expect(deleteBtn, findsOneWidget);
+      await tester.tap(deleteBtn);
+      await tester.pump(const Duration(milliseconds: 180));
+
+      // 断言：播放被立即停止 + Store 移除 + 底层 .m4a 被精准调用 deleteVoiceFile + UI 恢复纯净留白
+      expect(
+        VoiceNoteService.instance.playbackStateNotifier.value.isPlaying,
+        isFalse,
+      );
+      expect(ctx.fakeVoice.stopPlaybackCalls, greaterThanOrEqualTo(1));
+      expect(ctx.interactionStore.voiceNoteFor(ctx.photo.id), isNull);
+      expect(ctx.interactionStore.hasVoiceNote(ctx.photo.id), isFalse);
+      expect(ctx.fakeVoice.deletedFiles, contains('vn_delete_target_01.m4a'));
+      expect(find.byKey(const Key('viewer_postcard_voice_bar')), findsNothing);
+      expect(find.text('写下这一刻想告诉对方的话吧'), findsOneWidget);
+
+      // 持久化复核：删除结果已落盘
+      await ctx.interactionStore.flush();
+      final afterDeleteStore = MemoryInteractionStore();
+      addTearDown(afterDeleteStore.dispose);
+      await afterDeleteStore.load();
+      expect(afterDeleteStore.voiceNoteFor(ctx.photo.id), isNull);
+
+      // 3) 删除后再次点击底部小按钮 -> 再次点击保存，验证可顺畅重新录存新语音
+      final rebornVoice = VoiceNoteAttachment(
+        voiceFileName: 'vn_reborn_voice_02.m4a',
+        durationMs: 7400,
+        waveformBars: List<double>.filled(28, 0.48),
+        recordedAtMs: 1747700100000,
+        authorLabel: '林深',
+      );
+      ctx.fakeVoice.nextSavedNote = rebornVoice;
+      final toggleBtn = find.byKey(const Key('viewer_postcard_voice_toggle_btn'));
+      await tester.tap(toggleBtn);
+      await tester.pump(const Duration(milliseconds: 120));
+      expect(
+        find.byKey(const Key('viewer_postcard_recording_strip')),
+        findsOneWidget,
+      );
+      await tester.tap(toggleBtn);
+      await tester.pump(const Duration(milliseconds: 180));
+
+      expect(
+        ctx.interactionStore.voiceNoteFor(ctx.photo.id)?.voiceFileName,
+        'vn_reborn_voice_02.m4a',
+      );
+      expect(
+        find.byKey(const Key('viewer_postcard_voice_bar')),
+        findsOneWidget,
+      );
+
+      // 4) 时光胶囊共享同一语音文件名时：删除明信片留声绝不误删底层共享 .m4a
+      final sharedVoice = VoiceNoteAttachment(
+        voiceFileName: 'vn_shared_capsule_03.m4a',
+        durationMs: 8800,
+        waveformBars: List<double>.filled(28, 0.5),
+        recordedAtMs: 1747700200000,
+        authorLabel: '初夏',
+      );
+      await ctx.ritualsStore.createTimeCapsule(
+        title: '伴信共享语音',
+        body: '与照片共享同一段原声',
+        unlockAt: DateTime(2028, 5, 20),
+        voiceNote: sharedVoice,
+        createdAt: DateTime(2025, 10, 5),
+      );
+      ctx.interactionStore.setVoiceNote(ctx.photo.id, sharedVoice);
+      await tester.pump(const Duration(milliseconds: 150));
+      ctx.fakeVoice.deletedFiles.clear();
+
+      await tester.tap(find.byKey(const Key('voice_note_delete_btn')));
+      await tester.pump(const Duration(milliseconds: 180));
+
+      expect(ctx.interactionStore.voiceNoteFor(ctx.photo.id), isNull);
+      expect(find.byKey(const Key('viewer_postcard_voice_bar')), findsNothing);
+      expect(
+        ctx.fakeVoice.deletedFiles,
+        isNot(contains('vn_shared_capsule_03.m4a')),
+        reason: '语音文件仍被时光胶囊引用时，删除明信片留声严禁误删底层 .m4a 文件',
+      );
+
+      // 5) 时光胶囊共享同一语音文件名时：重录替换也不得误删共享旧文件
+      ctx.interactionStore.setVoiceNote(ctx.photo.id, sharedVoice);
+      await tester.pump(const Duration(milliseconds: 150));
+      ctx.fakeVoice.deletedFiles.clear();
+      ctx.fakeVoice.nextSavedNote = VoiceNoteAttachment(
+        voiceFileName: 'vn_replaced_after_share4.m4a',
+        durationMs: 6500,
+        waveformBars: List<double>.filled(28, 0.7),
+        recordedAtMs: 1747700300000,
+        authorLabel: '林深',
+      );
+      await tester.tap(toggleBtn);
+      await tester.pump(const Duration(milliseconds: 120));
+      await tester.tap(toggleBtn);
+      await tester.pump(const Duration(milliseconds: 180));
+
+      expect(
+        ctx.interactionStore.voiceNoteFor(ctx.photo.id)?.voiceFileName,
+        'vn_replaced_after_share4.m4a',
+      );
+      expect(
+        ctx.fakeVoice.deletedFiles,
+        isNot(contains('vn_shared_capsule_03.m4a')),
+        reason: '重录替换时旧语音若仍被时光胶囊共享引用，严禁误删旧 .m4a 文件',
+      );
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('边界路径：权限拒绝仍可写悄悄话 + 不足1秒提示自动消失 + 取消保原态 + 重录替换清理旧文件', (
+      tester,
+    ) async {
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final ctx = await pumpPostcardBackViewer(tester);
+      final toggleBtn = find.byKey(const Key('viewer_postcard_voice_toggle_btn'));
+
+      // 1) 拒授麦克风权限 -> 温和提示，且文字悄悄话输入与提交照常工作
+      ctx.fakeVoice.permissionGranted = false;
+      await tester.tap(toggleBtn);
+      await tester.pump(const Duration(milliseconds: 140));
+      expect(
+        find.byKey(const Key('viewer_postcard_voice_notice')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('未开启麦克风权限'), findsOneWidget);
+      expect(
+        VoiceNoteService.instance.recordStateNotifier.value.isRecording,
+        isFalse,
+      );
+
+      await tester.enterText(
+        find.byKey(const Key('viewer_whisper_input')),
+        '没有麦克风也要记下今晚的海风',
+      );
+      await tester.tap(find.byKey(const Key('viewer_whisper_submit_btn')));
+      await tester.pump(const Duration(milliseconds: 160));
+      expect(find.text('没有麦克风也要记下今晚的海风'), findsOneWidget);
+      expect(
+        ctx.interactionStore.userWhispersFor(ctx.photo.id).map((w) => w.text),
+        contains('没有麦克风也要记下今晚的海风'),
+      );
+
+      // 2) 允许权限 -> 录音不足 1 秒再点小按钮 -> 温和提示不保存，3 秒后自动消失
+      ctx.fakeVoice.permissionGranted = true;
+      ctx.fakeVoice.stopTooShort = true;
+      await tester.tap(toggleBtn);
+      await tester.pump(const Duration(milliseconds: 120));
+      expect(
+        find.byKey(const Key('viewer_postcard_recording_strip')),
+        findsOneWidget,
+      );
+      await tester.tap(toggleBtn);
+      await tester.pump(const Duration(milliseconds: 160));
+
+      expect(
+        find.byKey(const Key('viewer_postcard_voice_notice')),
+        findsOneWidget,
+      );
+      expect(find.text('录制满 1 秒即可留存'), findsOneWidget);
+      expect(ctx.interactionStore.voiceNoteFor(ctx.photo.id), isNull);
+
+      await tester.pump(const Duration(milliseconds: 3100));
+      expect(
+        find.byKey(const Key('viewer_postcard_voice_notice')),
+        findsNothing,
+      );
+
+      // 3) 录音中点击取消 -> 不落盘、保持原状态（未录态仍留白）
+      ctx.fakeVoice.stopTooShort = false;
+      await tester.tap(toggleBtn);
+      await tester.pump(const Duration(milliseconds: 120));
+      final cancelBtn = find.byKey(const Key('viewer_postcard_voice_cancel_btn'));
+      expect(cancelBtn, findsOneWidget);
+      await tester.tap(cancelBtn);
+      await tester.pump(const Duration(milliseconds: 140));
+
+      expect(ctx.fakeVoice.cancelCalls, greaterThanOrEqualTo(1));
+      expect(
+        find.byKey(const Key('viewer_postcard_recording_strip')),
+        findsNothing,
+      );
+      expect(ctx.interactionStore.voiceNoteFor(ctx.photo.id), isNull);
+
+      // 4) 先录存第一段语音 -> 点击播放条重录钮（统一走底部紧凑条）再点取消 -> 保留原语音
+      ctx.fakeVoice.nextSavedNote = VoiceNoteAttachment(
+        voiceFileName: 'vn_boundary_old_01.m4a',
+        durationMs: 6200,
+        waveformBars: List<double>.filled(28, 0.45),
+        recordedAtMs: 1747700400000,
+        authorLabel: '林深',
+      );
+      await tester.tap(toggleBtn);
+      await tester.pump(const Duration(milliseconds: 120));
+      await tester.tap(toggleBtn);
+      await tester.pump(const Duration(milliseconds: 180));
+      expect(
+        ctx.interactionStore.voiceNoteFor(ctx.photo.id)?.voiceFileName,
+        'vn_boundary_old_01.m4a',
+      );
+
+      await tester.tap(find.byKey(const Key('voice_note_rerecord_btn')));
+      await tester.pump(const Duration(milliseconds: 140));
+      expect(
+        find.byKey(const Key('viewer_postcard_recording_strip')),
+        findsOneWidget,
+      );
+      // 严禁同时出现第二个内联录音面板
+      expect(find.byKey(const Key('voice_note_recording_panel')), findsNothing);
+
+      await tester.tap(find.byKey(const Key('viewer_postcard_voice_cancel_btn')));
+      await tester.pump(const Duration(milliseconds: 140));
+      expect(
+        ctx.interactionStore.voiceNoteFor(ctx.photo.id)?.voiceFileName,
+        'vn_boundary_old_01.m4a',
+      );
+
+      // 5) 已有语音时再点底部小按钮重录替换 -> 更新为新语音且精准清理旧文件
+      ctx.fakeVoice.deletedFiles.clear();
+      ctx.fakeVoice.nextSavedNote = VoiceNoteAttachment(
+        voiceFileName: 'vn_boundary_new_02.m4a',
+        durationMs: 8500,
+        waveformBars: List<double>.filled(28, 0.72),
+        recordedAtMs: 1747700500000,
+        authorLabel: '林深',
+      );
+      await tester.tap(toggleBtn);
+      await tester.pump(const Duration(milliseconds: 120));
+      await tester.tap(toggleBtn);
+      await tester.pump(const Duration(milliseconds: 180));
+
+      expect(
+        ctx.interactionStore.voiceNoteFor(ctx.photo.id)?.voiceFileName,
+        'vn_boundary_new_02.m4a',
+      );
+      expect(
+        ctx.fakeVoice.deletedFiles,
+        contains('vn_boundary_old_01.m4a'),
+        reason: '重录替换非共享旧语音时必须清理旧 .m4a 文件',
+      );
+      expect(tester.takeException(), isNull);
+    });
+  });
+
   group('V9.0-M4 MilestoneTimelineService 隐私隔离与全节点发现 + LoveMilestonesPage', () {
     test('严格排除回收站/暗室/未启封胶囊，准确发现影像序数/相伴天数/足迹城市/已启封胶囊/留声/百事满卷', () async {
       final libraryStore = AlbumLibraryStore();

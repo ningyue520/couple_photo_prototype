@@ -611,15 +611,42 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   }
 
   void _handleSavePhotoVoiceNote(PhotoItem photo, VoiceNoteAttachment saved) {
+    final previous = widget.interactionStore.voiceNoteFor(photo.id);
+    if (previous != null && previous.voiceFileName != saved.voiceFileName) {
+      final pb = VoiceNoteService.instance.playbackStateNotifier.value;
+      if (pb.activeTargetKey == _voiceTargetKeyFor(photo.id) ||
+          pb.playingFileName == previous.voiceFileName) {
+        unawaited(VoiceNoteService.instance.stopPlayback());
+      }
+      final externalRefs = widget.ritualsStore?.allCapsuleVoiceFileNames;
+      if (externalRefs != null &&
+          externalRefs.contains(previous.voiceFileName)) {
+        // 旧语音仍被时光胶囊共享引用时先解绑但不删文件，避免 setVoiceNote 内部误删共享文件。
+        widget.interactionStore.removeVoiceNote(
+          photo.id,
+          deleteFileIfUnreferenced: false,
+        );
+      }
+    }
     widget.interactionStore.setVoiceNote(photo.id, saved);
+    _syncCurrentVoicePlaying();
   }
 
   void _handleDeletePhotoVoiceNote(PhotoItem photo) {
+    final existing = widget.interactionStore.voiceNoteFor(photo.id);
+    if (existing != null) {
+      final pb = VoiceNoteService.instance.playbackStateNotifier.value;
+      if (pb.activeTargetKey == _voiceTargetKeyFor(photo.id) ||
+          pb.playingFileName == existing.voiceFileName) {
+        unawaited(VoiceNoteService.instance.stopPlayback());
+      }
+    }
     widget.interactionStore.removeVoiceNote(
       photo.id,
       externalReferencedVoiceFileNames:
           widget.ritualsStore?.allCapsuleVoiceFileNames,
     );
+    _syncCurrentVoicePlaying();
   }
 
   void _reconcileEntriesAfterMutation() {
@@ -1305,9 +1332,9 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   }
 
   /// 背面下拉翻面安全守卫：
-  /// - 录音期间严禁触发下拉翻面（避免中断录音）；
-  /// - 已有留声波形条时，指针落在留声条区域严禁劫持横向波形拖拽 Seek 手势；
-  /// - 指针落在底部输入操作区时严禁劫持手势；
+  /// - 录音期间严禁触发下拉翻面（避免中断底部一键留声录音）；
+  /// - 已有留声波形条时，指针落在留声条区域严禁劫持横向波形拖拽 Seek 与重录/删除点击；
+  /// - 指针落在底部输入操作区（含提示条/麦克风小按钮/输入框/记下按钮）时严禁劫持手势；
   /// - 其余背面区域放行进入 `_onPointerMove`（配合 `listAtTop` 守卫支持顺滑下拉翻回正面）。
   bool _canStartBackFlipDownAt(Offset globalPos) {
     if (VoiceNoteService.instance.recordStateNotifier.value.isRecording) {

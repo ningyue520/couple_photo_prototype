@@ -30,6 +30,8 @@ class VoiceNoteRecorderPlayerBar extends StatefulWidget {
     this.service,
     this.onSaved,
     this.onDeleted,
+    this.onRequestRerecord,
+    this.delegateRecordingToParent = false,
   });
 
   final AdaptivePhotoTheme theme;
@@ -44,6 +46,13 @@ class VoiceNoteRecorderPlayerBar extends StatefulWidget {
   final VoiceNoteService? service;
   final ValueChanged<VoiceNoteAttachment>? onSaved;
   final VoidCallback? onDeleted;
+
+  /// 当父级接管统一录音入口（如明信片底部小按钮）时，点击「重录」交由父级启动录音。
+  final VoidCallback? onRequestRerecord;
+
+  /// 当为 `true` 时，本组件仅展示已录留声播放条并把录音状态机与自动保存全权交由父级控制，
+  /// 避免与父级紧凑录音条重复弹出录音面板或重复触发 `onSaved`。
+  final bool delegateRecordingToParent;
 
   @override
   State<VoiceNoteRecorderPlayerBar> createState() =>
@@ -83,12 +92,14 @@ class _VoiceNoteRecorderPlayerBarState extends State<VoiceNoteRecorderPlayerBar>
 
   void _attachService(VoiceNoteService service) {
     service.recordStateNotifier.addListener(_onRecordStateChanged);
-    _autoStoppedSub = service.autoStoppedStream.listen((event) {
-      if (!mounted) return;
-      if (event.targetKey == widget.targetKey) {
-        handleAutoCompletedNote(event.note);
-      }
-    });
+    if (!widget.delegateRecordingToParent) {
+      _autoStoppedSub = service.autoStoppedStream.listen((event) {
+        if (!mounted) return;
+        if (event.targetKey == widget.targetKey) {
+          handleAutoCompletedNote(event.note);
+        }
+      });
+    }
   }
 
   void _detachService(VoiceNoteService service) {
@@ -102,7 +113,9 @@ class _VoiceNoteRecorderPlayerBarState extends State<VoiceNoteRecorderPlayerBar>
     super.didUpdateWidget(oldWidget);
     final oldService = oldWidget.service ?? VoiceNoteService.instance;
     final nextService = _service;
-    if (!identical(oldService, nextService)) {
+    if (!identical(oldService, nextService) ||
+        oldWidget.delegateRecordingToParent !=
+            widget.delegateRecordingToParent) {
       _detachService(oldService);
       _attachService(nextService);
     }
@@ -111,7 +124,8 @@ class _VoiceNoteRecorderPlayerBarState extends State<VoiceNoteRecorderPlayerBar>
           oldWidget.targetKey) {
         unawaited(oldService.stopPlayback());
       }
-      if (oldService.recordStateNotifier.value.isRecording &&
+      if (!widget.delegateRecordingToParent &&
+          oldService.recordStateNotifier.value.isRecording &&
           oldService.recordStateNotifier.value.activeTargetKey ==
               oldWidget.targetKey) {
         unawaited(oldService.cancelRecording());
@@ -119,6 +133,7 @@ class _VoiceNoteRecorderPlayerBarState extends State<VoiceNoteRecorderPlayerBar>
       _pendingRerecord = false;
       _noticeKind = null;
       _noticeText = null;
+      _lastHandledAutoFileName = null;
     }
     _syncPulseForRecordState(_service.recordStateNotifier.value);
   }
@@ -126,7 +141,8 @@ class _VoiceNoteRecorderPlayerBarState extends State<VoiceNoteRecorderPlayerBar>
   @override
   void dispose() {
     _detachService(_service);
-    if (_service.recordStateNotifier.value.isRecording &&
+    if (!widget.delegateRecordingToParent &&
+        _service.recordStateNotifier.value.isRecording &&
         _service.recordStateNotifier.value.activeTargetKey ==
             widget.targetKey) {
       unawaited(_service.cancelRecording());
@@ -143,6 +159,7 @@ class _VoiceNoteRecorderPlayerBarState extends State<VoiceNoteRecorderPlayerBar>
     if (!mounted) return;
     final state = _service.recordStateNotifier.value;
     _syncPulseForRecordState(state);
+    if (widget.delegateRecordingToParent) return;
     if (state.activeTargetKey == widget.targetKey && !state.isRecording) {
       final autoNote = state.autoStoppedNote;
       if (autoNote != null) {
@@ -162,7 +179,9 @@ class _VoiceNoteRecorderPlayerBarState extends State<VoiceNoteRecorderPlayerBar>
 
   void _syncPulseForRecordState(VoiceRecordState state) {
     final bool recordingSelf =
-        state.isRecording && state.activeTargetKey == widget.targetKey;
+        !widget.delegateRecordingToParent &&
+        state.isRecording &&
+        state.activeTargetKey == widget.targetKey;
     final bool reduceMotion = mounted && AppMotion.reduceMotionOf(context);
     if (recordingSelf && !reduceMotion) {
       if (!_pulseCtrl.isAnimating) {
@@ -194,6 +213,7 @@ class _VoiceNoteRecorderPlayerBarState extends State<VoiceNoteRecorderPlayerBar>
   Future<void> _startRecording({bool isRerecord = false}) async {
     if (_busy || widget.readOnly) return;
     _clearNotice();
+    _lastHandledAutoFileName = null;
     setState(() {
       _busy = true;
       _pendingRerecord = isRerecord;
@@ -343,13 +363,33 @@ class _VoiceNoteRecorderPlayerBarState extends State<VoiceNoteRecorderPlayerBar>
     }
   }
 
+  Future<void> _handleRerecordTap() async {
+    if (_busy || widget.readOnly) return;
+    if (widget.onRequestRerecord != null) {
+      V3HapticsBridge.trigger('light_tap');
+      final pb = _service.playbackStateNotifier.value;
+      if (pb.activeTargetKey == widget.targetKey ||
+          (widget.note != null &&
+              pb.playingFileName == widget.note!.voiceFileName)) {
+        await _service.stopPlayback();
+      }
+      _clearNotice();
+      widget.onRequestRerecord!.call();
+      return;
+    }
+    await _startRecording(isRerecord: true);
+  }
+
   Future<void> _handleDelete() async {
     if (_busy || widget.readOnly) return;
     V3HapticsBridge.trigger('light_tap');
-    if (_service.playbackStateNotifier.value.activeTargetKey ==
-        widget.targetKey) {
+    final pb = _service.playbackStateNotifier.value;
+    if (pb.activeTargetKey == widget.targetKey ||
+        (widget.note != null &&
+            pb.playingFileName == widget.note!.voiceFileName)) {
       await _service.stopPlayback();
     }
+    _lastHandledAutoFileName = null;
     _clearNotice();
     widget.onDeleted?.call();
   }
@@ -386,6 +426,24 @@ class _VoiceNoteRecorderPlayerBarState extends State<VoiceNoteRecorderPlayerBar>
             recordState.isRecording &&
             recordState.activeTargetKey == widget.targetKey;
         final note = widget.note;
+
+        if (widget.delegateRecordingToParent) {
+          if (note == null) {
+            return const SizedBox.shrink();
+          }
+          final playbackBar = ValueListenableBuilder<VoicePlaybackState>(
+            valueListenable: _service.playbackStateNotifier,
+            builder: (context, playbackState, _) {
+              return _buildPlaybackCard(context, note, playbackState);
+            },
+          );
+          if (isRecordingSelf) {
+            return IgnorePointer(
+              child: Opacity(opacity: 0.48, child: playbackBar),
+            );
+          }
+          return playbackBar;
+        }
 
         if (widget.readOnly && note == null && !isRecordingSelf) {
           return const SizedBox.shrink();
@@ -532,7 +590,7 @@ class _VoiceNoteRecorderPlayerBarState extends State<VoiceNoteRecorderPlayerBar>
                   height: compact ? 22 : 26,
                   child: RepaintBoundary(
                     child: CustomPaint(
-                      painter: _VoiceWaveformPainter(
+                      painter: VoiceWaveformPainter(
                         bars: bars,
                         progress: 1.0,
                         activeColor: theme.accent,
@@ -752,7 +810,7 @@ class _VoiceNoteRecorderPlayerBarState extends State<VoiceNoteRecorderPlayerBar>
                       icon: Icons.mic_none_rounded,
                       tooltip: '重录留声',
                       color: theme.textSecondary,
-                      onTap: () => _startRecording(isRerecord: true),
+                      onTap: _handleRerecordTap,
                     ),
                     const SizedBox(width: 10),
                     _buildInlineActionIcon(
@@ -790,7 +848,7 @@ class _VoiceNoteRecorderPlayerBarState extends State<VoiceNoteRecorderPlayerBar>
                       child: GestureDetector(
                         key: const Key('voice_note_rerecord_btn'),
                         behavior: HitTestBehavior.opaque,
-                        onTap: () => _startRecording(isRerecord: true),
+                        onTap: _handleRerecordTap,
                         child: ConstrainedBox(
                           constraints: const BoxConstraints(
                             minWidth: 40,
@@ -1005,7 +1063,7 @@ class _InteractiveWaveformScrubber extends StatelessWidget {
             width: double.infinity,
             child: RepaintBoundary(
               child: CustomPaint(
-                painter: _VoiceWaveformPainter(
+                painter: VoiceWaveformPainter(
                   bars: bars,
                   progress: progress,
                   activeColor: activeColor,
@@ -1020,8 +1078,9 @@ class _InteractiveWaveformScrubber extends StatelessWidget {
   }
 }
 
-class _VoiceWaveformPainter extends CustomPainter {
-  const _VoiceWaveformPainter({
+/// 28 柱圆角声波画笔（供留声播放条与明信片底部实时声波紧凑条共同复用）。
+class VoiceWaveformPainter extends CustomPainter {
+  const VoiceWaveformPainter({
     required this.bars,
     required this.progress,
     required this.activeColor,
@@ -1070,7 +1129,7 @@ class _VoiceWaveformPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _VoiceWaveformPainter oldDelegate) {
+  bool shouldRepaint(covariant VoiceWaveformPainter oldDelegate) {
     return oldDelegate.progress != progress ||
         oldDelegate.activeColor != activeColor ||
         oldDelegate.inactiveColor != inactiveColor ||
