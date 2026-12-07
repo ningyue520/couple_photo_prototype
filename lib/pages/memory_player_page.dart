@@ -3383,7 +3383,7 @@ class _PolaroidTheaterStage extends StatelessWidget {
             ? 0.65
             : (isTabletLandscape ? 1.45 : (isTablet ? 1.20 : 0.92));
 
-        // 播放态最多保留当前帧 + 5 张历史散落卡，告别黑坨
+        // 播放态最多保留当前帧 + 3 张历史散落卡，严格控制同屏半透明合成层数（<= 3 层）
         final int startIndex;
         final int endExclusive;
         final bool singleRowEndingReel = isEnding && isCompactH;
@@ -3395,7 +3395,7 @@ class _PolaroidTheaterStage extends StatelessWidget {
               : (isTabletLandscape ? 12 : 9);
           endExclusive = math.min(photos.length, maxWallPhotos);
         } else {
-          startIndex = math.max(0, currentIndex - 5);
+          startIndex = math.max(0, currentIndex - 3);
           endExclusive = (currentIndex + 1).clamp(0, photos.length);
         }
 
@@ -3481,7 +3481,8 @@ class _PolaroidTheaterStage extends StatelessWidget {
                   targetLeft = gridStartX + col * (gridCellW + gridGap);
                   targetTop = gridStartY + row * (gridCellH + gridGap);
                   targetScale = 1.0;
-                  targetOpacity = 0.92;
+                  // 收尾拼墙稳态归位 1.0，动画落定后释放全部 9~12 张卡的离屏 saveLayer。
+                  targetOpacity = 1.0;
                   targetAngle = baseAngle * (singleRowEndingReel ? 0.55 : 0.72);
                 } else {
                   final double hToW = _paperHeightToWidthRatio(photo);
@@ -3499,7 +3500,7 @@ class _PolaroidTheaterStage extends StatelessWidget {
                     targetScale = 1.0;
                     targetOpacity = 1.0;
                   } else {
-                    final int depth = (currentIndex - i).clamp(1, 5);
+                    final int depth = (currentIndex - i).clamp(1, 3);
                     final scatter = _scatterOffsets[i % _scatterOffsets.length];
                     targetW = cardW;
                     targetH = cardH;
@@ -3509,10 +3510,10 @@ class _PolaroidTheaterStage extends StatelessWidget {
                         stageCenterY -
                         cardH * 0.5 +
                         scatter.dy * scatterFactor;
-                    targetScale = (0.86 - (depth - 1) * 0.03).clamp(0.72, 0.86);
-                    // 阶梯透明衰减 0.50 -> 0.14，告别黑坨
-                    targetOpacity = (0.50 - (depth - 1) * 0.09).clamp(
-                      0.14,
+                    targetScale = (0.86 - (depth - 1) * 0.04).clamp(0.74, 0.86);
+                    // 阶梯透明衰减 0.50 -> 0.22（最多 3 张历史卡），保持层次且降低 GPU 离屏带宽
+                    targetOpacity = (0.50 - (depth - 1) * 0.14).clamp(
+                      0.22,
                       0.50,
                     );
                   }
@@ -3523,8 +3524,10 @@ class _PolaroidTheaterStage extends StatelessWidget {
                     !paused &&
                     !reduceMotion &&
                     photo.isAnimatedImage;
+                // 统一按稳定量化的屏宽解码（64dp 桶与主流平板 768/1024/1280/1600 及预热键一致），
+                // 彻底消除平板切入 isEnding 瞬间因 targetW 骤变引发的多图 cache miss 并发重解码闪烁。
                 final double decodeLogicalW = isTablet
-                    ? math.max(targetW, 200.0)
+                    ? ((logicalWidth / 64.0).round().clamp(10, 32) * 64.0)
                     : logicalWidth;
 
                 final ImageProvider provider = allowAnimatedImage
@@ -3540,6 +3543,7 @@ class _PolaroidTheaterStage extends StatelessWidget {
                         logicalScreenWidth: decodeLogicalW,
                         devicePixelRatio: devicePixelRatio,
                         isAnimated: photo.isAnimatedImage,
+                        sha256: photo.sha256,
                       );
 
                 final Widget paperCard = _PolaroidPaperCard(
@@ -3600,9 +3604,9 @@ class _PolaroidTheaterStage extends StatelessWidget {
                   top: targetTop,
                   width: targetW,
                   height: targetH,
-                  child: AnimatedOpacity(
-                    duration: Duration(milliseconds: reduceMotion ? 60 : 380),
+                  child: _PolaroidFadeCard(
                     opacity: targetOpacity,
+                    duration: Duration(milliseconds: reduceMotion ? 60 : 380),
                     child: cardVisual,
                   ),
                 );
@@ -3610,6 +3614,69 @@ class _PolaroidTheaterStage extends StatelessWidget {
           ],
         );
       },
+    );
+  }
+}
+
+/// 拍立得散落卡纹理淡化包装：将静卡稳固缓存于内层 `RepaintBoundary`，
+/// 改用 `FadeTransition` 驱动纯 GPU 透明度合成，并在 `opacity == 1.0` 时自动释放离屏透明层。
+class _PolaroidFadeCard extends StatefulWidget {
+  const _PolaroidFadeCard({
+    required this.opacity,
+    required this.duration,
+    required this.child,
+  });
+
+  final double opacity;
+  final Duration duration;
+  final Widget child;
+
+  @override
+  State<_PolaroidFadeCard> createState() => _PolaroidFadeCardState();
+}
+
+class _PolaroidFadeCardState extends State<_PolaroidFadeCard>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _opacityCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _opacityCtrl = AnimationController(
+      vsync: this,
+      value: widget.opacity.clamp(0.0, 1.0),
+      duration: widget.duration,
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant _PolaroidFadeCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final double target = widget.opacity.clamp(0.0, 1.0);
+    if ((oldWidget.opacity - widget.opacity).abs() > 0.001) {
+      if (widget.duration <= Duration.zero) {
+        _opacityCtrl.value = target;
+      } else {
+        _opacityCtrl.animateTo(
+          target,
+          duration: widget.duration,
+          curve: Curves.easeOutCubic,
+        );
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _opacityCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FadeTransition(
+      opacity: _opacityCtrl,
+      child: RepaintBoundary(child: widget.child),
     );
   }
 }

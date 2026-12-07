@@ -26,6 +26,7 @@ class HomeMagazineHeader extends StatelessWidget {
     this.onHeaderTap,
     this.compactLandscape,
     this.isCouplePaired = false,
+    this.couplePresenceSlot,
   });
 
   final AdaptivePhotoTheme theme;
@@ -49,6 +50,9 @@ class HomeMagazineHeader extends StatelessWidget {
 
   /// 是否已配对双人空间（单人态展示极简画册图标，双人态点亮爱心徽标）。
   final bool isCouplePaired;
+
+  /// 平板横屏轻顶栏右侧可选的双人灵动在线胶囊槽位（视觉胶囊 <= 32dp，透明热区 36~40dp，绝不撑高 40dp 顶栏）。
+  final Widget? couplePresenceSlot;
 
   @override
   Widget build(BuildContext context) {
@@ -451,6 +455,20 @@ class HomeMagazineHeader extends StatelessWidget {
                     color: theme.textSecondary,
                   ),
                 ),
+                if (couplePresenceSlot != null) ...<Widget>[
+                  const SizedBox(width: 10),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(
+                      minHeight: 36.0,
+                      maxHeight: 40.0,
+                    ),
+                    child: Align(
+                      alignment: Alignment.centerRight,
+                      widthFactor: 1.0,
+                      child: couplePresenceSlot!,
+                    ),
+                  ),
+                ],
               ],
             ),
           ),

@@ -24,6 +24,7 @@ import '../widgets/gallery_modal_sheet.dart';
 import '../widgets/gallery_page_route.dart';
 import '../widgets/glass_toast.dart';
 import '../widgets/optical_surface_card.dart';
+import '../widgets/perforated_stamp_card.dart';
 import '../widgets/spring_pressable.dart';
 import '../widgets/wax_envelope_reveal_dialog.dart';
 import 'photo_viewer_page.dart';
@@ -78,7 +79,8 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
   int _ritualsRevision = 0;
   int? _selectedYearFilter;
 
-  // 按 (libraryRevision, interactionRevision, ritualsVersion) 记忆化节点，正/倒序仅 O(k) 复用。
+  // 按 (libraryRevision, interactionRevision, ritualsVersion) 记忆化节点、年份汇总、邮票精选与过滤行表，
+  // 避免栈底被 interactionStore 选色唤醒或切年/排序时重复 O(N) 排序与遍历分配。
   int _cachedLibRev = -1;
   int _cachedInterRev = -1;
   int _cachedRitualsRev = -1;
@@ -86,8 +88,21 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
   String _cachedTodayKey = '';
   List<LoveMilestoneNode> _cachedDescNodes = const <LoveMilestoneNode>[];
   List<LoveMilestoneNode>? _cachedAscNodes;
+  List<({int year, int count})> _cachedDescYearSummaries =
+      const <({int year, int count})>[];
+  List<({int year, int count})>? _cachedAscYearSummaries;
+  int _cachedPhotoNodeCount = 0;
+  int _cachedCapsuleNodeCount = 0;
+  String _cachedSpanText = '时光纵轴 · 自动收录重要时刻';
   bool? _cachedRowsDescending;
   List<_TimelineSliverRow> _cachedRows = const <_TimelineSliverRow>[];
+  bool? _cachedViewDescending;
+  int? _cachedViewYearFilter;
+  bool _cachedViewValid = false;
+  int? _cachedEffectiveYearFilter;
+  List<LoveMilestoneNode> _cachedVisibleNodes = const <LoveMilestoneNode>[];
+  List<LoveMilestoneNode> _cachedStampNodes = const <LoveMilestoneNode>[];
+  List<_TimelineSliverRow> _cachedVisibleRows = const <_TimelineSliverRow>[];
 
   @override
   void initState() {
@@ -140,7 +155,17 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
     }
   }
 
-  ({List<LoveMilestoneNode> nodes, List<_TimelineSliverRow> rows})
+  ({
+    List<LoveMilestoneNode> nodes,
+    List<({int year, int count})> yearSummaries,
+    int? effectiveYearFilter,
+    List<LoveMilestoneNode> visibleNodes,
+    List<LoveMilestoneNode> stampNodes,
+    List<_TimelineSliverRow> visibleRows,
+    int photoNodeCount,
+    int capsuleNodeCount,
+    String spanText,
+  })
   _resolveMemoizedTimeline() {
     final now = DateTime.now();
     final todayKey = '${now.year}-${now.month}-${now.day}';
@@ -164,6 +189,47 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
       );
       _cachedAscNodes = null;
       _cachedRowsDescending = null;
+      _cachedViewValid = false;
+
+      if (_cachedDescNodes.isEmpty) {
+        _cachedDescYearSummaries = const <({int year, int count})>[];
+        _cachedAscYearSummaries = const <({int year, int count})>[];
+        _cachedPhotoNodeCount = 0;
+        _cachedCapsuleNodeCount = 0;
+        _cachedSpanText = '时光纵轴 · 自动收录重要时刻';
+      } else {
+        final countsByYear = <int, int>{};
+        int earliestYear = _cachedDescNodes.first.year;
+        int latestYear = _cachedDescNodes.first.year;
+        int photoCount = 0;
+        int capsuleCount = 0;
+        for (final node in _cachedDescNodes) {
+          countsByYear[node.year] = (countsByYear[node.year] ?? 0) + 1;
+          if (node.year < earliestYear) earliestYear = node.year;
+          if (node.year > latestYear) latestYear = node.year;
+          if (node.hasPhoto) photoCount++;
+          if (node.hasCapsule) capsuleCount++;
+        }
+        final sortedDescYears = countsByYear.keys.toList()
+          ..sort((a, b) => b.compareTo(a));
+        _cachedDescYearSummaries = List<({int year, int count})>.unmodifiable(
+          <({int year, int count})>[
+            for (final y in sortedDescYears)
+              (year: y, count: countsByYear[y] ?? 0),
+          ],
+        );
+        _cachedAscYearSummaries = null;
+        _cachedPhotoNodeCount = photoCount;
+        _cachedCapsuleNodeCount = capsuleCount;
+        final String countLabel = _cachedDescNodes.length.toString().padLeft(
+          2,
+          '0',
+        );
+        _cachedSpanText = earliestYear == latestYear
+            ? '$earliestYear · 共 $countLabel 个重要节点'
+            : '$earliestYear–$latestYear · 共 $countLabel 个重要节点';
+      }
+
       _cachedLibRev = libRev;
       _cachedInterRev = interRev;
       _cachedRitualsRev = _ritualsRevision;
@@ -176,13 +242,60 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
         : (_cachedAscNodes ??= List<LoveMilestoneNode>.unmodifiable(
             _cachedDescNodes.reversed,
           ));
+    final List<({int year, int count})> yearSummaries = _descending
+        ? _cachedDescYearSummaries
+        : (_cachedAscYearSummaries ??=
+              List<({int year, int count})>.unmodifiable(
+                _cachedDescYearSummaries.reversed,
+              ));
 
     if (_cachedRowsDescending != _descending) {
       _cachedRows = _buildFlattenedRows(nodes);
       _cachedRowsDescending = _descending;
+      _cachedViewValid = false;
     }
 
-    return (nodes: nodes, rows: _cachedRows);
+    if (!_cachedViewValid ||
+        _cachedViewDescending != _descending ||
+        _cachedViewYearFilter != _selectedYearFilter) {
+      final int? effectiveYearFilter =
+          (_selectedYearFilter != null &&
+              yearSummaries.any((e) => e.year == _selectedYearFilter))
+          ? _selectedYearFilter
+          : null;
+      final List<LoveMilestoneNode> visibleNodes = effectiveYearFilter == null
+          ? nodes
+          : List<LoveMilestoneNode>.unmodifiable(
+              nodes.where((n) => n.year == effectiveYearFilter),
+            );
+      final List<LoveMilestoneNode> stampNodes =
+          List<LoveMilestoneNode>.unmodifiable(
+            visibleNodes.where((n) => n.hasPhoto).take(8),
+          );
+      final List<_TimelineSliverRow> visibleRows = effectiveYearFilter == null
+          ? _cachedRows
+          : _buildFlattenedRows(visibleNodes);
+
+      _cachedEffectiveYearFilter = effectiveYearFilter;
+      _cachedVisibleNodes = visibleNodes;
+      _cachedStampNodes = stampNodes;
+      _cachedVisibleRows = visibleRows;
+      _cachedViewDescending = _descending;
+      _cachedViewYearFilter = _selectedYearFilter;
+      _cachedViewValid = true;
+    }
+
+    return (
+      nodes: nodes,
+      yearSummaries: yearSummaries,
+      effectiveYearFilter: _cachedEffectiveYearFilter,
+      visibleNodes: _cachedVisibleNodes,
+      stampNodes: _cachedStampNodes,
+      visibleRows: _cachedVisibleRows,
+      photoNodeCount: _cachedPhotoNodeCount,
+      capsuleNodeCount: _cachedCapsuleNodeCount,
+      spanText: _cachedSpanText,
+    );
   }
 
   AdaptivePhotoTheme _resolveTheme() {
@@ -212,6 +325,7 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
         theme: theme,
         capsule: capsule,
         libraryStore: widget.libraryStore,
+        ritualsStore: widget.ritualsStore,
         isReplay: false,
         skipEnvelopeToLetter: true,
         mediaService: widget.mediaService,
@@ -365,32 +479,28 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
 
     final memoized = _resolveMemoizedTimeline();
     final nodes = memoized.nodes;
-    final rows = memoized.rows;
+    final yearSummaries = memoized.yearSummaries;
+    final int? effectiveYearFilter = memoized.effectiveYearFilter;
+    final List<LoveMilestoneNode> stampNodes = memoized.stampNodes;
+    final List<_TimelineSliverRow> visibleRows = memoized.visibleRows;
+    final int photoNodeCount = memoized.photoNodeCount;
+    final int capsuleNodeCount = memoized.capsuleNodeCount;
+    final String spanText = memoized.spanText;
 
-    final yearSummaries = <({int year, int count})>[];
-    if (nodes.isNotEmpty) {
-      final countsByYear = <int, int>{};
-      for (final node in nodes) {
-        countsByYear[node.year] = (countsByYear[node.year] ?? 0) + 1;
-      }
-      final sortedYears = countsByYear.keys.toList()
-        ..sort((a, b) => _descending ? b.compareTo(a) : a.compareTo(b));
-      for (final y in sortedYears) {
-        yearSummaries.add((year: y, count: countsByYear[y] ?? 0));
-      }
-    }
-    final int? effectiveYearFilter =
-        (_selectedYearFilter != null &&
-            yearSummaries.any((e) => e.year == _selectedYearFilter))
-        ? _selectedYearFilter
-        : null;
-    final List<_TimelineSliverRow> visibleRows = effectiveYearFilter == null
-        ? rows
-        : _buildFlattenedRows(
-            nodes
-                .where((n) => n.year == effectiveYearFilter)
-                .toList(growable: false),
-          );
+    final double stampCardWidth = isTabletLandscape
+        ? 204.0
+        : (isTablet
+              ? 204.0
+              : ((isCompactHeight || isPhoneLandscape)
+                    ? 178.0
+                    : (screenWidth * 0.54).clamp(168.0, 224.0)));
+    final double stampCardHeight = isTabletLandscape
+        ? (spec.isShortTabletLandscape ? 222.0 : 268.0)
+        : (isTablet
+              ? 276.0
+              : ((isCompactHeight || isPhoneLandscape)
+                    ? 208.0
+                    : (screenWidth <= 350 ? 256.0 : 276.0)));
 
     Widget constrainStage(Widget child) {
       if (!maxStageWidth.isFinite) return child;
@@ -401,18 +511,6 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
         ),
       );
     }
-
-    final int? earliestYear = nodes.isEmpty
-        ? null
-        : nodes.map((e) => e.year).reduce(math.min);
-    final int? latestYear = nodes.isEmpty
-        ? null
-        : nodes.map((e) => e.year).reduce(math.max);
-    final String spanText = earliestYear == null
-        ? '时光纵轴 · 自动收录重要时刻'
-        : (earliestYear == latestYear
-              ? '$earliestYear · 共 ${nodes.length.toString().padLeft(2, '0')} 个重要节点'
-              : '$earliestYear–$latestYear · 共 ${nodes.length.toString().padLeft(2, '0')} 个重要节点');
 
     Widget buildTopToolbarRow() {
       return Row(
@@ -512,8 +610,6 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
     }
 
     Widget buildTabletLandscapeBody() {
-      final int photoNodeCount = nodes.where((n) => n.hasPhoto).length;
-      final int capsuleNodeCount = nodes.where((n) => n.hasCapsule).length;
       final double maxW = spec.contentMaxWidth.isFinite
           ? spec.contentMaxWidth
           : screenWidth;
@@ -752,10 +848,31 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
                                 'milestones_timeline_scroll',
                               ),
                               controller: _timelineScrollController,
+                              scrollCacheExtent: spec.scrollCacheExtentSpec,
                               physics: const BouncingScrollPhysics(
                                 parent: AlwaysScrollableScrollPhysics(),
                               ),
                               slivers: <Widget>[
+                                if (stampNodes.isNotEmpty)
+                                  SliverToBoxAdapter(
+                                    child: Padding(
+                                      padding: const EdgeInsets.only(
+                                        top: 0,
+                                        bottom: 12,
+                                      ),
+                                      child: PerforatedStampStrip(
+                                        nodes: stampNodes,
+                                        theme: theme,
+                                        cardWidth: stampCardWidth,
+                                        cardHeight: stampCardHeight,
+                                        dpr: dpr,
+                                        horizontalPadding: 0,
+                                        cardSpacing: 14,
+                                        onTapNode: (node) =>
+                                            _handleNodeTap(node, theme),
+                                      ),
+                                    ),
+                                  ),
                                 if (visibleRows.isEmpty)
                                   SliverToBoxAdapter(
                                     child: Padding(
@@ -780,7 +897,10 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
                                             row: row,
                                             theme: theme,
                                             compact: false,
-                                            firstSectionTop: 0.0,
+                                            firstSectionTop:
+                                                stampNodes.isNotEmpty
+                                                ? 4.0
+                                                : 0.0,
                                           ),
                                         _MilestoneNodeSliverRow() =>
                                           _buildMilestoneNodeRow(
@@ -832,6 +952,7 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
                     'milestones_timeline_scroll',
                   ),
                   controller: _timelineScrollController,
+                  scrollCacheExtent: spec.scrollCacheExtentSpec,
                   physics: const BouncingScrollPhysics(
                     parent: AlwaysScrollableScrollPhysics(),
                   ),
@@ -979,6 +1100,28 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
                         ),
                       ),
                     ),
+
+                    if (stampNodes.isNotEmpty)
+                      SliverToBoxAdapter(
+                        child: constrainStage(
+                          Padding(
+                            padding: EdgeInsets.only(
+                              top: isCompactHeight ? 2 : 4,
+                              bottom: isCompactHeight ? 8 : 14,
+                            ),
+                            child: PerforatedStampStrip(
+                              nodes: stampNodes,
+                              theme: theme,
+                              cardWidth: stampCardWidth,
+                              cardHeight: stampCardHeight,
+                              dpr: dpr,
+                              horizontalPadding: hPad,
+                              cardSpacing: isCompact ? 12 : 14,
+                              onTapNode: (node) => _handleNodeTap(node, theme),
+                            ),
+                          ),
+                        ),
+                      ),
 
                     if (visibleRows.isEmpty)
                       SliverToBoxAdapter(

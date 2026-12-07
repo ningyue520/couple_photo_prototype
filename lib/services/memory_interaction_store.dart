@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../models/album_model.dart';
+import '../models/text_highlight_span.dart';
 import '../models/voice_note_model.dart';
 import '../utils/background_json_codec.dart';
 import 'diagnostic_log_service.dart';
@@ -38,6 +39,11 @@ class MemoryInteractionStore extends ChangeNotifier {
   final Map<String, int> _hearts = <String, int>{};
   final Map<String, List<WhisperNote>> _userWhispers =
       <String, List<WhisperNote>>{};
+  final Map<String, Map<String, List<TextHighlightSpan>>> _whisperHighlights =
+      <String, Map<String, List<TextHighlightSpan>>>{};
+  final Map<String, Map<String, List<TextHighlightSpan>>>
+  _normalizedWhisperHighlightsCache =
+      <String, Map<String, List<TextHighlightSpan>>>{};
   final Map<String, VoiceNoteAttachment> _voiceNotes =
       <String, VoiceNoteAttachment>{};
   final List<String> _appliedVaultTransferOpIds = <String>[];
@@ -251,6 +257,8 @@ class MemoryInteractionStore extends ChangeNotifier {
     _pendingWriteWhileFrozen = false;
     _hearts.clear();
     _userWhispers.clear();
+    _whisperHighlights.clear();
+    _normalizedWhisperHighlightsCache.clear();
     _voiceNotes.clear();
     _appliedVaultTransferOpIds.clear();
     _hasDiscoveredFlip = false;
@@ -404,6 +412,28 @@ class MemoryInteractionStore extends ChangeNotifier {
           }
         }
       }
+      final parsedWhisperHighlights =
+          <String, Map<String, List<TextHighlightSpan>>>{};
+      final rawWhisperHighlights = decoded['whisperHighlights'];
+      if (rawWhisperHighlights is Map) {
+        for (final photoEntry in rawWhisperHighlights.entries) {
+          final photoId = photoEntry.key?.toString().trim() ?? '';
+          final noteMap = photoEntry.value;
+          if (photoId.isEmpty || noteMap is! Map) continue;
+          final parsedNotes = <String, List<TextHighlightSpan>>{};
+          for (final noteEntry in noteMap.entries) {
+            final noteKey = noteEntry.key?.toString() ?? '';
+            if (noteKey.isEmpty) continue;
+            final spans = TextHighlightSpan.parseList(noteEntry.value);
+            if (spans.isNotEmpty) {
+              parsedNotes[noteKey] = spans;
+            }
+          }
+          if (parsedNotes.isNotEmpty) {
+            parsedWhisperHighlights[photoId] = parsedNotes;
+          }
+        }
+      }
       for (final entry in hearts.entries) {
         _hearts[entry.key] = entry.value + extraHeartsFor(entry.key);
       }
@@ -412,6 +442,16 @@ class MemoryInteractionStore extends ChangeNotifier {
           ...entry.value,
           ...?_userWhispers[entry.key],
         ];
+      }
+      for (final entry in parsedWhisperHighlights.entries) {
+        final target = _whisperHighlights.putIfAbsent(
+          entry.key,
+          () => <String, List<TextHighlightSpan>>{},
+        );
+        for (final noteEntry in entry.value.entries) {
+          target.putIfAbsent(noteEntry.key, () => noteEntry.value);
+        }
+        _normalizedWhisperHighlightsCache.remove(entry.key);
       }
       for (final entry in parsedVoiceNotes.entries) {
         _voiceNotes.putIfAbsent(entry.key, () => entry.value);
@@ -467,10 +507,131 @@ class MemoryInteractionStore extends ChangeNotifier {
     return total;
   }
 
-  List<WhisperNote> whispersFor(PhotoItem photo) => <WhisperNote>[
-    ...photo.presetWhispers,
-    ...(_userWhispers[photo.id] ?? const <WhisperNote>[]),
-  ];
+  /// 为悄悄话生成稳定的持久化映射键（同时支持预设悄悄话与用户自建悄悄话）。
+  static String whisperNoteKey(WhisperNote note) =>
+      '${note.isUserCreated ? 'u' : 'p'}|${note.author}|${note.timeLabel}|${note.text}';
+
+  /// 查询指定照片某条悄悄话的莫兰迪选字高亮区间（兼容预设悄悄话与老数据）。
+  ///
+  /// 返回按完整字素簇边界预规范化的缓存不可变列表引用，确保高频 `build()` 零重复分配与归一化。
+  List<TextHighlightSpan> whisperHighlightsFor(
+    String photoId,
+    WhisperNote note,
+  ) {
+    final cleanId = photoId.trim();
+    if (cleanId.isEmpty || note.text.isEmpty) {
+      return const <TextHighlightSpan>[];
+    }
+    final noteKey = whisperNoteKey(note);
+    final cached = _normalizedWhisperHighlightsCache[cleanId]?[noteKey];
+    if (cached != null) {
+      return cached;
+    }
+    final stored = _whisperHighlights[cleanId]?[noteKey];
+    if (stored != null) {
+      final normalized = TextHighlightSpan.normalizeForText(stored, note.text);
+      _whisperHighlights[cleanId]![noteKey] = normalized;
+      _normalizedWhisperHighlightsCache.putIfAbsent(
+        cleanId,
+        () => <String, List<TextHighlightSpan>>{},
+      )[noteKey] = normalized;
+      return normalized;
+    }
+    if (note.highlights.isEmpty) {
+      return const <TextHighlightSpan>[];
+    }
+    final normalized = TextHighlightSpan.normalizeForText(
+      note.highlights,
+      note.text,
+    );
+    _normalizedWhisperHighlightsCache.putIfAbsent(
+      cleanId,
+      () => <String, List<TextHighlightSpan>>{},
+    )[noteKey] = normalized;
+    return normalized;
+  }
+
+  /// 更新指定照片某条悄悄话的莫兰迪选字高亮，递增 `interactionRevision`、通知监听并安全落盘。
+  void updateWhisperHighlights({
+    required String photoId,
+    required WhisperNote note,
+    required List<TextHighlightSpan> highlights,
+  }) {
+    final cleanId = photoId.trim();
+    if (cleanId.isEmpty || note.text.isEmpty) return;
+    final normalized = TextHighlightSpan.normalizeForText(
+      highlights,
+      note.text,
+    );
+    final current = whisperHighlightsFor(cleanId, note);
+    if (listEquals(current, normalized)) return;
+
+    final noteKey = whisperNoteKey(note);
+    if (normalized.isEmpty) {
+      final bucket = _whisperHighlights[cleanId];
+      bucket?.remove(noteKey);
+      if (bucket != null && bucket.isEmpty) {
+        _whisperHighlights.remove(cleanId);
+      }
+      final cacheBucket = _normalizedWhisperHighlightsCache[cleanId];
+      cacheBucket?.remove(noteKey);
+      if (cacheBucket != null && cacheBucket.isEmpty) {
+        _normalizedWhisperHighlightsCache.remove(cleanId);
+      }
+    } else {
+      _whisperHighlights.putIfAbsent(
+        cleanId,
+        () => <String, List<TextHighlightSpan>>{},
+      )[noteKey] = normalized;
+      _normalizedWhisperHighlightsCache.putIfAbsent(
+        cleanId,
+        () => <String, List<TextHighlightSpan>>{},
+      )[noteKey] = normalized;
+    }
+
+    if (note.isUserCreated) {
+      final list = _userWhispers[cleanId];
+      if (list != null) {
+        for (var i = 0; i < list.length; i++) {
+          final candidate = list[i];
+          if (candidate.author == note.author &&
+              candidate.text == note.text &&
+              candidate.timeLabel == note.timeLabel &&
+              candidate.isUserCreated == note.isUserCreated) {
+            list[i] = candidate.copyWith(highlights: normalized);
+            break;
+          }
+        }
+      }
+    }
+
+    _bumpPhotoInteractionNotifier(cleanId);
+    _scheduleWrite();
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  List<WhisperNote> whispersFor(PhotoItem photo) {
+    final all = <WhisperNote>[
+      ...photo.presetWhispers,
+      ...(_userWhispers[photo.id] ?? const <WhisperNote>[]),
+    ];
+    final storedMap = _whisperHighlights[photo.id];
+    if (storedMap == null || storedMap.isEmpty) {
+      return all;
+    }
+    return all
+        .map((note) {
+          if (!storedMap.containsKey(whisperNoteKey(note))) return note;
+          final normalized = whisperHighlightsFor(photo.id, note);
+          return identical(note.highlights, normalized) ||
+                  listEquals(note.highlights, normalized)
+              ? note
+              : note.copyWith(highlights: normalized);
+        })
+        .toList(growable: false);
+  }
 
   Iterable<WhisperNote> userWhispersFor(String photoId) sync* {
     yield* _userWhispers[photoId] ?? const <WhisperNote>[];
@@ -632,6 +793,10 @@ class MemoryInteractionStore extends ChangeNotifier {
       if (_userWhispers.remove(photoId) != null) {
         changed = true;
       }
+      if (_whisperHighlights.remove(photoId) != null) {
+        changed = true;
+      }
+      _normalizedWhisperHighlightsCache.remove(photoId);
       final removedVoice = _voiceNotes.remove(photoId);
       if (removedVoice != null) {
         changed = true;
@@ -707,6 +872,8 @@ class MemoryInteractionStore extends ChangeNotifier {
       if (!validPhotoIds.contains(id)) id,
     for (final id in _userWhispers.keys)
       if (!validPhotoIds.contains(id)) id,
+    for (final id in _whisperHighlights.keys)
+      if (!validPhotoIds.contains(id)) id,
     for (final id in _voiceNotes.keys)
       if (!validPhotoIds.contains(id)) id,
   };
@@ -733,6 +900,8 @@ class MemoryInteractionStore extends ChangeNotifier {
     final uniqueIds = photoIds.toSet();
     final exportedHearts = <String, int>{};
     final exportedWhispers = <String, List<Map<String, dynamic>>>{};
+    final exportedWhisperHighlights =
+        <String, Map<String, List<Map<String, dynamic>>>>{};
     final exportedVoiceNotes = <String, Map<String, dynamic>>{};
     for (final id in uniqueIds) {
       final count = _hearts[id];
@@ -745,6 +914,20 @@ class MemoryInteractionStore extends ChangeNotifier {
             .map((note) => note.toJson())
             .toList(growable: false);
       }
+      final highlightsByNote = _whisperHighlights[id];
+      if (highlightsByNote != null && highlightsByNote.isNotEmpty) {
+        final serialized = <String, List<Map<String, dynamic>>>{};
+        for (final entry in highlightsByNote.entries) {
+          if (entry.value.isNotEmpty) {
+            serialized[entry.key] = entry.value
+                .map((s) => s.toJson())
+                .toList(growable: false);
+          }
+        }
+        if (serialized.isNotEmpty) {
+          exportedWhisperHighlights[id] = serialized;
+        }
+      }
       final voice = _voiceNotes[id];
       if (voice != null) {
         exportedVoiceNotes[id] = voice.toJson();
@@ -753,6 +936,8 @@ class MemoryInteractionStore extends ChangeNotifier {
     return <String, dynamic>{
       'hearts': exportedHearts,
       'whispers': exportedWhispers,
+      if (exportedWhisperHighlights.isNotEmpty)
+        'whisperHighlights': exportedWhisperHighlights,
       if (exportedVoiceNotes.isNotEmpty) 'voiceNotes': exportedVoiceNotes,
     };
   }
@@ -767,6 +952,8 @@ class MemoryInteractionStore extends ChangeNotifier {
     final uniqueIds = photoIds.toSet();
     final backupHearts = <String, int>{};
     final backupWhispers = <String, List<WhisperNote>>{};
+    final backupWhisperHighlights =
+        <String, Map<String, List<TextHighlightSpan>>>{};
     final backupVoiceNotes = <String, VoiceNoteAttachment>{};
     for (final id in uniqueIds) {
       final count = _hearts[id];
@@ -777,6 +964,13 @@ class MemoryInteractionStore extends ChangeNotifier {
       if (notes != null) {
         backupWhispers[id] = List<WhisperNote>.of(notes);
       }
+      final highlights = _whisperHighlights[id];
+      if (highlights != null) {
+        backupWhisperHighlights[id] = <String, List<TextHighlightSpan>>{
+          for (final e in highlights.entries)
+            e.key: List<TextHighlightSpan>.of(e.value),
+        };
+      }
       final voice = _voiceNotes[id];
       if (voice != null) {
         backupVoiceNotes[id] = voice;
@@ -784,6 +978,7 @@ class MemoryInteractionStore extends ChangeNotifier {
     }
     if (backupHearts.isEmpty &&
         backupWhispers.isEmpty &&
+        backupWhisperHighlights.isEmpty &&
         backupVoiceNotes.isEmpty) {
       return;
     }
@@ -804,6 +999,10 @@ class MemoryInteractionStore extends ChangeNotifier {
       }
       for (final entry in backupWhispers.entries) {
         _userWhispers[entry.key] = entry.value;
+      }
+      for (final entry in backupWhisperHighlights.entries) {
+        _whisperHighlights[entry.key] = entry.value;
+        _normalizedWhisperHighlightsCache.remove(entry.key);
       }
       for (final entry in backupVoiceNotes.entries) {
         _voiceNotes[entry.key] = entry.value;
@@ -851,6 +1050,14 @@ class MemoryInteractionStore extends ChangeNotifier {
       for (final entry in _userWhispers.entries)
         entry.key: List<WhisperNote>.of(entry.value),
     };
+    final backupWhisperHighlights =
+        <String, Map<String, List<TextHighlightSpan>>>{
+          for (final entry in _whisperHighlights.entries)
+            entry.key: <String, List<TextHighlightSpan>>{
+              for (final inner in entry.value.entries)
+                inner.key: List<TextHighlightSpan>.of(inner.value),
+            },
+        };
     final backupVoiceNotes = Map<String, VoiceNoteAttachment>.of(_voiceNotes);
     final backupAppliedOps = List<String>.of(_appliedVaultTransferOpIds);
     final touchedPhotoIds = <String>{};
@@ -918,6 +1125,31 @@ class MemoryInteractionStore extends ChangeNotifier {
       }
     }
 
+    final rawWhisperHighlights = snapshot['whisperHighlights'];
+    if (rawWhisperHighlights is Map) {
+      for (final entry in rawWhisperHighlights.entries) {
+        final photoId = entry.key.toString().trim();
+        final noteMap = entry.value;
+        if (photoId.isEmpty || noteMap is! Map) continue;
+        final target = _whisperHighlights.putIfAbsent(
+          photoId,
+          () => <String, List<TextHighlightSpan>>{},
+        );
+        for (final inner in noteMap.entries) {
+          final noteKey = inner.key.toString();
+          if (noteKey.isEmpty) continue;
+          final parsedSpans = TextHighlightSpan.parseList(inner.value);
+          if (parsedSpans.isEmpty) continue;
+          if (!listEquals(target[noteKey], parsedSpans)) {
+            target[noteKey] = parsedSpans;
+            _normalizedWhisperHighlightsCache[photoId]?.remove(noteKey);
+            touchedPhotoIds.add(photoId);
+            changed = true;
+          }
+        }
+      }
+    }
+
     final rawVoiceNotes = snapshot['voiceNotes'];
     if (rawVoiceNotes is Map) {
       for (final entry in rawVoiceNotes.entries) {
@@ -959,6 +1191,10 @@ class MemoryInteractionStore extends ChangeNotifier {
         _userWhispers
           ..clear()
           ..addAll(backupWhispers);
+        _whisperHighlights
+          ..clear()
+          ..addAll(backupWhisperHighlights);
+        _normalizedWhisperHighlightsCache.clear();
         _voiceNotes
           ..clear()
           ..addAll(backupVoiceNotes);
@@ -1073,6 +1309,18 @@ class MemoryInteractionStore extends ChangeNotifier {
       'whispers': _userWhispers.map(
         (key, value) => MapEntry(key, value.map((w) => w.toJson()).toList()),
       ),
+      if (_whisperHighlights.isNotEmpty)
+        'whisperHighlights': _whisperHighlights.map(
+          (photoId, notes) => MapEntry(
+            photoId,
+            notes.map(
+              (noteKey, spans) => MapEntry(
+                noteKey,
+                spans.map((s) => s.toJson()).toList(growable: false),
+              ),
+            ),
+          ),
+        ),
       if (_voiceNotes.isNotEmpty)
         'voiceNotes': _voiceNotes.map(
           (key, value) => MapEntry(key, value.toJson()),

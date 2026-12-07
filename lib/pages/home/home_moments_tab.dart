@@ -16,6 +16,7 @@ import '../../theme/app_window_spec.dart';
 import '../../theme/theme_typography.dart';
 import '../../utils/image_providers.dart';
 import '../../utils/lunar_calendar.dart';
+import '../../widgets/elastic_photo_accordion.dart';
 import '../../widgets/gallery_modal_sheet.dart';
 import '../../widgets/gallery_page_route.dart';
 import '../../widgets/lazy_layout_helpers.dart';
@@ -105,10 +106,11 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
   bool _openingCoupleFeed = false;
 
   void _rebuildMergedListenable() {
+    // 仅订阅图库与仪式仓库；coupleSpaceStore 下沉至双人动态卡与标题副文局部监听，
+    // 彻底避免双人同步高频心跳重建整页拾光。
     _mergedListenable = Listenable.merge(<Listenable>[
       widget.libraryStore,
       ?widget.ritualsStore,
-      ?widget.coupleSpaceStore,
     ]);
   }
 
@@ -137,8 +139,7 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
   void didUpdateWidget(covariant HomeMomentsTab oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.libraryStore, widget.libraryStore) ||
-        !identical(oldWidget.ritualsStore, widget.ritualsStore) ||
-        !identical(oldWidget.coupleSpaceStore, widget.coupleSpaceStore)) {
+        !identical(oldWidget.ritualsStore, widget.ritualsStore)) {
       _rebuildMergedListenable();
     }
     if (!identical(oldWidget.scrollToTopSignal, widget.scrollToTopSignal)) {
@@ -345,7 +346,18 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
   LibraryPhotoEntry? _cachedFirstEntry;
   Map<String, List<LibraryPhotoEntry>> _cachedEntriesByDate =
       const <String, List<LibraryPhotoEntry>>{};
+  Map<String, ({int dayCount, int frameCount})> _cachedMonthStats =
+      const <String, ({int dayCount, int frameCount})>{};
+  DateTime? _cachedLatestPhotoDate;
   int _cachedLitCityCount = 0;
+
+  int _cachedOnThisDayLibRev = -1;
+  String _cachedOnThisDayDateKey = '';
+  List<LibraryPhotoEntry> _cachedOnThisDayEntries = const <LibraryPhotoEntry>[];
+
+  Object? _cachedBucketStateRef;
+  int _cachedTotalBucket = LoveBucketCatalog.volume1.length;
+  int _cachedDoneBucket = 0;
 
   void _ensureEntriesMemoized(
     List<LibraryPhotoEntry> allEntries,
@@ -363,8 +375,70 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
     _cachedLibraryRevision = libraryRevision;
     _cachedEntriesCount = allEntries.length;
     _cachedFirstEntry = allEntries.isEmpty ? null : allEntries.first;
-    _cachedEntriesByDate = _indexEntriesByDate(allEntries);
+    final Map<String, List<LibraryPhotoEntry>> byDate = _indexEntriesByDate(
+      allEntries,
+    );
+    _cachedEntriesByDate = byDate;
     _cachedLitCityCount = _countLitCities(allEntries);
+
+    // 单遍汇总各月有照天数/照片帧数并记录最新有照日期，避免每次点日历 O(D log D) 排序
+    final monthStats = <String, ({int dayCount, int frameCount})>{};
+    String? latestKey;
+    for (final entry in byDate.entries) {
+      final String key = entry.key;
+      if (latestKey == null || key.compareTo(latestKey) > 0) {
+        latestKey = key;
+      }
+      if (key.length >= 7) {
+        final String monthKey = key.substring(0, 7);
+        final prev = monthStats[monthKey];
+        monthStats[monthKey] = (
+          dayCount: (prev?.dayCount ?? 0) + 1,
+          frameCount: (prev?.frameCount ?? 0) + entry.value.length,
+        );
+      }
+    }
+    _cachedMonthStats = monthStats;
+    _cachedLatestPhotoDate = latestKey == null
+        ? null
+        : _parseDateString(latestKey);
+  }
+
+  List<LibraryPhotoEntry> _resolveOnThisDayMemoized(
+    AlbumLibraryStore store,
+    DateTime now,
+  ) {
+    final int libRev = store.libraryRevision;
+    final String dayKey = '${now.year}-${now.month}-${now.day}';
+    if (libRev == _cachedOnThisDayLibRev &&
+        dayKey == _cachedOnThisDayDateKey) {
+      return _cachedOnThisDayEntries;
+    }
+    _cachedOnThisDayLibRev = libRev;
+    _cachedOnThisDayDateKey = dayKey;
+    _cachedOnThisDayEntries = store.findOnThisDayMemories(now);
+    return _cachedOnThisDayEntries;
+  }
+
+  ({int total, int done}) _resolveBucketSummaryMemoized(RitualsStore? rituals) {
+    final bucketState = rituals?.bucketList;
+    if (bucketState == null) {
+      return (total: LoveBucketCatalog.volume1.length, done: 0);
+    }
+    if (identical(bucketState, _cachedBucketStateRef)) {
+      return (total: _cachedTotalBucket, done: _cachedDoneBucket);
+    }
+    final merged = LoveBucketCatalog.mergedItems(bucketState);
+    int done = 0;
+    for (final item in merged) {
+      if (bucketState.isCompleted(item.id)) {
+        done += 1;
+      }
+    }
+    _cachedBucketStateRef = bucketState;
+    _cachedTotalBucket = merged.length;
+    _cachedDoneBucket = done;
+    return (total: _cachedTotalBucket, done: _cachedDoneBucket);
   }
 
   int _countLitCities(List<LibraryPhotoEntry> allEntries) {
@@ -479,7 +553,7 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
                     ? math.min(screenWidth - 48.0, 880.0)
                     : (isWide ? 540.0 : double.infinity)));
 
-    final onThisDayEntries = store.findOnThisDayMemories(now);
+    final onThisDayEntries = _resolveOnThisDayMemoized(store, now);
 
     final allEntries = store.allPhotoEntries();
     _ensureEntriesMemoized(allEntries, store.libraryRevision);
@@ -498,17 +572,11 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
     final selectedDayCapsules =
         rituals?.capsulesOnDateKey(selectedKey) ?? const <TimeCapsuleEntry>[];
 
-    // 当月与当周照片统计
-    final monthPrefix =
-        '${_displayMonth.year.toString().padLeft(4, '0')}.${_displayMonth.month.toString().padLeft(2, '0')}.';
-    int monthPhotoDayCount = 0;
-    int monthPhotoFrameCount = 0;
-    for (final entry in entriesByDate.entries) {
-      if (entry.key.startsWith(monthPrefix)) {
-        monthPhotoDayCount += 1;
-        monthPhotoFrameCount += entry.value.length;
-      }
-    }
+    // 当月与当周照片统计（当月直接 O(1) 命中记忆化统计表）
+    final monthKey = _formatMonthIssue(_displayMonth);
+    final monthStat = _cachedMonthStats[monthKey];
+    final int monthPhotoDayCount = monthStat?.dayCount ?? 0;
+    final int monthPhotoFrameCount = monthStat?.frameCount ?? 0;
     int weekPhotoDayCount = 0;
     for (final d in weekDays) {
       if ((entriesByDate[_formatDateKey(d)] ?? const <LibraryPhotoEntry>[])
@@ -517,11 +585,7 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
       }
     }
 
-    DateTime? latestPhotoDate;
-    if (entriesByDate.isNotEmpty) {
-      final latestKey = (entriesByDate.keys.toList()..sort()).last;
-      latestPhotoDate = _parseDateString(latestKey);
-    }
+    final DateTime? latestPhotoDate = _cachedLatestPhotoDate;
 
     Widget constrainStage(Widget child, {Key? stageKey}) {
       if (!isWide && !isPhoneLandscape) return child;
@@ -534,15 +598,9 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
       );
     }
 
-    final bucketState = rituals?.bucketList;
-    final int totalBucket = bucketState == null
-        ? LoveBucketCatalog.volume1.length
-        : LoveBucketCatalog.mergedItems(bucketState).length;
-    final int doneBucket = bucketState == null
-        ? 0
-        : LoveBucketCatalog.mergedItems(bucketState)
-              .where((i) => bucketState.isCompleted(i.id))
-              .length;
+    final bucketSummary = _resolveBucketSummaryMemoized(rituals);
+    final int totalBucket = bucketSummary.total;
+    final int doneBucket = bucketSummary.done;
 
     final Widget bucketTile = _MomentsFeatureTile(
       tileKey: const Key('moments_card_bucket_list'),
@@ -668,10 +726,9 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
     }
 
     final CoupleSpaceStore? coupleStore = widget.coupleSpaceStore;
-    final bool isCouplePaired = coupleStore != null && coupleStore.isPaired;
 
-    String resolveMomentsOwnerLabel() {
-      if (isCouplePaired) {
+    String resolveMomentsOwnerLabel(bool isPaired) {
+      if (isPaired && coupleStore != null) {
         final me = coupleStore.space.me?.displayName.trim() ?? '';
         final partner = coupleStore.space.partner?.displayName.trim() ?? '';
         if (me.isNotEmpty && partner.isNotEmpty) {
@@ -693,7 +750,13 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
       return raw == '我' ? '我的时光手账' : raw;
     }
 
-    final String ownerLabel = resolveMomentsOwnerLabel();
+    Widget buildCoupleAwareWidget(Widget Function(bool isPaired) builder) {
+      if (coupleStore == null) return builder(false);
+      return AnimatedBuilder(
+        animation: coupleStore,
+        builder: (context, _) => builder(coupleStore.isPaired),
+      );
+    }
 
     Widget buildTabletCountdownStrip() {
       final sealed = rituals?.sealedTimeCapsules ?? const <TimeCapsuleEntry>[];
@@ -719,17 +782,19 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     mainAxisSize: MainAxisSize.min,
                     children: <Widget>[
-                      Text(
-                        store.togetherDays != null
-                            ? (isCouplePaired
-                                  ? '并肩相伴第 ${store.togetherDays} 天'
-                                  : '记录时光第 ${store.togetherDays} 天')
-                            : '光影手账总览',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: ThemeTypography.titleStyle(
-                          color: theme.textPrimary,
-                          fontSize: 18,
+                      buildCoupleAwareWidget(
+                        (isCouplePaired) => Text(
+                          store.togetherDays != null
+                              ? (isCouplePaired
+                                    ? '并肩相伴第 ${store.togetherDays} 天'
+                                    : '记录时光第 ${store.togetherDays} 天')
+                              : '光影手账总览',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: ThemeTypography.titleStyle(
+                            color: theme.textPrimary,
+                            fontSize: 18,
+                          ),
                         ),
                       ),
                       const SizedBox(height: 4),
@@ -755,7 +820,7 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
                     selectedDayEntries.isEmpty) ...<Widget>[
                   const SizedBox(width: 10),
                   SpringPressable(
-                    onTap: () => _jumpToDate(latestPhotoDate!),
+                    onTap: () => _jumpToDate(latestPhotoDate),
                     borderRadius: 999,
                     rippleColor: theme.accent,
                     child: Container(
@@ -861,19 +926,24 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
                       ),
                     ),
                     const SizedBox(height: 2),
-                    Text(
-                      store.togetherDays != null
-                          ? '$ownerLabel · ${isCouplePaired ? "相伴" : "记录"}第 ${store.togetherDays} 天'
-                          : '$ownerLabel · 把温柔按日收藏',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: ThemeTypography.metaStyle(
-                        color: theme.textSecondary,
-                        fontSize: 12,
-                      ).copyWith(
-                        fontFeatures: ThemeTypography.tabularFigures,
-                      ),
-                    ),
+                    buildCoupleAwareWidget((isCouplePaired) {
+                      final String ownerLabel = resolveMomentsOwnerLabel(
+                        isCouplePaired,
+                      );
+                      return Text(
+                        store.togetherDays != null
+                            ? '$ownerLabel · ${isCouplePaired ? "相伴" : "记录"}第 ${store.togetherDays} 天'
+                            : '$ownerLabel · 把温柔按日收藏',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: ThemeTypography.metaStyle(
+                          color: theme.textSecondary,
+                          fontSize: 12,
+                        ).copyWith(
+                          fontFeatures: ThemeTypography.tabularFigures,
+                        ),
+                      );
+                    }),
                   ],
                 ),
               ),
@@ -927,15 +997,35 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
       ),
     );
 
-    final Widget? resolvedCoupleFeedSlot =
-        widget.coupleFeedSlot ??
-        (isCouplePaired
-            ? _buildCoupleFeedSummaryCard(
-                context: context,
-                store: coupleStore,
-                theme: theme,
-              )
-            : null);
+    Widget? buildLocalizedCoupleFeedSlot({
+      EdgeInsetsGeometry padding = EdgeInsets.zero,
+    }) {
+      if (widget.coupleFeedSlot != null) {
+        return Padding(padding: padding, child: widget.coupleFeedSlot);
+      }
+      if (coupleStore == null) return null;
+      return AnimatedBuilder(
+        animation: coupleStore,
+        builder: (context, _) {
+          if (!coupleStore.isPaired) return const SizedBox.shrink();
+          return Padding(
+            padding: padding,
+            child: _buildCoupleFeedSummaryCard(
+              context: context,
+              store: coupleStore,
+              theme: theme,
+            ),
+          );
+        },
+      );
+    }
+
+    final Widget? tabletCoupleFeedSlot = buildLocalizedCoupleFeedSlot(
+      padding: const EdgeInsets.only(bottom: 12),
+    );
+    final Widget? portraitCoupleFeedSlot = buildLocalizedCoupleFeedSlot(
+      padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 12),
+    );
 
     if (isTabletLandscape) {
       // 平板横屏右侧固定 2 列舒展大卡（3 行饱满填充，彻底消除下半屏大片死白）。
@@ -1013,10 +1103,7 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
                                 children: <Widget>[
                                   buildTabletCountdownStrip(),
                                   const SizedBox(height: 12),
-                                  if (resolvedCoupleFeedSlot != null) ...<Widget>[
-                                    resolvedCoupleFeedSlot,
-                                    const SizedBox(height: 12),
-                                  ],
+                                  ?tabletCoupleFeedSlot,
                                   if (onThisDayEntries.isNotEmpty) ...<Widget>[
                                     _buildOnThisDayQuietCard(
                                       context: context,
@@ -1081,15 +1168,10 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
               ),
             ),
 
-            // V11.0 双人同框动态预留卡槽（未配对不占一像素）
-            if (resolvedCoupleFeedSlot != null)
+            // V11.0 双人同框动态预留卡槽（未配对不占一像素，局部订阅 coupleSpaceStore）
+            if (portraitCoupleFeedSlot != null)
               SliverToBoxAdapter(
-                child: constrainStage(
-                  Padding(
-                    padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 12),
-                    child: resolvedCoupleFeedSlot,
-                  ),
-                ),
+                child: constrainStage(portraitCoupleFeedSlot),
               ),
 
             // 0. V10.0 「那年今日」零打扰静默回忆卡（仅当存在往年同日照片时温润呈现，严格零红点）
@@ -2204,8 +2286,9 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
           Divider(height: 1, color: theme.dividerColor),
           const SizedBox(height: 10),
 
-          // 选中日期下方展开：当天照片胶片横带 + 胶囊重温轻条 + 轻胶囊「放映这一天」
+          // 选中日期下方展开：当天照片胶片横带 / 弹性手风琴横栏 + 胶囊重温轻条 + 轻胶囊「放映这一天」
           _buildSelectedDayStrip(
+            context: context,
             theme: theme,
             screenWidth: screenWidth,
             dpr: dpr,
@@ -2365,6 +2448,7 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
   }
 
   Widget _buildSelectedDayStrip({
+    required BuildContext context,
     required AdaptivePhotoTheme theme,
     required double screenWidth,
     required double dpr,
@@ -2376,6 +2460,31 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
     final lunar = LunarCalendar.solarToLunar(_selectedDate);
     final lunarText = lunar != null ? lunar.formatChinese(withPrefix: false) : '';
     final DateTime now = DateTime.now();
+    final windowSpec = AppWindowSpec.of(context);
+    final double viewportWidth = MediaQuery.sizeOf(context).width;
+    final double textScale = MediaQuery.textScalerOf(context).scale(1.0);
+    final bool useAccordion = dayEntries.length >= 3;
+    final int accordionMaxVisible = viewportWidth <= 345.0 ? 4 : 5;
+    final int visibleAccordionCount = math.min(
+      accordionMaxVisible,
+      dayEntries.length,
+    );
+    final int hiddenAccordionCount = math.max(
+      0,
+      dayEntries.length - visibleAccordionCount,
+    );
+    final bool showAccordionHint =
+        useAccordion &&
+        viewportWidth > 345.0 &&
+        screenWidth >= 340.0 &&
+        textScale <= 1.25;
+    final double accordionHeight = windowSpec.useLeftNavRail
+        ? (windowSpec.isShortTabletLandscape ? 136.0 : 164.0)
+        : (windowSpec.isTabletDevice
+              ? 212.0
+              : ((windowSpec.isPhoneLandscape || windowSpec.isCompactHeight)
+                    ? 136.0
+                    : (viewportWidth <= 345.0 ? 172.0 : 192.0)));
     // 方案 2（拆完自动消失）：仅当日存在「已到期且尚未启封」的时光信时才展示底部轻纸签
     final List<TimeCapsuleEntry> dueDayCapsules = dayCapsules
         .where((c) => c.isSealed && c.isDueAt(now))
@@ -2427,6 +2536,18 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
                 ],
               ),
             ),
+            if (showAccordionHint) ...<Widget>[
+              const SizedBox(width: 6),
+              Text(
+                '轻触展开',
+                maxLines: 1,
+                softWrap: false,
+                style: ThemeTypography.metaStyle(
+                  color: theme.textSecondary.withValues(alpha: 0.72),
+                  fontSize: 10.6,
+                ),
+              ),
+            ],
             if (dayEntries.isNotEmpty) ...<Widget>[
               const SizedBox(width: 8),
               // 方案 B 轻盈「放映这一天」：极浅纯色底 + 0.6px 发丝细边轻胶囊 + 小巧 ▶ 图标
@@ -2479,89 +2600,162 @@ class _HomeMomentsTabState extends State<HomeMomentsTab> {
         ),
         if (dayEntries.isNotEmpty) ...<Widget>[
           const SizedBox(height: 10),
-          SizedBox(
-            height: 74,
-            child: ListView.separated(
-              scrollDirection: Axis.horizontal,
-              physics: const BouncingScrollPhysics(),
-              itemCount: dayEntries.length,
-              separatorBuilder: (_, _) => const SizedBox(width: 8),
-              itemBuilder: (context, index) {
-                final entry = dayEntries[index];
-                return Semantics(
+          if (useAccordion) ...<Widget>[
+            ElasticPhotoAccordion(
+              entries: dayEntries,
+              maxVisibleCount: accordionMaxVisible,
+              theme: theme,
+              selectedKey: selectedKey,
+              height: accordionHeight,
+              dpr: dpr,
+              onOpenPhotoIndex: (index) =>
+                  widget.onOpenPhotoEntries(dayEntries, index),
+            ),
+            if (hiddenAccordionCount > 0) ...<Widget>[
+              const SizedBox(height: 7),
+              Align(
+                alignment: Alignment.centerRight,
+                child: Semantics(
                   button: true,
-                  label:
-                      '查看 ${entry.photo.caption.isNotEmpty ? entry.photo.caption : selectedKey} 照片',
+                  label: '查看当日全部 ${dayEntries.length} 张照片',
                   child: SpringPressable(
-                    key: ValueKey<String>(
-                      'moments_day_strip_photo_${entry.photo.id}',
-                    ),
-                    onTap: () => widget.onOpenPhotoEntries(dayEntries, index),
-                    borderRadius: 11,
-                    pressedScale: 0.96,
+                    key: const Key('moments_day_strip_more_btn'),
+                    onTap: () {
+                      V3HapticsBridge.trigger('light_tap');
+                      widget.onOpenPhotoEntries(
+                        dayEntries,
+                        visibleAccordionCount,
+                      );
+                    },
+                    borderRadius: 999,
                     rippleColor: theme.accent,
                     child: Container(
-                      width: 70,
-                      height: 74,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 9.5,
+                        vertical: 4,
+                      ),
                       decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(11),
-                        color: theme.surfaceSecondary,
+                        borderRadius: BorderRadius.circular(999),
+                        color: theme.surfaceSecondary.withValues(
+                          alpha: theme.isLight ? 0.65 : 0.52,
+                        ),
                         border: Border.all(
                           color: theme.cardBorderColor,
                           width: theme.cardBorderWidth,
                         ),
                       ),
-                      clipBehavior: Clip.antiAlias,
-                      child: Stack(
-                        fit: StackFit.expand,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
                         children: <Widget>[
-                          Image(
-                            image: PhotoImageProviders.stillForTier(
-                              entry.photo.assetPath,
-                              tier: PhotoDecodeTier.microGrid,
-                              logicalScreenWidth: screenWidth * 0.25,
-                              devicePixelRatio: dpr,
-                              isAnimated: entry.photo.isAnimatedImage,
-                              sha256: entry.photo.sha256,
-                            ),
-                            fit: BoxFit.cover,
-                            gaplessPlayback: true,
-                            errorBuilder: (_, _, _) => ColoredBox(
-                              color: theme.surfaceSecondary,
+                          Text(
+                            '+$hiddenAccordionCount · 全部',
+                            maxLines: 1,
+                            softWrap: false,
+                            style: ThemeTypography.metaStyle(
+                              color: theme.accent,
+                              fontSize: 10.8,
+                              fontWeight: FontWeight.w600,
+                            ).copyWith(
+                              fontFeatures: ThemeTypography.tabularFigures,
                             ),
                           ),
-                          if (entry.photo.isMotion)
-                            Positioned(
-                              right: 4,
-                              bottom: 4,
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 4,
-                                  vertical: 1.5,
-                                ),
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(5),
-                                  color: const Color(0xB81E1B18),
-                                ),
-                                child: const Text(
-                                  'LIVE',
-                                  style: TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 8.5,
-                                    fontWeight: FontWeight.w600,
-                                    letterSpacing: 0.3,
-                                  ),
-                                ),
-                              ),
-                            ),
+                          const SizedBox(width: 2),
+                          Icon(
+                            Icons.chevron_right_rounded,
+                            size: 13.5,
+                            color: theme.accent,
+                          ),
                         ],
                       ),
                     ),
                   ),
-                );
-              },
+                ),
+              ),
+            ],
+          ] else
+            SizedBox(
+              height: 74,
+              child: ListView.separated(
+                scrollDirection: Axis.horizontal,
+                physics: const BouncingScrollPhysics(),
+                itemCount: dayEntries.length,
+                separatorBuilder: (_, _) => const SizedBox(width: 8),
+                itemBuilder: (context, index) {
+                  final entry = dayEntries[index];
+                  return Semantics(
+                    button: true,
+                    label:
+                        '查看 ${entry.photo.caption.isNotEmpty ? entry.photo.caption : selectedKey} 照片',
+                    child: SpringPressable(
+                      key: ValueKey<String>(
+                        'moments_day_strip_photo_${entry.photo.id}',
+                      ),
+                      onTap: () => widget.onOpenPhotoEntries(dayEntries, index),
+                      borderRadius: 11,
+                      pressedScale: 0.96,
+                      rippleColor: theme.accent,
+                      child: Container(
+                        width: 70,
+                        height: 74,
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(11),
+                          color: theme.surfaceSecondary,
+                          border: Border.all(
+                            color: theme.cardBorderColor,
+                            width: theme.cardBorderWidth,
+                          ),
+                        ),
+                        clipBehavior: Clip.antiAlias,
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: <Widget>[
+                            Image(
+                              image: PhotoImageProviders.stillForTier(
+                                entry.photo.assetPath,
+                                tier: PhotoDecodeTier.microGrid,
+                                logicalScreenWidth: screenWidth * 0.25,
+                                devicePixelRatio: dpr,
+                                isAnimated: entry.photo.isAnimatedImage,
+                                sha256: entry.photo.sha256,
+                              ),
+                              fit: BoxFit.cover,
+                              gaplessPlayback: true,
+                              errorBuilder: (_, _, _) => ColoredBox(
+                                color: theme.surfaceSecondary,
+                              ),
+                            ),
+                            if (entry.photo.isMotion)
+                              Positioned(
+                                right: 4,
+                                bottom: 4,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 4,
+                                    vertical: 1.5,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    borderRadius: BorderRadius.circular(5),
+                                    color: const Color(0xB81E1B18),
+                                  ),
+                                  child: const Text(
+                                    'LIVE',
+                                    style: TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 8.5,
+                                      fontWeight: FontWeight.w600,
+                                      letterSpacing: 0.3,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
             ),
-          ),
         ],
         if (dueDayCapsules.isNotEmpty) ...<Widget>[
           const SizedBox(height: 9),

@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../../models/couple_space_model.dart';
+import '../../models/text_highlight_span.dart';
 import 'couple_sync_merge_engine.dart';
 import 'couple_sync_protocol.dart';
 
@@ -3871,6 +3872,47 @@ class CoupleSpaceStore extends ChangeNotifier {
       },
     );
     return _commitLocalOp(op);
+  }
+
+  /// 更新双人交换日记的莫兰迪选字高亮：
+  /// 本地立即可见更新，已配对态经 E2EE 加密信封与离线队列同步伴侣（单人未配对严守物理 0 字节外联）。
+  Future<CoupleSyncOp?> updateExchangeDiaryHighlights({
+    required String photoId,
+    required String entryId,
+    required List<TextHighlightSpan> highlights,
+  }) async {
+    final cleanEntryId = entryId.trim();
+    if (cleanEntryId.isEmpty) return null;
+    final canonicalPhotoId = _mergeEngine.resolveCanonicalPhotoId(photoId);
+    final existing = _mergeEngine.diaryEntryById(cleanEntryId);
+    final photo = _mergeEngine.photos[canonicalPhotoId];
+    final now = _nowMsProvider();
+    final normalized = existing != null
+        ? TextHighlightSpan.normalize(
+            highlights,
+            existing.text.length,
+            maxCount: TextHighlightSpan.maxSpansPerEntry,
+          )
+        : TextHighlightSpan.parseList(
+            highlights,
+            maxCount: TextHighlightSpan.maxSpansPerEntry,
+          );
+
+    final op = _buildLocalOp(
+      type: SyncOpType.diaryHighlightUpdate,
+      entityId: cleanEntryId,
+      layer: photo?.layer ?? SpaceIsolationLayer.shared,
+      payload: <String, Object?>{
+        'albumId': photo?.albumId ?? '',
+        'photoId': canonicalPhotoId,
+        'highlights': normalized
+            .map((s) => s.toJson())
+            .toList(growable: false),
+        'updatedAtMs': now,
+      },
+    );
+    final res = await _commitLocalOp(op);
+    return res.didMutateState ? op : null;
   }
 
   /// 贴上或编辑照片角落归一化微光批注（Pin Note）。

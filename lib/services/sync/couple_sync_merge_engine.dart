@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 
 import '../../models/couple_space_model.dart';
+import '../../models/text_highlight_span.dart';
 import 'couple_sync_protocol.dart';
 
 /// 同步安全红线违规异常（命中暗室物理隔离、路径穿越或越权隐私泄露）。
@@ -472,6 +473,28 @@ class _PendingDiaryReceipts {
   }
 }
 
+class _PendingDiaryHighlightSlot {
+  const _PendingDiaryHighlightSlot({
+    required this.spans,
+    required this.hlc,
+  });
+
+  final List<TextHighlightSpan> spans;
+  final HlcTimestamp hlc;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'spans': spans.map((s) => s.toJson()).toList(growable: false),
+    'hlc': hlc.toJson(),
+  };
+
+  factory _PendingDiaryHighlightSlot.fromJson(Map<String, dynamic> json) {
+    return _PendingDiaryHighlightSlot(
+      spans: TextHighlightSpan.parseList(json['spans']),
+      hlc: HlcTimestamp.fromJson(json['hlc']),
+    );
+  }
+}
+
 /// 字段级确定性 CRDT 双人共管合并引擎。
 ///
 /// 满足交换律、结合律与幂等律：无论百组并发冲突操作如何乱序到达、重复重投
@@ -524,6 +547,14 @@ class CoupleSyncMergeEngine {
   /// 乱序先到的已阅/已听回执暂存区（`entryId -> _PendingDiaryReceipts`）。
   final Map<String, _PendingDiaryReceipts> _pendingDiaryReceipts =
       <String, _PendingDiaryReceipts>{};
+
+  /// 交换日记莫兰迪选字高亮 LWW 时钟（`entryId -> HlcTimestamp`）。
+  final Map<String, HlcTimestamp> _diaryHighlightClocks =
+      <String, HlcTimestamp>{};
+
+  /// 乱序先到的交换日记高亮暂存区（`entryId -> _PendingDiaryHighlightSlot`）。
+  final Map<String, _PendingDiaryHighlightSlot> _pendingDiaryHighlights =
+      <String, _PendingDiaryHighlightSlot>{};
 
   /// 照片角落微光批注（`noteId -> PhotoPinNote`）。
   final Map<String, PhotoPinNote> _pinNotes = <String, PhotoPinNote>{};
@@ -597,6 +628,8 @@ class CoupleSyncMergeEngine {
     _trashBin.clear();
     _diaryById.clear();
     _pendingDiaryReceipts.clear();
+    _diaryHighlightClocks.clear();
+    _pendingDiaryHighlights.clear();
     _pinNotes.clear();
     _pinNoteClocks.clear();
     _coTriageSessions.clear();
@@ -713,6 +746,13 @@ class CoupleSyncMergeEngine {
       return a.entryId.compareTo(b.entryId);
     });
     return List<ExchangeDiaryEntry>.unmodifiable(entries);
+  }
+
+  /// 按 `entryId` 精确查找单条双人交换日记。
+  ExchangeDiaryEntry? diaryEntryById(String entryId) {
+    final clean = entryId.trim();
+    if (clean.isEmpty) return null;
+    return _diaryById[clean];
   }
 
   /// 获取某张照片的有效（未删除）角落微光批注列表。
@@ -916,6 +956,8 @@ class CoupleSyncMergeEngine {
     _trashBin.clear();
     _diaryById.clear();
     _pendingDiaryReceipts.clear();
+    _diaryHighlightClocks.clear();
+    _pendingDiaryHighlights.clear();
     _pinNotes.clear();
     _pinNoteClocks.clear();
     _coTriageSessions.clear();
@@ -1063,6 +1105,25 @@ class CoupleSyncMergeEngine {
         if (e.value is Map) {
           _pendingDiaryReceipts[e.key.toString()] =
               _PendingDiaryReceipts.fromJson(
+                Map<String, dynamic>.from(e.value as Map),
+              );
+        }
+      }
+    }
+
+    final rawDiaryHighlightClocks = snapshot['diaryHighlightClocks'];
+    if (rawDiaryHighlightClocks is Map) {
+      for (final e in rawDiaryHighlightClocks.entries) {
+        _diaryHighlightClocks[e.key.toString()] = HlcTimestamp.fromJson(e.value);
+      }
+    }
+
+    final rawPendingHighlights = snapshot['pendingDiaryHighlights'];
+    if (rawPendingHighlights is Map) {
+      for (final e in rawPendingHighlights.entries) {
+        if (e.value is Map) {
+          _pendingDiaryHighlights[e.key.toString()] =
+              _PendingDiaryHighlightSlot.fromJson(
                 Map<String, dynamic>.from(e.value as Map),
               );
         }
@@ -1228,6 +1289,7 @@ class CoupleSyncMergeEngine {
       SyncOpType.dualHeartToggle => _applyDualHeartToggle(op),
       SyncOpType.diaryAppend => _applyDiaryAppend(op),
       SyncOpType.diaryReceiptAck => _applyDiaryReceiptAck(op),
+      SyncOpType.diaryHighlightUpdate => _applyDiaryHighlightUpdate(op),
       SyncOpType.pinNoteUpsert => _applyPinNoteUpsert(op),
       SyncOpType.pinNoteDelete => _applyPinNoteDelete(op),
       SyncOpType.coTriageSessionCreate => _applyCoTriageCreate(op),
@@ -1866,6 +1928,16 @@ class CoupleSyncMergeEngine {
     final pending = _pendingDiaryReceipts.remove(entryId);
     final readReceipts = <String, int>{...?pending?.read};
     final listenedReceipts = <String, int>{...?pending?.listened};
+    final parsedText = (op.payload['text'] as String?) ?? '';
+    final pendingHighlight = _pendingDiaryHighlights.remove(entryId);
+    final initialHighlights = pendingHighlight != null
+        ? TextHighlightSpan.normalize(
+            pendingHighlight.spans,
+            parsedText.length,
+            maxCount: TextHighlightSpan.maxSpansPerEntry,
+          )
+        : const <TextHighlightSpan>[];
+    final initialHighlightUpdatedAtMs = pendingHighlight?.hlc.physicalMs ?? 0;
 
     _diaryById[entryId] = ExchangeDiaryEntry(
       entryId: entryId,
@@ -1874,12 +1946,83 @@ class CoupleSyncMergeEngine {
       authorDeviceId: op.deviceId,
       createdAtMs:
           (op.payload['createdAtMs'] as num?)?.toInt() ?? op.hlc.physicalMs,
-      text: (op.payload['text'] as String?) ?? '',
+      text: parsedText,
       voiceBlobHash: (op.payload['voiceBlobHash'] as String?)?.trim() ?? '',
       voiceDurationMs: (op.payload['voiceDurationMs'] as num?)?.toInt() ?? 0,
       waveformBars: List<double>.unmodifiable(bars),
       readReceipts: Map<String, int>.unmodifiable(readReceipts),
       listenedReceipts: Map<String, int>.unmodifiable(listenedReceipts),
+      highlights: initialHighlights,
+      highlightsUpdatedAtMs: initialHighlightUpdatedAtMs,
+    );
+
+    return MergeApplyResult(
+      opId: op.opId,
+      outcome: MergeApplyOutcome.applied,
+      canonicalEntityId: entryId,
+    );
+  }
+
+  /// 合入双人交换日记的莫兰迪选字高亮（严格校验 entryId、钳制越界区间、上限 32 段，按 HLC LWW 晚者胜）。
+  MergeApplyResult _applyDiaryHighlightUpdate(SyncOp op) {
+    final entryId = op.entityId.trim();
+    if (entryId.isEmpty) {
+      return MergeApplyResult(
+        opId: op.opId,
+        outcome: MergeApplyOutcome.staleIgnored,
+        canonicalEntityId: entryId,
+      );
+    }
+
+    final prevClock = _diaryHighlightClocks[entryId];
+    if (prevClock != null && op.hlc <= prevClock) {
+      return MergeApplyResult(
+        opId: op.opId,
+        outcome: MergeApplyOutcome.staleIgnored,
+        canonicalEntityId: entryId,
+      );
+    }
+
+    final existing = _diaryById[entryId];
+    if (existing != null &&
+        prevClock == null &&
+        existing.highlightsUpdatedAtMs > 0 &&
+        op.hlc.physicalMs < existing.highlightsUpdatedAtMs) {
+      return MergeApplyResult(
+        opId: op.opId,
+        outcome: MergeApplyOutcome.staleIgnored,
+        canonicalEntityId: entryId,
+      );
+    }
+
+    final rawHighlights = op.payload['highlights'];
+    if (existing == null) {
+      // 乱序容错：高亮更新先于 diaryAppend 到达时先按上限 32 段暂存，待日记正文落位后规范化合入。
+      final parsed = TextHighlightSpan.parseList(
+        rawHighlights,
+        maxCount: TextHighlightSpan.maxSpansPerEntry,
+      );
+      _diaryHighlightClocks[entryId] = op.hlc;
+      _pendingDiaryHighlights[entryId] = _PendingDiaryHighlightSlot(
+        spans: parsed,
+        hlc: op.hlc,
+      );
+      return MergeApplyResult(
+        opId: op.opId,
+        outcome: MergeApplyOutcome.applied,
+        canonicalEntityId: entryId,
+      );
+    }
+
+    final normalized = TextHighlightSpan.parseList(
+      rawHighlights,
+      textLength: existing.text.length,
+      maxCount: TextHighlightSpan.maxSpansPerEntry,
+    );
+    _diaryHighlightClocks[entryId] = op.hlc;
+    _diaryById[entryId] = existing.copyWith(
+      highlights: normalized,
+      highlightsUpdatedAtMs: op.hlc.physicalMs,
     );
 
     return MergeApplyResult(
@@ -2754,6 +2897,8 @@ class CoupleSyncMergeEngine {
           waveformBars: entry.value.waveformBars,
           readReceipts: entry.value.readReceipts,
           listenedReceipts: entry.value.listenedReceipts,
+          highlights: entry.value.highlights,
+          highlightsUpdatedAtMs: entry.value.highlightsUpdatedAtMs,
         );
       }
     }
@@ -2995,6 +3140,18 @@ class CoupleSyncMergeEngine {
         _pendingDiaryReceipts,
         (v) => v.toJson(),
       );
+      if (_diaryHighlightClocks.isNotEmpty) {
+        result['diaryHighlightClocks'] = sortedMap(
+          _diaryHighlightClocks,
+          (v) => v.toJson(),
+        );
+      }
+      if (_pendingDiaryHighlights.isNotEmpty) {
+        result['pendingDiaryHighlights'] = sortedMap(
+          _pendingDiaryHighlights,
+          (v) => v.toJson(),
+        );
+      }
       result['pinNoteClocks'] = sortedMap(_pinNoteClocks, (v) => v.toJson());
       result['coTriageVoteClocks'] = sortedMap(
         _coTriageVoteClocks,

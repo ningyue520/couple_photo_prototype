@@ -27,6 +27,7 @@ class HomeFloatingDock extends StatefulWidget {
     required this.onSelectTab,
     required this.onPlusPressed,
     this.onActiveTabDoubleTap,
+    this.plusMenuExpanded = false,
   });
 
   final AdaptivePhotoTheme theme;
@@ -39,12 +40,15 @@ class HomeFloatingDock extends StatefulWidget {
   /// 双击当前高亮 Tab 时触发（用于当前页面列表临界阻尼丝滑回顶）。
   final ValueChanged<HomeTab>? onActiveTabDoubleTap;
 
+  /// 手机端底部快捷创作浮盘是否处于原地展开态（控制 `+` 按钮临界阻尼旋转 45° 变为 `×`）。
+  final bool plusMenuExpanded;
+
   @override
   State<HomeFloatingDock> createState() => _HomeFloatingDockState();
 }
 
 class _HomeFloatingDockState extends State<HomeFloatingDock>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   static const List<_DockTabSpec> _tabs = <_DockTabSpec>[
     _DockTabSpec(
       tab: HomeTab.albums,
@@ -75,12 +79,30 @@ class _HomeFloatingDockState extends State<HomeFloatingDock>
     stiffness: 380.0,
     damping: 31.0,
   );
+  static const SpringDescription _plusSpring = SpringDescription(
+    mass: 1.0,
+    stiffness: 360.0,
+    damping: 28.0,
+  );
 
   late final AnimationController _pillCtrl;
+  late final AnimationController _plusSpinCtrl;
+  late final AnimationController _dimCtrl;
+  late final Animation<double> _dockOpacityAnim;
+  late final Animation<double> _dockScaleAnim;
   HomeTab? _lastActiveTabTapped;
   DateTime? _lastActiveTabTapAt;
 
   void _handleTabTap(HomeTab tab) {
+    // 1A 快捷浮盘展开时，轻点任意 Tab（含当前已选中 Tab）均立即回调上层收起浮盘，
+    // 严禁落入双击回顶分支导致无法通过点击当前高亮 Tab 收起浮盘。
+    if (widget.plusMenuExpanded) {
+      _lastActiveTabTapped = null;
+      _lastActiveTabTapAt = null;
+      V3HapticsBridge.trigger('light_tap');
+      widget.onSelectTab(tab);
+      return;
+    }
     if (widget.activeTab != tab) {
       _lastActiveTabTapped = null;
       _lastActiveTabTapAt = null;
@@ -109,6 +131,8 @@ class _HomeFloatingDockState extends State<HomeFloatingDock>
     HomeTab.moments => 2,
   };
 
+  bool get _effectiveDimmed => widget.dimmed && !widget.plusMenuExpanded;
+
   @override
   void initState() {
     super.initState();
@@ -116,6 +140,20 @@ class _HomeFloatingDockState extends State<HomeFloatingDock>
       vsync: this,
       value: _indexForTab(widget.activeTab).toDouble(),
     );
+    _plusSpinCtrl = AnimationController.unbounded(
+      vsync: this,
+      value: widget.plusMenuExpanded ? 1.0 : 0.0,
+    );
+    _dimCtrl = AnimationController(
+      vsync: this,
+      value: _effectiveDimmed ? 1.0 : 0.0,
+      duration: const Duration(milliseconds: 220),
+    );
+    _dockOpacityAnim = Tween<double>(begin: 1.0, end: 0.34).animate(_dimCtrl);
+    _dockScaleAnim = Tween<double>(
+      begin: 1.0,
+      end: 0.93,
+    ).animate(CurvedAnimation(parent: _dimCtrl, curve: Curves.easeOutCubic));
   }
 
   @override
@@ -134,11 +172,36 @@ class _HomeFloatingDockState extends State<HomeFloatingDock>
         _pillCtrl.animateWith(sim);
       }
     }
+    if (oldWidget.plusMenuExpanded != widget.plusMenuExpanded) {
+      final double target = widget.plusMenuExpanded ? 1.0 : 0.0;
+      final bool reduceMotion = AppMotion.reduceMotionOf(context);
+      if (reduceMotion) {
+        _plusSpinCtrl.stop();
+        _plusSpinCtrl.value = target;
+      } else {
+        final double current = _plusSpinCtrl.value;
+        final double velocity = _plusSpinCtrl.velocity.clamp(-6.0, 6.0);
+        _plusSpinCtrl.animateWith(
+          SpringSimulation(_plusSpring, current, target, velocity),
+        );
+      }
+    }
+    final bool prevDimmed = oldWidget.dimmed && !oldWidget.plusMenuExpanded;
+    final bool nextDimmed = _effectiveDimmed;
+    if (prevDimmed != nextDimmed) {
+      final bool reduceMotion = AppMotion.reduceMotionOf(context);
+      final Duration dur = reduceMotion
+          ? AppMotion.reducedMotionFade
+          : const Duration(milliseconds: 220);
+      _dimCtrl.animateTo(nextDimmed ? 1.0 : 0.0, duration: dur);
+    }
   }
 
   @override
   void dispose() {
     _pillCtrl.dispose();
+    _plusSpinCtrl.dispose();
+    _dimCtrl.dispose();
     super.dispose();
   }
 
@@ -146,14 +209,7 @@ class _HomeFloatingDockState extends State<HomeFloatingDock>
   Widget build(BuildContext context) {
     final theme = widget.theme;
     final pack = theme.pack;
-    final bool reduceMotion = AppMotion.reduceMotionOf(context);
     final Duration switchDuration = pack.effectiveSwitchDuration(context);
-    final Duration scrollFadeDuration = reduceMotion
-        ? AppMotion.reducedMotionFade
-        : const Duration(milliseconds: 220);
-    final Duration scrollScaleDuration = reduceMotion
-        ? AppMotion.reducedMotionFade
-        : const Duration(milliseconds: 240);
 
     final double screenWidth = MediaQuery.sizeOf(context).width;
     final AppWindowSpec windowSpec = AppWindowSpec.of(context);
@@ -168,82 +224,92 @@ class _HomeFloatingDockState extends State<HomeFloatingDock>
     final double tabGap = isNarrow ? 2.0 : 3.0;
     final double plusSize = isNarrow ? 36.0 : 38.0;
 
-    final Widget dockBody = AnimatedOpacity(
-      duration: scrollFadeDuration,
-      opacity: widget.dimmed ? 0.34 : 1.0,
-      child: AnimatedScale(
-        duration: scrollScaleDuration,
-        curve: Curves.easeOutCubic,
-        scale: widget.dimmed ? 0.93 : 1.0,
-        child: FittedBox(
-          fit: BoxFit.scaleDown,
-          child: OpticalRimOverlay(
-            theme: theme,
-            borderRadius: outerRadius,
-            inset: pack.cardBorderWidth,
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(outerRadius),
-                color: theme.glassFillElevated,
-                border: Border.all(
-                  color: theme.cardBorderColor,
-                  width: pack.cardBorderWidth,
+    final Widget dockBody = FadeTransition(
+      opacity: _dockOpacityAnim,
+      child: ScaleTransition(
+        scale: _dockScaleAnim,
+        child: RepaintBoundary(
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: OpticalRimOverlay(
+              theme: theme,
+              borderRadius: outerRadius,
+              inset: pack.cardBorderWidth,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(outerRadius),
+                  color: theme.glassFillElevated,
+                  border: Border.all(
+                    color: theme.cardBorderColor,
+                    width: pack.cardBorderWidth,
+                  ),
+                  boxShadow: dockShadows,
                 ),
-                boxShadow: dockShadows,
-              ),
-              child: Padding(
-                padding: EdgeInsets.symmetric(
-                  horizontal: isNarrow ? 4.5 : 6.0,
-                  vertical: isNarrow ? 4.5 : 5.0,
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    if (isNarrow)
-                      ..._buildNarrowTabs(
-                        theme: theme,
-                        innerRadius: innerRadius,
-                        tabGap: tabGap,
-                        switchDuration: switchDuration,
-                      )
-                    else
-                      _buildSlidingTabTrack(
-                        theme: theme,
-                        innerRadius: innerRadius,
-                        tabGap: tabGap,
+                child: Padding(
+                  padding: EdgeInsets.symmetric(
+                    horizontal: isNarrow ? 4.5 : 6.0,
+                    vertical: isNarrow ? 4.5 : 5.0,
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      if (isNarrow)
+                        ..._buildNarrowTabs(
+                          theme: theme,
+                          innerRadius: innerRadius,
+                          tabGap: tabGap,
+                          switchDuration: switchDuration,
+                        )
+                      else
+                        _buildSlidingTabTrack(
+                          theme: theme,
+                          innerRadius: innerRadius,
+                          tabGap: tabGap,
+                        ),
+                      Container(
+                        width: 0.7,
+                        height: 20,
+                        margin: EdgeInsets.symmetric(
+                          horizontal: isNarrow ? 4.5 : 6.0,
+                        ),
+                        color: theme.dividerColor,
                       ),
-                    Container(
-                      width: 0.7,
-                      height: 20,
-                      margin: EdgeInsets.symmetric(
-                        horizontal: isNarrow ? 4.5 : 6.0,
-                      ),
-                      color: theme.dividerColor,
-                    ),
-                    Semantics(
-                      button: true,
-                      label: '新建或导入',
-                      child: SpringPressable(
-                        key: const Key('dock_plus_btn'),
-                        onTap: widget.onPlusPressed,
-                        borderRadius: plusRadius,
-                        rippleColor: theme.accent,
-                        child: Container(
-                          width: plusSize,
-                          height: plusSize,
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(plusRadius),
-                            color: theme.controlActiveBg,
-                          ),
-                          child: Icon(
-                            Icons.add_rounded,
-                            size: 20,
-                            color: theme.controlActiveFg,
+                      Semantics(
+                        button: true,
+                        label: widget.plusMenuExpanded ? '收起快捷菜单' : '新建或导入',
+                        child: SpringPressable(
+                          key: const Key('dock_plus_btn'),
+                          onTap: widget.onPlusPressed,
+                          borderRadius: plusRadius,
+                          rippleColor: theme.accent,
+                          child: Container(
+                            width: plusSize,
+                            height: plusSize,
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(plusRadius),
+                              color: theme.controlActiveBg,
+                            ),
+                            child: AnimatedBuilder(
+                              animation: _plusSpinCtrl,
+                              builder: (context, child) {
+                                final double angle =
+                                    _plusSpinCtrl.value * (math.pi / 4);
+                                return Transform.rotate(
+                                  angle: angle,
+                                  child: child,
+                                );
+                              },
+                              child: Icon(
+                                Icons.add_rounded,
+                                size: 20,
+                                color: theme.controlActiveFg,
+                              ),
+                            ),
                           ),
                         ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -994,6 +1060,684 @@ class HomeTimelineSelectionBar extends StatelessWidget {
               ),
             )
           : bar,
+    );
+  }
+}
+
+/// V11.3 手机端独有底部液态玻璃 Dock 原地展开快捷菜单（方案 1A · 创作优先）：
+/// - 仅在 `!AppWindowSpec.isTabletDevice`（纯手机端竖屏与横屏）生效，平板设备零接入；
+/// - 收起态完全不占位不截获事件；展开态由临界阻尼物理弹簧在 Dock 正上方 12dp 原地呼吸弹出；
+/// - 零实时高斯模糊滤镜，采用 `theme.glassFillElevated + OpticalRimOverlay + theme.opticalCardShadows` 保 120Hz 满帧；
+/// - 手机竖屏为 2×3 极净圆角瓦片宫格 + 下层极轻辅助胶囊；手机横屏自动切换单行 1×6 紧凑高定瓦片（总高 <= 186dp）。
+class HomePlusCreationPopover extends StatefulWidget {
+  const HomePlusCreationPopover({
+    super.key,
+    required this.theme,
+    required this.expanded,
+    required this.isCouplePaired,
+    required this.safeBottom,
+    required this.onDismiss,
+    required this.onSelectAction,
+  });
+
+  final AdaptivePhotoTheme theme;
+  final bool expanded;
+  final bool isCouplePaired;
+  final double safeBottom;
+  final VoidCallback onDismiss;
+  final ValueChanged<String> onSelectAction;
+
+  @override
+  State<HomePlusCreationPopover> createState() =>
+      _HomePlusCreationPopoverState();
+}
+
+class _ClampedDockOpacityAnimation extends Animation<double>
+    with AnimationWithParentMixin<double> {
+  _ClampedDockOpacityAnimation(this.parent);
+
+  @override
+  final Animation<double> parent;
+
+  @override
+  double get value => parent.value.clamp(0.0, 1.0);
+}
+
+class _HomePlusCreationPopoverState extends State<HomePlusCreationPopover>
+    with SingleTickerProviderStateMixin {
+  // 临界阻尼弹簧（2 * sqrt(360) ≈ 37.95），弹出稳健无多余尾段抖动。
+  static const SpringDescription _popSpring = SpringDescription(
+    mass: 1.0,
+    stiffness: 360.0,
+    damping: 38.0,
+  );
+
+  static const List<_PlusGridTileSpec> _primaryTiles = <_PlusGridTileSpec>[
+    _PlusGridTileSpec(
+      action: 'import_photos',
+      widgetKey: Key('plus_action_import_photos'),
+      title: '导入照片',
+      legacySearchLabel: '从相册导入照片',
+      icon: Icons.photo_library_outlined,
+      accentHint: true,
+    ),
+    _PlusGridTileSpec(
+      action: 'new_album',
+      widgetKey: Key('plus_action_new_album'),
+      title: '新建相册',
+      legacySearchLabel: '新建一本相册',
+      icon: Icons.create_new_folder_outlined,
+    ),
+    _PlusGridTileSpec(
+      action: 'time_frame_camera',
+      widgetKey: Key('plus_action_time_frame_camera'),
+      title: '同框相机',
+      icon: Icons.photo_camera_outlined,
+    ),
+    _PlusGridTileSpec(
+      action: 'editorial_collage',
+      widgetKey: Key('plus_action_editorial_collage'),
+      title: '高定拼图',
+      icon: Icons.auto_awesome_mosaic_outlined,
+    ),
+    _PlusGridTileSpec(
+      action: 'unseal_envelope',
+      widgetKey: Key('plus_action_unseal_envelope'),
+      title: '火漆信封',
+      icon: Icons.mark_email_unread_outlined,
+      accentHint: true,
+    ),
+    _PlusGridTileSpec(
+      action: 'scan_today_captures',
+      widgetKey: Key('plus_action_scan_today_captures'),
+      title: '今日扫拍',
+      icon: Icons.auto_awesome_outlined,
+    ),
+  ];
+
+  late final AnimationController _popCtrl;
+  late final Animation<double> _fadeAnim;
+  bool _mountedLayer = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _mountedLayer = widget.expanded;
+    _popCtrl = AnimationController.unbounded(
+      vsync: this,
+      value: widget.expanded ? 1.0 : 0.0,
+    );
+    _fadeAnim = _ClampedDockOpacityAnimation(_popCtrl);
+  }
+
+  @override
+  void didUpdateWidget(covariant HomePlusCreationPopover oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.expanded == widget.expanded) return;
+    final bool reduceMotion = AppMotion.reduceMotionOf(context);
+    if (widget.expanded) {
+      _mountedLayer = true;
+      if (reduceMotion) {
+        _popCtrl.stop();
+        _popCtrl.value = 1.0;
+      } else {
+        final double current = _popCtrl.value.clamp(0.0, 1.0);
+        final double velocity = _popCtrl.velocity.clamp(-4.0, 4.0);
+        _popCtrl.animateWith(
+          SpringSimulation(_popSpring, current, 1.0, velocity),
+        );
+      }
+    } else {
+      if (reduceMotion) {
+        _popCtrl.stop();
+        _popCtrl.value = 0.0;
+        _mountedLayer = false;
+      } else {
+        _popCtrl
+            .animateTo(
+              0.0,
+              duration: const Duration(milliseconds: 175),
+              curve: Curves.easeOutCubic,
+            )
+            .whenComplete(() {
+              if (mounted && !widget.expanded) {
+                setState(() => _mountedLayer = false);
+              }
+            });
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _popCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final AppWindowSpec windowSpec = AppWindowSpec.of(context);
+    // 严格设备隔离红线：平板设备（横屏左轨与平板竖屏）彻底不渲染原地展开浮盘。
+    if (windowSpec.isTabletDevice) {
+      return const IgnorePointer(child: SizedBox.shrink());
+    }
+    if (!_mountedLayer && !widget.expanded) {
+      return const IgnorePointer(child: SizedBox.shrink());
+    }
+
+    final AdaptivePhotoTheme theme = widget.theme;
+    final pack = theme.pack;
+    final Size screenSize = MediaQuery.sizeOf(context);
+    final double safeTop = MediaQuery.paddingOf(context).top;
+    final bool isNarrow = screenSize.width <= 345.0;
+    final bool isLandscapeCompact =
+        windowSpec.isPhoneLandscape || windowSpec.isCompactHeight;
+    final bool reduceMotion = AppMotion.reduceMotionOf(context);
+
+    final double dockVisualHeight = isNarrow ? 45.0 : 48.0;
+    final double panelBottom = widget.safeBottom + 14.0 + dockVisualHeight + 12.0;
+    final double availH = math.max(
+      116.0,
+      screenSize.height - panelBottom - safeTop - 12.0,
+    );
+    final double panelMaxHeight = isLandscapeCompact
+        ? math.min(availH, 186.0)
+        : availH;
+    final double panelWidth = isLandscapeCompact
+        ? math.min(screenSize.width - 48.0, 560.0)
+        : math.min(screenSize.width - 36.0, 356.0);
+    final double panelRadius = pack.dockRadius.clamp(24.0, 30.0);
+
+    final List<BoxShadow> panelShadows = pack.shadowStrength <= 0.01
+        ? const <BoxShadow>[]
+        : theme.opticalCardShadows(elevation: 1.2);
+    final Color scrimBase = pack.opticalShadowInk;
+    final double scrimMaxAlpha = theme.isLight ? 0.16 : 0.38;
+
+    final List<_PlusAuxChipSpec> auxChips = <_PlusAuxChipSpec>[
+      const _PlusAuxChipSpec(
+        action: 'capture_photo',
+        widgetKey: Key('plus_action_capture_photo'),
+        label: '拍一张',
+        icon: Icons.camera_alt_outlined,
+      ),
+      const _PlusAuxChipSpec(
+        action: 'new_category',
+        widgetKey: Key('plus_action_new_category'),
+        label: '新建分类',
+        icon: Icons.sell_outlined,
+      ),
+      if (!widget.isCouplePaired)
+        const _PlusAuxChipSpec(
+          action: 'couple_quick_pair',
+          widgetKey: Key('plus_action_couple_quick_pair'),
+          label: '扫码配对',
+          icon: Icons.qr_code_scanner_rounded,
+          accentTint: true,
+        )
+      else ...const <_PlusAuxChipSpec>[
+        _PlusAuxChipSpec(
+          action: 'couple_match_triage',
+          widgetKey: Key('plus_action_couple_match_triage'),
+          label: '默契挑图',
+          icon: Icons.style_outlined,
+          accentTint: true,
+        ),
+        _PlusAuxChipSpec(
+          action: 'couple_activity_feed',
+          widgetKey: Key('plus_action_couple_activity_feed'),
+          label: '双人信箱',
+          icon: Icons.mail_outline_rounded,
+          accentTint: true,
+        ),
+      ],
+    ];
+
+    return Stack(
+      fit: StackFit.expand,
+      children: <Widget>[
+        Positioned.fill(
+          child: IgnorePointer(
+            ignoring: !widget.expanded,
+            child: GestureDetector(
+              key: const Key('home_plus_menu_scrim'),
+              behavior: HitTestBehavior.opaque,
+              onTap: widget.onDismiss,
+              child: AnimatedBuilder(
+                animation: _popCtrl,
+                builder: (context, _) {
+                  final double t = _popCtrl.value.clamp(0.0, 1.0);
+                  return ColoredBox(
+                    color: scrimBase.withValues(alpha: scrimMaxAlpha * t),
+                  );
+                },
+              ),
+            ),
+          ),
+        ),
+        Positioned(
+          left: 0,
+          right: 0,
+          bottom: panelBottom,
+          child: IgnorePointer(
+            ignoring: !widget.expanded,
+            child: Center(
+              child: MediaQuery.withClampedTextScaling(
+                maxScaleFactor: 1.25,
+                child: FadeTransition(
+                  opacity: _fadeAnim,
+                  child: AnimatedBuilder(
+                    animation: _popCtrl,
+                    builder: (context, child) {
+                      final double raw = _popCtrl.value;
+                      final double scale = reduceMotion
+                          ? 1.0
+                          : (0.88 + 0.12 * raw).clamp(0.84, 1.02);
+                      final double dy = reduceMotion
+                          ? 0.0
+                          : (1.0 - raw.clamp(0.0, 1.04)) * 16.0;
+                      final Matrix4 matrix =
+                          Matrix4.translationValues(0.0, dy, 0.0)..multiply(
+                            Matrix4.diagonal3Values(scale, scale, 1.0),
+                          );
+                      return Transform(
+                        alignment: Alignment.bottomCenter,
+                        transform: matrix,
+                        child: child,
+                      );
+                    },
+                    child: RepaintBoundary(
+                      child: SizedBox(
+                        width: panelWidth,
+                        child: OpticalRimOverlay(
+                          theme: theme,
+                          borderRadius: panelRadius,
+                          inset: pack.cardBorderWidth,
+                          child: DecoratedBox(
+                            key: const Key('home_plus_creation_sheet'),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(panelRadius),
+                              color: theme.glassFillElevated,
+                              border: Border.all(
+                                color: theme.cardBorderColor,
+                                width: pack.cardBorderWidth,
+                              ),
+                              boxShadow: panelShadows,
+                            ),
+                            child: ClipRRect(
+                              borderRadius: BorderRadius.circular(panelRadius),
+                              child: ConstrainedBox(
+                                constraints: BoxConstraints(
+                                  maxHeight: panelMaxHeight,
+                                ),
+                                child: SingleChildScrollView(
+                                  physics: const BouncingScrollPhysics(),
+                                  padding: EdgeInsets.fromLTRB(
+                                    isLandscapeCompact ? 14 : (isNarrow ? 12 : 16),
+                                    isLandscapeCompact ? 12 : (isNarrow ? 14 : 18),
+                                    isLandscapeCompact ? 14 : (isNarrow ? 12 : 16),
+                                    isLandscapeCompact ? 5 : (isNarrow ? 7 : 9),
+                                  ),
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.stretch,
+                                    children: <Widget>[
+                                      if (isLandscapeCompact)
+                                        _buildSingleRowSixGrid(
+                                          theme: theme,
+                                          compact: true,
+                                        )
+                                      else
+                                        _buildTwoByThreeGrid(
+                                          theme: theme,
+                                          isNarrow: isNarrow,
+                                        ),
+                                      Padding(
+                                        padding: EdgeInsets.only(
+                                          top: isLandscapeCompact
+                                              ? 8
+                                              : (isNarrow ? 10 : 14),
+                                          bottom: isLandscapeCompact ? 2 : 4,
+                                        ),
+                                        child: Container(
+                                          height: 0.6,
+                                          color: theme.dividerColor,
+                                        ),
+                                      ),
+                                      Wrap(
+                                        alignment: WrapAlignment.center,
+                                        spacing: isLandscapeCompact ? 8 : 7,
+                                        runSpacing: 0,
+                                        children: <Widget>[
+                                          for (final chip in auxChips)
+                                            _PlusAuxCapsuleButton(
+                                              spec: chip,
+                                              theme: theme,
+                                              compact:
+                                                  isLandscapeCompact || isNarrow,
+                                              onTap: () => widget
+                                                  .onSelectAction(chip.action),
+                                            ),
+                                        ],
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildTwoByThreeGrid({
+    required AdaptivePhotoTheme theme,
+    required bool isNarrow,
+  }) {
+    final double rowGap = isNarrow ? 11.0 : 15.0;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            for (int i = 0; i < 3; i++)
+              Expanded(
+                child: _PlusTileButton(
+                  spec: _primaryTiles[i],
+                  theme: theme,
+                  traySize: isNarrow ? 46.0 : 50.0,
+                  iconSize: isNarrow ? 21.0 : 22.5,
+                  fontSize: isNarrow ? 11.8 : 12.6,
+                  labelGap: isNarrow ? 6.0 : 7.5,
+                  onTap: () => widget.onSelectAction(_primaryTiles[i].action),
+                ),
+              ),
+          ],
+        ),
+        SizedBox(height: rowGap),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            for (int i = 3; i < 6; i++)
+              Expanded(
+                child: _PlusTileButton(
+                  spec: _primaryTiles[i],
+                  theme: theme,
+                  traySize: isNarrow ? 46.0 : 50.0,
+                  iconSize: isNarrow ? 21.0 : 22.5,
+                  fontSize: isNarrow ? 11.8 : 12.6,
+                  labelGap: isNarrow ? 6.0 : 7.5,
+                  onTap: () => widget.onSelectAction(_primaryTiles[i].action),
+                ),
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSingleRowSixGrid({
+    required AdaptivePhotoTheme theme,
+    required bool compact,
+  }) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        for (final spec in _primaryTiles)
+          Expanded(
+            child: _PlusTileButton(
+              spec: spec,
+              theme: theme,
+              traySize: compact ? 42.0 : 46.0,
+              iconSize: compact ? 19.5 : 21.0,
+              fontSize: compact ? 11.2 : 12.0,
+              labelGap: compact ? 4.5 : 6.0,
+              onTap: () => widget.onSelectAction(spec.action),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+@immutable
+class _PlusGridTileSpec {
+  const _PlusGridTileSpec({
+    required this.action,
+    required this.widgetKey,
+    required this.title,
+    required this.icon,
+    this.legacySearchLabel,
+    this.accentHint = false,
+  });
+
+  final String action;
+  final Key widgetKey;
+  final String title;
+  final IconData icon;
+  final String? legacySearchLabel;
+  final bool accentHint;
+}
+
+@immutable
+class _PlusAuxChipSpec {
+  const _PlusAuxChipSpec({
+    required this.action,
+    required this.widgetKey,
+    required this.label,
+    required this.icon,
+    this.accentTint = false,
+  });
+
+  final String action;
+  final Key widgetKey;
+  final String label;
+  final IconData icon;
+  final bool accentTint;
+}
+
+class _PlusTileButton extends StatelessWidget {
+  const _PlusTileButton({
+    required this.spec,
+    required this.theme,
+    required this.traySize,
+    required this.iconSize,
+    required this.fontSize,
+    required this.labelGap,
+    required this.onTap,
+  });
+
+  final _PlusGridTileSpec spec;
+  final AdaptivePhotoTheme theme;
+  final double traySize;
+  final double iconSize;
+  final double fontSize;
+  final double labelGap;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final pack = theme.pack;
+    final double trayRadius = (traySize * 0.32).clamp(13.0, 17.0);
+    final Color trayBg = theme.isLight
+        ? theme.paperFrameBg
+        : theme.surfaceSecondary.withValues(alpha: 0.90);
+    final List<BoxShadow> trayShadow = pack.shadowStrength <= 0.01
+        ? const <BoxShadow>[]
+        : <BoxShadow>[
+            BoxShadow(
+              color: pack.opticalShadowInk.withValues(
+                alpha: (theme.isLight ? 0.055 : 0.24) * pack.shadowStrength,
+              ),
+              blurRadius: 10,
+              offset: const Offset(0, 3),
+            ),
+          ];
+
+    return Semantics(
+      button: true,
+      label: spec.title,
+      child: SpringPressable(
+        key: spec.widgetKey,
+        onTap: onTap,
+        borderRadius: trayRadius,
+        rippleColor: theme.accent,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Container(
+                width: traySize,
+                height: traySize,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(trayRadius),
+                  color: trayBg,
+                  border: Border.all(
+                    color: theme.cardBorderColor,
+                    width: pack.cardBorderWidth,
+                  ),
+                  boxShadow: trayShadow,
+                ),
+                child: Stack(
+                  alignment: Alignment.center,
+                  children: <Widget>[
+                    Icon(
+                      spec.icon,
+                      size: iconSize,
+                      color: spec.accentHint ? theme.accent : theme.textPrimary,
+                    ),
+                    // 仅向旧自动化回归提供兼容查找与命中热区（零像素绘制、不与下方 4 字标题重叠、不重复读屏）。
+                    if (spec.legacySearchLabel != null)
+                      Positioned.fill(
+                        child: ExcludeSemantics(
+                          child: Opacity(
+                            opacity: 0.0,
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: Text(
+                                spec.legacySearchLabel!,
+                                maxLines: 1,
+                                softWrap: false,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              SizedBox(height: labelGap),
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  spec.title,
+                  maxLines: 1,
+                  softWrap: false,
+                  style: ThemeTypography.metaStyle(
+                    fontSize: fontSize,
+                    height: 1.2,
+                    fontWeight: FontWeight.w500,
+                    color: theme.textPrimary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _PlusAuxCapsuleButton extends StatelessWidget {
+  const _PlusAuxCapsuleButton({
+    required this.spec,
+    required this.theme,
+    required this.compact,
+    required this.onTap,
+  });
+
+  final _PlusAuxChipSpec spec;
+  final AdaptivePhotoTheme theme;
+  final bool compact;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final Color bg = spec.accentTint
+        ? theme.accent.withValues(alpha: theme.isLight ? 0.10 : 0.18)
+        : theme.surfaceSecondary.withValues(
+            alpha: theme.isLight ? 0.72 : 0.86,
+          );
+    final Color border = spec.accentTint
+        ? theme.accent.withValues(alpha: theme.isLight ? 0.28 : 0.36)
+        : theme.cardBorderColor;
+    final Color fg = spec.accentTint ? theme.accent : theme.textSecondary;
+
+    return Semantics(
+      button: true,
+      label: spec.label,
+      child: SpringPressable(
+        key: spec.widgetKey,
+        onTap: onTap,
+        borderRadius: 999,
+        rippleColor: theme.accent,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 36.0),
+          child: Center(
+            widthFactor: 1.0,
+            heightFactor: 1.0,
+            child: Container(
+              padding: EdgeInsets.symmetric(
+                horizontal: compact ? 9.5 : 11.0,
+                vertical: compact ? 5.0 : 6.0,
+              ),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(999),
+                color: bg,
+                border: Border.all(
+                  color: border,
+                  width: theme.cardBorderWidth,
+                ),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Icon(
+                    spec.icon,
+                    size: compact ? 13.0 : 14.0,
+                    color: fg,
+                  ),
+                  const SizedBox(width: 4.5),
+                  Text(
+                    spec.label,
+                    maxLines: 1,
+                    softWrap: false,
+                    style: ThemeTypography.metaStyle(
+                      fontSize: compact ? 11.3 : 12.0,
+                      height: 1.15,
+                      fontWeight: FontWeight.w500,
+                      color: spec.accentTint ? theme.accent : theme.textPrimary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

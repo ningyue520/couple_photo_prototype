@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import '../data/love_bucket_list_catalog.dart';
 import '../models/bucket_list_model.dart';
 import '../models/rituals_model.dart';
+import '../models/text_highlight_span.dart';
 import '../models/time_capsule_model.dart';
 import '../models/voice_note_model.dart';
 import '../utils/background_json_codec.dart';
@@ -639,6 +640,29 @@ class RitualsStore extends ChangeNotifier {
     list[idx] = updated;
     await _updateTimeCapsules(list, libraryStore: libraryStore);
     return updated;
+  }
+
+  /// 更新指定时光胶囊信正文的莫兰迪选字高亮区间并原子落盘（重启完整恢复）。
+  Future<bool> updateCapsuleHighlights(
+    String capsuleId,
+    List<TextHighlightSpan> highlights,
+  ) async {
+    final cleanId = capsuleId.trim();
+    if (cleanId.isEmpty) return false;
+    final list = List<TimeCapsuleEntry>.of(_state.parsedTimeCapsules);
+    final idx = list.indexWhere((c) => c.id == cleanId);
+    if (idx < 0) return false;
+    final target = list[idx];
+    final normalized = TextHighlightSpan.normalize(
+      highlights,
+      target.body.length,
+    );
+    if (listEquals(target.highlights, normalized)) {
+      return true;
+    }
+    list[idx] = target.copyWith(highlights: normalized);
+    await _updateTimeCapsules(list);
+    return true;
   }
 
   /// 删除指定时光胶囊信，并在对应语音文件不再被其他胶囊或外部引用时安全清理。

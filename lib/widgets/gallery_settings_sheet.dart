@@ -1962,7 +1962,7 @@ class _GallerySettingsSheetContentState
                       vertical: 6,
                     ),
                     child: Text(
-                      '与你同框 · V11.2',
+                      '与你同框 · V11.3',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: ThemeTypography.monoMetaStyle(

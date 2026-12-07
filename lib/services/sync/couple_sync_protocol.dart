@@ -473,6 +473,7 @@ enum SyncOpType {
   dualHeartToggle('dual_heart_toggle'),
   diaryAppend('diary_append'),
   diaryReceiptAck('diary_receipt_ack'),
+  diaryHighlightUpdate('diary_highlight_update'),
   pinNoteUpsert('pin_note_upsert'),
   pinNoteDelete('pin_note_delete'),
   coTriageSessionCreate('co_triage_session_create'),
@@ -499,7 +500,13 @@ enum SyncOpType {
     }
     return SyncOpType.unknown;
   }
+
+  /// 兼容别名：从持久化/网络字段值解析 [SyncOpType]。
+  static SyncOpType fromStorage(String? raw) => fromWire(raw);
 }
+
+/// 兼容类型别名（指向协议同步操作单元 [SyncOp]）。
+typedef CoupleSyncOp = SyncOp;
 
 /// 不可变同步操作单元（`protocolVersion = 1`，带未知字段与未知操作类型无损透传）。
 @immutable

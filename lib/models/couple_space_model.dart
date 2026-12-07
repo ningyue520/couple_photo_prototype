@@ -1,5 +1,7 @@
 import 'package:flutter/foundation.dart';
 
+import 'text_highlight_span.dart';
+
 /// 空间成员角色：一个双人空间最多包含 2 位成员（「我」与「Ta」）。
 enum CoupleMemberRole {
   me('me', '我'),
@@ -1575,7 +1577,7 @@ class SyncPhotoRecord {
   }
 }
 
-/// 不可变 Append-Only 双人明信片交换日记与语音留声连播条目（带温柔已阅/已听回执）。
+/// 不可变 Append-Only 双人明信片交换日记与语音留声连播条目（带温柔已阅/已听回执与莫兰迪选字高亮）。
 @immutable
 class ExchangeDiaryEntry {
   const ExchangeDiaryEntry({
@@ -1590,6 +1592,8 @@ class ExchangeDiaryEntry {
     this.waveformBars = const <double>[],
     this.readReceipts = const <String, int>{},
     this.listenedReceipts = const <String, int>{},
+    this.highlights = const <TextHighlightSpan>[],
+    this.highlightsUpdatedAtMs = 0,
   });
 
   final String entryId;
@@ -1608,6 +1612,12 @@ class ExchangeDiaryEntry {
   /// `memberId -> listenedAtMs`（语音留声已听微印）。
   final Map<String, int> listenedReceipts;
 
+  /// V11.3 莫兰迪选字高亮区间（兼容老数据默认空列表）。
+  final List<TextHighlightSpan> highlights;
+
+  /// 高亮最后一次 LWW 更新毫秒时间戳（默认 0）。
+  final int highlightsUpdatedAtMs;
+
   bool get hasVoiceNote => voiceBlobHash.isNotEmpty && voiceDurationMs > 0;
 
   bool isReadBy(String memberId) => readReceipts.containsKey(memberId);
@@ -1616,6 +1626,8 @@ class ExchangeDiaryEntry {
   ExchangeDiaryEntry copyWith({
     Map<String, int>? readReceipts,
     Map<String, int>? listenedReceipts,
+    List<TextHighlightSpan>? highlights,
+    int? highlightsUpdatedAtMs,
   }) {
     return ExchangeDiaryEntry(
       entryId: entryId,
@@ -1633,6 +1645,11 @@ class ExchangeDiaryEntry {
       listenedReceipts: listenedReceipts == null
           ? this.listenedReceipts
           : Map<String, int>.unmodifiable(listenedReceipts),
+      highlights: highlights == null
+          ? this.highlights
+          : TextHighlightSpan.normalize(highlights, text.length),
+      highlightsUpdatedAtMs:
+          highlightsUpdatedAtMs ?? this.highlightsUpdatedAtMs,
     );
   }
 
@@ -1656,6 +1673,12 @@ class ExchangeDiaryEntry {
       'waveformBars': List<double>.from(waveformBars),
       'readReceipts': sortedReads,
       'listenedReceipts': sortedListened,
+      if (highlights.isNotEmpty)
+        'highlights': highlights
+            .map((h) => h.toJson())
+            .toList(growable: false),
+      if (highlightsUpdatedAtMs > 0)
+        'highlightsUpdatedAtMs': highlightsUpdatedAtMs,
     };
   }
 
@@ -1669,18 +1692,26 @@ class ExchangeDiaryEntry {
         }
       }
     }
+    final parsedText = _parseString(json['text']);
     return ExchangeDiaryEntry(
       entryId: _parseString(json['entryId']).trim(),
       photoId: _parseString(json['photoId']).trim(),
       authorMemberId: _parseString(json['authorMemberId']).trim(),
       authorDeviceId: _parseString(json['authorDeviceId']).trim(),
       createdAtMs: _parseNonNegativeInt(json['createdAtMs']),
-      text: _parseString(json['text']),
+      text: parsedText,
       voiceBlobHash: _parseString(json['voiceBlobHash']).trim(),
       voiceDurationMs: _parseNonNegativeInt(json['voiceDurationMs']),
       waveformBars: List<double>.unmodifiable(bars),
       readReceipts: _parseStringIntMap(json['readReceipts']),
       listenedReceipts: _parseStringIntMap(json['listenedReceipts']),
+      highlights: TextHighlightSpan.parseList(
+        json['highlights'],
+        textLength: parsedText.length,
+      ),
+      highlightsUpdatedAtMs: _parseNonNegativeInt(
+        json['highlightsUpdatedAtMs'],
+      ),
     );
   }
 }

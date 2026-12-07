@@ -14,6 +14,7 @@ import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
 import 'gallery_modal_sheet.dart';
 import 'glass_toast.dart';
+import 'morandi_highlight_text.dart';
 import 'optical_surface_card.dart';
 import 'spring_pressable.dart';
 import 'wax_envelope_reveal_dialog.dart';
@@ -35,6 +36,8 @@ class CouplePostcardExchangePanel extends StatefulWidget {
     this.isRecordingVoice = false,
     this.useSimulatedPlaybackFallback = true,
     this.embeddedSpreadMode = false,
+    this.isPanelVisible = true,
+    this.highlightScopeController,
   });
 
   final CoupleSpaceStore store;
@@ -50,6 +53,8 @@ class CouplePostcardExchangePanel extends StatefulWidget {
   final bool isRecordingVoice;
   final bool useSimulatedPlaybackFallback;
   final bool embeddedSpreadMode;
+  final bool isPanelVisible;
+  final MorandiHighlightScopeController? highlightScopeController;
 
   @override
   State<CouplePostcardExchangePanel> createState() =>
@@ -60,20 +65,48 @@ class _CouplePostcardExchangePanelState
     extends State<CouplePostcardExchangePanel> {
   static const int _maxDiaryLength = 500;
   static const int _collapsedLegacyWhisperLimit = 2;
+  static const int _diaryPageSize = 12;
 
   final TextEditingController _diaryCtrl = TextEditingController();
+  final FocusNode _diaryFocusNode = FocusNode();
+  MorandiHighlightScopeController? _ownedHighlightScope;
   final Set<String> _ackingEntryIds = <String>{};
   String? _playingEntryId;
   bool _continuousPlaying = false;
   bool _sendingDiary = false;
   bool _recordingActionBusy = false;
   bool _legacyExpanded = false;
+  int _visibleDiaryLimit = _diaryPageSize;
   Timer? _playbackTimer;
   int _playbackSessionToken = 0;
+
+  MorandiHighlightScopeController get _highlightScope =>
+      widget.highlightScopeController ??
+      (_ownedHighlightScope ??= MorandiHighlightScopeController());
+
+  @override
+  void initState() {
+    super.initState();
+    _highlightScope.bindFocusNode(_diaryFocusNode);
+  }
 
   @override
   void didUpdateWidget(covariant CouplePostcardExchangePanel oldWidget) {
     super.didUpdateWidget(oldWidget);
+    final oldHighlightScope =
+        oldWidget.highlightScopeController ?? _ownedHighlightScope;
+    if (!identical(
+      oldWidget.highlightScopeController,
+      widget.highlightScopeController,
+    )) {
+      oldHighlightScope?.unbindFocusNode(_diaryFocusNode);
+      if (widget.highlightScopeController != null &&
+          _ownedHighlightScope != null) {
+        _ownedHighlightScope!.dispose();
+        _ownedHighlightScope = null;
+      }
+      _highlightScope.bindFocusNode(_diaryFocusNode);
+    }
     if (oldWidget.photoId != widget.photoId) {
       if (_playingEntryId != null || _continuousPlaying) {
         _stopActivePlayback(updateState: false);
@@ -83,6 +116,10 @@ class _CouplePostcardExchangePanelState
       _diaryCtrl.clear();
       _ackingEntryIds.clear();
       _legacyExpanded = false;
+      _visibleDiaryLimit = _diaryPageSize;
+      _highlightScope.resetForScope();
+    } else if (oldWidget.isPanelVisible && !widget.isPanelVisible) {
+      _highlightScope.clearFocus();
     }
   }
 
@@ -91,6 +128,10 @@ class _CouplePostcardExchangePanelState
     _playbackSessionToken += 1;
     _playbackTimer?.cancel();
     _playbackTimer = null;
+    _highlightScope.unbindFocusNode(_diaryFocusNode);
+    _ownedHighlightScope?.dispose();
+    _ownedHighlightScope = null;
+    _diaryFocusNode.dispose();
     _diaryCtrl.dispose();
     super.dispose();
   }
@@ -384,6 +425,14 @@ class _CouplePostcardExchangePanelState
             .where((e) => e.hasVoiceNote)
             .toList(growable: false);
 
+        final int hiddenEarlierCount = math.max(
+          0,
+          entries.length - _visibleDiaryLimit,
+        );
+        final List<ExchangeDiaryEntry> visibleEntries = hiddenEarlierCount > 0
+            ? entries.sublist(hiddenEarlierCount)
+            : entries;
+
         final Widget body = Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           mainAxisSize: MainAxisSize.min,
@@ -415,6 +464,10 @@ class _CouplePostcardExchangePanelState
                         ),
                       ],
                     ),
+                  ),
+                  MorandiHighlightDoneButton(
+                    controller: _highlightScope,
+                    theme: widget.theme,
                   ),
                   if (voiceEntries.isNotEmpty) ...<Widget>[
                     const SizedBox(width: 8),
@@ -518,12 +571,65 @@ class _CouplePostcardExchangePanelState
                 )
               else
                 Column(
-                  children: entries.map((entry) {
-                    return Padding(
-                      padding: const EdgeInsets.only(bottom: 10),
-                      child: _buildDiaryEntryCard(entry),
-                    );
-                  }).toList(growable: false),
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    if (hiddenEarlierCount > 0) ...<Widget>[
+                      Semantics(
+                        button: true,
+                        label: '展开更早 $hiddenEarlierCount 条交换日记',
+                        child: SpringPressable(
+                          key: const Key('postcard_diary_load_earlier_btn'),
+                          onTap: () {
+                            unawaited(
+                              HapticsService.instance.trigger(
+                                HapticCue.lightTap,
+                              ),
+                            );
+                            setState(() {
+                              _visibleDiaryLimit += _diaryPageSize;
+                            });
+                          },
+                          borderRadius: 12,
+                          child: Container(
+                            constraints: const BoxConstraints(minHeight: 40),
+                            alignment: Alignment.center,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 8,
+                            ),
+                            decoration: BoxDecoration(
+                              color: widget.theme.surfaceSecondary.withValues(
+                                alpha: 0.48,
+                              ),
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(
+                                color: widget.theme.cardBorderColor,
+                                width: 0.6,
+                              ),
+                            ),
+                            child: Text(
+                              '展开更早 $hiddenEarlierCount 条交换日记',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: ThemeTypography.editorialCaptionStyle(
+                                color: widget.theme.accent,
+                                fontSize: 11.4,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                    ],
+                    for (final entry in visibleEntries)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 10),
+                        child: RepaintBoundary(
+                          child: _buildDiaryEntryCard(entry),
+                        ),
+                      ),
+                  ],
                 ),
               if (widget.isRecordingVoice) ...<Widget>[
                 const SizedBox(height: 6),
@@ -574,6 +680,7 @@ class _CouplePostcardExchangePanelState
                     child: TextField(
                       key: const Key('postcard_diary_input'),
                       controller: _diaryCtrl,
+                      focusNode: _diaryFocusNode,
                       maxLength: _maxDiaryLength,
                       textInputAction: TextInputAction.send,
                       onSubmitted: (_) => _sendDiaryText(),
@@ -694,18 +801,27 @@ class _CouplePostcardExchangePanelState
             ],
           );
 
-        if (widget.embeddedSpreadMode) {
-          return Padding(
-            key: const Key('postcard_exchange_panel'),
-            padding: const EdgeInsets.fromLTRB(18, 12, 18, 20),
-            child: body,
-          );
-        }
-        return OpticalSurfaceCard(
-          key: const Key('postcard_exchange_panel'),
-          theme: widget.theme,
-          padding: const EdgeInsets.all(16),
-          child: body,
+        final Widget panelContent = widget.embeddedSpreadMode
+            ? Padding(
+                key: const Key('postcard_exchange_panel'),
+                padding: const EdgeInsets.fromLTRB(18, 12, 18, 20),
+                child: body,
+              )
+            : OpticalSurfaceCard(
+                key: const Key('postcard_exchange_panel'),
+                theme: widget.theme,
+                padding: const EdgeInsets.all(16),
+                child: body,
+              );
+
+        return GestureDetector(
+          behavior: HitTestBehavior.translucent,
+          onTap: () {
+            if (_highlightScope.isFocusing) {
+              _highlightScope.clearFocus();
+            }
+          },
+          child: panelContent,
         );
       },
     );
@@ -813,13 +929,19 @@ class _CouplePostcardExchangePanelState
                       ],
                     ),
                     const SizedBox(height: 3),
-                    Text(
-                      widget.legacyWhispers[i].text,
+                    MorandiHighlightText(
+                      key: ValueKey<String>(
+                        'postcard_legacy_whisper_highlight_${widget.photoId}_$i',
+                      ),
+                      text: widget.legacyWhispers[i].text,
                       style: ThemeTypography.bodyStyle(
                         color: widget.theme.textPrimary,
                         fontSize: 13,
                         height: 1.4,
                       ),
+                      theme: widget.theme,
+                      highlights: widget.legacyWhispers[i].highlights,
+                      interactive: false,
                     ),
                   ],
                 ),
@@ -1086,12 +1208,27 @@ class _CouplePostcardExchangePanelState
           ),
           if (entry.text.trim().isNotEmpty) ...<Widget>[
             const SizedBox(height: 6),
-            Text(
-              entry.text,
+            MorandiHighlightText(
+              key: ValueKey<String>('diary_highlight_text_${entry.entryId}'),
+              text: entry.text,
               style: ThemeTypography.bodyStyle(
                 color: widget.theme.textPrimary,
                 fontSize: 13.6,
               ),
+              theme: widget.theme,
+              highlights: entry.highlights,
+              scopeController: _highlightScope,
+              itemId: 'diary_${entry.entryId}',
+              interactive: true,
+              onHighlightsChanged: (nextSpans) {
+                unawaited(
+                  widget.store.updateExchangeDiaryHighlights(
+                    photoId: widget.photoId,
+                    entryId: entry.entryId,
+                    highlights: nextSpans,
+                  ),
+                );
+              },
             ),
           ],
           if (entry.hasVoiceNote) ...<Widget>[

@@ -1,12 +1,14 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../config/test_lab_flags.dart';
 import '../data/love_bucket_list_catalog.dart';
 import '../models/bucket_list_model.dart';
+import '../models/couple_space_model.dart';
 import '../models/time_capsule_model.dart';
 import '../models/vision_cluster_model.dart';
 import '../services/album_library_store.dart';
@@ -32,6 +34,7 @@ import '../widgets/lazy_layout_helpers.dart';
 import '../widgets/glass_toast.dart';
 import '../widgets/optical_surface_card.dart';
 import '../widgets/spring_pressable.dart';
+import '../widgets/stacked_metadata_pills.dart';
 import '../widgets/wax_envelope_reveal_dialog.dart';
 import 'photo_viewer_page.dart';
 import 'time_frame_camera_page.dart';
@@ -139,21 +142,52 @@ class LoveBucketListPage extends StatefulWidget {
   /// V11.0 可选双人实时共管仓库（已配对时在打卡详情嵌入双视角感言卡；单人态 0 变化）。
   final CoupleSpaceStore? coupleSpaceStore;
 
+  /// 仅供测试重置会话内视图偏好至默认照片画廊墙（2B）。
+  @visibleForTesting
+  static void resetViewModePreferenceForTest() {
+    _LoveBucketListPageState._lastPreferredListView = false;
+  }
+
   @override
   State<LoveBucketListPage> createState() => _LoveBucketListPageState();
 }
 
 class _LoveBucketListPageState extends State<LoveBucketListPage> {
+  static bool _lastPreferredListView = false;
+
   BucketVolume _selectedVolume = BucketVolume.volume1;
   BucketChapter? _selectedChapter;
   _BucketStatusFilter _statusFilter = _BucketStatusFilter.all;
+  bool _useListView = false;
+  final ValueNotifier<String?> _expandedMetadataItemId = ValueNotifier<String?>(
+    null,
+  );
   bool _showHiddenItems = false;
   bool _didAutoPromptCeremony = false;
   bool _ceremonyOpen = false;
   final math.Random _random = math.Random();
   final ScrollController _scrollController = ScrollController();
   VaultStore? _boundVaultStore;
+  int _vaultRevision = 0;
   late Listenable _mergedListenable;
+
+  // 记忆化缓存：按 revision / 筛选条件缓存 publicById、vaultIdSet 与过滤条目，
+  // 杜绝点胶囊展开或状态刷新时 O(P) 重建全库 Map 与 O(N×V) 线性扫描暗室条目。
+  int _cachedPublicLibRev = -1;
+  Map<String, LibraryPhotoEntry> _cachedPublicById =
+      const <String, LibraryPhotoEntry>{};
+  VaultStore? _cachedVaultStoreRef;
+  int _cachedVaultRev = -1;
+  Set<String> _cachedVaultIdSet = const <String>{};
+  Object? _cachedFilterStateRef;
+  BucketVolume? _cachedFilterVolume;
+  BucketChapter? _cachedFilterChapter;
+  _BucketStatusFilter? _cachedFilterStatus;
+  bool? _cachedFilterShowHidden;
+  List<BucketListItemDef> _cachedVolumeVisibleItems =
+      const <BucketListItemDef>[];
+  int _cachedCompletedTotal = 0;
+  List<BucketListItemDef> _cachedFilteredItems = const <BucketListItemDef>[];
 
   OfflineVisionService get _vision =>
       widget.visionService ?? OfflineVisionService.instance;
@@ -177,6 +211,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
   @override
   void initState() {
     super.initState();
+    _useListView = _lastPreferredListView;
     _mergedListenable = _buildMergedListenable();
     widget.ritualsStore.addListener(_onRitualsChanged);
     if (!widget.ritualsStore.isLoaded) {
@@ -192,9 +227,16 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
     super.didChangeDependencies();
     final resolvedVault = VaultScope.maybeOf(context);
     if (!identical(_boundVaultStore, resolvedVault)) {
+      _boundVaultStore?.removeListener(_onVaultChanged);
       _boundVaultStore = resolvedVault;
+      _boundVaultStore?.addListener(_onVaultChanged);
+      _vaultRevision++;
       _mergedListenable = _buildMergedListenable();
     }
+  }
+
+  void _onVaultChanged() {
+    _vaultRevision++;
   }
 
   @override
@@ -214,6 +256,8 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
   @override
   void dispose() {
     widget.ritualsStore.removeListener(_onRitualsChanged);
+    _boundVaultStore?.removeListener(_onVaultChanged);
+    _expandedMetadataItemId.dispose();
     _scrollController.dispose();
     super.dispose();
   }
@@ -258,22 +302,109 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
         lower.contains('private_vault');
   }
 
+  Map<String, LibraryPhotoEntry> _resolveMemoizedPublicById() {
+    final int libRev = widget.libraryStore.libraryRevision;
+    if (libRev == _cachedPublicLibRev) {
+      return _cachedPublicById;
+    }
+    _cachedPublicLibRev = libRev;
+    _cachedPublicById = <String, LibraryPhotoEntry>{
+      for (final entry in widget.libraryStore.allPhotoEntries())
+        entry.photo.id: entry,
+    };
+    return _cachedPublicById;
+  }
+
+  Set<String> _resolveMemoizedVaultIdSet(VaultStore? vaultStore) {
+    if (vaultStore == null) return const <String>{};
+    if (identical(vaultStore, _cachedVaultStoreRef) &&
+        _vaultRevision == _cachedVaultRev) {
+      return _cachedVaultIdSet;
+    }
+    _cachedVaultStoreRef = vaultStore;
+    _cachedVaultRev = _vaultRevision;
+    _cachedVaultIdSet = <String>{
+      for (final item in vaultStore.items) item.id,
+    };
+    return _cachedVaultIdSet;
+  }
+
+  ({
+    List<BucketListItemDef> volumeVisibleItems,
+    int completedTotal,
+    List<BucketListItemDef> filteredItems,
+  })
+  _resolveMemoizedBucketLists({
+    required BucketListState state,
+    required BucketVolume effectiveVolume,
+    required BucketChapter? activeChapter,
+  }) {
+    if (identical(state, _cachedFilterStateRef) &&
+        effectiveVolume == _cachedFilterVolume &&
+        activeChapter == _cachedFilterChapter &&
+        _statusFilter == _cachedFilterStatus &&
+        _showHiddenItems == _cachedFilterShowHidden) {
+      return (
+        volumeVisibleItems: _cachedVolumeVisibleItems,
+        completedTotal: _cachedCompletedTotal,
+        filteredItems: _cachedFilteredItems,
+      );
+    }
+
+    final volumeVisibleItems = LoveBucketCatalog.byVolume(
+      effectiveVolume,
+      state,
+    );
+    int completedTotal = 0;
+    for (final item in volumeVisibleItems) {
+      if (state.isCompleted(item.id)) {
+        completedTotal += 1;
+      }
+    }
+    final chapterItems = LoveBucketCatalog.byVolume(
+      effectiveVolume,
+      state,
+      chapter: activeChapter,
+      includeHidden: _showHiddenItems,
+    );
+    final filteredItems = chapterItems.where((item) {
+      final done = state.isCompleted(item.id);
+      return switch (_statusFilter) {
+        _BucketStatusFilter.all => true,
+        _BucketStatusFilter.completed => done,
+        _BucketStatusFilter.pending => !done,
+      };
+    }).toList(growable: false);
+
+    _cachedFilterStateRef = state;
+    _cachedFilterVolume = effectiveVolume;
+    _cachedFilterChapter = activeChapter;
+    _cachedFilterStatus = _statusFilter;
+    _cachedFilterShowHidden = _showHiddenItems;
+    _cachedVolumeVisibleItems = volumeVisibleItems;
+    _cachedCompletedTotal = completedTotal;
+    _cachedFilteredItems = filteredItems;
+
+    return (
+      volumeVisibleItems: volumeVisibleItems,
+      completedTotal: completedTotal,
+      filteredItems: filteredItems,
+    );
+  }
+
   ({
     _BucketPhotoVisualState state,
     LibraryPhotoEntry? entry,
   }) _resolvePhotoState(
     BucketCompletionRecord rec,
     Map<String, LibraryPhotoEntry> publicById,
-    VaultStore? vaultStore,
+    Set<String> vaultIdSet,
   ) {
     final pid = rec.photoId?.trim();
     final isVaultRecord =
         _isVaultLikePath(rec.photoPathSnapshot) ||
         _isVaultLikeAlbumId(rec.albumId) ||
-        (pid != null &&
-            pid.isNotEmpty &&
-            vaultStore != null &&
-            vaultStore.items.any((v) => v.id == pid));
+        (pid != null && pid.isNotEmpty && vaultIdSet.contains(pid));
     if (isVaultRecord) {
       return (state: _BucketPhotoVisualState.vaultSealed, entry: null);
     }
@@ -300,6 +431,331 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
     } catch (_) {
       return '已点亮';
     }
+  }
+
+  static String _formatShortMonthDay(BucketCompletionRecord rec) {
+    final String? dayKey = rec.effectiveDayKey;
+    if (dayKey != null) {
+      final parts = dayKey.split('-');
+      if (parts.length == 3) {
+        return '${parts[1]}.${parts[2]}';
+      }
+    }
+    final int ms = rec.completedAtMs;
+    if (ms > 0 && ms <= 4102444800000) {
+      try {
+        final dt = DateTime.fromMillisecondsSinceEpoch(ms);
+        return '${dt.month.toString().padLeft(2, '0')}.${dt.day.toString().padLeft(2, '0')}';
+      } catch (_) {}
+    }
+    return '已打卡';
+  }
+
+  static String _chapterShortTag(BucketChapter chapter) {
+    return switch (chapter) {
+      BucketChapter.seasons => '四季',
+      BucketChapter.travel => '远行',
+      BucketChapter.dining => '三餐',
+      BucketChapter.midnight => '深夜',
+      BucketChapter.milestones => '里程碑',
+      BucketChapter.soulResonance => '同频',
+      BucketChapter.sharedSkills => '挑战',
+      BucketChapter.coCreationHome => '造家',
+      BucketChapter.contrastRomance => '浪漫',
+      BucketChapter.longTermVow => '盟约',
+    };
+  }
+
+  static String _compactLabel(String raw, {int maxRunes = 4}) {
+    String clean = raw.trim();
+    if (clean.isEmpty) return '';
+    for (final sep in const <String>['·', '•', '/', '-', ' ']) {
+      if (clean.contains(sep)) {
+        final segments = clean
+            .split(sep)
+            .map((e) => e.trim())
+            .where((e) => e.isNotEmpty)
+            .toList(growable: false);
+        if (segments.isNotEmpty) {
+          clean = segments.last;
+        }
+      }
+    }
+    final Characters chars = clean.characters;
+    if (chars.length <= maxRunes) return clean;
+    return chars.take(maxRunes).toString();
+  }
+
+  void _toggleViewMode() {
+    V3HapticsBridge.trigger('light_tap');
+    _expandedMetadataItemId.value = null;
+    setState(() {
+      _useListView = !_useListView;
+      _lastPreferredListView = _useListView;
+    });
+  }
+
+  void _toggleExpandedMetadata(String itemId) {
+    _expandedMetadataItemId.value =
+        _expandedMetadataItemId.value == itemId ? null : itemId;
+  }
+
+  void _handleBucketItemTap(
+    BucketListItemDef item,
+    BucketCompletionRecord? rec,
+    ({_BucketPhotoVisualState state, LibraryPhotoEntry? entry}) resolved,
+  ) {
+    if (rec == null) {
+      final coupleStore = widget.coupleSpaceStore;
+      final hasSharedPerspective =
+          coupleStore != null &&
+          coupleStore.isPaired &&
+          (coupleStore
+                  .mergeEngine
+                  .bucketRecords[item.id]
+                  ?.notesByMember
+                  .isNotEmpty ??
+              false);
+      if (hasSharedPerspective) {
+        _openDualPerspectiveSheet(item, showLightUpCta: true);
+      } else {
+        _openLightUpFlow(item);
+      }
+    } else {
+      _openCompletedDetailSheet(item, rec, resolved.state, resolved.entry);
+    }
+  }
+
+  List<MetadataPillSpec> _buildListRowMetadataPills({
+    required BucketListItemDef item,
+    required BucketCompletionRecord? record,
+    required BucketListState state,
+    required LibraryPhotoEntry? photoEntry,
+  }) {
+    // 标签 1：关联照片/打卡真实地点短名，缺省回退章节短名
+    final String rawLocation =
+        (record?.locationLabel ?? '').trim().isNotEmpty
+        ? record!.locationLabel!.trim()
+        : ((photoEntry?.photo.resolvedCity ?? '').trim().isNotEmpty
+              ? photoEntry!.photo.resolvedCity!.trim()
+              : (photoEntry?.photo.location ?? '').trim());
+    final String shortPlace = _compactLabel(rawLocation, maxRunes: 4);
+    final MetadataPillSpec tag1 = shortPlace.isNotEmpty
+        ? MetadataPillSpec(
+            label: shortPlace,
+            icon: Icons.location_on_outlined,
+          )
+        : MetadataPillSpec(label: _chapterShortTag(item.chapter));
+
+    // 标签 2：已完成显 MM.DD，有约定显 本周约/明日约，未完成显 待完成
+    final MetadataPillSpec tag2;
+    if (record != null) {
+      tag2 = MetadataPillSpec(
+        label: _formatShortMonthDay(record),
+        icon: Icons.calendar_today_outlined,
+      );
+    } else if (state.weeklyPromiseItemId == item.id) {
+      tag2 = const MetadataPillSpec(
+        label: '本周约',
+        icon: Icons.event_available_outlined,
+      );
+    } else if (state.tomorrowPromiseItemId == item.id) {
+      tag2 = const MetadataPillSpec(
+        label: '明日约',
+        icon: Icons.event_available_outlined,
+      );
+    } else {
+      tag2 = const MetadataPillSpec(label: '待完成');
+    }
+
+    // 标签 3：严守单/双人态隔离（单人态绝不虚构“双人”或假伴侣名）
+    final CoupleSpaceStore? coupleStore = widget.coupleSpaceStore;
+    final bool isCouplePaired = coupleStore != null && coupleStore.isPaired;
+    final MetadataPillSpec tag3;
+    if (!isCouplePaired) {
+      if (record != null && record.isLiveOnSite) {
+        tag3 = const MetadataPillSpec(
+          label: '现场',
+          icon: Icons.auto_awesome_rounded,
+          highlighted: true,
+        );
+      } else if (record != null) {
+        tag3 = const MetadataPillSpec(label: '已点亮', highlighted: true);
+      } else {
+        tag3 = MetadataPillSpec(label: item.codeLabel);
+      }
+    } else {
+      final dualRec = coupleStore.mergeEngine.bucketRecords[item.id];
+      final BucketMemberNote? myNote =
+          dualRec?.notesByMember[coupleStore.myMemberId];
+      final String? partnerId = coupleStore.space.partner?.memberId;
+      BucketMemberNote? partnerNote;
+      if (dualRec != null) {
+        if (partnerId != null && dualRec.notesByMember.containsKey(partnerId)) {
+          partnerNote = dualRec.notesByMember[partnerId];
+        } else {
+          for (final entry in dualRec.notesByMember.entries) {
+            if (entry.key != coupleStore.myMemberId) {
+              partnerNote = entry.value;
+              break;
+            }
+          }
+        }
+      }
+      final bool myDone =
+          record != null ||
+          (dualRec != null &&
+              (dualRec.completedByMemberIds.contains(coupleStore.myMemberId) ||
+                  (myNote != null && myNote.note.trim().isNotEmpty)));
+      final bool partnerDone =
+          dualRec != null &&
+          ((partnerId != null &&
+                  dualRec.completedByMemberIds.contains(partnerId)) ||
+              dualRec.completedByMemberIds.any(
+                (id) => id != coupleStore.myMemberId,
+              ) ||
+              (partnerNote != null && partnerNote.note.trim().isNotEmpty));
+      final String partnerName = _compactLabel(
+        coupleStore.space.partner?.displayName ?? '',
+        maxRunes: 3,
+      );
+
+      if (myDone && partnerDone) {
+        tag3 = const MetadataPillSpec(label: '双方已打卡', highlighted: true);
+      } else if (partnerDone) {
+        tag3 = MetadataPillSpec(
+          label: partnerName.isNotEmpty ? '$partnerName已打卡' : 'Ta已打卡',
+          icon: Icons.person_outline_rounded,
+          highlighted: true,
+        );
+      } else if (myDone) {
+        tag3 = const MetadataPillSpec(
+          label: '等Ta补记',
+          icon: Icons.people_outline_rounded,
+          highlighted: true,
+        );
+      } else {
+        tag3 = const MetadataPillSpec(
+          label: '待共赴',
+          icon: Icons.people_outline_rounded,
+        );
+      }
+    }
+
+    return <MetadataPillSpec>[tag1, tag2, tag3];
+  }
+
+  Widget _buildViewModeToggleButton({
+    required AdaptivePhotoTheme theme,
+    required bool compact,
+    required bool iconOnly,
+    bool fullWidth = false,
+  }) {
+    final String semanticLabel = _useListView
+        ? '当前为清单视图，轻点切换画廊视图'
+        : '当前为画廊视图，轻点切换清单视图';
+
+    Widget buildSegment({
+      required bool active,
+      required IconData icon,
+      required String label,
+    }) {
+      return Container(
+        padding: EdgeInsets.symmetric(
+          horizontal: iconOnly ? 6.5 : (fullWidth ? 10.0 : 8.0),
+          vertical: fullWidth ? 7.5 : 4.5,
+        ),
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(999),
+          color: active ? theme.paperFrameBg : Colors.transparent,
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: <Widget>[
+            Icon(
+              icon,
+              size: iconOnly ? 14.5 : 13.5,
+              color: active ? theme.accent : theme.textSecondary,
+            ),
+            if (!iconOnly) ...<Widget>[
+              const SizedBox(width: 3.5),
+              Text(
+                label,
+                maxLines: 1,
+                softWrap: false,
+                style: ThemeTypography.metaStyle(
+                  color: active ? theme.textPrimary : theme.textSecondary,
+                  fontSize: compact ? 10.8 : 11.4,
+                  fontWeight: active ? FontWeight.w600 : FontWeight.w500,
+                ),
+              ),
+            ],
+          ],
+        ),
+      );
+    }
+
+    return Semantics(
+      button: true,
+      label: semanticLabel,
+      child: SpringPressable(
+        key: const Key('bucket_view_mode_toggle_btn'),
+        onTap: _toggleViewMode,
+        borderRadius: 999,
+        rippleColor: theme.accent,
+        child: Container(
+          constraints: BoxConstraints(minHeight: fullWidth ? 40.0 : 38.0),
+          alignment: Alignment.center,
+          color: Colors.transparent,
+          child: Container(
+            padding: const EdgeInsets.all(2.5),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(999),
+              color: theme.surfaceSecondary,
+              border: Border.all(
+                color: theme.cardBorderColor,
+                width: theme.cardBorderWidth,
+              ),
+            ),
+            child: Row(
+              mainAxisSize: fullWidth ? MainAxisSize.max : MainAxisSize.min,
+              children: <Widget>[
+                if (fullWidth)
+                  Expanded(
+                    child: buildSegment(
+                      active: !_useListView,
+                      icon: Icons.grid_view_rounded,
+                      label: '画廊',
+                    ),
+                  )
+                else
+                  buildSegment(
+                    active: !_useListView,
+                    icon: Icons.grid_view_rounded,
+                    label: '画廊',
+                  ),
+                if (fullWidth)
+                  Expanded(
+                    child: buildSegment(
+                      active: _useListView,
+                      icon: Icons.view_agenda_outlined,
+                      label: '清单',
+                    ),
+                  )
+                else
+                  buildSegment(
+                    active: _useListView,
+                    icon: Icons.view_agenda_outlined,
+                    label: '清单',
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   bool _isWeeklyPromiseToday(BucketListState state, String itemId) {
@@ -1717,22 +2173,8 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
             ? BucketVolume.volume1
             : _selectedVolume;
 
-        final publicById = <String, LibraryPhotoEntry>{
-          for (final entry in widget.libraryStore.allPhotoEntries())
-            entry.photo.id: entry,
-        };
-
-        final volumeVisibleItems = LoveBucketCatalog.byVolume(
-          effectiveVolume,
-          state,
-        );
-        final totalCount = volumeVisibleItems.length;
-        final completedTotal = volumeVisibleItems
-            .where((item) => state.isCompleted(item.id))
-            .length;
-        final progressRatio = totalCount <= 0
-            ? 0.0
-            : (completedTotal / totalCount).clamp(0.0, 1.0);
+        final publicById = _resolveMemoizedPublicById();
+        final vaultIdSet = _resolveMemoizedVaultIdSet(vaultStore);
 
         final volumeChapters = BucketChapter.chaptersFor(effectiveVolume);
         final activeChapter =
@@ -1740,20 +2182,18 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
             ? _selectedChapter
             : null;
 
-        final chapterItems = LoveBucketCatalog.byVolume(
-          effectiveVolume,
-          state,
-          chapter: activeChapter,
-          includeHidden: _showHiddenItems,
+        final memoizedLists = _resolveMemoizedBucketLists(
+          state: state,
+          effectiveVolume: effectiveVolume,
+          activeChapter: activeChapter,
         );
-        final filteredItems = chapterItems.where((item) {
-          final done = state.isCompleted(item.id);
-          return switch (_statusFilter) {
-            _BucketStatusFilter.all => true,
-            _BucketStatusFilter.completed => done,
-            _BucketStatusFilter.pending => !done,
-          };
-        }).toList(growable: false);
+        final volumeVisibleItems = memoizedLists.volumeVisibleItems;
+        final totalCount = volumeVisibleItems.length;
+        final completedTotal = memoizedLists.completedTotal;
+        final progressRatio = totalCount <= 0
+            ? 0.0
+            : (completedTotal / totalCount).clamp(0.0, 1.0);
+        final filteredItems = memoizedLists.filteredItems;
 
         final tomorrowItem = state.tomorrowPromiseItemId == null
             ? null
@@ -1840,6 +2280,18 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
                               ),
                             ),
                           ),
+                        ),
+                        const SizedBox(width: 6),
+                      ],
+                      if (!isTabletLandscape) ...<Widget>[
+                        _buildViewModeToggleButton(
+                          theme: theme,
+                          compact: compact,
+                          iconOnly:
+                              compact ||
+                              textScale > 1.2 ||
+                              (kWithYouTestLabEnabled && screenWidth < 420.0) ||
+                              screenWidth < 380.0,
                         ),
                         const SizedBox(width: 6),
                       ],
@@ -1930,6 +2382,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
                                     behavior: HitTestBehavior.opaque,
                                     onTap: () {
                                       V3HapticsBridge.trigger('light_tap');
+                                      _expandedMetadataItemId.value = null;
                                       setState(() {
                                         _selectedVolume = vol;
                                         _selectedChapter = null;
@@ -2113,6 +2566,160 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
                               ),
                             ),
                           )
+                        else if (_useListView) ...<Widget>[
+                          if (isTabletLandscape)
+                            SliverPadding(
+                              padding: EdgeInsets.fromLTRB(8, 0, hPad, 8),
+                              sliver: SliverGrid.builder(
+                                itemCount: filteredItems.length,
+                                gridDelegate:
+                                    SliverGridDelegateWithFixedCrossAxisCount(
+                                      crossAxisCount: 2,
+                                      crossAxisSpacing: 10,
+                                      mainAxisSpacing: 10,
+                                      mainAxisExtent:
+                                          (74.0 + (clampedScale - 1.0) * 16.0)
+                                              .clamp(72.0, 90.0),
+                                    ),
+                                itemBuilder: (context, index) {
+                                  final item = filteredItems[index];
+                                  final rec = state.completionOf(item.id);
+                                  final isHidden = state.isHidden(item.id);
+                                  final resolved = rec == null
+                                      ? (
+                                          state: _BucketPhotoVisualState.none,
+                                          entry: null,
+                                        )
+                                      : _resolvePhotoState(
+                                          rec,
+                                          publicById,
+                                          vaultIdSet,
+                                        );
+                                  final pills = _buildListRowMetadataPills(
+                                    item: item,
+                                    record: rec,
+                                    state: state,
+                                    photoEntry: resolved.entry,
+                                  );
+                                  return _BucketMetadataListRow(
+                                    key: ValueKey<String>(
+                                      'bucket_list_row_${item.id}',
+                                    ),
+                                    item: item,
+                                    completed: rec != null,
+                                    isHidden: isHidden,
+                                    hasPromise:
+                                        state.weeklyPromiseItemId == item.id ||
+                                        state.tomorrowPromiseItemId == item.id,
+                                    pills: pills,
+                                    expandedItemIdListenable:
+                                        _expandedMetadataItemId,
+                                    theme: theme,
+                                    compact: false,
+                                    inGrid: true,
+                                    onTap: () => _handleBucketItemTap(
+                                      item,
+                                      rec,
+                                      resolved,
+                                    ),
+                                    onLongPress: () =>
+                                        _openItemOptionsSheet(item),
+                                    onTogglePills: () =>
+                                        _toggleExpandedMetadata(item.id),
+                                  );
+                                },
+                              ),
+                            )
+                          else
+                            SliverPadding(
+                              padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 6),
+                              sliver: SliverList.builder(
+                                itemCount: filteredItems.length,
+                                itemBuilder: (context, index) {
+                                  final item = filteredItems[index];
+                                  final rec = state.completionOf(item.id);
+                                  final isHidden = state.isHidden(item.id);
+                                  final resolved = rec == null
+                                      ? (
+                                          state: _BucketPhotoVisualState.none,
+                                          entry: null,
+                                        )
+                                      : _resolvePhotoState(
+                                          rec,
+                                          publicById,
+                                          vaultIdSet,
+                                        );
+                                  final pills = _buildListRowMetadataPills(
+                                    item: item,
+                                    record: rec,
+                                    state: state,
+                                    photoEntry: resolved.entry,
+                                  );
+                                  final Widget rowCard = _BucketMetadataListRow(
+                                    key: ValueKey<String>(
+                                      'bucket_list_row_${item.id}',
+                                    ),
+                                    item: item,
+                                    completed: rec != null,
+                                    isHidden: isHidden,
+                                    hasPromise:
+                                        state.weeklyPromiseItemId == item.id ||
+                                        state.tomorrowPromiseItemId == item.id,
+                                    pills: pills,
+                                    expandedItemIdListenable:
+                                        _expandedMetadataItemId,
+                                    theme: theme,
+                                    compact: compact,
+                                    inGrid: false,
+                                    onTap: () => _handleBucketItemTap(
+                                      item,
+                                      rec,
+                                      resolved,
+                                    ),
+                                    onLongPress: () =>
+                                        _openItemOptionsSheet(item),
+                                    onTogglePills: () =>
+                                        _toggleExpandedMetadata(item.id),
+                                  );
+                                  if (windowSpec.isPhoneLandscape) {
+                                    return Center(
+                                      child: ConstrainedBox(
+                                        constraints: const BoxConstraints(
+                                          maxWidth: 640.0,
+                                        ),
+                                        child: rowCard,
+                                      ),
+                                    );
+                                  }
+                                  return rowCard;
+                                },
+                              ),
+                            ),
+                          SliverToBoxAdapter(
+                            child: Padding(
+                              padding: EdgeInsets.fromLTRB(
+                                isTabletLandscape ? 8 : hPad,
+                                8,
+                                hPad,
+                                effectiveVolume == BucketVolume.volume1 &&
+                                        !vol2Unlocked
+                                    ? 6
+                                    : 22,
+                              ),
+                              child: Text(
+                                '轻点右侧叠放标签可展开详情',
+                                key: const Key('bucket_list_metadata_hint'),
+                                textAlign: TextAlign.center,
+                                style: ThemeTypography.metaStyle(
+                                  color: theme.textSecondary.withValues(
+                                    alpha: 0.78,
+                                  ),
+                                  fontSize: 11.4,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ]
                         else
                           SliverPadding(
                             padding: EdgeInsets.fromLTRB(
@@ -2145,7 +2752,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
                                     : _resolvePhotoState(
                                         rec,
                                         publicById,
-                                        vaultStore,
+                                        vaultIdSet,
                                       );
                                 return _BucketAchievementCard(
                                   key: ValueKey<String>(
@@ -2167,36 +2774,8 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
                                       ? effectiveGridAreaWidth
                                       : screenWidth,
                                   dpr: dpr,
-                                  onTap: () {
-                                    if (rec == null) {
-                                      final coupleStore =
-                                          widget.coupleSpaceStore;
-                                      final hasSharedPerspective =
-                                          coupleStore != null &&
-                                          coupleStore.isPaired &&
-                                          (coupleStore
-                                                  .mergeEngine
-                                                  .bucketRecords[item.id]
-                                                  ?.notesByMember
-                                                  .isNotEmpty ??
-                                              false);
-                                      if (hasSharedPerspective) {
-                                        _openDualPerspectiveSheet(
-                                          item,
-                                          showLightUpCta: true,
-                                        );
-                                      } else {
-                                        _openLightUpFlow(item);
-                                      }
-                                    } else {
-                                      _openCompletedDetailSheet(
-                                        item,
-                                        rec,
-                                        resolved.state,
-                                        resolved.entry,
-                                      );
-                                    }
-                                  },
+                                  onTap: () =>
+                                      _handleBucketItemTap(item, rec, resolved),
                                   onLongPress: () =>
                                       _openItemOptionsSheet(item),
                                 );
@@ -2255,6 +2834,14 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
                                         crossAxisAlignment:
                                             CrossAxisAlignment.stretch,
                                         children: <Widget>[
+                                          // 视图切换（画廊 / 清单 · 默认照片画廊墙 2B）
+                                          _buildViewModeToggleButton(
+                                            theme: theme,
+                                            compact: false,
+                                            iconOnly: false,
+                                            fullWidth: true,
+                                          ),
+                                          const SizedBox(height: 10),
                                           // 卷别切换（零剧透 · 无硬边框柔和分组）
                                           Container(
                                             key: const Key(
@@ -2303,6 +2890,9 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
                                                       V3HapticsBridge.trigger(
                                                         'light_tap',
                                                       );
+                                                      _expandedMetadataItemId
+                                                              .value =
+                                                          null;
                                                       setState(() {
                                                         _selectedVolume = vol;
                                                         _selectedChapter = null;
@@ -2834,6 +3424,8 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
                                       'bucket_achievement_grid_scroll',
                                     ),
                                     controller: _scrollController,
+                                    scrollCacheExtent:
+                                        windowSpec.scrollCacheExtentSpec,
                                     physics: const BouncingScrollPhysics(
                                       parent: AlwaysScrollableScrollPhysics(),
                                     ),
@@ -2851,6 +3443,7 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
                           'bucket_achievement_grid_scroll',
                         ),
                         controller: _scrollController,
+                        scrollCacheExtent: windowSpec.scrollCacheExtentSpec,
                         physics: const BouncingScrollPhysics(
                           parent: AlwaysScrollableScrollPhysics(),
                         ),
@@ -3396,7 +3989,10 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
         ),
         onTap: () {
           V3HapticsBridge.trigger('light_tap');
-          setState(() => _selectedChapter = chapter);
+          _expandedMetadataItemId.value = null;
+          setState(() {
+            _selectedChapter = chapter;
+          });
         },
         borderRadius: 999,
         rippleColor: theme.accent,
@@ -3444,7 +4040,10 @@ class _LoveBucketListPageState extends State<LoveBucketListPage> {
         behavior: HitTestBehavior.opaque,
         onTap: () {
           V3HapticsBridge.trigger('light_tap');
-          setState(() => _statusFilter = filter);
+          _expandedMetadataItemId.value = null;
+          setState(() {
+            _statusFilter = filter;
+          });
         },
         child: Container(
           constraints: const BoxConstraints(minHeight: 40),
@@ -4864,16 +5463,221 @@ class _BucketQuickLightSheetBodyState
                                       icon: Icons.auto_awesome_rounded,
                                     );
                                   }
-                                } finally {
-                                  _submitting = false;
-                                }
-                              },
-                            );
-                          },
+                                  } finally {
+                                    _submitting = false;
+                                  }
+                                },
+                              );
+                            },
+                          ),
                         ),
                       ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
+      );
+    }
+  }
+
+/// 仅在当前行自身的展开布尔值变化时触发单行局部刷新，
+/// 彻底避免点选某行叠放胶囊时重建整页或重建其余无关清单行。
+class _BucketRowExpansionScope extends StatefulWidget {
+  const _BucketRowExpansionScope({
+    required this.itemId,
+    required this.listenable,
+    required this.builder,
+  });
+
+  final String itemId;
+  final ValueListenable<String?> listenable;
+  final Widget Function(BuildContext context, bool expanded) builder;
+
+  @override
+  State<_BucketRowExpansionScope> createState() =>
+      _BucketRowExpansionScopeState();
+}
+
+class _BucketRowExpansionScopeState extends State<_BucketRowExpansionScope> {
+  late bool _expanded;
+
+  @override
+  void initState() {
+    super.initState();
+    _expanded = widget.listenable.value == widget.itemId;
+    widget.listenable.addListener(_onChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant _BucketRowExpansionScope oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.listenable, widget.listenable)) {
+      oldWidget.listenable.removeListener(_onChanged);
+      widget.listenable.addListener(_onChanged);
+    }
+    _expanded = widget.listenable.value == widget.itemId;
+  }
+
+  @override
+  void dispose() {
+    widget.listenable.removeListener(_onChanged);
+    super.dispose();
+  }
+
+  void _onChanged() {
+    final bool next = widget.listenable.value == widget.itemId;
+    if (next != _expanded && mounted) {
+      setState(() {
+        _expanded = next;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.builder(context, _expanded);
+}
+
+/// V11.3 恋爱百事志清单视图高定行卡（还原 `mockup_11`）：
+/// - 左侧 26dp 环形进度徽章（已完成莫兰迪玫瑰实心对勾章 / 未完成轻断环，有约定内嵌暖金点）；
+/// - 中部 `Expanded` 完整中文标题（放开 `maxLines: 2` 杜绝展开胶囊被截断为 4 字）；
+/// - 右侧 `StackedMetadataPills` 叠放元信息胶囊（局部订阅 `_expandedMetadataItemId`，
+///   轻点胶囊仅刷新当前行不重建全库，也不误触整行打卡弹窗）。
+class _BucketMetadataListRow extends StatelessWidget {
+  const _BucketMetadataListRow({
+    super.key,
+    required this.item,
+    required this.completed,
+    required this.isHidden,
+    required this.hasPromise,
+    required this.pills,
+    required this.expandedItemIdListenable,
+    required this.theme,
+    required this.compact,
+    required this.inGrid,
+    required this.onTap,
+    required this.onLongPress,
+    required this.onTogglePills,
+  });
+
+  final BucketListItemDef item;
+  final bool completed;
+  final bool isHidden;
+  final bool hasPromise;
+  final List<MetadataPillSpec> pills;
+  final ValueListenable<String?> expandedItemIdListenable;
+  final AdaptivePhotoTheme theme;
+  final bool compact;
+  final bool inGrid;
+  final VoidCallback onTap;
+  final VoidCallback onLongPress;
+  final VoidCallback onTogglePills;
+
+  @override
+  Widget build(BuildContext context) {
+    final bool reduceMotion = AppMotion.reduceMotionOf(context);
+    final Color cardBg = theme.paperFrameBg;
+
+    return _BucketRowExpansionScope(
+      itemId: item.id,
+      listenable: expandedItemIdListenable,
+      builder: (context, pillsExpanded) {
+        final Color borderColor = pillsExpanded
+            ? theme.accent.withValues(alpha: theme.isLight ? 0.52 : 0.68)
+            : theme.cardBorderColor;
+        final double borderWidth = pillsExpanded ? 1.0 : theme.cardBorderWidth;
+
+        return RepaintBoundary(
+          child: Padding(
+            padding: EdgeInsets.only(bottom: inGrid ? 0.0 : 10.0),
+            child: Opacity(
+              opacity: isHidden ? 0.55 : 1.0,
+              child: Semantics(
+                button: true,
+                label: '${item.title}，${completed ? '已点亮' : '待完成'}',
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: onTap,
+                  onLongPress: onLongPress,
+                  child: AnimatedContainer(
+                    duration: reduceMotion
+                        ? Duration.zero
+                        : const Duration(milliseconds: 180),
+                    curve: Curves.easeOutCubic,
+                    constraints: BoxConstraints(
+                      minHeight: inGrid ? 0.0 : (compact ? 62.0 : 68.0),
                     ),
-                  ],
+                    padding: EdgeInsets.symmetric(
+                      horizontal: compact ? 12.0 : 15.0,
+                      vertical: inGrid ? 10.0 : (compact ? 11.0 : 13.0),
+                    ),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(17),
+                      color: cardBg,
+                      border: Border.all(
+                        color: borderColor,
+                        width: borderWidth,
+                      ),
+                      boxShadow: theme.opticalCardShadows(compact: true),
+                    ),
+                    child: LayoutBuilder(
+                      builder: (context, constraints) {
+                        final double rowW =
+                            constraints.hasBoundedWidth &&
+                                constraints.maxWidth.isFinite
+                            ? constraints.maxWidth
+                            : 320.0;
+                        final double pillsMaxW =
+                            (rowW * (compact ? 0.54 : 0.56)).clamp(
+                              108.0,
+                              236.0,
+                            );
+
+                        return Row(
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: <Widget>[
+                            _BucketRingStatusBadge(
+                              completed: completed,
+                              hasPromise: hasPromise,
+                              theme: theme,
+                            ),
+                            SizedBox(width: compact ? 10.0 : 12.0),
+                            Expanded(
+                              child: MediaQuery.withClampedTextScaling(
+                                maxScaleFactor: 1.2,
+                                child: Text(
+                                  item.title,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.bodyStyle(
+                                    color: theme.textPrimary,
+                                    fontSize: compact ? 13.6 : 14.6,
+                                    fontWeight: FontWeight.w500,
+                                    height: 1.28,
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            StackedMetadataPills(
+                              key: ValueKey<String>(
+                                'bucket_row_metadata_pills_${item.id}',
+                              ),
+                              pills: pills,
+                              expanded: pillsExpanded,
+                              onToggle: onTogglePills,
+                              theme: theme,
+                              cardBackgroundColor: cardBg,
+                              maxWidth: pillsMaxW,
+                              compact: compact,
+                            ),
+                          ],
+                        );
+                      },
+                    ),
+                  ),
                 ),
               ),
             ),
@@ -4881,5 +5685,98 @@ class _BucketQuickLightSheetBodyState
         );
       },
     );
+  }
+}
+
+/// 26dp 极简环形进度徽章（未完成 4 段轻断环 / 有约定暖金中心点 / 已完成玫瑰主色实心对勾章）。
+class _BucketRingStatusBadge extends StatelessWidget {
+  const _BucketRingStatusBadge({
+    required this.completed,
+    required this.hasPromise,
+    required this.theme,
+  });
+
+  final bool completed;
+  final bool hasPromise;
+  final AdaptivePhotoTheme theme;
+
+  @override
+  Widget build(BuildContext context) {
+    if (completed) {
+      return Container(
+        width: 26,
+        height: 26,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: theme.roseInk,
+        ),
+        child: Icon(
+          Icons.check_rounded,
+          size: 15.5,
+          color: theme.onRose,
+        ),
+      );
+    }
+
+    final Color ringColor = hasPromise
+        ? theme.warmGoldInk.withValues(alpha: theme.isLight ? 0.85 : 0.92)
+        : theme.textSecondary.withValues(alpha: theme.isLight ? 0.48 : 0.56);
+
+    return SizedBox(
+      width: 26,
+      height: 26,
+      child: CustomPaint(
+        painter: _RingSegmentsPainter(
+          ringColor: ringColor,
+          showCenterDot: hasPromise,
+        ),
+      ),
+    );
+  }
+}
+
+class _RingSegmentsPainter extends CustomPainter {
+  const _RingSegmentsPainter({
+    required this.ringColor,
+    required this.showCenterDot,
+  });
+
+  final Color ringColor;
+  final bool showCenterDot;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final Offset center = Offset(size.width * 0.5, size.height * 0.5);
+    final double radius = math.min(size.width, size.height) * 0.5 - 2.0;
+    final Rect arcRect = Rect.fromCircle(center: center, radius: radius);
+    final Paint stroke = Paint()
+      ..color = ringColor
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2.4
+      ..strokeCap = StrokeCap.butt;
+
+    const double sweep = 68.0 * math.pi / 180.0;
+    const double step = 90.0 * math.pi / 180.0;
+    const double startOffset = -79.0 * math.pi / 180.0;
+    for (int i = 0; i < 4; i++) {
+      canvas.drawArc(arcRect, startOffset + i * step, sweep, false, stroke);
+    }
+
+    if (showCenterDot) {
+      canvas.drawCircle(
+        center,
+        3.6,
+        Paint()
+          ..color = ringColor
+          ..style = PaintingStyle.fill,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _RingSegmentsPainter oldDelegate) {
+    return oldDelegate.ringColor != ringColor ||
+        oldDelegate.showCenterDot != showCenterDot;
   }
 }

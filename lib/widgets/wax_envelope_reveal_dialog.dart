@@ -8,10 +8,12 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
+import '../models/text_highlight_span.dart';
 import '../models/time_capsule_model.dart';
 import '../services/album_library_store.dart';
 import '../services/haptics_service.dart';
 import '../services/media_import_service.dart';
+import '../services/rituals_store.dart';
 import '../services/sound_service.dart';
 import '../services/voice_note_service.dart';
 import '../theme/app_motion.dart';
@@ -20,6 +22,7 @@ import '../theme/theme_typography.dart';
 import '../utils/couple_label_parser.dart';
 import '../utils/image_providers.dart';
 import 'glass_toast.dart';
+import 'morandi_highlight_text.dart';
 import 'spring_pressable.dart';
 import 'voice_note_bar.dart';
 
@@ -45,6 +48,7 @@ Future<bool> showTimeCapsuleRevealExperience(
   bool isPaired = false,
   String? pairedSelfName,
   String? pairedPartnerName,
+  RitualsStore? ritualsStore,
 }) async {
   final reduceMotion = AppMotion.reduceMotionOf(context);
   final result = await showGeneralDialog<bool>(
@@ -58,6 +62,7 @@ Future<bool> showTimeCapsuleRevealExperience(
         theme: theme,
         capsule: capsule,
         libraryStore: libraryStore,
+        ritualsStore: ritualsStore,
         isReplay: isReplay,
         skipEnvelopeToLetter: skipEnvelopeToLetter,
         openedAtOverride: openedAtOverride,
@@ -383,6 +388,7 @@ class _WaxEnvelopeRevealOverlay extends StatefulWidget {
     required this.isReplay,
     required this.skipEnvelopeToLetter,
     required this.mediaService,
+    this.ritualsStore,
     this.openedAtOverride,
     this.onOpened,
     this.onLater,
@@ -394,6 +400,7 @@ class _WaxEnvelopeRevealOverlay extends StatefulWidget {
   final AdaptivePhotoTheme theme;
   final TimeCapsuleEntry capsule;
   final AlbumLibraryStore libraryStore;
+  final RitualsStore? ritualsStore;
   final bool isReplay;
   final bool skipEnvelopeToLetter;
   final DateTime? openedAtOverride;
@@ -423,6 +430,11 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
   late final AnimationController _ambientCtrl;
   late final Listenable _stageAnimation;
   final GlobalKey _letterBoundaryKey = GlobalKey();
+  final MorandiHighlightScopeController _highlightScope =
+      MorandiHighlightScopeController();
+  late List<TextHighlightSpan> _capsuleHighlights;
+  late List<({int start, int end, String text})> _cachedParagraphs;
+  late List<List<TextHighlightSpan>> _cachedParagraphHighlights;
 
   bool _startedReveal = false;
   bool _interactiveReadingReady = false;
@@ -453,11 +465,38 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
       widget.capsule.id.hashCode ^ 0x5A17,
       count: 42,
     );
+    final latestCapsule = widget.ritualsStore?.timeCapsuleById(
+      widget.capsule.id,
+    );
+    _capsuleHighlights = TextHighlightSpan.normalizeForText(
+      latestCapsule?.highlights ?? widget.capsule.highlights,
+      widget.capsule.body,
+    );
+    _rebuildParagraphHighlightCache(rebuildParagraphs: true);
 
     if (widget.skipEnvelopeToLetter) {
       _startedReveal = true;
       _interactiveReadingReady = true;
       _revealCtrl.value = 1.0;
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _WaxEnvelopeRevealOverlay oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.capsule.id != widget.capsule.id ||
+        oldWidget.capsule.body != widget.capsule.body) {
+      final latestCapsule = widget.ritualsStore?.timeCapsuleById(
+        widget.capsule.id,
+      );
+      _capsuleHighlights = TextHighlightSpan.normalizeForText(
+        latestCapsule?.highlights ?? widget.capsule.highlights,
+        widget.capsule.body,
+      );
+      _rebuildParagraphHighlightCache(rebuildParagraphs: true);
+      _highlightScope.resetForScope();
+    } else if (oldWidget.ritualsStore != null && widget.ritualsStore == null) {
+      _highlightScope.clearFocus();
     }
   }
 
@@ -480,6 +519,7 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
     _revealCtrl.removeStatusListener(_onRevealStatus);
     _revealCtrl.dispose();
     _ambientCtrl.dispose();
+    _highlightScope.dispose();
     super.dispose();
   }
 
@@ -532,6 +572,7 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
   }
 
   void _replayAnimation() {
+    _highlightScope.clearFocus();
     unawaited(VoiceNoteService.instance.stopPlayback());
     final reduceMotion = AppMotion.reduceMotionOf(context);
     setState(() {
@@ -694,6 +735,7 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
 
   Future<void> _exportLongLetter({required bool share}) async {
     if (_exportingLetter) return;
+    _highlightScope.clearFocus();
     setState(() => _exportingLetter = true);
     String? tempPath;
     try {
@@ -856,6 +898,10 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop || ModalRoute.of(context)?.isCurrent != true) return;
+        if (_highlightScope.isFocusing) {
+          _highlightScope.clearFocus();
+          return;
+        }
         if (_startedReveal || widget.skipEnvelopeToLetter) {
           Navigator.of(context).pop(true);
         } else {
@@ -888,16 +934,24 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
                 ),
               ),
             ),
-            SafeArea(
-              child: AnimatedBuilder(
+            GestureDetector(
+              behavior: HitTestBehavior.translucent,
+              onTap: () {
+                if (_highlightScope.isFocusing) {
+                  _highlightScope.clearFocus();
+                }
+              },
+              child: SafeArea(
+                child: AnimatedBuilder(
                 animation: _stageAnimation,
-                builder: (context, _) {
+                child: RepaintBoundary(
+                  child: _buildReadingCanvas(theme, compact),
+                ),
+                builder: (context, cachedReadingCanvas) {
                   final t = _revealCtrl.value; // 0..1 -> 0..2150ms
                   // 1850ms (t=0.860) 后阅读画布开始无缝融合就位，带 45° 纸面收尾微光
                   final letterSettleT =
                       ((t - 0.80) / 0.20).clamp(0.0, 1.0);
-                  final letterSheenT =
-                      ((t - 0.86) / 0.14).clamp(0.0, 1.0);
                   final showFullCanvas =
                       _interactiveReadingReady || t >= 0.80;
 
@@ -915,7 +969,7 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
                         ),
 
                       // 阅读画布层：在 1720ms..2150ms 无缝衔接承接已完全展开的信纸，零断层跳切！
-                      // 保持固定树深度 + FadeTransition 走硬件 OpacityLayer（opacity == 1.0 稳态自动跳过合成）。
+                      // 提升至 AnimatedBuilder.child 外复用，第 5 拍 52 帧全程 0 次重建阅读画布与段落。
                       if (showFullCanvas)
                         FadeTransition(
                           opacity: AlwaysStoppedAnimation<double>(
@@ -934,20 +988,13 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
                                           )) *
                                       16.0,
                             ),
-                            child: RepaintBoundary(
-                              child: _buildReadingCanvas(
-                                theme,
-                                compact,
-                                sheenProgress: _interactiveReadingReady
-                                    ? 0.0
-                                    : letterSheenT,
-                              ),
-                            ),
+                            child: cachedReadingCanvas!,
                           ),
                         ),
                     ],
                   );
                 },
+              ),
               ),
             ),
 
@@ -1587,12 +1634,164 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
     );
   }
 
-  /// 第 5 拍：完整阅读画布（含 45° 收尾纸面微光 + 右下角有机融蜡破蜡残印 + 实体相纸大图与长信图导出）
+  static List<({int start, int end, String text})> _splitBodyParagraphs(
+    String rawBody,
+  ) {
+    final trimmed = rawBody.trim();
+    if (trimmed.isEmpty) {
+      return const <({int start, int end, String text})>[];
+    }
+    final result = <({int start, int end, String text})>[];
+    var lineStart = 0;
+    for (var i = 0; i <= rawBody.length; i++) {
+      final isEnd = i == rawBody.length || rawBody.codeUnitAt(i) == 0x000A;
+      if (!isEnd) continue;
+      var s = lineStart;
+      var e = i;
+      if (e > s && rawBody.codeUnitAt(e - 1) == 0x000D) {
+        e--;
+      }
+      final segment = rawBody.substring(s, e);
+      if (segment.trim().isNotEmpty) {
+        result.add((start: s, end: e, text: segment));
+      }
+      lineStart = i + 1;
+    }
+    if (result.isEmpty) {
+      final start = rawBody.indexOf(trimmed);
+      final safeStart = start < 0 ? 0 : start;
+      result.add((
+        start: safeStart,
+        end: safeStart + trimmed.length,
+        text: trimmed,
+      ));
+    }
+    return result;
+  }
+
+  void _rebuildParagraphHighlightCache({required bool rebuildParagraphs}) {
+    if (rebuildParagraphs) {
+      _cachedParagraphs = _splitBodyParagraphs(widget.capsule.body);
+    }
+    if (_cachedParagraphs.isEmpty) {
+      _cachedParagraphHighlights = const <List<TextHighlightSpan>>[];
+      return;
+    }
+    _cachedParagraphHighlights = List<List<TextHighlightSpan>>.unmodifiable(
+      _cachedParagraphs.map((para) {
+        if (_capsuleHighlights.isEmpty) {
+          return const <TextHighlightSpan>[];
+        }
+        final local = <TextHighlightSpan>[];
+        for (final span in _capsuleHighlights) {
+          final s = math.max(span.start, para.start);
+          final e = math.min(span.end, para.end);
+          if (e > s) {
+            local.add(
+              span.copyWith(start: s - para.start, end: e - para.start),
+            );
+          }
+        }
+        return local.isEmpty
+            ? const <TextHighlightSpan>[]
+            : TextHighlightSpan.normalizeForText(local, para.text);
+      }),
+    );
+  }
+
+  void _updateParagraphHighlights(
+    int paraStart,
+    int paraEnd,
+    List<TextHighlightSpan> nextLocalSpans,
+  ) {
+    final store = widget.ritualsStore;
+    if (store == null) return;
+    final fullLength = widget.capsule.body.length;
+    if (fullLength <= 0) return;
+    final preserved = <TextHighlightSpan>[];
+    for (final span in _capsuleHighlights) {
+      if (span.end <= paraStart || span.start >= paraEnd) {
+        preserved.add(span);
+      } else {
+        if (span.start < paraStart) {
+          preserved.add(span.copyWith(end: paraStart));
+        }
+        if (span.end > paraEnd) {
+          preserved.add(span.copyWith(start: paraEnd));
+        }
+      }
+    }
+    for (final local in nextLocalSpans) {
+      preserved.add(
+        local.copyWith(
+          start: local.start + paraStart,
+          end: local.end + paraStart,
+        ),
+      );
+    }
+    final normalized = TextHighlightSpan.normalizeForText(
+      preserved,
+      widget.capsule.body,
+    );
+    setState(() {
+      _capsuleHighlights = normalized;
+      _rebuildParagraphHighlightCache(rebuildParagraphs: false);
+    });
+    unawaited(store.updateCapsuleHighlights(widget.capsule.id, normalized));
+  }
+
+  Widget _buildCapsuleLetterBody(
+    AdaptivePhotoTheme theme,
+    TimeCapsuleEntry capsule,
+  ) {
+    final paragraphs = _cachedParagraphs;
+    final bodyStyle = AppTheme.bodyStyle.copyWith(
+      color: theme.textPrimary,
+      fontSize: 14.8,
+      height: 1.75,
+    );
+    if (paragraphs.isEmpty) {
+      return Text(
+        '这封跨越时光的信没有多言，只想提醒你：当时按下火漆的那一刻，心里装满了对我们的笃定与偏爱。',
+        style: bodyStyle,
+      );
+    }
+
+    final bool canEditHighlights =
+        !_exportingLetter && widget.ritualsStore != null;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        for (var i = 0; i < paragraphs.length; i++) ...<Widget>[
+          if (i > 0) const SizedBox(height: 10),
+          MorandiHighlightText(
+            key: ValueKey<String>('capsule_highlight_paragraph_$i'),
+            text: paragraphs[i].text,
+            style: bodyStyle,
+            theme: theme,
+            highlights: _cachedParagraphHighlights[i],
+            scopeController: _highlightScope,
+            itemId: 'capsule_${capsule.id}_p$i',
+            interactive: canEditHighlights,
+            onHighlightsChanged: canEditHighlights
+                ? (nextLocal) => _updateParagraphHighlights(
+                    paragraphs[i].start,
+                    paragraphs[i].end,
+                    nextLocal,
+                  )
+                : null,
+          ),
+        ],
+      ],
+    );
+  }
+
+  /// 第 5 拍：完整阅读画布（含独立局部 45° 收尾纸面微光 + 右下角有机融蜡破蜡残印 + 实体相纸大图与长信图导出）
   Widget _buildReadingCanvas(
     AdaptivePhotoTheme theme,
-    bool compact, {
-    double sheenProgress = 0.0,
-  }) {
+    bool compact,
+  ) {
     final capsule = widget.capsule;
     final style = capsule.sealStyle;
     final safePhotos = _safePhotoPaths;
@@ -1662,6 +1861,70 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
                     ),
                   ),
                   const Spacer(),
+                  if (!_exportingLetter)
+                    AnimatedBuilder(
+                      animation: _highlightScope,
+                      builder: (context, _) {
+                        if (!_highlightScope.isFocusing) {
+                          return const SizedBox.shrink();
+                        }
+                        return Padding(
+                          padding: const EdgeInsets.only(right: 6),
+                          child: Semantics(
+                            button: true,
+                            label: '完成莫兰迪高亮标记',
+                            child: SpringPressable(
+                              key: const Key('morandi_highlight_done_btn'),
+                              onTap: () {
+                                unawaited(
+                                  HapticsService.instance.trigger(
+                                    HapticCue.lightTap,
+                                  ),
+                                );
+                                _highlightScope.clearFocus();
+                              },
+                              borderRadius: 999,
+                              rippleColor: Colors.white,
+                              child: ConstrainedBox(
+                                constraints: const BoxConstraints(
+                                  minWidth: 44,
+                                  minHeight: 38,
+                                ),
+                                child: Center(
+                                  widthFactor: 1.0,
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 11,
+                                      vertical: 6.5,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      borderRadius: BorderRadius.circular(999),
+                                      color: const Color(0x881F1D1B),
+                                      border: Border.all(
+                                        color: Colors.white.withValues(
+                                          alpha: 0.22,
+                                        ),
+                                        width: 0.6,
+                                      ),
+                                    ),
+                                    child: Text(
+                                      '完成',
+                                      style: ThemeTypography.metaStyle(
+                                        color: Colors.white.withValues(
+                                          alpha: 0.94,
+                                        ),
+                                        fontSize: 11.6,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        );
+                      },
+                    ),
                   Semantics(
                     button: true,
                     excludeSemantics: true,
@@ -1719,13 +1982,20 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
                     children: <Widget>[
                       RepaintBoundary(
                         key: _letterBoundaryKey,
-                        child: Container(
-                          padding: EdgeInsets.fromLTRB(
-                            compact ? 18 : 22,
-                            20,
-                            compact ? 18 : 22,
-                            22,
-                          ),
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.translucent,
+                          onTap: () {
+                            if (_highlightScope.isFocusing) {
+                              _highlightScope.clearFocus();
+                            }
+                          },
+                          child: Container(
+                            padding: EdgeInsets.fromLTRB(
+                              compact ? 18 : 22,
+                              20,
+                              compact ? 18 : 22,
+                              22,
+                            ),
                           decoration: BoxDecoration(
                             borderRadius: BorderRadius.circular(22),
                             color: theme.paperFrameBg,
@@ -1801,16 +2071,7 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
                                       const SizedBox(height: 12),
                                       Divider(height: 1, color: theme.dividerColor),
                                       const SizedBox(height: 14),
-                                      Text(
-                                        capsule.body.trim().isNotEmpty
-                                            ? capsule.body.trim()
-                                            : '这封跨越时光的信没有多言，只想提醒你：当时按下火漆的那一刻，心里装满了对我们的笃定与偏爱。',
-                                        style: AppTheme.bodyStyle.copyWith(
-                                          color: theme.textPrimary,
-                                          fontSize: 14.8,
-                                          height: 1.75,
-                                        ),
-                                      ),
+                                      _buildCapsuleLetterBody(theme, capsule),
                                       if (safePhotos.isNotEmpty) ...<Widget>[
                                         const SizedBox(height: 18),
                                         Text(
@@ -2003,23 +2264,39 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
                             ],
                           ),
                         ),
+                        ),
                       ),
 
-                      // 第 5 拍收尾 45° 纸面轻掠柔光
-                      if (sheenProgress > 0.01 && sheenProgress < 0.99)
-                        Positioned.fill(
-                          child: IgnorePointer(
-                            child: CustomPaint(
-                              painter: _DiagonalSilkSheenPainter(
-                                progress: sheenProgress,
-                                tintColor: theme.isLight
-                                    ? Colors.white
-                                    : style.waxHighlight,
-                                peakAlpha: theme.isLight ? 0.24 : 0.14,
-                              ),
-                            ),
+                      // 第 5 拍收尾 45° 纸面轻掠柔光（独立极轻动画层，绝不触发阅读画布与正文重绘）
+                      Positioned.fill(
+                        child: IgnorePointer(
+                          child: AnimatedBuilder(
+                            animation: _revealCtrl,
+                            builder: (context, _) {
+                              if (_interactiveReadingReady) {
+                                return const SizedBox.shrink();
+                              }
+                              final double sheenT =
+                                  ((_revealCtrl.value - 0.86) / 0.14).clamp(
+                                    0.0,
+                                    1.0,
+                                  );
+                              if (sheenT <= 0.01 || sheenT >= 0.99) {
+                                return const SizedBox.shrink();
+                              }
+                              return CustomPaint(
+                                painter: _DiagonalSilkSheenPainter(
+                                  progress: sheenT,
+                                  tintColor: theme.isLight
+                                      ? Colors.white
+                                      : style.waxHighlight,
+                                  peakAlpha: theme.isLight ? 0.24 : 0.14,
+                                ),
+                              );
+                            },
                           ),
                         ),
+                      ),
                     ],
                   ),
                 ),

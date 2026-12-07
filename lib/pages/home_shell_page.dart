@@ -31,6 +31,7 @@ import '../utils/scoped_photo_visibility_notifier.dart';
 import '../widgets/album_action_sheets.dart';
 import '../widgets/category_manager_sheet.dart';
 import '../widgets/couple_anniversary_sheet.dart';
+import '../widgets/couple_presence_bouncy_pill.dart';
 import '../widgets/create_album_sheet.dart';
 import '../widgets/floating_import_progress_pill.dart';
 import '../widgets/gallery_modal_sheet.dart';
@@ -113,6 +114,9 @@ class _HomeShellPageState extends State<HomeShellPage>
       ScopedPhotoVisibilityNotifier();
   final GlobalKey _tabStageKey = GlobalKey(debugLabel: 'home_tab_stage');
   final ValueNotifier<bool> _dockDimmed = ValueNotifier<bool>(false);
+  final ValueNotifier<bool> _plusMenuExpanded = ValueNotifier<bool>(false);
+  final CouplePresencePillController _presencePillController =
+      CouplePresencePillController();
   final ValueNotifier<int> _albumsScrollToTopSignal = ValueNotifier<int>(0);
   final ValueNotifier<int> _momentsScrollToTopSignal = ValueNotifier<int>(0);
   final ScrollController _timelineScrollController = ScrollController();
@@ -152,19 +156,30 @@ class _HomeShellPageState extends State<HomeShellPage>
   late Listenable _shellBaseListenable;
   late Listenable _shellCombinedListenable;
   late Listenable _railCoupleListenable;
+  late Listenable _plusPopoverListenable;
+  late final Listenable _dockStateListenable = Listenable.merge(<Listenable>[
+    _dockDimmed,
+    _plusMenuExpanded,
+  ]);
+  late final Listenable _popScopeListenable = Listenable.merge(<Listenable>[
+    _plusMenuExpanded,
+    _presencePillController,
+  ]);
 
   void _rebuildShellListenables() {
     final activeCouple = _activeCoupleSpaceStore;
-    _shellBaseListenable = Listenable.merge(<Listenable>[
-      widget.libraryStore,
-      ?activeCouple,
-    ]);
+    // 顶层壳体严禁订阅全量 CoupleSpaceStore，避免双人同步心跳反复重建整棵首页树；
+    // 双人在线态、顶栏胶囊、左轨与 1A 浮盘均通过 _railCoupleListenable 局部订阅。
+    _shellBaseListenable = widget.libraryStore;
     _shellCombinedListenable = Listenable.merge(<Listenable>[
       widget.libraryStore,
       widget.interactionStore,
-      ?activeCouple,
     ]);
-    _railCoupleListenable = Listenable.merge(<Listenable>[?activeCouple]);
+    _railCoupleListenable = activeCouple ?? _inertListenable;
+    _plusPopoverListenable = Listenable.merge(<Listenable>[
+      _plusMenuExpanded,
+      _railCoupleListenable,
+    ]);
   }
 
   int _timelineCacheLibRev = -1;
@@ -205,6 +220,11 @@ class _HomeShellPageState extends State<HomeShellPage>
     final created = _createFallbackCoupleSpaceStore();
     _ownedCoupleSpaceStore = created;
     _rebuildShellListenables();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        setState(() {});
+      }
+    });
     unawaited(created.load().catchError((Object _) => false));
     return created;
   }
@@ -566,6 +586,7 @@ class _HomeShellPageState extends State<HomeShellPage>
         theme: theme,
         capsule: capsule,
         libraryStore: widget.libraryStore,
+        ritualsStore: rituals,
         isReplay: false,
         onOpened: () {
           unawaited(
@@ -728,6 +749,8 @@ class _HomeShellPageState extends State<HomeShellPage>
     }
     _hiddenSourcePhotoId.dispose();
     _dockDimmed.dispose();
+    _plusMenuExpanded.dispose();
+    _presencePillController.dispose();
     _ownedRitualsStore?.dispose();
     _ownedRitualsStore = null;
     _ownedCoupleSpaceStore?.dispose();
@@ -753,10 +776,12 @@ class _HomeShellPageState extends State<HomeShellPage>
       });
     }
     if (delta > 6 && pixels > 40) {
-      if (!_dockDimmed.value && mounted) {
+      if (!_plusMenuExpanded.value && !_dockDimmed.value && mounted) {
         _dockDimmed.value = true;
       }
-      _scheduleDockRestore();
+      if (!_plusMenuExpanded.value) {
+        _scheduleDockRestore();
+      }
     } else if (delta < -6) {
       if (_dockDimmed.value && mounted) {
         _dockDimmed.value = false;
@@ -1284,6 +1309,27 @@ class _HomeShellPageState extends State<HomeShellPage>
     );
   }
 
+  bool _isPhotoInTrash(String photoId) {
+    final cleanId = photoId.trim();
+    if (cleanId.isEmpty) return false;
+    final coupleStore = _activeCoupleSpaceStore;
+    final String canonicalId =
+        coupleStore?.mergeEngine.resolveCanonicalPhotoId(cleanId) ?? cleanId;
+    final Set<String> candidateIds = <String>{cleanId, canonicalId};
+    for (final trashItem in widget.libraryStore.trashItems) {
+      for (final photo in trashItem.allPhotos) {
+        final photoCanonical =
+            coupleStore?.mergeEngine.resolveCanonicalPhotoId(photo.id) ??
+            photo.id;
+        if (candidateIds.contains(photo.id) ||
+            candidateIds.contains(photoCanonical)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   Future<void> _openPhotoById(
     String photoId,
     AdaptivePhotoTheme theme, {
@@ -1316,6 +1362,21 @@ class _HomeShellPageState extends State<HomeShellPage>
           return;
         }
       }
+      // 同屏共看模式下找不到目标照片时，严禁静默打开相册第 0 张反向劫持伴侣视角！
+      if (initialCoViewing) {
+        final bool inTrash = _isPhotoInTrash(photoId);
+        if (mounted) {
+          GlassToast.show(
+            context,
+            inTrash
+                ? '该照片已移入回收站，暂无法同屏共看'
+                : '该照片尚未同步到本机，稍候同步完成后再试',
+            theme: theme,
+            icon: inTrash ? Icons.delete_outline_rounded : Icons.sync_rounded,
+          );
+        }
+        return;
+      }
       if (preferredAlbumId != null && preferredAlbumId.trim().isNotEmpty) {
         final album = widget.libraryStore.albumById(preferredAlbumId.trim());
         if (album != null) {
@@ -1327,7 +1388,7 @@ class _HomeShellPageState extends State<HomeShellPage>
               albumEntries,
               0,
               resolveRect: null,
-              initialCoViewing: initialCoViewing,
+              initialCoViewing: false,
             );
             return;
           }
@@ -1716,6 +1777,7 @@ class _HomeShellPageState extends State<HomeShellPage>
         theme: theme,
         capsule: capsule,
         libraryStore: widget.libraryStore,
+        ritualsStore: rituals,
         isReplay: true,
         skipEnvelopeToLetter: true,
       );
@@ -1727,6 +1789,7 @@ class _HomeShellPageState extends State<HomeShellPage>
         theme: theme,
         capsule: capsule,
         libraryStore: widget.libraryStore,
+        ritualsStore: rituals,
         isReplay: false,
         onOpened: () {
           unawaited(
@@ -2168,10 +2231,86 @@ class _HomeShellPageState extends State<HomeShellPage>
     }
   }
 
+  void _dismissPlusMenu() {
+    if (_plusMenuExpanded.value) {
+      _plusMenuExpanded.value = false;
+    }
+  }
+
+  Future<void> _handlePhonePlusActionSelected(
+    String action,
+    AdaptivePhotoTheme theme,
+  ) async {
+    _dismissPlusMenu();
+    if (_importFlowBusy) return;
+    _importFlowBusy = true;
+    try {
+      await _executePlusCreationAction(action, theme);
+    } finally {
+      _importFlowBusy = false;
+    }
+  }
+
+  Future<void> _executePlusCreationAction(
+    String action,
+    AdaptivePhotoTheme theme,
+  ) async {
+    if (!mounted) return;
+    if (action == 'import_photos') {
+      await _runLocalPickerImportFlow(theme);
+    } else if (action == 'scan_today_captures') {
+      await _runTodayCaptureScanFlow(theme);
+    } else if (action == 'time_frame_camera') {
+      await openTimeFrameCameraPage(
+        context,
+        theme: theme,
+        libraryStore: widget.libraryStore,
+        initialTargetAlbumId: _resolvePreferredImportAlbumId(),
+      );
+    } else if (action == 'editorial_collage') {
+      await openEditorialCollageStudioPage(
+        context,
+        theme: theme,
+        libraryStore: widget.libraryStore,
+      );
+    } else if (action == 'unseal_envelope') {
+      await _openWaxEnvelopeUnseal(theme);
+    } else if (action == 'capture_photo') {
+      await _runQuickCaptureFlow(theme);
+    } else if (action == 'new_album') {
+      await _handleCreateAlbum(theme);
+    } else if (action == 'new_category') {
+      final name = await showCategoryNameDialog(context, theme: theme);
+      if (name != null && widget.libraryStore.addCategory(name)) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _selectCategoryTab(name);
+        });
+      }
+    } else if (action == 'couple_quick_pair') {
+      await _openCoupleSpaceHub(theme);
+    } else if (action == 'couple_match_triage') {
+      await _openCoupleCoManageCenter(
+        theme,
+        initialTab: CoupleCoManageTab.triage,
+      );
+    } else if (action == 'couple_activity_feed') {
+      await _openCoupleActivityFeed(theme);
+    }
+  }
+
   Future<void> _handleDockPlusPressed(AdaptivePhotoTheme theme) async {
     if (_importFlowBusy) return;
     if (_activeTab == HomeTab.timeline) {
       await _handleQuickImportFromTimeline(theme);
+      return;
+    }
+    // 严格设备隔离：仅纯手机端（!isTabletDevice）启用底部液态玻璃 Dock 原地展开快捷菜单；
+    // 平板横屏左轨与平板竖屏保持原有 showGalleryModalSheet 创作弹层零回归。
+    if (!AppWindowSpec.of(context).isTabletDevice) {
+      V3HapticsBridge.trigger('light_tap');
+      _dockDimmed.value = false;
+      _dockRestoreTimer?.cancel();
+      _plusMenuExpanded.value = !_plusMenuExpanded.value;
       return;
     }
     _importFlowBusy = true;
@@ -2195,265 +2334,235 @@ class _HomeShellPageState extends State<HomeShellPage>
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: <Widget>[
-                          ListTile(
-                            key: const Key('plus_action_import_photos'),
-                            leading: Container(
-                              width: 36,
-                              height: 36,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                color: theme.controlActiveBg,
-                              ),
-                              child: Icon(
-                                Icons.photo_library_outlined,
-                                size: 19,
-                                color: theme.controlActiveFg,
-                              ),
-                            ),
-                            title: Text(
-                              '从相册导入照片',
-                              style: AppTheme.bodyStyle.copyWith(
-                                color: theme.textPrimary,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                            subtitle: Text(
-                              '读取手机全部分类相册，选完一步归类',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: AppTheme.secondaryMetaStyle.copyWith(
-                                fontSize: 12,
-                                color: theme.textSecondary,
-                              ),
-                            ),
-                            trailing: Icon(
-                              Icons.chevron_right_rounded,
-                              size: 18,
-                              color: theme.accent,
-                            ),
-                            onTap: () => popChoice('import_photos'),
-                          ),
-                          Divider(height: 1, color: theme.dividerColor),
-                          ListTile(
-                            key: const Key('plus_action_scan_today_captures'),
-                            leading: Icon(
-                              Icons.auto_awesome_outlined,
-                              color: theme.accent,
-                            ),
-                            title: Text(
-                              '扫描今日拍摄',
-                              style: AppTheme.bodyStyle.copyWith(
-                                color: theme.textPrimary,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                            subtitle: Text(
-                              '端侧离线 AI 自动分类当天照片，按类精选导入',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: AppTheme.secondaryMetaStyle.copyWith(
-                                fontSize: 12,
-                                color: theme.textSecondary,
-                              ),
-                            ),
-                            trailing: Icon(
-                              Icons.chevron_right_rounded,
-                              size: 18,
-                              color: theme.textSecondary,
-                            ),
-                            onTap: () => popChoice('scan_today_captures'),
-                          ),
-                          Divider(height: 1, color: theme.dividerColor),
-                          ListTile(
-                            key: const Key('plus_action_time_frame_camera'),
-                            leading: Icon(
-                              Icons.camera_enhance_outlined,
-                              color: theme.accent,
-                            ),
-                            title: Text(
-                              '跨时空同框拍摄',
-                              style: AppTheme.bodyStyle.copyWith(
-                                color: theme.textPrimary,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                            subtitle: Text(
-                              '叠影轮廓与情侣姿势，隔空或故地同框',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: AppTheme.secondaryMetaStyle.copyWith(
-                                fontSize: 12,
-                                color: theme.textSecondary,
-                              ),
-                            ),
-                            trailing: Icon(
-                              Icons.chevron_right_rounded,
-                              size: 18,
-                              color: theme.textSecondary,
-                            ),
-                            onTap: () => popChoice('time_frame_camera'),
-                          ),
-                          Divider(height: 1, color: theme.dividerColor),
-                          ListTile(
-                            key: const Key('plus_action_editorial_collage'),
-                            leading: Icon(
-                              Icons.auto_awesome_mosaic_outlined,
-                              color: theme.accent,
-                            ),
-                            title: Text(
-                              '高定出片拼图',
-                              style: AppTheme.bodyStyle.copyWith(
-                                color: theme.textPrimary,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                            subtitle: Text(
-                              '极简杂志、35mm胶片、拍立得与旧照柔光同框',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: AppTheme.secondaryMetaStyle.copyWith(
-                                fontSize: 12,
-                                color: theme.textSecondary,
-                              ),
-                            ),
-                            trailing: Icon(
-                              Icons.chevron_right_rounded,
-                              size: 18,
-                              color: theme.textSecondary,
-                            ),
-                            onTap: () => popChoice('editorial_collage'),
-                          ),
-                          Divider(height: 1, color: theme.dividerColor),
-                          ListTile(
-                            key: const Key('plus_action_unseal_envelope'),
-                            leading: Icon(
-                              Icons.mark_email_read_outlined,
-                              color: theme.accent,
-                            ),
-                            title: Text(
-                              '拆封火漆信封',
-                              style: AppTheme.bodyStyle.copyWith(
-                                color: theme.textPrimary,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                            subtitle: Text(
-                              '导入 TA 寄来的单册影集或时光胶囊信',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: AppTheme.secondaryMetaStyle.copyWith(
-                                fontSize: 12,
-                                color: theme.textSecondary,
-                              ),
-                            ),
-                            trailing: Icon(
-                              Icons.chevron_right_rounded,
-                              size: 18,
-                              color: theme.textSecondary,
-                            ),
-                            onTap: () => popChoice('unseal_envelope'),
-                          ),
-                          Divider(height: 1, color: theme.dividerColor),
-                          ListTile(
-                            key: const Key('plus_action_capture_photo'),
-                            leading: Icon(
-                              Icons.photo_camera_outlined,
-                              color: theme.accent,
-                            ),
-                            title: Text(
-                              '拍一张立刻收录',
-                              style: AppTheme.bodyStyle.copyWith(
-                                color: theme.textPrimary,
-                              ),
-                            ),
-                            subtitle: Text(
-                              '快拍新瞬间并自动收入当前相册',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: AppTheme.secondaryMetaStyle.copyWith(
-                                fontSize: 12,
-                                color: theme.textSecondary,
-                              ),
-                            ),
-                            onTap: () => popChoice('capture_photo'),
-                          ),
-                          Divider(height: 1, color: theme.dividerColor),
-                          ListTile(
-                            key: const Key('plus_action_new_album'),
-                            leading: Icon(
-                              Icons.add_photo_alternate_outlined,
-                              color: theme.accent,
-                            ),
-                            title: Text(
-                              '新建一本相册',
-                              style: AppTheme.bodyStyle.copyWith(
-                                color: theme.textPrimary,
-                              ),
-                            ),
-                            subtitle: Text(
-                              '可命名、选分类并立刻导入照片',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: AppTheme.secondaryMetaStyle.copyWith(
-                                fontSize: 12,
-                                color: theme.textSecondary,
-                              ),
-                            ),
-                            onTap: () => popChoice('new_album'),
-                          ),
-                          Divider(height: 1, color: theme.dividerColor),
-                          ListTile(
-                            key: const Key('plus_action_new_category'),
-                            leading: Icon(
-                              Icons.sell_outlined,
-                              color: theme.accent,
-                            ),
-                            title: Text(
-                              '新建相册分类',
-                              style: AppTheme.bodyStyle.copyWith(
-                                color: theme.textPrimary,
-                              ),
-                            ),
-                            onTap: () => popChoice('new_category'),
-                          ),
-                        ],
-                      ),
-                    );
+                ListTile(
+                  key: const Key('plus_action_import_photos'),
+                  leading: Container(
+                    width: 36,
+                    height: 36,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: theme.controlActiveBg,
+                    ),
+                    child: Icon(
+                      Icons.photo_library_outlined,
+                      size: 19,
+                      color: theme.controlActiveFg,
+                    ),
+                  ),
+                  title: Text(
+                    '从相册导入照片',
+                    style: AppTheme.bodyStyle.copyWith(
+                      color: theme.textPrimary,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  subtitle: Text(
+                    '读取手机全部分类相册，选完一步归类',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: AppTheme.secondaryMetaStyle.copyWith(
+                      fontSize: 12,
+                      color: theme.textSecondary,
+                    ),
+                  ),
+                  trailing: Icon(
+                    Icons.chevron_right_rounded,
+                    size: 18,
+                    color: theme.accent,
+                  ),
+                  onTap: () => popChoice('import_photos'),
+                ),
+                Divider(height: 1, color: theme.dividerColor),
+                ListTile(
+                  key: const Key('plus_action_scan_today_captures'),
+                  leading: Icon(
+                    Icons.auto_awesome_outlined,
+                    color: theme.accent,
+                  ),
+                  title: Text(
+                    '扫描今日拍摄',
+                    style: AppTheme.bodyStyle.copyWith(
+                      color: theme.textPrimary,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  subtitle: Text(
+                    '端侧离线 AI 自动分类当天照片，按类精选导入',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: AppTheme.secondaryMetaStyle.copyWith(
+                      fontSize: 12,
+                      color: theme.textSecondary,
+                    ),
+                  ),
+                  trailing: Icon(
+                    Icons.chevron_right_rounded,
+                    size: 18,
+                    color: theme.textSecondary,
+                  ),
+                  onTap: () => popChoice('scan_today_captures'),
+                ),
+                Divider(height: 1, color: theme.dividerColor),
+                ListTile(
+                  key: const Key('plus_action_time_frame_camera'),
+                  leading: Icon(
+                    Icons.camera_enhance_outlined,
+                    color: theme.accent,
+                  ),
+                  title: Text(
+                    '跨时空同框拍摄',
+                    style: AppTheme.bodyStyle.copyWith(
+                      color: theme.textPrimary,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  subtitle: Text(
+                    '叠影轮廓与情侣姿势，隔空或故地同框',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: AppTheme.secondaryMetaStyle.copyWith(
+                      fontSize: 12,
+                      color: theme.textSecondary,
+                    ),
+                  ),
+                  trailing: Icon(
+                    Icons.chevron_right_rounded,
+                    size: 18,
+                    color: theme.textSecondary,
+                  ),
+                  onTap: () => popChoice('time_frame_camera'),
+                ),
+                Divider(height: 1, color: theme.dividerColor),
+                ListTile(
+                  key: const Key('plus_action_editorial_collage'),
+                  leading: Icon(
+                    Icons.auto_awesome_mosaic_outlined,
+                    color: theme.accent,
+                  ),
+                  title: Text(
+                    '高定出片拼图',
+                    style: AppTheme.bodyStyle.copyWith(
+                      color: theme.textPrimary,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  subtitle: Text(
+                    '极简杂志、35mm胶片、拍立得与旧照柔光同框',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: AppTheme.secondaryMetaStyle.copyWith(
+                      fontSize: 12,
+                      color: theme.textSecondary,
+                    ),
+                  ),
+                  trailing: Icon(
+                    Icons.chevron_right_rounded,
+                    size: 18,
+                    color: theme.textSecondary,
+                  ),
+                  onTap: () => popChoice('editorial_collage'),
+                ),
+                Divider(height: 1, color: theme.dividerColor),
+                ListTile(
+                  key: const Key('plus_action_unseal_envelope'),
+                  leading: Icon(
+                    Icons.mark_email_read_outlined,
+                    color: theme.accent,
+                  ),
+                  title: Text(
+                    '拆封火漆信封',
+                    style: AppTheme.bodyStyle.copyWith(
+                      color: theme.textPrimary,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  subtitle: Text(
+                    '导入 TA 寄来的单册影集或时光胶囊信',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: AppTheme.secondaryMetaStyle.copyWith(
+                      fontSize: 12,
+                      color: theme.textSecondary,
+                    ),
+                  ),
+                  trailing: Icon(
+                    Icons.chevron_right_rounded,
+                    size: 18,
+                    color: theme.textSecondary,
+                  ),
+                  onTap: () => popChoice('unseal_envelope'),
+                ),
+                Divider(height: 1, color: theme.dividerColor),
+                ListTile(
+                  key: const Key('plus_action_capture_photo'),
+                  leading: Icon(
+                    Icons.photo_camera_outlined,
+                    color: theme.accent,
+                  ),
+                  title: Text(
+                    '拍一张立刻收录',
+                    style: AppTheme.bodyStyle.copyWith(
+                      color: theme.textPrimary,
+                    ),
+                  ),
+                  subtitle: Text(
+                    '快拍新瞬间并自动收入当前相册',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: AppTheme.secondaryMetaStyle.copyWith(
+                      fontSize: 12,
+                      color: theme.textSecondary,
+                    ),
+                  ),
+                  onTap: () => popChoice('capture_photo'),
+                ),
+                Divider(height: 1, color: theme.dividerColor),
+                ListTile(
+                  key: const Key('plus_action_new_album'),
+                  leading: Icon(
+                    Icons.add_photo_alternate_outlined,
+                    color: theme.accent,
+                  ),
+                  title: Text(
+                    '新建一本相册',
+                    style: AppTheme.bodyStyle.copyWith(
+                      color: theme.textPrimary,
+                    ),
+                  ),
+                  subtitle: Text(
+                    '可命名、选分类并立刻导入照片',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: AppTheme.secondaryMetaStyle.copyWith(
+                      fontSize: 12,
+                      color: theme.textSecondary,
+                    ),
+                  ),
+                  onTap: () => popChoice('new_album'),
+                ),
+                Divider(height: 1, color: theme.dividerColor),
+                ListTile(
+                  key: const Key('plus_action_new_category'),
+                  leading: Icon(
+                    Icons.sell_outlined,
+                    color: theme.accent,
+                  ),
+                  title: Text(
+                    '新建相册分类',
+                    style: AppTheme.bodyStyle.copyWith(
+                      color: theme.textPrimary,
+                    ),
+                  ),
+                  onTap: () => popChoice('new_category'),
+                ),
+              ],
+            ),
+          );
         },
       );
 
-      if (!mounted) return;
-      if (action == 'import_photos') {
-        await _runLocalPickerImportFlow(theme);
-      } else if (action == 'scan_today_captures') {
-        await _runTodayCaptureScanFlow(theme);
-      } else if (action == 'time_frame_camera') {
-        await openTimeFrameCameraPage(
-          context,
-          theme: theme,
-          libraryStore: widget.libraryStore,
-          initialTargetAlbumId: _resolvePreferredImportAlbumId(),
-        );
-      } else if (action == 'editorial_collage') {
-        await openEditorialCollageStudioPage(
-          context,
-          theme: theme,
-          libraryStore: widget.libraryStore,
-        );
-      } else if (action == 'unseal_envelope') {
-        await _openWaxEnvelopeUnseal(theme);
-      } else if (action == 'capture_photo') {
-        await _runQuickCaptureFlow(theme);
-      } else if (action == 'new_album') {
-        await _handleCreateAlbum(theme);
-      } else if (action == 'new_category') {
-        final name = await showCategoryNameDialog(context, theme: theme);
-        if (name != null && widget.libraryStore.addCategory(name)) {
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (mounted) _selectCategoryTab(name);
-          });
-        }
-      }
+      if (!mounted || action == null) return;
+      await _executePlusCreationAction(action, theme);
     } finally {
       _importFlowBusy = false;
     }
@@ -3204,9 +3313,17 @@ class _HomeShellPageState extends State<HomeShellPage>
   }
 
   void _handleSelectHomeTab(HomeTab tab) {
-    if (_activeTab == tab) return;
+    if (_activeTab == tab) {
+      if (_plusMenuExpanded.value) {
+        _plusMenuExpanded.value = false;
+      }
+      return;
+    }
     FocusManager.instance.primaryFocus?.unfocus();
     _dockDimmed.value = false;
+    if (_plusMenuExpanded.value) {
+      _plusMenuExpanded.value = false;
+    }
     setState(() {
       _activeTab = tab;
       if (tab != HomeTab.timeline) {
@@ -3219,6 +3336,64 @@ class _HomeShellPageState extends State<HomeShellPage>
         delay: const Duration(milliseconds: 300),
       );
     }
+  }
+
+  Future<void> _handlePresenceCoViewTap(AdaptivePhotoTheme theme) async {
+    final coupleStore = _activeCoupleSpaceStore;
+    final coView = coupleStore?.coViewState;
+    if (coView != null && coView.activePhotoId.isNotEmpty) {
+      await _joinPartnerCoView(coView, theme);
+      return;
+    }
+    final preferredAlbumId = _resolvePreferredImportAlbumId();
+    final preferredAlbum = preferredAlbumId == null
+        ? null
+        : widget.libraryStore.albumById(preferredAlbumId);
+    if (preferredAlbum != null && preferredAlbum.photos.isNotEmpty) {
+      await _openPhotoById(
+        preferredAlbum.photos.first.id,
+        theme,
+        initialCoViewing: true,
+        preferredAlbumId: preferredAlbum.albumId,
+      );
+      return;
+    }
+    final all = widget.libraryStore.allPhotoEntries();
+    if (all.isNotEmpty) {
+      await _openPhotoEntriesViewer(
+        all,
+        0,
+        resolveRect: null,
+        initialCoViewing: true,
+      );
+      return;
+    }
+    await _openCoupleSpaceHub(theme);
+  }
+
+  Widget? _buildCouplePresencePill(
+    AdaptivePhotoTheme theme, {
+    required CouplePresencePresentationMode mode,
+    bool requirePairedNow = true,
+  }) {
+    final coupleStore = _activeCoupleSpaceStore;
+    if (coupleStore == null) {
+      return null;
+    }
+    if (requirePairedNow && !coupleStore.isPaired) {
+      return null;
+    }
+    return CouplePresenceBouncyPill(
+      theme: theme,
+      coupleSpaceStore: coupleStore,
+      mode: mode,
+      controller: _presencePillController,
+      albumTitleResolver: (albumId) =>
+          widget.libraryStore.albumById(albumId)?.title,
+      onCoViewTap: () => unawaited(_handlePresenceCoViewTap(theme)),
+      onOpenActivityFeed: () => unawaited(_openCoupleActivityFeed(theme)),
+      onOpenCoupleSpace: () => unawaited(_openCoupleSpaceHub(theme)),
+    );
   }
 
   @override
@@ -3267,6 +3442,17 @@ class _HomeShellPageState extends State<HomeShellPage>
         final safeBottom = MediaQuery.paddingOf(context).bottom;
         final windowSpec = AppWindowSpec.of(context);
         final bool useLeftRail = windowSpec.useLeftNavRail;
+        final bool plusMenuAllowed =
+            !windowSpec.isTabletDevice &&
+            _activeTab != HomeTab.timeline &&
+            !effectiveTimelineSelecting;
+        if (_plusMenuExpanded.value && !plusMenuAllowed) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted && _plusMenuExpanded.value) {
+              _plusMenuExpanded.value = false;
+            }
+          });
+        }
 
         return Theme(
           data: _materialThemeFor(resolvedTargetTheme),
@@ -3285,18 +3471,29 @@ class _HomeShellPageState extends State<HomeShellPage>
                     categoryPageValue: _categoryPageValue,
                     theme: theme,
                     atmosphere: store.themeAtmosphere,
-                    coupleLabel: _resolveDisplayProfileLabel(store),
-                    isCouplePaired: _isCouplePaired,
+                    coupleListenable: _railCoupleListenable,
+                    coupleLabelBuilder: () => _resolveDisplayProfileLabel(store),
+                    isCouplePairedBuilder: () => _isCouplePaired,
                     togetherDays: store.togetherDays,
                     albumCount: store.albums.length,
                     totalPhotoCount: allEntries.length,
                     compactLandscape: useLeftRail,
+                    couplePresenceHeaderSlotBuilder: useLeftRail
+                        ? () => _buildCouplePresencePill(
+                            theme,
+                            mode: CouplePresencePresentationMode
+                                .headerSlotPopover,
+                          )
+                        : null,
                     onSearchTap: () => _openSearchSheet(theme),
                     onAtmosphereTap: () => _openThemePaletteSheet(theme),
                     onSettingsTap: () => _openSettingsSheet(theme),
                     onVaultSecretTrigger: () => _openVaultEntry(theme),
                     onHeaderTap: () => _scrollActiveTabToTop(HomeTab.albums),
-                    statusBanner: _buildSystemStatusBanners(theme),
+                    statusBanner: _buildSystemStatusBanners(
+                      theme,
+                      windowSpec: windowSpec,
+                    ),
                     onCoupleProfileTap: () => _openCoupleAnniversaryHub(
                       theme,
                       initialTab: CoupleHubTab.profile,
@@ -3400,19 +3597,7 @@ class _HomeShellPageState extends State<HomeShellPage>
                   _deleteSelectedTimelinePhotos(allEntries, theme),
             );
 
-            return PopScope(
-          canPop: !(_activeTab == HomeTab.timeline && effectiveTimelineSelecting),
-          onPopInvokedWithResult: (didPop, _) {
-            if (!didPop &&
-                _activeTab == HomeTab.timeline &&
-                _isTimelineSelecting) {
-              setState(() {
-                _isTimelineSelecting = false;
-                _selectedCompositeKeys.clear();
-              });
-            }
-          },
-          child: AnnotatedRegion<SystemUiOverlayStyle>(
+            final Widget shellBody = AnnotatedRegion<SystemUiOverlayStyle>(
           value: SystemUiOverlayStyle(
             statusBarColor: Colors.transparent,
             statusBarIconBrightness: theme.statusBarIconBrightness,
@@ -3539,9 +3724,8 @@ class _HomeShellPageState extends State<HomeShellPage>
                                                 .partner
                                                 ?.hasAnyOnlineDevice ==
                                             true ||
-                                        coupleStore
-                                            .syncStatus
-                                            .isRealtimeConnected),
+                                        coupleStore.syncStatus ==
+                                            CoupleSyncStatus.lanRealtime),
                                 syncPendingCount:
                                     coupleStore?.pendingOfflineOpCount ?? 0,
                                 hasPartnerUnboundNotice:
@@ -3587,6 +3771,27 @@ class _HomeShellPageState extends State<HomeShellPage>
                     right: 0,
                     child: FloatingImportProgressPill(theme: theme),
                   ),
+                  if (!windowSpec.isTabletDevice &&
+                      !(effectiveTimelineSelecting &&
+                          _activeTab == HomeTab.timeline))
+                    Positioned.fill(
+                      child: AnimatedBuilder(
+                        animation: _plusPopoverListenable,
+                        builder: (context, _) {
+                          return HomePlusCreationPopover(
+                            theme: theme,
+                            expanded:
+                                plusMenuAllowed && _plusMenuExpanded.value,
+                            isCouplePaired: _isCouplePaired,
+                            safeBottom: safeBottom,
+                            onDismiss: _dismissPlusMenu,
+                            onSelectAction: (action) => unawaited(
+                              _handlePhonePlusActionSelected(action, theme),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
                   Positioned(
                     left: 18,
                     right: 18,
@@ -3595,14 +3800,17 @@ class _HomeShellPageState extends State<HomeShellPage>
                       child: effectiveTimelineSelecting &&
                               _activeTab == HomeTab.timeline
                           ? selectionBar
-                          : ValueListenableBuilder<bool>(
-                              valueListenable: _dockDimmed,
-                              builder: (context, dimmed, _) {
+                          : AnimatedBuilder(
+                              animation: _dockStateListenable,
+                              builder: (context, _) {
+                                final bool expandedNow =
+                                    plusMenuAllowed && _plusMenuExpanded.value;
                                 return HomeFloatingDock(
                                   theme: theme,
                                   tilt: tilt,
                                   activeTab: _activeTab,
-                                  dimmed: dimmed,
+                                  dimmed: _dockDimmed.value && !expandedNow,
+                                  plusMenuExpanded: expandedNow,
                                   onPlusPressed: () =>
                                       _handleDockPlusPressed(theme),
                                   onActiveTabDoubleTap: _scrollActiveTabToTop,
@@ -3616,8 +3824,45 @@ class _HomeShellPageState extends State<HomeShellPage>
               ],
             ),
           ),
-        ),
         );
+
+            return AnimatedBuilder(
+              animation: _popScopeListenable,
+              child: shellBody,
+              builder: (context, child) {
+                final bool effectivePlusExpanded =
+                    plusMenuAllowed && _plusMenuExpanded.value;
+                final bool presenceExpanded = _presencePillController.isExpanded;
+                final bool timelineSelecting =
+                    _activeTab == HomeTab.timeline && effectiveTimelineSelecting;
+                return PopScope(
+                  canPop:
+                      !effectivePlusExpanded &&
+                      !presenceExpanded &&
+                      !timelineSelecting,
+                  onPopInvokedWithResult: (didPop, _) {
+                    if (!didPop) {
+                      if (_plusMenuExpanded.value) {
+                        _plusMenuExpanded.value = false;
+                        return;
+                      }
+                      if (_presencePillController.isExpanded) {
+                        _presencePillController.collapse();
+                        return;
+                      }
+                      if (_activeTab == HomeTab.timeline &&
+                          _isTimelineSelecting) {
+                        setState(() {
+                          _isTimelineSelecting = false;
+                          _selectedCompositeKeys.clear();
+                        });
+                      }
+                    }
+                  },
+                  child: child!,
+                );
+              },
+            );
         },
         ),
         );
@@ -3729,110 +3974,53 @@ class _HomeShellPageState extends State<HomeShellPage>
     );
   }
 
-  Widget _buildSystemStatusBanners(AdaptivePhotoTheme theme) {
-    final coupleStore = _activeCoupleSpaceStore;
-    return AnimatedBuilder(
-      animation: coupleStore ?? _inertListenable,
-      builder: (context, _) {
-        final coView = coupleStore?.coViewState;
-        final bool hasCoViewInvite =
-            coupleStore != null &&
-            coupleStore.isPaired &&
-            coView != null &&
-            coView.activePhotoId.isNotEmpty &&
-            coView.leaderDeviceId != coupleStore.myDeviceId;
-        final String partnerName =
-            coupleStore?.space.partner?.displayName.trim() ?? '';
-        final String inviterLabel =
-            partnerName.isNotEmpty ? partnerName : 'Ta';
-        return ValueListenableBuilder<String?>(
-          valueListenable: widget.libraryStore.lastPersistenceErrorNotifier,
-          builder: (context, errorCode, _) {
-            return ValueListenableBuilder<List<String>>(
-              valueListenable: widget.libraryStore.pendingImportFilesNotifier,
-              builder: (context, pendingFiles, _) {
-                final hasError =
-                    errorCode != null && errorCode.trim().isNotEmpty;
-                final hasPending = pendingFiles.isNotEmpty;
-                if (!hasError && !hasPending && !hasCoViewInvite) {
-                  return const SizedBox.shrink();
-                }
-                return Padding(
+  Widget _buildSystemStatusBanners(
+    AdaptivePhotoTheme theme, {
+    required AppWindowSpec windowSpec,
+  }) {
+    final CouplePresencePresentationMode presenceMode =
+        (windowSpec.isPhoneLandscape ||
+            (!windowSpec.isTabletDevice && windowSpec.isCompactHeight))
+        ? CouplePresencePresentationMode.compactOverlayBelow
+        : CouplePresencePresentationMode.inlineExpand;
+    // CouplePresenceBouncyPill 内部自带单层 AnimatedBuilder(store)，未配对时返回 0px SizedBox.shrink()；
+    // 这里移除冗余外层 AnimatedBuilder(coupleStore)，阻断双人同步心跳反复重建错误/导入横幅。
+    final Widget? presencePill = !windowSpec.useLeftNavRail
+        ? _buildCouplePresencePill(
+            theme,
+            mode: presenceMode,
+            requirePairedNow: false,
+          )
+        : null;
+
+    return ValueListenableBuilder<String?>(
+      valueListenable: widget.libraryStore.lastPersistenceErrorNotifier,
+      builder: (context, errorCode, _) {
+        return ValueListenableBuilder<List<String>>(
+          valueListenable: widget.libraryStore.pendingImportFilesNotifier,
+          builder: (context, pendingFiles, _) {
+            final hasError = errorCode != null && errorCode.trim().isNotEmpty;
+            final hasPending = pendingFiles.isNotEmpty;
+            if (!hasError && !hasPending) {
+              return presencePill ?? const SizedBox.shrink();
+            }
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                ?presencePill,
+                Padding(
                   padding: const EdgeInsets.fromLTRB(20, 2, 20, 6),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: <Widget>[
-                      if (hasCoViewInvite)
-                        Container(
-                          key: const Key('home_co_view_invite_banner'),
-                          margin: EdgeInsets.only(
-                            bottom: (hasError || hasPending) ? 6 : 0,
-                          ),
-                          padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(14),
-                            color: theme.accent.withValues(
-                              alpha: theme.isLight ? 0.09 : 0.16,
-                            ),
-                            border: Border.all(
-                              color: theme.accent.withValues(alpha: 0.34),
-                              width: theme.cardBorderWidth,
-                            ),
-                          ),
-                          child: Row(
-                            children: <Widget>[
-                              Icon(
-                                Icons.auto_stories_rounded,
-                                size: 16,
-                                color: theme.accent,
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(
-                                  '$inviterLabel 邀请你一起翻相册 · 一键加入同屏',
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: AppTheme.secondaryMetaStyle.copyWith(
-                                    fontSize: 11.8,
-                                    color: theme.textPrimary,
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 6),
-                              SpringPressable(
-                                key: const Key('home_co_view_invite_join_btn'),
-                                onTap: () => unawaited(
-                                  _joinPartnerCoView(coView, theme),
-                                ),
-                                borderRadius: 999,
-                                rippleColor: theme.accent,
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 10,
-                                    vertical: 4.5,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    borderRadius: BorderRadius.circular(999),
-                                    color: theme.accent,
-                                  ),
-                                  child: Text(
-                                    '加入同屏',
-                                    style: AppTheme.secondaryMetaStyle.copyWith(
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w600,
-                                      color: theme.onAccent,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
                       if (hasError)
                         Container(
                           key: const Key('home_persistence_error_banner'),
-                          margin: EdgeInsets.only(bottom: hasPending ? 6 : 0),
+                          margin: EdgeInsets.only(
+                            bottom: hasPending ? 6 : 0,
+                          ),
                           padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
                           decoration: BoxDecoration(
                             borderRadius: BorderRadius.circular(14),
@@ -3873,8 +4061,9 @@ class _HomeShellPageState extends State<HomeShellPage>
                                     'home_persistence_error_dismiss_btn',
                                   ),
                                   behavior: HitTestBehavior.opaque,
-                                  onTap:
-                                      widget.libraryStore.clearPersistenceError,
+                                  onTap: widget
+                                      .libraryStore
+                                      .clearPersistenceError,
                                   child: Padding(
                                     padding: const EdgeInsets.all(6),
                                     child: Icon(
@@ -3981,8 +4170,8 @@ class _HomeShellPageState extends State<HomeShellPage>
                         ),
                     ],
                   ),
-                );
-              },
+                ),
+              ],
             );
           },
         );
@@ -4233,12 +4422,14 @@ class _HomeAlbumsTabView extends StatefulWidget {
     required this.categoryPageValue,
     required this.theme,
     required this.atmosphere,
-    required this.coupleLabel,
-    this.isCouplePaired = false,
+    required this.coupleListenable,
+    required this.coupleLabelBuilder,
+    required this.isCouplePairedBuilder,
     required this.togetherDays,
     required this.albumCount,
     required this.totalPhotoCount,
     this.compactLandscape = false,
+    this.couplePresenceHeaderSlotBuilder,
     required this.onSearchTap,
     required this.onAtmosphereTap,
     required this.onSettingsTap,
@@ -4258,12 +4449,14 @@ class _HomeAlbumsTabView extends StatefulWidget {
   final ValueNotifier<double> categoryPageValue;
   final AdaptivePhotoTheme theme;
   final ThemeAtmosphere atmosphere;
-  final String coupleLabel;
-  final bool isCouplePaired;
+  final Listenable coupleListenable;
+  final String Function() coupleLabelBuilder;
+  final bool Function() isCouplePairedBuilder;
   final int? togetherDays;
   final int albumCount;
   final int totalPhotoCount;
   final bool compactLandscape;
+  final Widget? Function()? couplePresenceHeaderSlotBuilder;
   final VoidCallback onSearchTap;
   final VoidCallback onAtmosphereTap;
   final VoidCallback onSettingsTap;
@@ -4373,21 +4566,25 @@ class _HomeAlbumsTabViewState extends State<_HomeAlbumsTabView> {
       key: const ValueKey<String>('home_albums_tab'),
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        HomeMagazineHeader(
-          theme: widget.theme,
-          atmosphere: widget.atmosphere,
-          coupleLabel: widget.coupleLabel,
-          isCouplePaired: widget.isCouplePaired,
-          togetherDays: widget.togetherDays,
-          albumCount: widget.albumCount,
-          totalPhotoCount: widget.totalPhotoCount,
-          compactLandscape: widget.compactLandscape,
-          onSearchTap: widget.onSearchTap,
-          onAtmosphereTap: widget.onAtmosphereTap,
-          onSettingsTap: widget.onSettingsTap,
-          onVaultSecretTrigger: widget.onVaultSecretTrigger,
-          onHeaderTap: widget.onHeaderTap,
-          onCoupleProfileTap: widget.onCoupleProfileTap,
+        AnimatedBuilder(
+          animation: widget.coupleListenable,
+          builder: (context, _) => HomeMagazineHeader(
+            theme: widget.theme,
+            atmosphere: widget.atmosphere,
+            coupleLabel: widget.coupleLabelBuilder(),
+            isCouplePaired: widget.isCouplePairedBuilder(),
+            togetherDays: widget.togetherDays,
+            albumCount: widget.albumCount,
+            totalPhotoCount: widget.totalPhotoCount,
+            compactLandscape: widget.compactLandscape,
+            couplePresenceSlot: widget.couplePresenceHeaderSlotBuilder?.call(),
+            onSearchTap: widget.onSearchTap,
+            onAtmosphereTap: widget.onAtmosphereTap,
+            onSettingsTap: widget.onSettingsTap,
+            onVaultSecretTrigger: widget.onVaultSecretTrigger,
+            onHeaderTap: widget.onHeaderTap,
+            onCoupleProfileTap: widget.onCoupleProfileTap,
+          ),
         ),
         if (widget.statusBanner != null) widget.statusBanner!,
         HomeCategoryTabBar(

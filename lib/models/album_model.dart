@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import 'text_highlight_span.dart';
 import 'vision_cluster_model.dart';
 
 class AuraPalette {
@@ -58,19 +59,45 @@ class WhisperNote {
     required this.text,
     required this.timeLabel,
     this.isUserCreated = false,
+    this.highlights = const <TextHighlightSpan>[],
   });
 
   final String author;
   final String text;
   final String timeLabel;
   final bool isUserCreated;
+  final List<TextHighlightSpan> highlights;
+
+  WhisperNote copyWith({
+    String? author,
+    String? text,
+    String? timeLabel,
+    bool? isUserCreated,
+    List<TextHighlightSpan>? highlights,
+  }) {
+    final nextText = text ?? this.text;
+    return WhisperNote(
+      author: author ?? this.author,
+      text: nextText,
+      timeLabel: timeLabel ?? this.timeLabel,
+      isUserCreated: isUserCreated ?? this.isUserCreated,
+      highlights: highlights == null
+          ? this.highlights
+          : TextHighlightSpan.normalize(highlights, nextText.length),
+    );
+  }
 
   factory WhisperNote.fromJson(Map<String, dynamic> json) {
+    final parsedText = (json['text'] as String?) ?? '';
     return WhisperNote(
       author: (json['author'] as String?) ?? '我',
-      text: (json['text'] as String?) ?? '',
+      text: parsedText,
       timeLabel: (json['timeLabel'] as String?) ?? '',
       isUserCreated: (json['isUserCreated'] as bool?) ?? false,
+      highlights: TextHighlightSpan.parseList(
+        json['highlights'],
+        textLength: parsedText.length,
+      ),
     );
   }
 
@@ -79,6 +106,8 @@ class WhisperNote {
     'text': text,
     'timeLabel': timeLabel,
     'isUserCreated': isUserCreated,
+    if (highlights.isNotEmpty)
+      'highlights': highlights.map((h) => h.toJson()).toList(growable: false),
   };
 }
 

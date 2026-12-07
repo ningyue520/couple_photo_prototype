@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'bucket_list_model.dart';
+import 'text_highlight_span.dart';
 import 'voice_note_model.dart';
 
 /// 火漆蜡色与印章纹样（4 套高定实体材质风格）。
@@ -122,6 +123,7 @@ class TimeCapsuleEntry {
     this.linkedAnniversaryTitle,
     this.voiceNote,
     this.sealedCiphertextB64,
+    this.highlights = const <TextHighlightSpan>[],
   });
 
   final String id;
@@ -140,6 +142,9 @@ class TimeCapsuleEntry {
 
   /// V11.2 未启封远程伴侣胶囊的密文封装（启封前绝不将明文 `body` 落盘，启封瞬间才解密还原）。
   final String? sealedCiphertextB64;
+
+  /// V11.3 正文莫兰迪选字高亮区间（兼容老数据默认空列表）。
+  final List<TextHighlightSpan> highlights;
 
   bool get isSealed => status == TimeCapsuleStatus.sealed;
   bool get isOpened => status != TimeCapsuleStatus.sealed;
@@ -266,6 +271,7 @@ class TimeCapsuleEntry {
     bool clearVoiceNote = false,
     String? sealedCiphertextB64,
     bool clearSealedCiphertext = false,
+    List<TextHighlightSpan>? highlights,
   }) {
     final nextLinked = clearLinkedAnniversary
         ? null
@@ -273,10 +279,11 @@ class TimeCapsuleEntry {
     final nextSealed = clearSealedCiphertext
         ? null
         : (sealedCiphertextB64 ?? this.sealedCiphertextB64);
+    final nextBody = body ?? this.body;
     return TimeCapsuleEntry(
       id: id ?? this.id,
       title: title ?? this.title,
-      body: body ?? this.body,
+      body: nextBody,
       senderLabel: senderLabel ?? this.senderLabel,
       sealStyle: sealStyle ?? this.sealStyle,
       createdAtMs: createdAtMs ?? this.createdAtMs,
@@ -294,6 +301,9 @@ class TimeCapsuleEntry {
       sealedCiphertextB64: nextSealed?.trim().isEmpty == true
           ? null
           : nextSealed?.trim(),
+      highlights: highlights == null
+          ? this.highlights
+          : TextHighlightSpan.normalize(highlights, nextBody.length),
     );
   }
 
@@ -315,6 +325,8 @@ class TimeCapsuleEntry {
     if (voiceNote != null) 'voiceNote': voiceNote!.toJson(),
     if (sealedCiphertextB64 != null && sealedCiphertextB64!.trim().isNotEmpty)
       'sealedCiphertextB64': sealedCiphertextB64!.trim(),
+    if (highlights.isNotEmpty)
+      'highlights': highlights.map((h) => h.toJson()).toList(growable: false),
   };
 
   static TimeCapsuleEntry? fromJson(Object? raw) {
@@ -373,6 +385,10 @@ class TimeCapsuleEntry {
         final s = raw['sealedCiphertextB64']?.toString().trim();
         return (s != null && s.isNotEmpty) ? s : null;
       }(),
+      highlights: TextHighlightSpan.parseList(
+        raw['highlights'],
+        textLength: body.length,
+      ),
     );
   }
 
@@ -404,7 +420,8 @@ class TimeCapsuleEntry {
             other.isFromPartner == isFromPartner &&
             other.linkedAnniversaryTitle == linkedAnniversaryTitle &&
             other.voiceNote == voiceNote &&
-            other.sealedCiphertextB64 == sealedCiphertextB64;
+            other.sealedCiphertextB64 == sealedCiphertextB64 &&
+            listEquals(other.highlights, highlights);
   }
 
   @override
@@ -423,5 +440,6 @@ class TimeCapsuleEntry {
     linkedAnniversaryTitle,
     voiceNote,
     sealedCiphertextB64,
+    Object.hashAll(highlights),
   );
 }
