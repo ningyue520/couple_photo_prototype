@@ -15,9 +15,11 @@ import '../services/memory_interaction_store.dart';
 import '../services/milestone_timeline_service.dart';
 import '../services/rituals_store.dart';
 import '../theme/app_theme.dart';
+import '../theme/app_window_spec.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
+import '../widgets/gallery_back_button.dart';
 import '../widgets/gallery_modal_sheet.dart';
 import '../widgets/gallery_page_route.dart';
 import '../widgets/glass_toast.dart';
@@ -71,8 +73,10 @@ class LoveMilestonesPage extends StatefulWidget {
 }
 
 class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
+  final ScrollController _timelineScrollController = ScrollController();
   bool _descending = true;
   int _ritualsRevision = 0;
+  int? _selectedYearFilter;
 
   // 按 (libraryRevision, interactionRevision, ritualsVersion) 记忆化节点，正/倒序仅 O(k) 复用。
   int _cachedLibRev = -1;
@@ -116,6 +120,7 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
 
   @override
   void dispose() {
+    _timelineScrollController.dispose();
     widget.libraryStore.removeListener(_onStoreChanged);
     widget.interactionStore.removeListener(_onStoreChanged);
     widget.ritualsStore?.removeListener(_onRitualsChanged);
@@ -248,12 +253,13 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
 
     final screenWidth = MediaQuery.sizeOf(context).width;
     final dpr = MediaQuery.devicePixelRatioOf(context);
+    final double thumbDecodeWidth = math.min(screenWidth, 240.0);
     final thumbProviders = <String, ImageProvider>{
       for (final item in viewerEntries)
         item.photo.id: PhotoImageProviders.stillForTier(
           item.photo.assetPath,
           tier: PhotoDecodeTier.microGrid,
-          logicalScreenWidth: screenWidth,
+          logicalScreenWidth: thumbDecodeWidth,
           devicePixelRatio: dpr,
           isAnimated: item.photo.isAnimatedImage,
           sha256: item.photo.sha256,
@@ -294,6 +300,7 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
       showDragHandle: false,
       contentPadding: EdgeInsets.zero,
       maxHeightFactor: 0.90,
+      presentation: GallerySheetPresentation.dialog,
       builder: (_) => _MilestonePosterExportSheet(
         initialThemeId: widget.libraryStore.effectiveGalleryTheme(),
         coupleLabel: widget.libraryStore.coupleLabel,
@@ -342,20 +349,51 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
   @override
   Widget build(BuildContext context) {
     final theme = _resolveTheme();
-    final screenWidth = MediaQuery.sizeOf(context).width;
+    final spec = AppWindowSpec.of(context);
+    final screenWidth = spec.width;
     final bottomPadding = MediaQuery.paddingOf(context).bottom;
     final dpr = MediaQuery.devicePixelRatioOf(context);
-    final bool isWide = screenWidth >= 560;
+    final bool isTablet = spec.isTabletDevice;
+    final bool isTabletLandscape = spec.useLeftNavRail;
+    final bool isPhoneLandscape = spec.isPhoneLandscape;
+    final bool isCompactHeight = spec.isCompactHeight;
     final bool isCompact = screenWidth <= 350;
-    final double hPad = isWide ? 28.0 : (isCompact ? 14.0 : 20.0);
-    final double maxStageWidth = isWide ? 560.0 : double.infinity;
+    final double hPad = spec.horizontalPadding;
+    final double maxStageWidth = isTablet
+        ? 720.0
+        : (isPhoneLandscape ? 580.0 : double.infinity);
 
     final memoized = _resolveMemoizedTimeline();
     final nodes = memoized.nodes;
     final rows = memoized.rows;
 
+    final yearSummaries = <({int year, int count})>[];
+    if (nodes.isNotEmpty) {
+      final countsByYear = <int, int>{};
+      for (final node in nodes) {
+        countsByYear[node.year] = (countsByYear[node.year] ?? 0) + 1;
+      }
+      final sortedYears = countsByYear.keys.toList()
+        ..sort((a, b) => _descending ? b.compareTo(a) : a.compareTo(b));
+      for (final y in sortedYears) {
+        yearSummaries.add((year: y, count: countsByYear[y] ?? 0));
+      }
+    }
+    final int? effectiveYearFilter =
+        (_selectedYearFilter != null &&
+            yearSummaries.any((e) => e.year == _selectedYearFilter))
+        ? _selectedYearFilter
+        : null;
+    final List<_TimelineSliverRow> visibleRows = effectiveYearFilter == null
+        ? rows
+        : _buildFlattenedRows(
+            nodes
+                .where((n) => n.year == effectiveYearFilter)
+                .toList(growable: false),
+          );
+
     Widget constrainStage(Widget child) {
-      if (!isWide) return child;
+      if (!maxStageWidth.isFinite) return child;
       return Center(
         child: ConstrainedBox(
           constraints: BoxConstraints(maxWidth: maxStageWidth),
@@ -376,6 +414,404 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
               ? '$earliestYear · 共 ${nodes.length.toString().padLeft(2, '0')} 个重要节点'
               : '$earliestYear–$latestYear · 共 ${nodes.length.toString().padLeft(2, '0')} 个重要节点');
 
+    Widget buildTopToolbarRow() {
+      return Row(
+        children: <Widget>[
+          GalleryBackButton(
+            key: const Key('milestones_back_btn'),
+            theme: theme,
+            tooltip: '返回',
+            onTap: () => Navigator.of(context).maybePop(),
+          ),
+          const Spacer(),
+          Semantics(
+            button: true,
+            label: _descending ? '当前最新在上，点击切换正序' : '当前正序，点击切换最新在上',
+            child: SpringPressable(
+              key: const Key('milestones_sort_toggle_btn'),
+              onTap: _toggleSortOrder,
+              borderRadius: 999,
+              rippleColor: theme.accent,
+              child: Container(
+                width: 36,
+                height: 36,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: theme.cardSurfaceBg,
+                  border: Border.all(
+                    color: theme.cardBorderColor,
+                    width: theme.cardBorderWidth,
+                  ),
+                ),
+                child: Icon(
+                  _descending ? Icons.south_rounded : Icons.north_rounded,
+                  size: 16,
+                  color: theme.textSecondary,
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Flexible(
+            child: Semantics(
+              button: true,
+              label: '导出长卡',
+              child: SpringPressable(
+                key: const Key('milestones_export_poster_btn'),
+                onTap: () => _openExportPosterSheet(nodes, theme),
+                borderRadius: 999,
+                rippleColor: theme.accent,
+                child: Container(
+                  padding: EdgeInsets.symmetric(
+                    horizontal: isCompact ? 11 : 13,
+                    vertical: 8,
+                  ),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(999),
+                    color: nodes.isEmpty
+                        ? theme.cardSurfaceBg
+                        : theme.controlActiveBg,
+                    border: Border.all(
+                      color: theme.cardBorderColor,
+                      width: theme.cardBorderWidth,
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Icon(
+                        Icons.ios_share_rounded,
+                        size: 14,
+                        color: nodes.isEmpty
+                            ? theme.textSecondary
+                            : theme.controlActiveFg,
+                      ),
+                      const SizedBox(width: 5),
+                      Flexible(
+                        child: Text(
+                          '导出长卡',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: ThemeTypography.metaStyle(
+                            color: nodes.isEmpty
+                                ? theme.textSecondary
+                                : theme.controlActiveFg,
+                            fontSize: isCompact ? 11.4 : 12.2,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+
+    Widget buildTabletLandscapeBody() {
+      final int photoNodeCount = nodes.where((n) => n.hasPhoto).length;
+      final int capsuleNodeCount = nodes.where((n) => n.hasCapsule).length;
+      final double maxW = spec.contentMaxWidth.isFinite
+          ? spec.contentMaxWidth
+          : screenWidth;
+      return Center(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxWidth: maxW),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Padding(
+                padding: EdgeInsets.fromLTRB(hPad, 6, hPad, 4),
+                child: buildTopToolbarRow(),
+              ),
+              Expanded(
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 0),
+                  child: Row(
+                    key: const Key('milestones_tablet_landscape_split'),
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      Expanded(
+                        flex: 32,
+                        child: Padding(
+                          padding: const EdgeInsets.only(top: 8),
+                          child: KeyedSubtree(
+                            key: const Key('split_left_pane_top'),
+                            child: SingleChildScrollView(
+                              physics: const BouncingScrollPhysics(
+                                parent: AlwaysScrollableScrollPhysics(),
+                              ),
+                              padding: EdgeInsets.only(
+                                bottom: bottomPadding + 28,
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: <Widget>[
+                                  Container(
+                                    key: const Key(
+                                      'milestones_tablet_stats_card',
+                                    ),
+                                    padding: const EdgeInsets.all(18),
+                                    decoration: BoxDecoration(
+                                      color: theme.cardSurfaceBg,
+                                      borderRadius: BorderRadius.circular(20),
+                                      border: Border.all(
+                                        color: theme.cardBorderColor,
+                                        width: theme.cardBorderWidth,
+                                      ),
+                                    ),
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: <Widget>[
+                                        Text(
+                                          '我们的里程碑',
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: ThemeTypography.titleStyle(
+                                            color: theme.textPrimary,
+                                            fontSize: 24,
+                                            letterSpacing:
+                                                theme.pack.titleLetterSpacing *
+                                                    0.8,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 5),
+                                        Text(
+                                          spanText,
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: ThemeTypography.monoMetaStyle(
+                                            color: theme.textSecondary,
+                                            fontSize: 11.4,
+                                            letterSpacing: 0.2,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 16),
+                                        Row(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.end,
+                                          children: <Widget>[
+                                            Text(
+                                              nodes.length
+                                                  .toString()
+                                                  .padLeft(2, '0'),
+                                              style: ThemeTypography
+                                                  .displayNumeralStyle(
+                                                color: theme.accent,
+                                                fontSize: 34,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 8),
+                                            Padding(
+                                              padding: const EdgeInsets.only(
+                                                bottom: 5,
+                                              ),
+                                              child: Text(
+                                                'NODES',
+                                                style: ThemeTypography
+                                                    .monoMetaStyle(
+                                                  color: theme.textSecondary,
+                                                  fontSize: 10.5,
+                                                  letterSpacing: 1.1,
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                        const SizedBox(height: 12),
+                                        Container(
+                                          height: 0.6,
+                                          color: theme.dividerColor,
+                                        ),
+                                        const SizedBox(height: 12),
+                                        Row(
+                                          children: <Widget>[
+                                            Expanded(
+                                              child: _buildTabletStatMetric(
+                                                label: '跨越年份',
+                                                value: '${yearSummaries.length}',
+                                                theme: theme,
+                                              ),
+                                            ),
+                                            Expanded(
+                                              child: _buildTabletStatMetric(
+                                                label: '光影帧',
+                                                value: '$photoNodeCount',
+                                                theme: theme,
+                                              ),
+                                            ),
+                                            Expanded(
+                                              child: _buildTabletStatMetric(
+                                                label: '时光信',
+                                                value: '$capsuleNodeCount',
+                                                theme: theme,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  if (yearSummaries.isNotEmpty) ...<Widget>[
+                                    const SizedBox(height: 14),
+                                    Container(
+                                      key: const Key(
+                                        'milestones_tablet_year_index',
+                                      ),
+                                      padding: const EdgeInsets.all(14),
+                                      decoration: BoxDecoration(
+                                        color: theme.cardSurfaceBg,
+                                        borderRadius: BorderRadius.circular(20),
+                                        border: Border.all(
+                                          color: theme.cardBorderColor,
+                                          width: theme.cardBorderWidth,
+                                        ),
+                                      ),
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.stretch,
+                                        children: <Widget>[
+                                          Padding(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 4,
+                                            ),
+                                            child: Text(
+                                              '年份索引',
+                                              style: ThemeTypography.metaStyle(
+                                                color: theme.textSecondary,
+                                                fontSize: 11.8,
+                                                fontWeight: FontWeight.w600,
+                                              ),
+                                            ),
+                                          ),
+                                          const SizedBox(height: 8),
+                                          _buildYearIndexItem(
+                                            label: '全部年份',
+                                            count: nodes.length,
+                                            selected:
+                                                effectiveYearFilter == null,
+                                            theme: theme,
+                                            onTap: () {
+                                              if (_selectedYearFilter != null) {
+                                                setState(
+                                                  () =>
+                                                      _selectedYearFilter = null,
+                                                );
+                                              }
+                                            },
+                                          ),
+                                          for (final item
+                                              in yearSummaries) ...<Widget>[
+                                            const SizedBox(height: 4),
+                                            _buildYearIndexItem(
+                                              label: '${item.year} 年',
+                                              count: item.count,
+                                              selected: effectiveYearFilter ==
+                                                  item.year,
+                                              theme: theme,
+                                              onTap: () {
+                                                unawaited(
+                                                  HapticsService.instance
+                                                      .trigger(
+                                                    HapticCue.lightTap,
+                                                  ),
+                                                );
+                                                setState(() {
+                                                  _selectedYearFilter =
+                                                      effectiveYearFilter ==
+                                                              item.year
+                                                          ? null
+                                                          : item.year;
+                                                });
+                                              },
+                                            ),
+                                          ],
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 24),
+                      Expanded(
+                        flex: 68,
+                        child: Padding(
+                          padding: const EdgeInsets.only(top: 8),
+                          child: KeyedSubtree(
+                            key: const Key('split_right_pane_top'),
+                            child: CustomScrollView(
+                              key: const PageStorageKey<String>(
+                                'milestones_timeline_scroll',
+                              ),
+                              controller: _timelineScrollController,
+                              physics: const BouncingScrollPhysics(
+                                parent: AlwaysScrollableScrollPhysics(),
+                              ),
+                              slivers: <Widget>[
+                                if (visibleRows.isEmpty)
+                                  SliverToBoxAdapter(
+                                    child: Padding(
+                                      padding: const EdgeInsets.only(
+                                        top: 0,
+                                        bottom: 32,
+                                      ),
+                                      child: _buildEmptyState(
+                                        theme: theme,
+                                        compact: false,
+                                      ),
+                                    ),
+                                  )
+                                else
+                                  SliverList.builder(
+                                    itemCount: visibleRows.length,
+                                    itemBuilder: (context, index) {
+                                      final row = visibleRows[index];
+                                      return switch (row) {
+                                        _YearHeaderSliverRow() =>
+                                          _buildYearHeaderRow(
+                                            row: row,
+                                            theme: theme,
+                                            compact: false,
+                                            firstSectionTop: 0.0,
+                                          ),
+                                        _MilestoneNodeSliverRow() =>
+                                          _buildMilestoneNodeRow(
+                                            row: row,
+                                            theme: theme,
+                                            compact: false,
+                                            screenWidth: screenWidth,
+                                            dpr: dpr,
+                                            enlargedThumb: true,
+                                          ),
+                                      };
+                                    },
+                                  ),
+                                SliverToBoxAdapter(
+                                  child: SizedBox(height: bottomPadding + 36),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: SystemUiOverlayStyle(
         statusBarColor: Colors.transparent,
@@ -389,246 +825,323 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
         backgroundColor: theme.canvasBase,
         body: SafeArea(
           bottom: false,
-          child: CustomScrollView(
-            physics: const BouncingScrollPhysics(
-              parent: AlwaysScrollableScrollPhysics(),
-            ),
-            slivers: <Widget>[
-              // 顶部极净刊头：工具栏 + 出版物大标题 + 等宽节点计数
-              SliverToBoxAdapter(
-                child: constrainStage(
-                  Padding(
-                    padding: EdgeInsets.fromLTRB(hPad, 10, hPad, 14),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: <Widget>[
-                        Row(
-                          children: <Widget>[
-                            Semantics(
-                              button: true,
-                              label: '返回',
-                              child: SpringPressable(
-                                key: const Key('milestones_back_btn'),
-                                onTap: () => Navigator.of(context).maybePop(),
-                                borderRadius: 999,
-                                rippleColor: theme.accent,
-                                child: Container(
-                                  width: 36,
-                                  height: 36,
-                                  decoration: BoxDecoration(
-                                    shape: BoxShape.circle,
-                                    color: theme.cardSurfaceBg,
-                                    border: Border.all(
-                                      color: theme.cardBorderColor,
-                                      width: theme.cardBorderWidth,
-                                    ),
-                                  ),
-                                  child: Icon(
-                                    Icons.arrow_back_ios_new_rounded,
-                                    size: 16,
-                                    color: theme.textPrimary,
-                                  ),
-                                ),
-                              ),
-                            ),
-                            const Spacer(),
-                            Semantics(
-                              button: true,
-                              label: _descending ? '当前最新在上，点击切换正序' : '当前正序，点击切换最新在上',
-                              child: SpringPressable(
-                                key: const Key('milestones_sort_toggle_btn'),
-                                onTap: _toggleSortOrder,
-                                borderRadius: 999,
-                                rippleColor: theme.accent,
-                                child: Container(
-                                  width: 36,
-                                  height: 36,
-                                  decoration: BoxDecoration(
-                                    shape: BoxShape.circle,
-                                    color: theme.cardSurfaceBg,
-                                    border: Border.all(
-                                      color: theme.cardBorderColor,
-                                      width: theme.cardBorderWidth,
-                                    ),
-                                  ),
-                                  child: Icon(
-                                    _descending
-                                        ? Icons.south_rounded
-                                        : Icons.north_rounded,
-                                    size: 16,
-                                    color: theme.textSecondary,
-                                  ),
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            Flexible(
-                              child: Semantics(
-                                button: true,
-                                label: '导出长卡',
-                                child: SpringPressable(
-                                  key: const Key('milestones_export_poster_btn'),
-                                  onTap: () =>
-                                      _openExportPosterSheet(nodes, theme),
-                                  borderRadius: 999,
-                                  rippleColor: theme.accent,
-                                  child: Container(
-                                    padding: EdgeInsets.symmetric(
-                                      horizontal: isCompact ? 11 : 13,
-                                      vertical: 8,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      borderRadius: BorderRadius.circular(999),
-                                      color: nodes.isEmpty
-                                          ? theme.cardSurfaceBg
-                                          : theme.controlActiveBg,
-                                      border: Border.all(
-                                        color: theme.cardBorderColor,
-                                        width: theme.cardBorderWidth,
-                                      ),
-                                    ),
-                                    child: Row(
+          child: isTabletLandscape
+              ? buildTabletLandscapeBody()
+              : CustomScrollView(
+                  key: const PageStorageKey<String>(
+                    'milestones_timeline_scroll',
+                  ),
+                  controller: _timelineScrollController,
+                  physics: const BouncingScrollPhysics(
+                    parent: AlwaysScrollableScrollPhysics(),
+                  ),
+                  slivers: <Widget>[
+                    // 顶部极净刊头：工具栏 + 出版物大标题 + 等宽节点计数
+                    SliverToBoxAdapter(
+                      child: constrainStage(
+                        Padding(
+                          padding: EdgeInsets.fromLTRB(
+                            hPad,
+                            isCompactHeight ? 4 : 6,
+                            hPad,
+                            isCompactHeight ? 8 : 14,
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: <Widget>[
+                              buildTopToolbarRow(),
+                              SizedBox(height: isCompactHeight ? 8 : 16),
+                              Row(
+                                crossAxisAlignment: CrossAxisAlignment.end,
+                                children: <Widget>[
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
                                       mainAxisSize: MainAxisSize.min,
                                       children: <Widget>[
-                                        Icon(
-                                          Icons.ios_share_rounded,
-                                          size: 14,
-                                          color: nodes.isEmpty
-                                              ? theme.textSecondary
-                                              : theme.controlActiveFg,
+                                        Text(
+                                          '我们的里程碑',
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: ThemeTypography.titleStyle(
+                                            color: theme.textPrimary,
+                                            fontSize: isCompact ? 22 : 26,
+                                            letterSpacing:
+                                                theme.pack.titleLetterSpacing *
+                                                0.8,
+                                          ),
                                         ),
-                                        const SizedBox(width: 5),
-                                        Flexible(
-                                          child: Text(
-                                            '导出长卡',
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: ThemeTypography.metaStyle(
-                                              color: nodes.isEmpty
-                                                  ? theme.textSecondary
-                                                  : theme.controlActiveFg,
-                                              fontSize: isCompact ? 11.4 : 12.2,
-                                              fontWeight: FontWeight.w500,
-                                            ),
+                                        const SizedBox(height: 4),
+                                        Text(
+                                          spanText,
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: ThemeTypography.monoMetaStyle(
+                                            color: theme.textSecondary,
+                                            fontSize: isCompact ? 11.0 : 11.6,
+                                            letterSpacing: 0.25,
                                           ),
                                         ),
                                       ],
                                     ),
                                   ),
+                                  if (nodes.isNotEmpty) ...<Widget>[
+                                    const SizedBox(width: 10),
+                                    Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.end,
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: <Widget>[
+                                        Text(
+                                          nodes.length
+                                              .toString()
+                                              .padLeft(2, '0'),
+                                          style: ThemeTypography
+                                              .displayNumeralStyle(
+                                            color: theme.accent,
+                                            fontSize: isCompact ? 26 : 30,
+                                          ),
+                                        ),
+                                        Text(
+                                          'NODES',
+                                          style: ThemeTypography.monoMetaStyle(
+                                            color: theme.textSecondary,
+                                            fontSize: 9.5,
+                                            letterSpacing: 1.0,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ],
+                                ],
+                              ),
+                              const SizedBox(height: 12),
+                              if (yearSummaries.length > 1 ||
+                                  effectiveYearFilter != null) ...<Widget>[
+                                SingleChildScrollView(
+                                  scrollDirection: Axis.horizontal,
+                                  physics: const BouncingScrollPhysics(),
+                                  child: Row(
+                                    children: <Widget>[
+                                      _buildPortraitYearPill(
+                                        label: '全部年份',
+                                        selected: effectiveYearFilter == null,
+                                        theme: theme,
+                                        onTap: () {
+                                          if (_selectedYearFilter == null) {
+                                            return;
+                                          }
+                                          unawaited(
+                                            HapticsService.instance.trigger(
+                                              HapticCue.lightTap,
+                                            ),
+                                          );
+                                          setState(
+                                            () => _selectedYearFilter = null,
+                                          );
+                                        },
+                                      ),
+                                      for (final item in yearSummaries) ...<Widget>[
+                                        const SizedBox(width: 6),
+                                        _buildPortraitYearPill(
+                                          label: '${item.year} · ${item.count}',
+                                          selected:
+                                              effectiveYearFilter == item.year,
+                                          theme: theme,
+                                          onTap: () {
+                                            unawaited(
+                                              HapticsService.instance.trigger(
+                                                HapticCue.lightTap,
+                                              ),
+                                            );
+                                            setState(() {
+                                              _selectedYearFilter =
+                                                  effectiveYearFilter ==
+                                                          item.year
+                                                      ? null
+                                                      : item.year;
+                                            });
+                                          },
+                                        ),
+                                      ],
+                                    ],
+                                  ),
                                 ),
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 16),
-                        Row(
-                          crossAxisAlignment: CrossAxisAlignment.end,
-                          children: <Widget>[
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                mainAxisSize: MainAxisSize.min,
-                                children: <Widget>[
-                                  Text(
-                                    '我们的里程碑',
-                                    maxLines: 2,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: ThemeTypography.titleStyle(
-                                      color: theme.textPrimary,
-                                      fontSize: isCompact ? 22 : 26,
-                                      letterSpacing:
-                                          theme.pack.titleLetterSpacing * 0.8,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 4),
-                                  Text(
-                                    spanText,
-                                    maxLines: 2,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: ThemeTypography.monoMetaStyle(
-                                      color: theme.textSecondary,
-                                      fontSize: isCompact ? 11.0 : 11.6,
-                                      letterSpacing: 0.25,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            if (nodes.isNotEmpty) ...<Widget>[
-                              const SizedBox(width: 10),
-                              Column(
-                                crossAxisAlignment: CrossAxisAlignment.end,
-                                mainAxisSize: MainAxisSize.min,
-                                children: <Widget>[
-                                  Text(
-                                    nodes.length.toString().padLeft(2, '0'),
-                                    style: ThemeTypography.displayNumeralStyle(
-                                      color: theme.accent,
-                                      fontSize: isCompact ? 26 : 30,
-                                    ),
-                                  ),
-                                  Text(
-                                    'NODES',
-                                    style: ThemeTypography.monoMetaStyle(
-                                      color: theme.textSecondary,
-                                      fontSize: 9.5,
-                                      letterSpacing: 1.0,
-                                    ),
-                                  ),
-                                ],
+                                const SizedBox(height: 10),
+                              ],
+                              Container(
+                                height: 0.6,
+                                color: theme.dividerColor,
                               ),
                             ],
-                          ],
+                          ),
                         ),
-                        const SizedBox(height: 12),
-                        Container(
-                          height: 0.6,
-                          color: theme.dividerColor,
-                        ),
-                      ],
+                      ),
                     ),
+
+                    if (visibleRows.isEmpty)
+                      SliverToBoxAdapter(
+                        child: constrainStage(
+                          Padding(
+                            padding: EdgeInsets.fromLTRB(hPad, 24, hPad, 32),
+                            child: _buildEmptyState(
+                              theme: theme,
+                              compact: isCompact,
+                            ),
+                          ),
+                        ),
+                      )
+                    else
+                      SliverPadding(
+                        padding: EdgeInsets.symmetric(horizontal: hPad),
+                        sliver: SliverList.builder(
+                          itemCount: visibleRows.length,
+                          itemBuilder: (context, index) {
+                            final row = visibleRows[index];
+                            return constrainStage(
+                              switch (row) {
+                                _YearHeaderSliverRow() => _buildYearHeaderRow(
+                                  row: row,
+                                  theme: theme,
+                                  compact: isCompact,
+                                ),
+                                _MilestoneNodeSliverRow() =>
+                                  _buildMilestoneNodeRow(
+                                    row: row,
+                                    theme: theme,
+                                    compact: isCompact,
+                                    screenWidth: screenWidth,
+                                    dpr: dpr,
+                                  ),
+                              },
+                            );
+                          },
+                        ),
+                      ),
+
+                    SliverToBoxAdapter(
+                      child: SizedBox(height: bottomPadding + 36),
+                    ),
+                  ],
+                ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPortraitYearPill({
+    required String label,
+    required bool selected,
+    required AdaptivePhotoTheme theme,
+    required VoidCallback onTap,
+  }) {
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: label,
+      child: SpringPressable(
+        onTap: onTap,
+        borderRadius: 999,
+        rippleColor: theme.accent,
+        child: Container(
+          constraints: const BoxConstraints(minHeight: 36),
+          alignment: Alignment.center,
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(999),
+            color: selected ? theme.controlActiveBg : theme.cardSurfaceBg,
+            border: Border.all(
+              color: selected ? theme.controlActiveBg : theme.cardBorderColor,
+              width: theme.cardBorderWidth,
+            ),
+          ),
+          child: Text(
+            label,
+            maxLines: 1,
+            softWrap: false,
+            style: ThemeTypography.monoMetaStyle(
+              color: selected ? theme.controlActiveFg : theme.textSecondary,
+              fontSize: 11.2,
+              fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTabletStatMetric({
+    required String label,
+    required String value,
+    required AdaptivePhotoTheme theme,
+  }) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        Text(
+          value,
+          style: ThemeTypography.numeralStyle(
+            color: theme.textPrimary,
+            fontSize: 16,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        const SizedBox(height: 2),
+        Text(
+          label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: ThemeTypography.metaStyle(
+            color: theme.textSecondary,
+            fontSize: 10.8,
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildYearIndexItem({
+    required String label,
+    required int count,
+    required bool selected,
+    required AdaptivePhotoTheme theme,
+    required VoidCallback onTap,
+  }) {
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: '$label，$count 个节点',
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(12),
+            color: selected ? theme.accentSoft : Colors.transparent,
+          ),
+          child: Row(
+            children: <Widget>[
+              Expanded(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.metaStyle(
+                    color: selected ? theme.accent : theme.textPrimary,
+                    fontSize: 12.6,
+                    fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
                   ),
                 ),
               ),
-
-              if (nodes.isEmpty)
-                SliverToBoxAdapter(
-                  child: constrainStage(
-                    Padding(
-                      padding: EdgeInsets.fromLTRB(hPad, 24, hPad, 32),
-                      child: _buildEmptyState(theme: theme, compact: isCompact),
-                    ),
-                  ),
-                )
-              else
-                SliverPadding(
-                  padding: EdgeInsets.symmetric(horizontal: hPad),
-                  sliver: SliverList.builder(
-                    itemCount: rows.length,
-                    itemBuilder: (context, index) {
-                      final row = rows[index];
-                      return constrainStage(
-                        switch (row) {
-                          _YearHeaderSliverRow() => _buildYearHeaderRow(
-                            row: row,
-                            theme: theme,
-                            compact: isCompact,
-                          ),
-                          _MilestoneNodeSliverRow() => _buildMilestoneNodeRow(
-                            row: row,
-                            theme: theme,
-                            compact: isCompact,
-                            screenWidth: screenWidth,
-                            dpr: dpr,
-                          ),
-                        },
-                      );
-                    },
-                  ),
+              Text(
+                count.toString().padLeft(2, '0'),
+                style: ThemeTypography.monoMetaStyle(
+                  color: selected ? theme.accent : theme.textSecondary,
+                  fontSize: 11.2,
                 ),
-
-              SliverToBoxAdapter(
-                child: SizedBox(height: bottomPadding + 36),
               ),
             ],
           ),
@@ -693,10 +1206,11 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
     required _YearHeaderSliverRow row,
     required AdaptivePhotoTheme theme,
     required bool compact,
+    double firstSectionTop = 4.0,
   }) {
     return Padding(
       padding: EdgeInsets.only(
-        top: row.isFirstSection ? 4 : 18,
+        top: row.isFirstSection ? firstSectionTop : 18,
         bottom: 10,
       ),
       child: Row(
@@ -736,13 +1250,14 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
     required bool compact,
     required double screenWidth,
     required double dpr,
+    bool enlargedThumb = false,
   }) {
     final node = row.node;
     final bool canOpen = node.hasCapsule || node.hasPhoto;
     final double cardRadius = (theme.cardRadius - 4).clamp(12.0, 20.0);
     final double railWidth = compact ? 20.0 : 24.0;
     final double lineCenterX = railWidth * 0.5;
-    final double thumbSize = compact ? 52.0 : 62.0;
+    final double thumbSize = compact ? 52.0 : (enlargedThumb ? 72.0 : 62.0);
 
     return Padding(
       padding: EdgeInsets.only(bottom: row.isLastInYear ? 6 : 12),
@@ -939,7 +1454,7 @@ class _LoveMilestonesPageState extends State<LoveMilestonesPage> {
     final provider = PhotoImageProviders.stillForTier(
       entry.photo.assetPath,
       tier: PhotoDecodeTier.microGrid,
-      logicalScreenWidth: screenWidth,
+      logicalScreenWidth: size,
       devicePixelRatio: dpr,
       isAnimated: entry.photo.isAnimatedImage,
       sha256: entry.photo.sha256,
@@ -1154,31 +1669,50 @@ class _MilestonePosterExportSheetState
   Widget build(BuildContext context) {
     final theme = _sheetTheme;
     final size = MediaQuery.sizeOf(context);
+    final double mediaH = size.height;
     final bottomPadding = MediaQuery.paddingOf(context).bottom;
     final bool compact = size.width <= 350;
+    final bool compactHeight = mediaH < 520.0;
+    final bool isDesktopModal = GalleryModalSheetScope.isDesktopModalOf(context);
     final featured = MilestonePosterRenderer.selectFeaturedNodes(widget.nodes);
+    final double maxSheetHeight = math.max(
+      180.0,
+      math.min(520.0, mediaH * 0.74),
+    );
 
     return Padding(
       padding: EdgeInsets.fromLTRB(
-        10,
+        isDesktopModal ? 0 : 10,
         0,
-        10,
-        bottomPadding > 0 ? bottomPadding + 6 : 12,
+        isDesktopModal ? 0 : 10,
+        isDesktopModal
+            ? 0
+            : (bottomPadding > 0 ? bottomPadding + 6 : 12),
       ),
       child: ConstrainedBox(
         constraints: BoxConstraints(
-          maxHeight: (size.height * 0.80).clamp(280.0, 560.0),
+          maxHeight: maxSheetHeight,
+          maxWidth: 540.0,
         ),
         child: Container(
           key: const Key('milestones_export_sheet'),
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+          padding: EdgeInsets.fromLTRB(
+            16,
+            compactHeight ? 10 : 12,
+            16,
+            compactHeight ? 12 : 16,
+          ),
           decoration: BoxDecoration(
             color: theme.canvasBase,
-            borderRadius: BorderRadius.circular(24),
-            border: Border.all(
-              color: theme.cardBorderColor,
-              width: theme.cardBorderWidth,
-            ),
+            borderRadius: isDesktopModal
+                ? BorderRadius.zero
+                : BorderRadius.circular(24),
+            border: isDesktopModal
+                ? null
+                : Border.all(
+                    color: theme.cardBorderColor,
+                    width: theme.cardBorderWidth,
+                  ),
           ),
           child: Material(
             type: MaterialType.transparency,
@@ -1186,17 +1720,19 @@ class _MilestonePosterExportSheetState
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
-                Center(
-                  child: Container(
-                    width: 34,
-                    height: 3.5,
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(99),
-                      color: theme.textSecondary.withValues(alpha: 0.28),
+                if (!isDesktopModal) ...<Widget>[
+                  Center(
+                    child: Container(
+                      width: 34,
+                      height: 3.5,
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(99),
+                        color: theme.textSecondary.withValues(alpha: 0.28),
+                      ),
                     ),
                   ),
-                ),
-                const SizedBox(height: 12),
+                  SizedBox(height: compactHeight ? 8 : 12),
+                ],
                 Row(
                   children: <Widget>[
                     Expanded(
@@ -1268,7 +1804,7 @@ class _MilestonePosterExportSheetState
                               ),
                               const SizedBox(height: 4),
                               Text(
-                                '精选 ${featured.length} / ${widget.nodes.length} 个重要节点 · 离线 Canvas 高清直出，不含回收站与暗室照片',
+                                '精选 ${featured.length} / ${widget.nodes.length} 个重要节点 · 离线高清直出，不含回收站与暗室照片',
                                 maxLines: 2,
                                 overflow: TextOverflow.ellipsis,
                                 style: ThemeTypography.editorialCaptionStyle(
@@ -1329,8 +1865,13 @@ class _MilestonePosterExportSheetState
                                             shape: BoxShape.circle,
                                             color: pack.canvasBase,
                                             border: Border.all(
-                                              color: pack.accent,
-                                              width: 1.2,
+                                              color:
+                                                  pack.canvasBase
+                                                              .computeLuminance() >
+                                                          0.65
+                                                      ? const Color(0x331F1C19)
+                                                      : const Color(0x33FFFFFF),
+                                              width: 0.9,
                                             ),
                                           ),
                                         ),
@@ -1826,12 +2367,8 @@ class MilestonePosterRenderer {
       }
       if (bytes == null || bytes.isEmpty) return null;
 
-      final dir = Directory(
-        '${Directory.systemTemp.path}${Platform.pathSeparator}shared_postcards',
-      );
-      if (!await dir.exists()) {
-        await dir.create(recursive: true);
-      }
+      final dir =
+          await MediaImportService.instance.resolveExportCacheDirectory();
       unawaited(_pruneStaleSharedExports(dir));
       final ts = DateTime.now().millisecondsSinceEpoch;
       final outFile = File(

@@ -10,9 +10,13 @@ $errorClassifierSource = Join-Path $kotlinDir 'ErrorClassifier.kt'
 $storageGateSource = Join-Path $kotlinDir 'StorageMaintenanceGate.kt'
 $vaultDataSource = Join-Path $kotlinDir 'VaultMediaDataSource.kt'
 $vaultPrimitivesSource = Join-Path $kotlinDir 'VaultCryptoPrimitives.kt'
+$vaultCryptoEngineSource = Join-Path $kotlinDir 'VaultCryptoEngine.kt'
+$vaultJournalEngineSource = Join-Path $kotlinDir 'VaultTransferJournalEngine.kt'
 $vaultControllerSource = Join-Path $kotlinDir 'VaultSecurityController.kt'
 $motionParserSource = Join-Path $kotlinDir 'MotionPhotoParser.kt'
 $backupPolicySource = Join-Path $kotlinDir 'BackupArchivePolicy.kt'
+$wye1CryptoSource = Join-Path $kotlinDir 'Wye1CryptoStream.kt'
+$backupEngineSource = Join-Path $kotlinDir 'BackupArchiveEngine.kt'
 $backupSource = Join-Path $kotlinDir 'BackupArchiveController.kt'
 $waxCryptoSource = Join-Path $kotlinDir 'WaxEnvelopeCrypto.kt'
 $waxControllerSource = Join-Path $kotlinDir 'WaxEnvelopeController.kt'
@@ -1275,12 +1279,28 @@ object V90VoiceNoteVaultAndArchiveTest {
 
             // 5. 恶意 user_voice 条目拦截（Zip Slip、伪造头、缺失必需引用）
             val badVoiceArchive = File(bkRoot, "bad_voice_magic.withyou")
+            val badLibBytes = """{"albums":[]}""".toByteArray()
+            val badVoiceBytes = "NOT_AN_M4A_FILE_DATA_PAYLOAD".toByteArray()
+            val badSha256: (ByteArray) -> String = { bytes ->
+                java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(bytes)
+                    .joinToString("") { "%02x".format(it) }
+            }
+            val badManifestBytes = """
+                {
+                  "schemaVersion": 3,
+                  "files": [
+                    {"path": "library_state.json", "size": ${badLibBytes.size}, "sha256": "${badSha256(badLibBytes)}"},
+                    {"path": "user_voice/vn_fake_magic001.m4a", "size": ${badVoiceBytes.size}, "sha256": "${badSha256(badVoiceBytes)}"}
+                  ]
+                }
+            """.trimIndent().toByteArray()
             writeZip(
                 badVoiceArchive,
                 listOf(
-                    "manifest.json" to """{"schemaVersion":3,"files":[]}""".toByteArray(),
-                    "library_state.json" to """{"albums":[]}""".toByteArray(),
-                    "user_voice/vn_fake_magic001.m4a" to "NOT_AN_M4A_FILE_DATA_PAYLOAD".toByteArray(),
+                    "manifest.json" to badManifestBytes,
+                    "library_state.json" to badLibBytes,
+                    "user_voice/vn_fake_magic001.m4a" to badVoiceBytes,
                 ),
             )
             var badMagicCode = ""
@@ -1446,12 +1466,13 @@ object V90VoiceNoteVaultAndArchiveTest {
         run {
             val manifestText = File(repoRoot, "android/app/src/main/AndroidManifest.xml").readText(StandardCharsets.UTF_8)
             assertTrue(
-                "AndroidManifest enforces offline privacy redline + RECORD_AUDIO + microphone required=false",
+                "AndroidManifest enforces V11 privacy redline + RECORD_AUDIO + microphone required=false",
                 manifestText.contains("""android.permission.RECORD_AUDIO""") &&
                     manifestText.contains("""android:name="android.hardware.microphone" android:required="false"""") &&
                     manifestText.contains("""android:allowBackup="false"""") &&
-                    manifestText.contains("""android:name="android.permission.INTERNET" tools:node="remove"""") &&
-                    manifestText.contains("""android:name="android.permission.ACCESS_NETWORK_STATE" tools:node="remove"""") &&
+                    manifestText.contains("""android:usesCleartextTraffic="false"""") &&
+                    manifestText.contains("""android.permission.INTERNET""") &&
+                    manifestText.contains("""android.permission.ACCESS_NETWORK_STATE""") &&
                     manifestText.contains("""android:name="android.permission.FOREGROUND_SERVICE" tools:node="remove""""),
             )
 
@@ -1510,9 +1531,13 @@ object V90VoiceNoteVaultAndArchiveTest {
         $storageGateSource,
         $vaultDataSource,
         $vaultPrimitivesSource,
+        $vaultCryptoEngineSource,
+        $vaultJournalEngineSource,
         $vaultControllerSource,
         $motionParserSource,
         $backupPolicySource,
+        $wye1CryptoSource,
+        $backupEngineSource,
         $backupSource,
         $waxCryptoSource,
         $voiceSupportSource,

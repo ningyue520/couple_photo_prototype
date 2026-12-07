@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -9,13 +10,15 @@ import '../services/diagnostic_log_service.dart';
 import '../services/media_import_service.dart';
 import '../services/memory_interaction_store.dart';
 import '../theme/app_theme.dart';
+import '../theme/app_window_spec.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
-import '../widgets/gallery_modal_sheet.dart';
+import '../widgets/gallery_back_button.dart';
 import '../widgets/gallery_page_route.dart';
 import '../widgets/glass_toast.dart';
 import '../widgets/spring_pressable.dart';
+import '../widgets/theater_bgm_sheet.dart';
 import 'memory_player_page.dart';
 
 /// V8.0 拾光放映室：
@@ -40,11 +43,27 @@ class MomentsTheaterHubPage extends StatefulWidget {
 class _MomentsTheaterHubPageState extends State<MomentsTheaterHubPage> {
   String? _selectedDateKey;
   bool _pickingAudio = false;
+  late Listenable _mergedListenable;
+
+  Listenable _buildMergedListenable() => Listenable.merge(<Listenable>[
+    widget.libraryStore,
+    widget.interactionStore.totalExtraHeartsNotifier,
+  ]);
 
   @override
   void initState() {
     super.initState();
     _selectedDateKey = widget.initialDateKey;
+    _mergedListenable = _buildMergedListenable();
+  }
+
+  @override
+  void didUpdateWidget(covariant MomentsTheaterHubPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.libraryStore, widget.libraryStore) ||
+        !identical(oldWidget.interactionStore, widget.interactionStore)) {
+      _mergedListenable = _buildMergedListenable();
+    }
   }
 
   GalleryThemeId _effectiveThemeId(AlbumLibraryStore store) {
@@ -194,6 +213,7 @@ class _MomentsTheaterHubPageState extends State<MomentsTheaterHubPage> {
         builder: (_) => MemoryPlayerPage(
           album: virtualAlbum,
           store: widget.interactionStore,
+          libraryStore: widget.libraryStore,
         ),
       ),
     );
@@ -212,170 +232,104 @@ class _MomentsTheaterHubPageState extends State<MomentsTheaterHubPage> {
       );
       return;
     }
-    final currentTitle = album.hasCustomBgm
-        ? (album.bgmTitle?.trim().isNotEmpty == true
-            ? album.bgmTitle!.trim()
-            : '专属配乐')
-        : '默认 · 海浪轻语';
 
-    final choice = await showGalleryModalSheet<String>(
+    await showTheaterBgmSheet(
       context: context,
       theme: theme,
-      sheetKey: const Key('theater_hub_bgm_sheet'),
+      libraryStore: widget.libraryStore,
+      albumId: album.albumId,
+      fallbackAlbum: album,
       title: '${album.title} · 剧场配乐',
-      subtitle: '当前：$currentTitle',
-      maxHeightFactor: 0.72,
-      contentPadding: EdgeInsets.zero,
-      builder: (sheetCtx) {
-        return SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              Divider(height: 1, color: theme.dividerColor),
-              ListTile(
-                key: const Key('theater_hub_bgm_pick_btn'),
-                leading: Icon(
-                  Icons.library_music_outlined,
-                  color: theme.accent,
-                ),
-                title: Text(
-                  '选择本地音乐',
-                  style: ThemeTypography.bodyStyle(
-                    color: theme.textPrimary,
-                    fontSize: 14.5,
-                  ),
-                ),
-                subtitle: Text(
-                  '支持 MP3 / M4A / FLAC / WAV 等常见音频',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.metaStyle(
-                    fontSize: 11.5,
-                    color: theme.textSecondary,
-                  ),
-                ),
-                onTap: () => Navigator.of(sheetCtx).pop('pick'),
-              ),
-              Divider(height: 1, color: theme.dividerColor),
-              ListTile(
-                key: const Key('theater_hub_bgm_clear_btn'),
-                leading: Icon(
-                  Icons.waves_rounded,
-                  color: album.hasCustomBgm
-                      ? theme.accent
-                      : theme.textSecondary,
-                ),
-                title: Text(
-                  '恢复默认海浪音',
-                  style: ThemeTypography.bodyStyle(
-                    color: album.hasCustomBgm
-                        ? theme.textPrimary
-                        : theme.textSecondary,
-                    fontSize: 14.5,
-                  ),
-                ),
-                trailing: album.hasCustomBgm
-                    ? null
-                    : Text(
-                        '使用中',
-                        style: ThemeTypography.metaStyle(
-                          fontSize: 11.5,
-                          color: theme.textSecondary,
-                        ),
-                      ),
-                onTap: () => Navigator.of(sheetCtx).pop('clear'),
-              ),
-              const SizedBox(height: 8),
-            ],
-          ),
-        );
-      },
-    );
-
-    if (!mounted || choice == null) return;
-    if (choice == 'pick') {
-      if (_pickingAudio) return;
-      setState(() => _pickingAudio = true);
-      try {
-        final res = await MediaImportService.instance.pickAudio();
-        final pickedPath = res.path;
-        if (!mounted) {
+      sheetKey: const Key('theater_hub_bgm_sheet'),
+      pickButtonKey: const Key('theater_hub_bgm_pick_btn'),
+      resetButtonKey: const Key('theater_hub_bgm_clear_btn'),
+      showResetWhenDefault: true,
+      onPickAudio: () async {
+        if (_pickingAudio) return false;
+        setState(() => _pickingAudio = true);
+        try {
+          final res = await MediaImportService.instance.pickAudio();
+          final pickedPath = res.path;
+          if (!mounted) {
+            if (res.status == AudioPickStatus.success &&
+                pickedPath != null &&
+                pickedPath.isNotEmpty &&
+                !widget.libraryStore.containsMediaPath(pickedPath)) {
+              unawaited(MediaImportService.instance.deleteLocalFile(pickedPath));
+            }
+            return false;
+          }
+          if (res.status == AudioPickStatus.cancelled) return false;
           if (res.status == AudioPickStatus.success &&
               pickedPath != null &&
-              pickedPath.isNotEmpty &&
-              !widget.libraryStore.containsMediaPath(pickedPath)) {
-            unawaited(MediaImportService.instance.deleteLocalFile(pickedPath));
-          }
-          return;
-        }
-        if (res.status == AudioPickStatus.cancelled) return;
-        if (res.status == AudioPickStatus.success &&
-            pickedPath != null &&
-            pickedPath.isNotEmpty) {
-          if (widget.libraryStore.albumById(album.albumId) == null) {
-            if (!widget.libraryStore.containsMediaPath(pickedPath)) {
-              unawaited(
-                MediaImportService.instance.deleteLocalFile(pickedPath),
-              );
+              pickedPath.isNotEmpty) {
+            if (widget.libraryStore.albumById(album.albumId) == null) {
+              if (!widget.libraryStore.containsMediaPath(pickedPath)) {
+                unawaited(
+                  MediaImportService.instance.deleteLocalFile(pickedPath),
+                );
+              }
+              return true;
             }
-            return;
+            final title = res.title?.trim().isNotEmpty == true
+                ? res.title!.trim()
+                : '专属配乐';
+            widget.libraryStore.updateAlbum(
+              albumId: album.albumId,
+              bgmPath: pickedPath,
+              bgmTitle: title,
+            );
+            V3HapticsBridge.trigger('heart_bloom');
+            GlassToast.show(
+              context,
+              '已设置剧场配乐 · $title',
+              theme: theme,
+              icon: Icons.music_note_rounded,
+            );
+            return true;
+          } else {
+            GlassToast.show(
+              context,
+              DiagnosticLogService.describeStructuredError(res.errorCode),
+              theme: theme,
+              icon: Icons.error_outline_rounded,
+            );
+            return false;
           }
-          final title = res.title?.trim().isNotEmpty == true
-              ? res.title!.trim()
-              : '专属配乐';
+        } finally {
+          if (mounted) {
+            setState(() => _pickingAudio = false);
+          } else {
+            _pickingAudio = false;
+          }
+        }
+      },
+      onResetToDefault: () async {
+        final latestAlbum = widget.libraryStore.albumById(album.albumId);
+        if (latestAlbum != null && latestAlbum.hasCustomBgm) {
           widget.libraryStore.updateAlbum(
             albumId: album.albumId,
-            bgmPath: pickedPath,
-            bgmTitle: title,
+            clearBgm: true,
           );
-          V3HapticsBridge.trigger('heart_bloom');
-          GlassToast.show(
-            context,
-            '已设置剧场配乐 · $title',
-            theme: theme,
-            icon: Icons.music_note_rounded,
-          );
-        } else {
-          GlassToast.show(
-            context,
-            DiagnosticLogService.describeStructuredError(res.errorCode),
-            theme: theme,
-            icon: Icons.error_outline_rounded,
-          );
+          V3HapticsBridge.trigger('light_tap');
+          if (mounted) {
+            GlassToast.show(
+              context,
+              '已恢复默认海浪音',
+              theme: theme,
+              icon: Icons.waves_rounded,
+            );
+          }
         }
-      } finally {
-        if (mounted) {
-          setState(() => _pickingAudio = false);
-        } else {
-          _pickingAudio = false;
-        }
-      }
-    } else if (choice == 'clear') {
-      final latestAlbum = widget.libraryStore.albumById(album.albumId);
-      if (latestAlbum != null && latestAlbum.hasCustomBgm) {
-        widget.libraryStore.updateAlbum(
-          albumId: album.albumId,
-          clearBgm: true,
-        );
-        V3HapticsBridge.trigger('light_tap');
-        GlassToast.show(
-          context,
-          '已恢复默认海浪音',
-          theme: theme,
-          icon: Icons.waves_rounded,
-        );
-      }
-    }
+        return true;
+      },
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
-      animation: Listenable.merge(<Listenable>[
-        widget.libraryStore,
-        widget.interactionStore.totalExtraHeartsNotifier,
-      ]),
+      animation: _mergedListenable,
       builder: (context, _) {
         final store = widget.libraryStore;
         final themeId = _effectiveThemeId(store);
@@ -383,10 +337,53 @@ class _MomentsTheaterHubPageState extends State<MomentsTheaterHubPage> {
           themeId: themeId,
           ambientTintEnabled: false,
         );
-        final screenWidth = MediaQuery.sizeOf(context).width;
+        final spec = AppWindowSpec.of(context);
+        final screenWidth = spec.width;
         final dpr = MediaQuery.devicePixelRatioOf(context);
         final safeBottom = MediaQuery.paddingOf(context).bottom;
-        final double hPad = screenWidth <= 345 ? 16.0 : 20.0;
+        final bool isTablet = spec.isTabletDevice && !spec.isPhoneLayout;
+        final bool isWideRowHero = spec.useLeftNavRail || spec.useCompactSplit;
+        final bool useGridAlbums = isTablet || spec.isPhoneLandscape;
+        final double hPad = isTablet
+            ? spec.horizontalPadding
+            : (screenWidth <= 345 ? 16.0 : 20.0);
+        final double stageMaxWidth = spec.contentMaxWidth;
+        final double effectiveStageWidth = stageMaxWidth.isFinite
+            ? math.min(screenWidth, stageMaxWidth)
+            : screenWidth;
+        final double stageSideMargin =
+            (isTablet &&
+                stageMaxWidth.isFinite &&
+                screenWidth > stageMaxWidth)
+            ? (screenWidth - stageMaxWidth) * 0.5 + hPad
+            : hPad;
+        final double innerStageWidth = math.max(
+          240.0,
+          effectiveStageWidth - hPad * 2,
+        );
+        final int albumGridColumns = spec.gridColumnsForWidth(
+          innerStageWidth,
+          targetTileWidth: spec.isPhoneLandscape ? 235.0 : 295.0,
+          minCols: 2,
+          maxCols: 4,
+        );
+        const double albumGridSpacing = 12.0;
+        final double albumGridCellWidth =
+            (innerStageWidth - albumGridSpacing * (albumGridColumns - 1)) /
+            albumGridColumns;
+        final double textScale = MediaQuery.textScalerOf(
+          context,
+        ).scale(1.0).clamp(1.0, 1.25);
+
+        Widget wrapStage(Widget child) {
+          if (!isTablet || !stageMaxWidth.isFinite) return child;
+          return Center(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: stageMaxWidth),
+              child: child,
+            ),
+          );
+        }
 
         final albums = store.albums;
         final allEntries = store.allPhotoEntries();
@@ -431,189 +428,390 @@ class _MomentsTheaterHubPageState extends State<MomentsTheaterHubPage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: <Widget>[
-                  Padding(
-                    padding: EdgeInsets.fromLTRB(hPad - 4, 8, hPad, 10),
-                    child: Row(
-                      children: <Widget>[
-                        Semantics(
-                          button: true,
-                          label: '返回',
-                          child: SpringPressable(
+                  wrapStage(
+                    Padding(
+                      padding: EdgeInsets.fromLTRB(
+                        math.max(8.0, hPad - 5.0),
+                        6,
+                        hPad,
+                        8,
+                      ),
+                      child: Row(
+                        children: <Widget>[
+                          GalleryBackButton(
                             key: const Key('theater_hub_back_btn'),
-                            onTap: () => Navigator.of(context).pop(),
-                            borderRadius: 999,
-                            rippleColor: theme.accent,
-                            child: Container(
-                              width: 36,
-                              height: 36,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                color: theme.cardSurfaceBg,
-                                border: Border.all(
-                                  color: theme.cardBorderColor,
-                                  width: theme.cardBorderWidth,
+                            theme: theme,
+                            onTap: () {
+                              if (ModalRoute.of(context)?.isCurrent == true) {
+                                Navigator.of(context).pop();
+                              }
+                            },
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                Text(
+                                  '拾光放映室',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.titleStyle(
+                                    color: theme.textPrimary,
+                                    fontSize: 20,
+                                    letterSpacing:
+                                        theme.pack.titleLetterSpacing * 0.6,
+                                  ),
                                 ),
-                              ),
-                              child: Icon(
-                                Icons.arrow_back_ios_new_rounded,
-                                size: 16,
-                                color: theme.textPrimary,
-                              ),
+                                const SizedBox(height: 1),
+                                Text(
+                                  '宽银幕、梦境与拍立得 · 随时配乐重温',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.metaStyle(
+                                    color: theme.textSecondary,
+                                    fontSize: 11.5,
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            mainAxisSize: MainAxisSize.min,
-                            children: <Widget>[
-                              Text(
-                                '拾光放映室',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: ThemeTypography.titleStyle(
-                                  color: theme.textPrimary,
-                                  fontSize: 20,
-                                  letterSpacing:
-                                      theme.pack.titleLetterSpacing * 0.6,
-                                ),
-                              ),
-                              const SizedBox(height: 1),
-                              Text(
-                                '宽银幕、梦境与拍立得 · 随时配乐重温',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: ThemeTypography.metaStyle(
-                                  color: theme.textSecondary,
-                                  fontSize: 11.5,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
                   Expanded(
                     child: CustomScrollView(
+                      scrollCacheExtent: spec.scrollCacheExtentSpec,
                       physics: const BouncingScrollPhysics(
                         parent: AlwaysScrollableScrollPhysics(),
                       ),
                       slivers: <Widget>[
                         SliverToBoxAdapter(
-                          child: Padding(
-                            padding: EdgeInsets.fromLTRB(hPad, 4, hPad, 10),
-                            child: _buildSectionLabel('主题放映', theme),
-                          ),
-                        ),
-                        SliverToBoxAdapter(
-                          child: Padding(
-                            padding: EdgeInsets.symmetric(horizontal: hPad),
-                            child: Column(
-                              children: <Widget>[
-                                Row(
-                                  children: <Widget>[
-                                    Expanded(
-                                      child: _TheaterQuickCard(
-                                        cardKey: const Key(
-                                          'theater_hub_hearts_card',
-                                        ),
-                                        icon: Icons.favorite_outline_rounded,
-                                        title: '心动精选',
-                                        subtitle: heartEntries.isEmpty
-                                            ? '双指点亮心仪瞬间'
-                                            : '${heartEntries.length} 帧高光回忆',
-                                        enabled: heartEntries.isNotEmpty,
-                                        theme: theme,
-                                        onTap: () => _openVirtualPlayer(
-                                          virtualId: 'virtual_theater_hearts',
-                                          title: '心动精选',
-                                          date:
-                                              '${today.year}.${today.month.toString().padLeft(2, '0')}.${today.day.toString().padLeft(2, '0')}',
-                                          subtitle:
-                                              '共 ${heartEntries.length} 帧心动高光',
-                                          closingLine: '每一颗心动，都是反复爱上你的瞬间',
-                                          entries: heartEntries,
-                                          theme: theme,
-                                          emptyMessage: '还没有心动照片，在看图页双击即可点亮心动',
-                                        ),
-                                      ),
-                                    ),
-                                    const SizedBox(width: 10),
-                                    Expanded(
-                                      child: _TheaterQuickCard(
-                                        cardKey: const Key(
-                                          'theater_hub_on_this_day_card',
-                                        ),
-                                        icon: Icons.auto_awesome_outlined,
-                                        title: '往年今日',
-                                        subtitle: onThisDayEntries.isEmpty
-                                            ? '今天暂无往年记录'
-                                            : '${onThisDayEntries.length} 帧同年同日',
-                                        enabled: onThisDayEntries.isNotEmpty,
-                                        theme: theme,
-                                        onTap: () => _openVirtualPlayer(
-                                          virtualId:
-                                              'virtual_theater_on_this_day',
-                                          title: capsule?.title ?? '往年今日',
-                                          date: capsule?.dateKey ??
-                                              '${today.year}.${today.month.toString().padLeft(2, '0')}.${today.day.toString().padLeft(2, '0')}',
-                                          subtitle:
-                                              capsule?.subtitle ?? '穿越时光的同日回响',
-                                          closingLine: '年年今日，相伴如初',
-                                          entries: onThisDayEntries,
-                                          theme: theme,
-                                          emptyMessage: '今天暂时没有往年今日的照片记录',
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                                const SizedBox(height: 10),
-                                _buildDatePlaybackCard(
-                                  theme: theme,
-                                  sortedDates: sortedDates,
-                                  activeDateKey: activeDateKey,
-                                  dayEntries: selectedDayEntries,
-                                ),
-                              ],
+                          child: wrapStage(
+                            Padding(
+                              padding: EdgeInsets.fromLTRB(hPad, 4, hPad, 10),
+                              child: _buildSectionLabel('主题放映', theme),
                             ),
                           ),
                         ),
                         SliverToBoxAdapter(
-                          child: Padding(
-                            padding: EdgeInsets.fromLTRB(hPad, 20, hPad, 10),
-                            child: _buildSectionLabel(
-                              '按相册放映与配乐（${albums.length}）',
-                              theme,
+                          child: wrapStage(
+                            Padding(
+                              padding: EdgeInsets.symmetric(horizontal: hPad),
+                              child: isWideRowHero
+                                  ? IntrinsicHeight(
+                                      child: Row(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.stretch,
+                                        children: <Widget>[
+                                          Expanded(
+                                            flex: 11,
+                                            child: Row(
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.stretch,
+                                              children: <Widget>[
+                                                Expanded(
+                                                  child: _TheaterQuickCard(
+                                                    cardKey: const Key(
+                                                      'theater_hub_hearts_card',
+                                                    ),
+                                                    icon: Icons
+                                                        .favorite_outline_rounded,
+                                                    title: '心动精选',
+                                                    subtitle: heartEntries.isEmpty
+                                                        ? '双击点亮心仪瞬间'
+                                                        : '${heartEntries.length} 帧高光回忆',
+                                                    enabled:
+                                                        heartEntries.isNotEmpty,
+                                                    theme: theme,
+                                                    expandedLayout: isTablet,
+                                                    onTap: () =>
+                                                        _openVirtualPlayer(
+                                                      virtualId:
+                                                          'virtual_theater_hearts',
+                                                      title: '心动精选',
+                                                      date:
+                                                          '${today.year}.${today.month.toString().padLeft(2, '0')}.${today.day.toString().padLeft(2, '0')}',
+                                                      subtitle:
+                                                          '共 ${heartEntries.length} 帧心动高光',
+                                                      closingLine:
+                                                          '每一颗心动，都是反复爱上你的瞬间',
+                                                      entries: heartEntries,
+                                                      theme: theme,
+                                                      emptyMessage:
+                                                          '还没有心动照片，在看图页双击即可点亮心动',
+                                                    ),
+                                                  ),
+                                                ),
+                                                const SizedBox(width: 12),
+                                                Expanded(
+                                                  child: _TheaterQuickCard(
+                                                    cardKey: const Key(
+                                                      'theater_hub_on_this_day_card',
+                                                    ),
+                                                    icon: Icons
+                                                        .auto_awesome_outlined,
+                                                    title: '往年今日',
+                                                    subtitle:
+                                                        onThisDayEntries.isEmpty
+                                                            ? '今天暂无往年记录'
+                                                            : '${onThisDayEntries.length} 帧同年同日',
+                                                    enabled: onThisDayEntries
+                                                        .isNotEmpty,
+                                                    theme: theme,
+                                                    expandedLayout: isTablet,
+                                                    onTap: () =>
+                                                        _openVirtualPlayer(
+                                                      virtualId:
+                                                          'virtual_theater_on_this_day',
+                                                      title:
+                                                          capsule?.title ??
+                                                          '往年今日',
+                                                      date:
+                                                          capsule?.dateKey ??
+                                                          '${today.year}.${today.month.toString().padLeft(2, '0')}.${today.day.toString().padLeft(2, '0')}',
+                                                      subtitle:
+                                                          capsule?.subtitle ??
+                                                          '穿越时光的同日回响',
+                                                      closingLine:
+                                                          '年年今日，相伴如初',
+                                                      entries: onThisDayEntries,
+                                                      theme: theme,
+                                                      emptyMessage:
+                                                          '今天暂时没有往年今日的照片记录',
+                                                    ),
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                          const SizedBox(width: 12),
+                                          Expanded(
+                                            flex: 12,
+                                            child: _buildDatePlaybackCard(
+                                              theme: theme,
+                                              sortedDates: sortedDates,
+                                              activeDateKey: activeDateKey,
+                                              dayEntries: selectedDayEntries,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    )
+                                  : Column(
+                                      children: <Widget>[
+                                        IntrinsicHeight(
+                                          child: Row(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.stretch,
+                                            children: <Widget>[
+                                              Expanded(
+                                                child: _TheaterQuickCard(
+                                                  cardKey: const Key(
+                                                    'theater_hub_hearts_card',
+                                                  ),
+                                                  icon: Icons
+                                                      .favorite_outline_rounded,
+                                                  title: '心动精选',
+                                                  subtitle: heartEntries.isEmpty
+                                                      ? '双击点亮心仪瞬间'
+                                                      : '${heartEntries.length} 帧高光回忆',
+                                                  enabled:
+                                                      heartEntries.isNotEmpty,
+                                                  theme: theme,
+                                                  expandedLayout: isTablet,
+                                                  onTap: () => _openVirtualPlayer(
+                                                    virtualId:
+                                                        'virtual_theater_hearts',
+                                                    title: '心动精选',
+                                                    date:
+                                                        '${today.year}.${today.month.toString().padLeft(2, '0')}.${today.day.toString().padLeft(2, '0')}',
+                                                    subtitle:
+                                                        '共 ${heartEntries.length} 帧心动高光',
+                                                    closingLine:
+                                                        '每一颗心动，都是反复爱上你的瞬间',
+                                                    entries: heartEntries,
+                                                    theme: theme,
+                                                    emptyMessage:
+                                                        '还没有心动照片，在看图页双击即可点亮心动',
+                                                  ),
+                                                ),
+                                              ),
+                                              SizedBox(
+                                                width: isTablet ? 12 : 10,
+                                              ),
+                                              Expanded(
+                                                child: _TheaterQuickCard(
+                                                  cardKey: const Key(
+                                                    'theater_hub_on_this_day_card',
+                                                  ),
+                                                  icon: Icons
+                                                      .auto_awesome_outlined,
+                                                  title: '往年今日',
+                                                  subtitle:
+                                                      onThisDayEntries.isEmpty
+                                                          ? '今天暂无往年记录'
+                                                          : '${onThisDayEntries.length} 帧同年同日',
+                                                  enabled: onThisDayEntries
+                                                      .isNotEmpty,
+                                                  theme: theme,
+                                                  expandedLayout: isTablet,
+                                                  onTap: () => _openVirtualPlayer(
+                                                    virtualId:
+                                                        'virtual_theater_on_this_day',
+                                                    title:
+                                                        capsule?.title ??
+                                                        '往年今日',
+                                                    date:
+                                                        capsule?.dateKey ??
+                                                        '${today.year}.${today.month.toString().padLeft(2, '0')}.${today.day.toString().padLeft(2, '0')}',
+                                                    subtitle:
+                                                        capsule?.subtitle ??
+                                                        '穿越时光的同日回响',
+                                                    closingLine: '年年今日，相伴如初',
+                                                    entries: onThisDayEntries,
+                                                    theme: theme,
+                                                    emptyMessage:
+                                                        '今天暂时没有往年今日的照片记录',
+                                                  ),
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                        SizedBox(height: isTablet ? 12 : 10),
+                                        _buildDatePlaybackCard(
+                                          theme: theme,
+                                          sortedDates: sortedDates,
+                                          activeDateKey: activeDateKey,
+                                          dayEntries: selectedDayEntries,
+                                        ),
+                                      ],
+                                    ),
+                            ),
+                          ),
+                        ),
+                        SliverToBoxAdapter(
+                          child: wrapStage(
+                            Padding(
+                              padding: EdgeInsets.fromLTRB(hPad, 20, hPad, 10),
+                              child: _buildSectionLabel(
+                                '按相册放映与配乐（${albums.length}）',
+                                theme,
+                              ),
                             ),
                           ),
                         ),
                         if (albums.isEmpty)
                           SliverToBoxAdapter(
-                            child: Padding(
-                              padding: EdgeInsets.symmetric(horizontal: hPad),
-                              child: Container(
-                                padding: const EdgeInsets.all(20),
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(
-                                    theme.cardRadius,
-                                  ),
-                                  color: theme.cardSurfaceBg,
-                                  border: Border.all(
-                                    color: theme.cardBorderColor,
-                                    width: theme.cardBorderWidth,
+                            child: wrapStage(
+                              Padding(
+                                padding: EdgeInsets.symmetric(horizontal: hPad),
+                                child: Center(
+                                  child: ConstrainedBox(
+                                    constraints: const BoxConstraints(
+                                      maxWidth: 420,
+                                    ),
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 24,
+                                        vertical: 26,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        borderRadius: BorderRadius.circular(
+                                          theme.cardRadius,
+                                        ),
+                                        color: theme.cardSurfaceBg,
+                                        border: Border.all(
+                                          color: theme.cardBorderColor,
+                                          width: theme.cardBorderWidth,
+                                        ),
+                                      ),
+                                      child: Column(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: <Widget>[
+                                          Container(
+                                            width: 48,
+                                            height: 48,
+                                            decoration: BoxDecoration(
+                                              shape: BoxShape.circle,
+                                              color: theme.accent.withValues(
+                                                alpha: theme.isLight
+                                                    ? 0.12
+                                                    : 0.20,
+                                              ),
+                                            ),
+                                            child: Icon(
+                                              Icons.movie_filter_outlined,
+                                              size: 22,
+                                              color: theme.accent,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 12),
+                                          Text(
+                                            '还没有可放映的相册',
+                                            style: ThemeTypography.bodyStyle(
+                                              color: theme.textPrimary,
+                                              fontSize: 15,
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 6),
+                                          Text(
+                                            '去首页新建或导入照片后，即可在此配置专属配乐并沉浸放映。',
+                                            textAlign: TextAlign.center,
+                                            style: ThemeTypography.metaStyle(
+                                              color: theme.textSecondary,
+                                              fontSize: 12.2,
+                                              height: 1.5,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
                                   ),
                                 ),
-                                child: Text(
-                                  '还没有可放映的相册，去首页新建或导入照片后即可在此配乐放映。',
-                                  textAlign: TextAlign.center,
-                                  style: ThemeTypography.metaStyle(
-                                    color: theme.textSecondary,
-                                    fontSize: 12.5,
-                                  ),
-                                ),
+                              ),
+                            ),
+                          )
+                        else if (useGridAlbums)
+                          SliverPadding(
+                            padding: EdgeInsets.symmetric(
+                              horizontal: stageSideMargin,
+                            ),
+                            sliver: SliverGrid(
+                              key: const Key('theater_hub_tablet_album_grid'),
+                              gridDelegate:
+                                  SliverGridDelegateWithFixedCrossAxisCount(
+                                crossAxisCount: albumGridColumns,
+                                crossAxisSpacing: albumGridSpacing,
+                                mainAxisSpacing: albumGridSpacing,
+                                mainAxisExtent:
+                                    (albumGridCellWidth *
+                                            (spec.isCompactHeight ? 0.50 : 0.56))
+                                        .clamp(
+                                          spec.isCompactHeight ? 92.0 : 112.0,
+                                          spec.isCompactHeight ? 136.0 : 184.0,
+                                        ) +
+                                    (78.0 * textScale).ceilToDouble(),
+                              ),
+                              delegate: SliverChildBuilderDelegate(
+                                (context, index) {
+                                  final album = albums[index];
+                                  return _TheaterAlbumGridCard(
+                                    album: album,
+                                    theme: theme,
+                                    cellWidth: albumGridCellWidth,
+                                    dpr: dpr,
+                                    onPlay: () =>
+                                        _openAlbumPlayer(album, theme),
+                                    onConfigureBgm: () =>
+                                        _showAlbumBgmSheet(album, theme),
+                                  );
+                                },
+                                childCount: albums.length,
                               ),
                             ),
                           )
@@ -752,10 +950,9 @@ class _MomentsTheaterHubPageState extends State<MomentsTheaterHubPage> {
                 borderRadius: 999,
                 rippleColor: theme.accent,
                 child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 6.5,
-                  ),
+                  height: 32,
+                  alignment: Alignment.center,
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
                   decoration: BoxDecoration(
                     borderRadius: BorderRadius.circular(999),
                     color: dayEntries.isNotEmpty
@@ -778,52 +975,67 @@ class _MomentsTheaterHubPageState extends State<MomentsTheaterHubPage> {
           ),
           if (visibleDates.isNotEmpty) ...<Widget>[
             const SizedBox(height: 11),
-            SizedBox(
-              height: 30,
-              child: ListView.separated(
-                scrollDirection: Axis.horizontal,
-                physics: const BouncingScrollPhysics(),
-                itemCount: visibleDates.length,
-                separatorBuilder: (_, _) => const SizedBox(width: 6),
-                itemBuilder: (context, index) {
-                  final dateKey = visibleDates[index];
-                  final selected = dateKey == activeDateKey;
-                  return SpringPressable(
-                    onTap: () {
-                      V3HapticsBridge.trigger('light_tap');
-                      setState(() => _selectedDateKey = dateKey);
-                    },
-                    borderRadius: 999,
-                    rippleColor: theme.accent,
-                    child: Container(
-                      alignment: Alignment.center,
-                      padding: const EdgeInsets.symmetric(horizontal: 10),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(999),
-                        color: selected
-                            ? theme.accent.withValues(
-                                alpha: theme.isLight ? 0.14 : 0.24,
-                              )
-                            : theme.surfaceSecondary.withValues(alpha: 0.72),
-                        border: Border.all(
-                          color: selected
-                              ? theme.accent.withValues(alpha: 0.55)
-                              : theme.cardBorderColor,
-                          width: theme.cardBorderWidth,
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              physics: const BouncingScrollPhysics(),
+              child: Row(
+                children: <Widget>[
+                  for (int index = 0; index < visibleDates.length; index++) ...<Widget>[
+                    if (index > 0) const SizedBox(width: 6),
+                    () {
+                      final dateKey = visibleDates[index];
+                      final selected = dateKey == activeDateKey;
+                      return SpringPressable(
+                        onTap: () {
+                          V3HapticsBridge.trigger('light_tap');
+                          setState(() => _selectedDateKey = dateKey);
+                        },
+                        borderRadius: 999,
+                        rippleColor: theme.accent,
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(minHeight: 30),
+                          child: Container(
+                            alignment: Alignment.center,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 5,
+                            ),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(999),
+                              color: selected
+                                  ? theme.accent.withValues(
+                                      alpha: theme.isLight ? 0.14 : 0.24,
+                                    )
+                                  : theme.surfaceSecondary.withValues(
+                                      alpha: 0.72,
+                                    ),
+                              border: Border.all(
+                                color: selected
+                                    ? theme.accent.withValues(alpha: 0.55)
+                                    : theme.cardBorderColor,
+                                width: theme.cardBorderWidth,
+                              ),
+                            ),
+                            child: Text(
+                              dateKey,
+                              style: ThemeTypography.metaStyle(
+                                color: selected
+                                    ? theme.accent
+                                    : theme.textSecondary,
+                                fontSize: 11.2,
+                                fontWeight: selected
+                                    ? FontWeight.w600
+                                    : FontWeight.w400,
+                              ).copyWith(
+                                fontFeatures: ThemeTypography.tabularFigures,
+                              ),
+                            ),
+                          ),
                         ),
-                      ),
-                      child: Text(
-                        dateKey,
-                        style: ThemeTypography.metaStyle(
-                          color: selected ? theme.accent : theme.textSecondary,
-                          fontSize: 11.2,
-                          fontWeight:
-                              selected ? FontWeight.w600 : FontWeight.w400,
-                        ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
-                      ),
-                    ),
-                  );
-                },
+                      );
+                    }(),
+                  ],
+                ],
               ),
             ),
           ],
@@ -842,6 +1054,7 @@ class _TheaterQuickCard extends StatelessWidget {
     required this.enabled,
     required this.theme,
     required this.onTap,
+    this.expandedLayout = false,
   });
 
   final Key cardKey;
@@ -851,6 +1064,7 @@ class _TheaterQuickCard extends StatelessWidget {
   final bool enabled;
   final AdaptivePhotoTheme theme;
   final VoidCallback onTap;
+  final bool expandedLayout;
 
   @override
   Widget build(BuildContext context) {
@@ -861,7 +1075,9 @@ class _TheaterQuickCard extends StatelessWidget {
       pressedScale: 0.98,
       rippleColor: theme.accent,
       child: Container(
-        padding: const EdgeInsets.fromLTRB(13, 13, 13, 13),
+        padding: expandedLayout
+            ? const EdgeInsets.fromLTRB(16, 15, 16, 15)
+            : const EdgeInsets.fromLTRB(13, 13, 13, 13),
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(theme.cardRadius - 4),
           color: theme.cardSurfaceBg,
@@ -872,13 +1088,13 @@ class _TheaterQuickCard extends StatelessWidget {
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: <Widget>[
             Row(
               children: <Widget>[
                 Container(
-                  width: 30,
-                  height: 30,
+                  width: expandedLayout ? 34 : 30,
+                  height: expandedLayout ? 34 : 30,
                   decoration: BoxDecoration(
                     shape: BoxShape.circle,
                     color: theme.accent.withValues(
@@ -889,7 +1105,7 @@ class _TheaterQuickCard extends StatelessWidget {
                   ),
                   child: Icon(
                     icon,
-                    size: 16,
+                    size: expandedLayout ? 17 : 16,
                     color: enabled ? theme.accent : theme.textSecondary,
                   ),
                 ),
@@ -901,29 +1117,250 @@ class _TheaterQuickCard extends StatelessWidget {
                 ),
               ],
             ),
-            const SizedBox(height: 10),
-            Text(
-              title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: ThemeTypography.bodyStyle(
-                color: theme.textPrimary,
-                fontSize: 14,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-            const SizedBox(height: 2),
-            Text(
-              subtitle,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: ThemeTypography.metaStyle(
-                color: theme.textSecondary,
-                fontSize: 11.2,
-              ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+            SizedBox(height: expandedLayout ? 12 : 10),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.bodyStyle(
+                    color: theme.textPrimary,
+                    fontSize: expandedLayout ? 14.5 : 14,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  subtitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.metaStyle(
+                    color: theme.textSecondary,
+                    fontSize: 11.2,
+                  ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+                ),
+              ],
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+class _TheaterAlbumGridCard extends StatelessWidget {
+  const _TheaterAlbumGridCard({
+    required this.album,
+    required this.theme,
+    required this.cellWidth,
+    required this.dpr,
+    required this.onPlay,
+    required this.onConfigureBgm,
+  });
+
+  final AlbumModel album;
+  final AdaptivePhotoTheme theme;
+  final double cellWidth;
+  final double dpr;
+  final VoidCallback onPlay;
+  final VoidCallback onConfigureBgm;
+
+  @override
+  Widget build(BuildContext context) {
+    final cover = album.coverPhotoOrNull;
+    final bgmLabel = album.hasCustomBgm
+        ? (album.bgmTitle?.trim().isNotEmpty == true
+            ? album.bgmTitle!.trim()
+            : '专属配乐')
+        : '默认 · 海浪轻语';
+
+    return Container(
+      key: ValueKey<String>('theater_album_tile_${album.albumId}'),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(theme.cardRadius - 2),
+        color: theme.cardSurfaceBg,
+        border: Border.all(
+          color: theme.cardBorderColor,
+          width: theme.cardBorderWidth,
+        ),
+        boxShadow: theme.opticalCardShadows(compact: true, elevation: 0.7),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Expanded(
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: onPlay,
+              child: Stack(
+                fit: StackFit.expand,
+                children: <Widget>[
+                  if (cover != null)
+                    Image(
+                      image: PhotoImageProviders.stillForTier(
+                        cover.assetPath,
+                        tier: PhotoDecodeTier.editorialCard,
+                        logicalScreenWidth: cellWidth,
+                        devicePixelRatio: dpr,
+                        isAnimated: cover.isAnimatedImage,
+                        sha256: cover.sha256,
+                      ),
+                      fit: BoxFit.cover,
+                      alignment: cover.smartAlignment,
+                      gaplessPlayback: true,
+                      errorBuilder: (_, _, _) => ColoredBox(
+                        color: theme.surfaceSecondary,
+                        child: Icon(
+                          Icons.photo_album_outlined,
+                          size: 26,
+                          color: theme.textSecondary,
+                        ),
+                      ),
+                    )
+                  else
+                    ColoredBox(
+                      color: theme.surfaceSecondary,
+                      child: Icon(
+                        Icons.photo_album_outlined,
+                        size: 26,
+                        color: theme.textSecondary,
+                      ),
+                    ),
+                  Positioned(
+                    left: 8,
+                    bottom: 8,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(999),
+                        color: AppTheme.warmScrimDark.withValues(alpha: 0.62),
+                      ),
+                      child: Text(
+                        '${album.photos.length} 帧',
+                        style: ThemeTypography.metaStyle(
+                          color: Colors.white,
+                          fontSize: 10.2,
+                          fontWeight: FontWeight.w500,
+                        ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          MediaQuery.withClampedTextScaling(
+            maxScaleFactor: 1.25,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 10, 12, 11),
+              child: Row(
+                children: <Widget>[
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Text(
+                          album.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: ThemeTypography.bodyStyle(
+                            color: theme.textPrimary,
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          bgmLabel,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: ThemeTypography.metaStyle(
+                            color: theme.textSecondary,
+                            fontSize: 11.2,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Semantics(
+                    button: true,
+                    label: '配置「${album.title}」剧场配乐',
+                    child: SpringPressable(
+                      key: ValueKey<String>(
+                        'theater_album_bgm_${album.albumId}',
+                      ),
+                      onTap: onConfigureBgm,
+                      borderRadius: 999,
+                      rippleColor: theme.accent,
+                      child: Container(
+                        width: 32,
+                        height: 32,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: theme.surfaceSecondary,
+                          border: Border.all(
+                            color: theme.cardBorderColor,
+                            width: theme.cardBorderWidth,
+                          ),
+                        ),
+                        child: Icon(
+                          Icons.music_note_rounded,
+                          size: 15,
+                          color: album.hasCustomBgm
+                              ? theme.accent
+                              : theme.textSecondary,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Semantics(
+                    button: true,
+                    label: '放映「${album.title}」',
+                    child: SpringPressable(
+                      key: ValueKey<String>(
+                        'theater_album_play_${album.albumId}',
+                      ),
+                      onTap: onPlay,
+                      borderRadius: 999,
+                      rippleColor: theme.accent,
+                      child: Container(
+                        height: 32,
+                        alignment: Alignment.center,
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(999),
+                          color: album.photos.isNotEmpty
+                              ? theme.controlActiveBg
+                              : theme.surfaceSecondary,
+                        ),
+                        child: Text(
+                          '放映',
+                          style: ThemeTypography.metaStyle(
+                            color: album.photos.isNotEmpty
+                                ? theme.controlActiveFg
+                                : theme.textSecondary,
+                            fontSize: 11.8,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -955,36 +1392,52 @@ class _TheaterAlbumTile extends StatelessWidget {
             : '专属配乐')
         : '默认 · 海浪轻语';
 
-    return Container(
+    return SpringPressable(
       key: ValueKey<String>('theater_album_tile_${album.albumId}'),
-      padding: const EdgeInsets.fromLTRB(11, 11, 11, 11),
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(theme.cardRadius - 4),
-        color: theme.cardSurfaceBg,
-        border: Border.all(
-          color: theme.cardBorderColor,
-          width: theme.cardBorderWidth,
+      onTap: onPlay,
+      borderRadius: theme.cardRadius - 4,
+      pressedScale: 0.985,
+      rippleColor: theme.accent,
+      child: Container(
+        padding: const EdgeInsets.fromLTRB(11, 11, 11, 11),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(theme.cardRadius - 4),
+          color: theme.cardSurfaceBg,
+          border: Border.all(
+            color: theme.cardBorderColor,
+            width: theme.cardBorderWidth,
+          ),
         ),
-      ),
-      child: Row(
-        children: <Widget>[
-          ClipRRect(
-            borderRadius: BorderRadius.circular(11),
-            child: SizedBox(
-              width: 52,
-              height: 52,
-              child: cover != null
-                  ? Image(
-                      image: PhotoImageProviders.stillForTier(
-                        cover.assetPath,
-                        tier: PhotoDecodeTier.microGrid,
-                        logicalScreenWidth: screenWidth * 0.25,
-                        devicePixelRatio: dpr,
-                        isAnimated: cover.isAnimatedImage,
-                      ),
-                      fit: BoxFit.cover,
-                      gaplessPlayback: true,
-                      errorBuilder: (_, _, _) => ColoredBox(
+        child: Row(
+          children: <Widget>[
+            ClipRRect(
+              borderRadius: BorderRadius.circular(11),
+              child: SizedBox(
+                width: 52,
+                height: 52,
+                child: cover != null
+                    ? Image(
+                        image: PhotoImageProviders.stillForTier(
+                          cover.assetPath,
+                          tier: PhotoDecodeTier.microGrid,
+                          logicalScreenWidth: screenWidth * 0.25,
+                          devicePixelRatio: dpr,
+                          isAnimated: cover.isAnimatedImage,
+                          sha256: cover.sha256,
+                        ),
+                        fit: BoxFit.cover,
+                        alignment: cover.smartAlignment,
+                        gaplessPlayback: true,
+                        errorBuilder: (_, _, _) => ColoredBox(
+                          color: theme.surfaceSecondary,
+                          child: Icon(
+                            Icons.photo_album_outlined,
+                            size: 20,
+                            color: theme.textSecondary,
+                          ),
+                        ),
+                      )
+                    : ColoredBox(
                         color: theme.surfaceSecondary,
                         child: Icon(
                           Icons.photo_album_outlined,
@@ -992,108 +1445,101 @@ class _TheaterAlbumTile extends StatelessWidget {
                           color: theme.textSecondary,
                         ),
                       ),
-                    )
-                  : ColoredBox(
-                      color: theme.surfaceSecondary,
-                      child: Icon(
-                        Icons.photo_album_outlined,
-                        size: 20,
-                        color: theme.textSecondary,
-                      ),
+              ),
+            ),
+            const SizedBox(width: 11),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Text(
+                    album.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.bodyStyle(
+                      color: theme.textPrimary,
+                      fontSize: 14.2,
+                      fontWeight: FontWeight.w600,
                     ),
-            ),
-          ),
-          const SizedBox(width: 11),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                Text(
-                  album.title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.bodyStyle(
-                    color: theme.textPrimary,
-                    fontSize: 14.2,
-                    fontWeight: FontWeight.w600,
                   ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  '${album.photos.length} 帧 · $bgmLabel',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.metaStyle(
-                    color: theme.textSecondary,
-                    fontSize: 11.4,
-                  ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(width: 8),
-          Semantics(
-            button: true,
-            label: '配置「${album.title}」剧场配乐',
-            child: SpringPressable(
-              key: ValueKey<String>('theater_album_bgm_${album.albumId}'),
-              onTap: onConfigureBgm,
-              borderRadius: 999,
-              rippleColor: theme.accent,
-              child: Container(
-                width: 34,
-                height: 34,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: theme.surfaceSecondary,
-                  border: Border.all(
-                    color: theme.cardBorderColor,
-                    width: theme.cardBorderWidth,
+                  const SizedBox(height: 2),
+                  Text(
+                    '${album.photos.length} 帧 · $bgmLabel',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.metaStyle(
+                      color: theme.textSecondary,
+                      fontSize: 11.4,
+                    ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
                   ),
-                ),
-                child: Icon(
-                  Icons.music_note_rounded,
-                  size: 16,
-                  color: album.hasCustomBgm ? theme.accent : theme.textSecondary,
-                ),
+                ],
               ),
             ),
-          ),
-          const SizedBox(width: 6),
-          Semantics(
-            button: true,
-            label: '放映「${album.title}」',
-            child: SpringPressable(
-              key: ValueKey<String>('theater_album_play_${album.albumId}'),
-              onTap: onPlay,
-              borderRadius: 999,
-              rippleColor: theme.accent,
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 11,
-                  vertical: 7,
-                ),
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(999),
-                  color: album.photos.isNotEmpty
-                      ? theme.controlActiveBg
-                      : theme.surfaceSecondary,
-                ),
-                child: Text(
-                  '放映',
-                  style: ThemeTypography.metaStyle(
-                    color: album.photos.isNotEmpty
-                        ? theme.controlActiveFg
+            const SizedBox(width: 8),
+            Semantics(
+              button: true,
+              label: '配置「${album.title}」剧场配乐',
+              child: SpringPressable(
+                key: ValueKey<String>('theater_album_bgm_${album.albumId}'),
+                onTap: onConfigureBgm,
+                borderRadius: 999,
+                rippleColor: theme.accent,
+                child: Container(
+                  width: 32,
+                  height: 32,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: theme.surfaceSecondary,
+                    border: Border.all(
+                      color: theme.cardBorderColor,
+                      width: theme.cardBorderWidth,
+                    ),
+                  ),
+                  child: Icon(
+                    Icons.music_note_rounded,
+                    size: 15,
+                    color: album.hasCustomBgm
+                        ? theme.accent
                         : theme.textSecondary,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
                   ),
                 ),
               ),
             ),
-          ),
-        ],
+            const SizedBox(width: 6),
+            Semantics(
+              button: true,
+              label: '放映「${album.title}」',
+              child: SpringPressable(
+                key: ValueKey<String>('theater_album_play_${album.albumId}'),
+                onTap: onPlay,
+                borderRadius: 999,
+                rippleColor: theme.accent,
+                child: Container(
+                  height: 32,
+                  alignment: Alignment.center,
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(999),
+                    color: album.photos.isNotEmpty
+                        ? theme.controlActiveBg
+                        : theme.surfaceSecondary,
+                  ),
+                  child: Text(
+                    '放映',
+                    style: ThemeTypography.metaStyle(
+                      color: album.photos.isNotEmpty
+                          ? theme.controlActiveFg
+                          : theme.textSecondary,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

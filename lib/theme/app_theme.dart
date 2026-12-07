@@ -146,6 +146,8 @@ class AppTheme {
     final Color effectiveSecondary = pack?.secondaryAccent ?? accentGold;
     final Color effectiveDanger = pack?.dangerColor ??
         (effectiveLight ? dangerRoseLight : dangerRoseDark);
+    final Color effectiveOnDanger = pack?.onDanger ??
+        (effectiveLight ? onAccent : obsidianDeep);
     final Color effectiveBorder = pack?.cardBorder ??
         (effectiveLight
             ? textInkDark.withValues(alpha: 0.14)
@@ -159,7 +161,7 @@ class AppTheme {
             secondary: effectiveSecondary,
             onSecondary: effectiveOnAccent,
             error: effectiveDanger,
-            onError: onAccent,
+            onError: effectiveOnDanger,
           )
         : ColorScheme.dark(
             primary: effectiveAccent,
@@ -169,7 +171,7 @@ class AppTheme {
             secondary: effectiveSecondary,
             onSecondary: obsidianDeep,
             error: effectiveDanger,
-            onError: onAccent,
+            onError: effectiveOnDanger,
           );
 
     return ThemeData(
@@ -265,6 +267,13 @@ class AdaptivePhotoTheme {
       themePack ??
       (isLight ? GalleryThemePack.warmPaper : GalleryThemePack.eveningCinema);
 
+  /// 当存在与当前 `lightFactor` 一致的 `themePack`（含 `GalleryThemePack.lerp`
+  /// 连续过渡中间态）时，直接读取已插值色板，消除二次插值与 0.5 处的 refPack 闪烁。
+  bool get _hasAlignedPack =>
+      themePack != null &&
+      !((lightFactor <= 0.001 && !themePack!.isDark) ||
+          (lightFactor >= 0.999 && themePack!.isDark));
+
   GalleryThemePack get _lightRefPack =>
       (themePack != null && !themePack!.isDark)
       ? themePack!
@@ -275,77 +284,154 @@ class AdaptivePhotoTheme {
       ? themePack!
       : GalleryThemePack.eveningCinema;
 
-  Color get canvasBase => Color.lerp(
-    _darkRefPack.canvasBase,
-    _lightRefPack.canvasBase,
-    lightFactor,
-  )!;
+  Color get canvasBase => _hasAlignedPack
+      ? themePack!.canvasBase
+      : Color.lerp(_darkRefPack.canvasBase, _lightRefPack.canvasBase, lightFactor)!;
 
-  Color get controlActiveBg => Color.lerp(
-    _darkRefPack.controlActiveBg,
-    _lightRefPack.controlActiveBg,
-    lightFactor,
-  )!;
+  Color get controlActiveBg => _hasAlignedPack
+      ? themePack!.controlActiveBg
+      : Color.lerp(
+          _darkRefPack.controlActiveBg,
+          _lightRefPack.controlActiveBg,
+          lightFactor,
+        )!;
 
-  Color get controlActiveFg => Color.lerp(
-    _darkRefPack.controlActiveFg,
-    _lightRefPack.controlActiveFg,
-    lightFactor,
-  )!;
+  Color get controlActiveFg => _hasAlignedPack
+      ? themePack!.controlActiveFg
+      : Color.lerp(
+          _darkRefPack.controlActiveFg,
+          _lightRefPack.controlActiveFg,
+          lightFactor,
+        )!;
 
-  Color get cardSurfaceBg => Color.lerp(
-    _darkRefPack.cardSurface,
-    _lightRefPack.cardSurface,
-    lightFactor,
-  )!;
+  Color get cardSurfaceBg => _hasAlignedPack
+      ? themePack!.cardSurface
+      : Color.lerp(
+          _darkRefPack.cardSurface,
+          _lightRefPack.cardSurface,
+          lightFactor,
+        )!;
 
-  Color get paperFrameBg => Color.lerp(
-    _darkRefPack.paperSurface,
-    _lightRefPack.paperSurface,
-    lightFactor,
-  )!;
+  Color get paperFrameBg => _hasAlignedPack
+      ? themePack!.paperSurface
+      : Color.lerp(
+          _darkRefPack.paperSurface,
+          _lightRefPack.paperSurface,
+          lightFactor,
+        )!;
 
-  Color get cardBorderColor => Color.lerp(
-    _darkRefPack.cardBorder,
-    _lightRefPack.cardBorder,
-    lightFactor,
-  )!;
+  Color get cardBorderColor => _hasAlignedPack
+      ? themePack!.cardBorder
+      : Color.lerp(
+          _darkRefPack.cardBorder,
+          _lightRefPack.cardBorder,
+          lightFactor,
+        )!;
 
   Color get subtleShadowColor {
     if (shadowStrength <= 0.01) {
       return Colors.transparent;
     }
-    final base = Color.lerp(
-      _darkRefPack.opticalShadowInk.withValues(alpha: 0.32),
-      _lightRefPack.opticalShadowInk.withValues(alpha: 0.11),
-      lightFactor,
-    )!;
-    return base.withValues(alpha: (base.a * shadowStrength).clamp(0.0, 0.72));
+    final double lf = lightFactor.clamp(0.0, 1.0);
+    final Color ink = _hasAlignedPack
+        ? themePack!.opticalShadowInk
+        : Color.lerp(
+            _darkRefPack.opticalShadowInk,
+            _lightRefPack.opticalShadowInk,
+            lf,
+          )!;
+    final double baseAlpha = 0.32 + (0.11 - 0.32) * lf;
+    return ink.withValues(alpha: (baseAlpha * shadowStrength).clamp(0.0, 0.72));
   }
 
-  Color get textPrimary => Color.lerp(
-    _darkRefPack.textPrimary,
-    _lightRefPack.textPrimary,
-    lightFactor,
-  )!;
+  Color get textPrimary => _hasAlignedPack
+      ? themePack!.textPrimary
+      : Color.lerp(
+          _darkRefPack.textPrimary,
+          _lightRefPack.textPrimary,
+          lightFactor,
+        )!;
 
-  Color get textSecondary => Color.lerp(
-    _darkRefPack.textSecondary,
-    _lightRefPack.textSecondary,
-    lightFactor,
-  )!;
+  Color get textSecondary => _hasAlignedPack
+      ? themePack!.textSecondary
+      : Color.lerp(
+          _darkRefPack.textSecondary,
+          _lightRefPack.textSecondary,
+          lightFactor,
+        )!;
 
-  Color get dangerColor => Color.lerp(
-    _darkRefPack.dangerColor,
-    _lightRefPack.dangerColor,
-    lightFactor,
-  )!;
+  Color get dangerColor => _hasAlignedPack
+      ? themePack!.dangerColor
+      : Color.lerp(
+          _darkRefPack.dangerColor,
+          _lightRefPack.dangerColor,
+          lightFactor,
+        )!;
 
-  Color get secondaryAccent => Color.lerp(
-    _darkRefPack.secondaryAccent,
-    _lightRefPack.secondaryAccent,
-    lightFactor,
-  )!;
+  Color get onDanger => _hasAlignedPack
+      ? themePack!.onDanger
+      : (dangerColor.computeLuminance() > 0.34
+          ? const Color(0xFF181614)
+          : Colors.white);
+
+  /// 6 套主题全色阶达标（>= 4.92:1）的语义成功色（同步在线、安全验证、已保存等）。
+  Color get successColor => _hasAlignedPack
+      ? themePack!.successColor
+      : Color.lerp(
+          _darkRefPack.successColor,
+          _lightRefPack.successColor,
+          lightFactor,
+        )!;
+
+  /// `successColor` 实心按钮/徽章上的高对比前景色（>= 7.1:1）。
+  Color get onSuccess => _hasAlignedPack
+      ? themePack!.onSuccess
+      : Color.lerp(
+          _darkRefPack.onSuccess,
+          _lightRefPack.onSuccess,
+          lightFactor,
+        )!;
+
+  /// 6 套主题全色阶达标（>= 5.16:1）的暖金语义墨色（情侣空间徽章、纪念日、精选标等，替代浅色不可读的 `AppTheme.accentGold`）。
+  Color get warmGoldInk => _hasAlignedPack
+      ? themePack!.warmGoldInk
+      : Color.lerp(
+          _darkRefPack.warmGoldInk,
+          _lightRefPack.warmGoldInk,
+          lightFactor,
+        )!;
+
+  /// `warmGoldInk` 实心徽章/按钮上的高对比前景色（>= 6.3:1）。
+  Color get onWarmGold => _hasAlignedPack
+      ? themePack!.onWarmGold
+      : Color.lerp(
+          _darkRefPack.onWarmGold,
+          _lightRefPack.onWarmGold,
+          lightFactor,
+        )!;
+
+  /// 6 套主题全色阶达标（>= 5.14:1）的玫瑰情感语义墨色（心动收藏、纪念标签等）。
+  Color get roseInk => _hasAlignedPack
+      ? themePack!.roseInk
+      : Color.lerp(_darkRefPack.roseInk, _lightRefPack.roseInk, lightFactor)!;
+
+  /// `roseInk` 实心徽章/按钮上的高对比前景色（>= 6.3:1）。
+  Color get onRose => _hasAlignedPack
+      ? themePack!.onRose
+      : Color.lerp(_darkRefPack.onRose, _lightRefPack.onRose, lightFactor)!;
+
+  /// 6 套主题全色阶达标（>= 4.92:1）的琥珀提示/星标语义墨色（警告横幅、离线提示、时间胶囊高亮）。
+  Color get amberInk => _hasAlignedPack
+      ? themePack!.amberInk
+      : Color.lerp(_darkRefPack.amberInk, _lightRefPack.amberInk, lightFactor)!;
+
+  Color get secondaryAccent => _hasAlignedPack
+      ? themePack!.secondaryAccent
+      : Color.lerp(
+          _darkRefPack.secondaryAccent,
+          _lightRefPack.secondaryAccent,
+          lightFactor,
+        )!;
 
   double get cardRadius => pack.cardRadius;
   double get photoRadius => pack.photoRadius;
@@ -370,10 +456,13 @@ class AdaptivePhotoTheme {
   Duration effectiveSwitchDuration(BuildContext context) =>
       pack.effectiveSwitchDuration(context);
 
-  Color get accentSoft => accent.withValues(alpha: isLight ? 0.14 : 0.22);
+  Color get accentSoft {
+    final double lf = lightFactor.clamp(0.0, 1.0);
+    return accent.withValues(alpha: 0.22 + (0.14 - 0.22) * lf);
+  }
 
   Color get onAccent {
-    if (themePack != null && accent == themePack!.accent) {
+    if (_hasAlignedPack && accent == themePack!.accent) {
       return themePack!.onAccent;
     }
     return accent.computeLuminance() > 0.32
@@ -381,40 +470,59 @@ class AdaptivePhotoTheme {
         : Colors.white;
   }
 
-  Color get glassFill => Color.lerp(
-    _darkRefPack.glassFill,
-    _lightRefPack.glassFill,
-    lightFactor,
-  )!;
+  Color get glassFill => _hasAlignedPack
+      ? themePack!.glassFill
+      : Color.lerp(
+          _darkRefPack.glassFill,
+          _lightRefPack.glassFill,
+          lightFactor,
+        )!;
 
-  Color get glassFillElevated => Color.lerp(
-    _darkRefPack.glassFillElevated,
-    _lightRefPack.glassFillElevated,
-    lightFactor,
-  )!;
+  Color get glassFillElevated => _hasAlignedPack
+      ? themePack!.glassFillElevated
+      : Color.lerp(
+          _darkRefPack.glassFillElevated,
+          _lightRefPack.glassFillElevated,
+          lightFactor,
+        )!;
 
-  Color get dividerColor => usesHardEditorialOutline
-      ? pack.cardBorder.withValues(alpha: 0.45)
-      : (isLight
-          ? AppTheme.textInkDark.withValues(alpha: 0.10)
-          : Colors.white.withValues(alpha: 0.14));
+  Color get dividerColor {
+    if (usesHardEditorialOutline) {
+      return pack.cardBorder.withValues(alpha: 0.45);
+    }
+    final double lf = lightFactor.clamp(0.0, 1.0);
+    return Color.lerp(
+      Colors.white.withValues(alpha: 0.08),
+      AppTheme.textInkDark.withValues(alpha: 0.10),
+      lf,
+    )!;
+  }
 
-  Color get photoShadowColor => shadowStrength <= 0.01
-      ? Colors.transparent
-      : (isLight
-          ? pack.opticalShadowInk.withValues(
-              alpha: (0.14 * shadowStrength).clamp(0.0, 0.36),
-            )
-          : pack.opticalShadowInk.withValues(alpha: 0.44));
+  Color get photoShadowColor {
+    if (shadowStrength <= 0.01) {
+      return Colors.transparent;
+    }
+    final double lf = lightFactor.clamp(0.0, 1.0);
+    final double lightAlpha = (0.14 * shadowStrength).clamp(0.0, 0.36);
+    final double alpha = 0.44 + (lightAlpha - 0.44) * lf;
+    return pack.opticalShadowInk.withValues(alpha: alpha.clamp(0.0, 0.65));
+  }
 
-  Color get photoAmbientGlowColor => shadowStrength <= 0.01
-      ? Colors.transparent
-      : surfacePrimary.withValues(
-          alpha: (isLight ? 0.14 : 0.24) * shadowStrength.clamp(0.0, 1.0),
-        );
+  Color get photoAmbientGlowColor {
+    if (shadowStrength <= 0.01) {
+      return Colors.transparent;
+    }
+    final double lf = lightFactor.clamp(0.0, 1.0);
+    final double baseAlpha = 0.24 + (0.14 - 0.24) * lf;
+    return surfacePrimary.withValues(
+      alpha: baseAlpha * shadowStrength.clamp(0.0, 1.0),
+    );
+  }
 
-  Color get innerHighlightColor =>
-      Colors.white.withValues(alpha: isLight ? 0.72 : 0.24);
+  Color get innerHighlightColor {
+    final double lf = lightFactor.clamp(0.0, 1.0);
+    return Colors.white.withValues(alpha: 0.24 + (0.72 - 0.24) * lf);
+  }
 
   Brightness get statusBarIconBrightness =>
       isLight ? Brightness.dark : Brightness.light;

@@ -12,9 +12,10 @@ import android.os.VibratorManager
 import android.provider.Settings
 import android.view.HapticFeedbackConstants
 import android.view.View
+import java.util.EnumMap
 
 /**
- * V10.0 旗舰 X 轴线性马达触感词典纯逻辑规格与防黏连棘轮节流器（零 Android 依赖，支持 JVM 单测）。
+ * V10/V11 旗舰 X 轴线性马达触感词典纯逻辑规格与防黏连棘轮节流器（零 Android 依赖，支持 JVM 单测）。
  *
  * 完整覆盖全部 12 个触感 cue：
  * - 既有 5 项：`light_tap` / `glass_switch` / `magnetic_snap` / `sparkle_charge` / `polaroid_drop`
@@ -100,10 +101,13 @@ object HapticCueCatalog {
         CUE_POLAROID_DROP to HapticCueSpec(
             wireName = CUE_POLAROID_DROP,
             primitives = listOf(
-                PrimitiveStep(PrimitiveKind.THUD, 0.72f, 0),
-                PrimitiveStep(PrimitiveKind.LOW_TICK, 0.40f, 16),
+                PrimitiveStep(PrimitiveKind.TICK, 0.60f, 0),
+                PrimitiveStep(PrimitiveKind.CLICK, 0.92f, 14),
             ),
-            fallback = WaveformFallback(longArrayOf(0, 22), intArrayOf(0, 110)),
+            fallback = WaveformFallback(
+                longArrayOf(0, 10, 16, 16),
+                intArrayOf(0, 145, 0, 215),
+            ),
             legacyHeavyFeedback = true,
         ),
 
@@ -177,6 +181,33 @@ object HapticCueCatalog {
         val key = rawCue?.trim()?.lowercase() ?: return null
         return SPECS[key]
     }
+
+    /**
+     * V11 逐原语安全降级解析器（零 Android 依赖，支持 JVM 单测）：
+     * 避免某些 Android 机型仅缺少单个高级原语（如 `PRIMITIVE_THUD` / `PRIMITIVE_LOW_TICK`）
+     * 就将整条组合触感退化为极弱单脉冲“哑火”。
+     */
+    fun resolveSupportedPrimitives(
+        requested: List<PrimitiveStep>,
+        isKindSupported: (PrimitiveKind) -> Boolean,
+    ): List<PrimitiveStep> {
+        if (requested.isEmpty()) return emptyList()
+        val resolved = ArrayList<PrimitiveStep>(requested.size)
+        for (step in requested) {
+            val fallbackChain: List<PrimitiveKind> = when (step.kind) {
+                PrimitiveKind.THUD -> listOf(PrimitiveKind.THUD, PrimitiveKind.CLICK, PrimitiveKind.TICK)
+                PrimitiveKind.LOW_TICK -> listOf(PrimitiveKind.LOW_TICK, PrimitiveKind.TICK, PrimitiveKind.CLICK)
+                PrimitiveKind.QUICK_RISE -> listOf(PrimitiveKind.QUICK_RISE, PrimitiveKind.TICK, PrimitiveKind.CLICK)
+                PrimitiveKind.SLOW_RISE -> listOf(PrimitiveKind.SLOW_RISE, PrimitiveKind.TICK, PrimitiveKind.CLICK)
+                PrimitiveKind.QUICK_FALL -> listOf(PrimitiveKind.QUICK_FALL, PrimitiveKind.CLICK, PrimitiveKind.TICK)
+                PrimitiveKind.CLICK -> listOf(PrimitiveKind.CLICK, PrimitiveKind.TICK)
+                PrimitiveKind.TICK -> listOf(PrimitiveKind.TICK, PrimitiveKind.CLICK)
+            }
+            val matched = fallbackChain.firstOrNull { isKindSupported(it) } ?: return emptyList()
+            resolved.add(step.copy(kind = matched))
+        }
+        return resolved
+    }
 }
 
 /**
@@ -207,49 +238,169 @@ class HapticThrottleGate {
 }
 
 /**
- * Android 旗舰 X 轴线性马达组合引擎：
- * - Android 11+ (API 30+) 优先使用 `VibrationEffect.Composition` 原语精确拼装（含 API 31+ `PRIMITIVE_THUD` / `PRIMITIVE_LOW_TICK` 动态能力探测与安全映射）；
- * - 旧版 Android 8–10 或不支持硬件原语的马达自动优雅降级为精细振幅 `VibrationEffect.createWaveform`；
- * - 无权限/无马达时安全回退至 `View.performHapticFeedback`，绝不抛异常阻断手势。
+ * Android 旗舰 X 轴线性马达组合引擎（全缓存零每帧 Binder IPC）：
+ * - 优先执行纯内存棘轮节流，再读 1s 缓存系统设置；
+ * - 首次探测后永久缓存 `Vibrator`、`hasVibrator`、`hasAmplitudeControl`、权限位、7 种硬件原语能力位图与已拼装的 `VibrationEffect`，
+ *   彻底根治 120Hz 手势期间逐原语重复发起最多 12 次跨进程 `areAllPrimitivesSupported` Binder IPC 的卡顿。
  */
 class HapticCompositionEngine(
     private val context: Context,
 ) {
     private val appContext = context.applicationContext
     private val throttleGate = HapticThrottleGate()
+    private val cacheLock = Any()
+    private val cachedEffects = HashMap<String, VibrationEffect>()
+    @Volatile
+    private var cachedPrimitiveSupport: Map<HapticCueCatalog.PrimitiveKind, Boolean>? = null
+    @Volatile
+    private var cachedVibratorResolved = false
+    @Volatile
+    private var cachedVibrator: Vibrator? = null
+    @Volatile
+    private var cachedHasVibrator: Boolean = false
+    @Volatile
+    private var cachedHasAmplitudeControl: Boolean = false
+    @Volatile
+    private var cachedHasPermission: Boolean? = null
+    @Volatile
+    private var lastSettingCheckMonoMs: Long = -1L
+    @Volatile
+    private var lastSystemHapticsEnabled: Boolean = true
+    private val cachedTouchAttrs: VibrationAttributes? by lazy {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            try {
+                VibrationAttributes.Builder()
+                    .setUsage(VibrationAttributes.USAGE_TOUCH)
+                    .build()
+            } catch (_: Throwable) {
+                null
+            }
+        } else {
+            null
+        }
+    }
+
+    private fun isSystemHapticFeedbackEnabled(nowMs: Long): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return true
+        val prevCheck = lastSettingCheckMonoMs
+        if (prevCheck >= 0L && nowMs >= prevCheck && (nowMs - prevCheck) < 1_000L) {
+            return lastSystemHapticsEnabled
+        }
+        val enabled = try {
+            @Suppress("DEPRECATION")
+            Settings.System.getInt(
+                appContext.contentResolver,
+                Settings.System.HAPTIC_FEEDBACK_ENABLED,
+                1,
+            ) != 0
+        } catch (_: Throwable) {
+            true
+        }
+        lastSystemHapticsEnabled = enabled
+        lastSettingCheckMonoMs = nowMs
+        return enabled
+    }
+
+    private fun ensureVibratorCached(): Vibrator? {
+        if (cachedVibratorResolved) return cachedVibrator
+        synchronized(cacheLock) {
+            if (cachedVibratorResolved) return cachedVibrator
+            val resolved = try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    (appContext.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+                } else {
+                    @Suppress("DEPRECATION")
+                    appContext.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                }
+            } catch (_: Throwable) {
+                null
+            }
+            cachedVibrator = resolved
+            cachedHasVibrator = try {
+                resolved?.hasVibrator() == true
+            } catch (_: Throwable) {
+                false
+            }
+            cachedHasAmplitudeControl = try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    resolved?.hasAmplitudeControl() == true
+                } else {
+                    false
+                }
+            } catch (_: Throwable) {
+                false
+            }
+            cachedVibratorResolved = true
+            return resolved
+        }
+    }
+
+    private fun hasVibratePermissionCached(): Boolean {
+        cachedHasPermission?.let { return it }
+        val granted = try {
+            appContext.checkSelfPermission(Manifest.permission.VIBRATE) == PackageManager.PERMISSION_GRANTED
+        } catch (_: Throwable) {
+            false
+        }
+        cachedHasPermission = granted
+        return granted
+    }
+
+    private fun ensurePrimitiveSupportMap(vibrator: Vibrator): Map<HapticCueCatalog.PrimitiveKind, Boolean> {
+        cachedPrimitiveSupport?.let { return it }
+        synchronized(cacheLock) {
+            cachedPrimitiveSupport?.let { return it }
+            val map = EnumMap<HapticCueCatalog.PrimitiveKind, Boolean>(HapticCueCatalog.PrimitiveKind::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                for (kind in HapticCueCatalog.PrimitiveKind.values()) {
+                    val pid = mapPrimitiveId(kind)
+                    map[kind] = if (pid == 0) {
+                        false
+                    } else {
+                        try {
+                            vibrator.areAllPrimitivesSupported(pid)
+                        } catch (_: Throwable) {
+                            false
+                        }
+                    }
+                }
+            } else {
+                for (kind in HapticCueCatalog.PrimitiveKind.values()) {
+                    map[kind] = false
+                }
+            }
+            cachedPrimitiveSupport = map
+            return map
+        }
+    }
 
     fun play(rawCue: String?, fallbackView: View? = null): Boolean {
         val spec = HapticCueCatalog.specFor(rawCue) ?: return false
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-            @Suppress("DEPRECATION")
-            if (Settings.System.getInt(
-                    appContext.contentResolver,
-                    Settings.System.HAPTIC_FEEDBACK_ENABLED,
-                    1,
-                ) == 0
-            ) {
-                return false
-            }
-        }
         val nowMs = SystemClock.elapsedRealtime()
+        // 优先走零成本内存棘轮节流，彻底避免 120Hz 手势被节流的帧仍在主线程打 Binder IPC
         if (!throttleGate.shouldAllow(spec, nowMs)) {
             return false
         }
+        if (!isSystemHapticFeedbackEnabled(nowMs)) {
+            return false
+        }
 
-        val vibrator = resolveVibrator()
-        val hasPermission = appContext.checkSelfPermission(Manifest.permission.VIBRATE) ==
-            PackageManager.PERMISSION_GRANTED
+        val vibrator = ensureVibratorCached()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-            vibrator?.hasVibrator() == true &&
-            hasPermission
+            vibrator != null &&
+            cachedHasVibrator &&
+            hasVibratePermissionCached()
         ) {
             try {
-                val effect = buildBestEffect(vibrator, spec)
+                val effect = getOrBuildEffect(vibrator, spec)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    val attrs = VibrationAttributes.Builder()
-                        .setUsage(VibrationAttributes.USAGE_TOUCH)
-                        .build()
-                    vibrator.vibrate(effect, attrs)
+                    val attrs = cachedTouchAttrs
+                    if (attrs != null) {
+                        vibrator.vibrate(effect, attrs)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        vibrator.vibrate(effect)
+                    }
                 } else {
                     @Suppress("DEPRECATION")
                     vibrator.vibrate(effect)
@@ -268,38 +419,45 @@ class HapticCompositionEngine(
                     HapticFeedbackConstants.CLOCK_TICK
                 else -> HapticFeedbackConstants.KEYBOARD_TAP
             }
-            fallbackView.performHapticFeedback(constant)
-            return true
+            return try {
+                fallbackView.performHapticFeedback(constant)
+                true
+            } catch (_: Throwable) {
+                false
+            }
         }
         return false
     }
 
-    private fun resolveVibrator(): Vibrator? =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            (appContext.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
-        } else {
-            @Suppress("DEPRECATION")
-            appContext.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+    private fun getOrBuildEffect(
+        vibrator: Vibrator,
+        spec: HapticCueCatalog.HapticCueSpec,
+    ): VibrationEffect {
+        synchronized(cacheLock) {
+            cachedEffects[spec.wireName]?.let { return it }
         }
+        val built = buildBestEffect(vibrator, spec)
+        synchronized(cacheLock) {
+            cachedEffects[spec.wireName] = built
+        }
+        return built
+    }
 
     private fun buildBestEffect(
         vibrator: Vibrator,
         spec: HapticCueCatalog.HapticCueSpec,
     ): VibrationEffect {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && spec.primitives.isNotEmpty()) {
-            val mappedIds = spec.primitives.map { mapPrimitiveId(it.kind) }.toIntArray()
-            val supported = try {
-                vibrator.areAllPrimitivesSupported(*mappedIds)
-            } catch (_: Throwable) {
-                false
+            val supportMap = ensurePrimitiveSupportMap(vibrator)
+            val resolvedSteps = HapticCueCatalog.resolveSupportedPrimitives(spec.primitives) { kind ->
+                supportMap[kind] == true
             }
-            if (supported) {
+            if (resolvedSteps.isNotEmpty()) {
                 val comp = VibrationEffect.startComposition()
-                for (i in spec.primitives.indices) {
-                    val step = spec.primitives[i]
+                for (step in resolvedSteps) {
                     val scale = step.scale.coerceIn(0.05f, 1.0f)
                     val delay = step.delayMs.coerceAtLeast(0)
-                    comp.addPrimitive(mappedIds[i], scale, delay)
+                    comp.addPrimitive(mapPrimitiveId(step.kind), scale, delay)
                 }
                 return comp.compose()
             }
@@ -308,14 +466,14 @@ class HapticCompositionEngine(
         val fb = spec.fallback
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             if (fb.timings.size == 2 && fb.timings[0] == 0L) {
-                val amp = if (vibrator.hasAmplitudeControl()) {
+                val amp = if (cachedHasAmplitudeControl) {
                     fb.amplitudes[1].coerceIn(1, 255)
                 } else {
                     VibrationEffect.DEFAULT_AMPLITUDE
                 }
                 return VibrationEffect.createOneShot(fb.timings[1].coerceAtLeast(1L), amp)
             }
-            return if (vibrator.hasAmplitudeControl()) {
+            return if (cachedHasAmplitudeControl) {
                 VibrationEffect.createWaveform(fb.timings, fb.amplitudes, -1)
             } else {
                 VibrationEffect.createWaveform(fb.timings, -1)

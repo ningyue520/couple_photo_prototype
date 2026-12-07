@@ -7,6 +7,7 @@ import '../services/haptics_service.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
+import 'glass_toast.dart';
 import 'optical_surface_card.dart';
 
 /// V10.0 极净顶部后台导入呼吸进度胶囊：
@@ -35,6 +36,7 @@ class FloatingImportProgressPill extends StatefulWidget {
 class _FloatingImportProgressPillState extends State<FloatingImportProgressPill>
     with SingleTickerProviderStateMixin {
   late final AnimationController _pulseCtrl;
+  bool _reduceMotion = false;
 
   BackgroundImportCoordinator get _coordinator =>
       widget.coordinator ?? BackgroundImportCoordinator.instance;
@@ -46,8 +48,14 @@ class _FloatingImportProgressPillState extends State<FloatingImportProgressPill>
       vsync: this,
       duration: const Duration(milliseconds: 1100),
     );
-    _syncPulseAnimation(_coordinator.state);
     _coordinator.stateListenable.addListener(_onCoordinatorChanged);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _reduceMotion = AppMotion.reduceMotionOf(context);
+    _syncPulseAnimation(_coordinator.state);
   }
 
   @override
@@ -75,7 +83,7 @@ class _FloatingImportProgressPillState extends State<FloatingImportProgressPill>
   }
 
   void _syncPulseAnimation(BackgroundImportState state) {
-    if (state.isActive) {
+    if (state.isActive && !_reduceMotion) {
       if (!_pulseCtrl.isAnimating) {
         unawaited(_pulseCtrl.repeat(reverse: true));
       }
@@ -87,30 +95,45 @@ class _FloatingImportProgressPillState extends State<FloatingImportProgressPill>
 
   @override
   Widget build(BuildContext context) {
-    final reduceMotion = AppMotion.reduceMotionOf(context);
-    final media = MediaQuery.of(context);
-    final double resolvedTop =
-        widget.topPadding ?? (media.padding.top + 8.0);
+    final bool reduceMotion = _reduceMotion;
+    final double topInset = MediaQuery.paddingOf(context).top;
+    // 默认下移至顶栏下方（topInset + 60dp），避免压盖或被相册/首页悬浮顶栏压死。
+    final double baseTop = widget.topPadding ?? (topInset + 60.0);
 
-    return ValueListenableBuilder<BackgroundImportState>(
-      valueListenable: _coordinator.stateListenable,
-      builder: (context, state, _) {
-        if (!state.isVisible) {
-          return const SizedBox.shrink();
-        }
-        return Padding(
-          padding: EdgeInsets.fromLTRB(16, resolvedTop, 16, 0),
-          child: Align(
-            alignment: Alignment.topCenter,
-            child: AnimatedSwitcher(
-              duration: reduceMotion
-                  ? Duration.zero
-                  : const Duration(milliseconds: 220),
-              switchInCurve: AppMotion.switchCurve,
-              switchOutCurve: Curves.easeInCubic,
-              child: _buildPill(context, state, reduceMotion),
-            ),
-          ),
+    return ValueListenableBuilder<bool>(
+      valueListenable: GlassToast.isVisibleNotifier,
+      builder: (context, toastVisible, _) {
+        final double resolvedTop =
+            (toastVisible && baseTop < topInset + 62.0)
+                ? (topInset + 62.0)
+                : baseTop;
+        return ValueListenableBuilder<BackgroundImportState>(
+          valueListenable: _coordinator.stateListenable,
+          builder: (context, state, _) {
+            return IgnorePointer(
+              ignoring: !state.isVisible,
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(16, resolvedTop, 16, 0),
+                child: Align(
+                  alignment: Alignment.topCenter,
+                  child: AnimatedSwitcher(
+                    duration: reduceMotion
+                        ? Duration.zero
+                        : const Duration(milliseconds: 220),
+                    switchInCurve: AppMotion.switchCurve,
+                    switchOutCurve: Curves.easeInCubic,
+                    child: state.isVisible
+                        ? _buildPill(context, state, reduceMotion)
+                        : const SizedBox.shrink(
+                            key: ValueKey<String>(
+                              'floating_import_pill_hidden',
+                            ),
+                          ),
+                  ),
+                ),
+              ),
+            );
+          },
         );
       },
     );
@@ -132,148 +155,173 @@ class _FloatingImportProgressPillState extends State<FloatingImportProgressPill>
         ? theme.dangerColor
         : (isDone ? theme.accent : theme.accent);
 
-    return Semantics(
+    return RepaintBoundary(
       key: const Key('floating_import_progress_pill'),
-      liveRegion: true,
-      label: state.displayLabel,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 340),
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: widget.onTap,
-          child: OpticalSurfaceCard(
-            theme: theme,
-            borderRadius: 999,
-            compact: true,
-            elevation: 1.0,
-            color: theme.cardSurfaceBg,
-            clipBehavior: Clip.antiAlias,
-            child: Stack(
-              alignment: Alignment.center,
-              children: <Widget>[
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(14, 9, 10, 10),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      _buildLeadingIndicator(
-                        state: state,
-                        color: indicatorColor,
-                        reduceMotion: reduceMotion,
-                      ),
-                      const SizedBox(width: 9),
-                      Flexible(
-                        child: Text(
-                          state.displayLabel,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: ThemeTypography.monoMetaStyle(
-                            color: theme.textPrimary,
-                            fontSize: 12.0,
-                            fontWeight: FontWeight.w500,
-                            letterSpacing: 0.15,
-                          ),
+      child: Semantics(
+        liveRegion: true,
+        label: state.displayLabel,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 340),
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: widget.onTap,
+            child: OpticalSurfaceCard(
+              theme: theme,
+              borderRadius: 999,
+              compact: true,
+              elevation: 1.0,
+              color: theme.cardSurfaceBg,
+              clipBehavior: Clip.antiAlias,
+              child: Stack(
+                alignment: Alignment.center,
+                children: <Widget>[
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 2, 6, 3),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        _buildLeadingIndicator(
+                          state: state,
+                          color: indicatorColor,
+                          reduceMotion: reduceMotion,
                         ),
-                      ),
-                      if (isActive &&
-                          state.status !=
-                              BackgroundImportStatus.cancelling) ...<Widget>[
-                        const SizedBox(width: 8),
-                        Semantics(
-                          button: true,
-                          label: '取消后台导入',
-                          child: GestureDetector(
-                            key: const Key('floating_import_cancel_btn'),
-                            behavior: HitTestBehavior.opaque,
-                            onTap: () {
-                              unawaited(
-                                HapticsService.instance.trigger(
-                                  HapticCue.lightTap,
-                                ),
-                              );
-                              _coordinator.cancelCurrent();
-                            },
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 9,
-                                vertical: 4,
-                              ),
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(999),
-                                color: theme.surfaceSecondary,
-                                border: Border.all(
-                                  color: theme.cardBorderColor,
-                                  width: 0.6,
-                                ),
-                              ),
-                              child: Text(
-                                '取消',
-                                style: ThemeTypography.metaStyle(
-                                  color: theme.textSecondary,
-                                  fontSize: 11.0,
-                                  fontWeight: FontWeight.w500,
-                                ),
+                        const SizedBox(width: 9),
+                        Flexible(
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 7),
+                            child: Text(
+                              state.displayLabel,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: ThemeTypography.monoMetaStyle(
+                                color: theme.textPrimary,
+                                fontSize: 12.0,
+                                fontWeight: FontWeight.w500,
+                                letterSpacing: 0.15,
                               ),
                             ),
                           ),
                         ),
-                      ] else if (!isActive) ...<Widget>[
-                        const SizedBox(width: 6),
-                        Semantics(
-                          button: true,
-                          label: '关闭导入提示',
-                          child: GestureDetector(
-                            key: const Key('floating_import_dismiss_btn'),
-                            behavior: HitTestBehavior.opaque,
-                            onTap: _coordinator.dismissBanner,
-                            child: Padding(
-                              padding: const EdgeInsets.all(4),
-                              child: Icon(
-                                Icons.close_rounded,
-                                size: 14,
-                                color: theme.textSecondary,
+                        if (isActive &&
+                            state.status !=
+                                BackgroundImportStatus.cancelling) ...<Widget>[
+                          const SizedBox(width: 4),
+                          Semantics(
+                            button: true,
+                            excludeSemantics: true,
+                            label: '取消后台导入',
+                            child: GestureDetector(
+                              key: const Key('floating_import_cancel_btn'),
+                              behavior: HitTestBehavior.opaque,
+                              onTap: () {
+                                unawaited(
+                                  HapticsService.instance.trigger(
+                                    HapticCue.lightTap,
+                                  ),
+                                );
+                                _coordinator.cancelCurrent();
+                              },
+                              child: ConstrainedBox(
+                                constraints: const BoxConstraints(
+                                  minWidth: 44,
+                                  minHeight: 44,
+                                ),
+                                child: Center(
+                                  widthFactor: 1.0,
+                                  heightFactor: 1.0,
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 5,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      borderRadius: BorderRadius.circular(999),
+                                      color: theme.surfaceSecondary,
+                                      border: Border.all(
+                                        color: theme.cardBorderColor,
+                                        width: 0.6,
+                                      ),
+                                    ),
+                                    child: Text(
+                                      '取消',
+                                      style: ThemeTypography.metaStyle(
+                                        color: theme.textSecondary,
+                                        fontSize: 11.0,
+                                        fontWeight: FontWeight.w500,
+                                      ),
+                                    ),
+                                  ),
+                                ),
                               ),
                             ),
                           ),
-                        ),
+                        ] else if (!isActive) ...<Widget>[
+                          const SizedBox(width: 2),
+                          Semantics(
+                            button: true,
+                            excludeSemantics: true,
+                            label: '关闭导入提示',
+                            child: GestureDetector(
+                              key: const Key('floating_import_dismiss_btn'),
+                              behavior: HitTestBehavior.opaque,
+                              onTap: _coordinator.dismissBanner,
+                              child: SizedBox(
+                                width: 44,
+                                height: 44,
+                                child: Center(
+                                  child: Icon(
+                                    Icons.close_rounded,
+                                    size: 16,
+                                    color: theme.textSecondary,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
                       ],
-                    ],
+                    ),
                   ),
-                ),
-                // 底部 2px 极净进度细线
-                Positioned(
-                  left: 0,
-                  right: 0,
-                  bottom: 0,
-                  height: 2.0,
-                  child: IgnorePointer(
-                    child: LayoutBuilder(
-                      builder: (context, constraints) {
-                        final double frac = isDone
-                            ? 1.0
-                            : (isActive ? state.progress : 0.0);
-                        return Stack(
+                  // 底部 2px 极净进度细线（水平内缩 18dp 避开胶囊圆角裁切，且纯 GPU scaleX 零重排）
+                  Positioned(
+                    left: 18,
+                    right: 18,
+                    bottom: 0,
+                    height: 2.0,
+                    child: IgnorePointer(
+                      child: RepaintBoundary(
+                        child: Stack(
+                          fit: StackFit.expand,
                           children: <Widget>[
                             ColoredBox(
                               color: theme.dividerColor.withValues(alpha: 0.45),
-                              child: const SizedBox.expand(),
                             ),
-                            AnimatedContainer(
+                            TweenAnimationBuilder<double>(
+                              tween: Tween<double>(
+                                end: (isDone
+                                        ? 1.0
+                                        : (isActive ? state.progress : 0.0))
+                                    .clamp(0.0, 1.0),
+                              ),
                               duration: reduceMotion
                                   ? Duration.zero
                                   : const Duration(milliseconds: 180),
                               curve: Curves.easeOutCubic,
-                              width: constraints.maxWidth * frac,
-                              height: 2.0,
-                              color: indicatorColor,
+                              builder: (context, frac, child) => Transform.scale(
+                                alignment: Alignment.centerLeft,
+                                scaleX: frac,
+                                scaleY: 1.0,
+                                child: child,
+                              ),
+                              child: ColoredBox(color: indicatorColor),
                             ),
                           ],
-                        );
-                      },
+                        ),
+                      ),
                     ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
@@ -304,24 +352,26 @@ class _FloatingImportProgressPillState extends State<FloatingImportProgressPill>
       );
     }
 
-    return AnimatedBuilder(
-      animation: _pulseCtrl,
-      builder: (context, _) {
-        final double t = _pulseCtrl.value;
-        final double scale = 0.84 + t * 0.30;
-        final double opacity = 0.55 + t * 0.45;
-        return Transform.scale(
-          scale: scale,
-          child: Container(
-            width: 7,
-            height: 7,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: color.withValues(alpha: opacity),
+    return RepaintBoundary(
+      child: AnimatedBuilder(
+        animation: _pulseCtrl,
+        builder: (context, _) {
+          final double t = _pulseCtrl.value;
+          final double scale = 0.84 + t * 0.30;
+          final double opacity = 0.55 + t * 0.45;
+          return Transform.scale(
+            scale: scale,
+            child: Container(
+              width: 7,
+              height: 7,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: color.withValues(alpha: opacity),
+              ),
             ),
-          ),
-        );
-      },
+          );
+        },
+      ),
     );
   }
 }

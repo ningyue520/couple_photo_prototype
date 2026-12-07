@@ -435,43 +435,49 @@ class _ImportProgressDialog extends StatelessWidget {
     final detail = failed > 0 ? '$summary · $failed 张未能读取' : summary;
     return Dialog(
       backgroundColor: Colors.transparent,
-      insetPadding: const EdgeInsets.symmetric(horizontal: 34),
-      child: LiquidGlassContainer(
-        theme: theme,
-        fillColor: theme.glassFillElevated,
-        borderRadius: 24,
-        blurSigma: 12,
-        padding: const EdgeInsets.fromLTRB(22, 20, 22, 20),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
-            Text(
-              '正在收录照片',
-              style: AppTheme.chapterQuoteStyle.copyWith(
-                fontSize: 16.5,
-                color: theme.textPrimary,
-              ),
+      insetPadding: const EdgeInsets.symmetric(horizontal: 34, vertical: 16),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 420),
+        child: LiquidGlassContainer(
+          theme: theme,
+          fillColor: theme.glassFillElevated,
+          borderRadius: 24,
+          blurSigma: 12,
+          enableBlur: false,
+          padding: const EdgeInsets.fromLTRB(22, 20, 22, 20),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                Text(
+                  '正在收录照片',
+                  style: AppTheme.chapterQuoteStyle.copyWith(
+                    fontSize: 16.5,
+                    color: theme.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  detail,
+                  style: AppTheme.secondaryMetaStyle.copyWith(
+                    fontSize: 12.5,
+                    color: theme.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 14),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(999),
+                  child: LinearProgressIndicator(
+                    minHeight: 5,
+                    value: total > 0 ? progress?.fraction : null,
+                    backgroundColor: theme.dividerColor,
+                    color: theme.accent,
+                  ),
+                ),
+              ],
             ),
-            const SizedBox(height: 8),
-            Text(
-              detail,
-              style: AppTheme.secondaryMetaStyle.copyWith(
-                fontSize: 12.5,
-                color: theme.textSecondary,
-              ),
-            ),
-            const SizedBox(height: 14),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(999),
-              child: LinearProgressIndicator(
-                minHeight: 5,
-                value: total > 0 ? progress?.fraction : null,
-                backgroundColor: theme.dividerColor,
-                color: theme.accent,
-              ),
-            ),
-          ],
+          ),
         ),
       ),
     );
@@ -688,13 +694,16 @@ class _EditPhotoMetaDialogState extends State<_EditPhotoMetaDialog> {
     final isUnknownTime = widget.entry.photo.takenTimeSource == 'unknown';
     return Dialog(
       backgroundColor: Colors.transparent,
-      insetPadding: const EdgeInsets.symmetric(horizontal: 22),
-      child: LiquidGlassContainer(
-        theme: theme,
-        fillColor: theme.glassFillElevated,
-        borderRadius: 24,
-        blurSigma: 12,
-        padding: const EdgeInsets.fromLTRB(22, 22, 22, 18),
+      insetPadding: const EdgeInsets.symmetric(horizontal: 22, vertical: 16),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 480),
+        child: LiquidGlassContainer(
+          theme: theme,
+          fillColor: theme.glassFillElevated,
+          borderRadius: 24,
+          blurSigma: 12,
+          enableBlur: false,
+          padding: const EdgeInsets.fromLTRB(22, 22, 22, 18),
         child: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -896,6 +905,7 @@ class _EditPhotoMetaDialogState extends State<_EditPhotoMetaDialog> {
           ),
         ),
       ),
+      ),
     );
   }
 }
@@ -996,13 +1006,16 @@ class _BatchEditPhotoMetaDialogState extends State<_BatchEditPhotoMetaDialog> {
     final theme = widget.theme;
     return Dialog(
       backgroundColor: Colors.transparent,
-      insetPadding: const EdgeInsets.symmetric(horizontal: 22),
-      child: LiquidGlassContainer(
-        theme: theme,
-        fillColor: theme.glassFillElevated,
-        borderRadius: 24,
-        blurSigma: 12,
-        padding: const EdgeInsets.fromLTRB(22, 22, 22, 18),
+      insetPadding: const EdgeInsets.symmetric(horizontal: 22, vertical: 16),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 480),
+        child: LiquidGlassContainer(
+          theme: theme,
+          fillColor: theme.glassFillElevated,
+          borderRadius: 24,
+          blurSigma: 12,
+          enableBlur: false,
+          padding: const EdgeInsets.fromLTRB(22, 22, 22, 18),
         child: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -1162,6 +1175,7 @@ class _BatchEditPhotoMetaDialogState extends State<_BatchEditPhotoMetaDialog> {
           ),
         ),
       ),
+      ),
     );
   }
 }
@@ -1182,9 +1196,18 @@ Future<String?> showMovePhotosSheet(
     theme: theme,
     maxHeightFactor: 0.78,
     contentPadding: EdgeInsets.zero,
+    themeListenable: libraryStore,
+    themeResolver: () => AdaptivePhotoTheme.fromGalleryTheme(
+      themeId: libraryStore.effectiveGalleryTheme(),
+      ambientTintEnabled: libraryStore.ambientTintEnabled,
+    ),
     builder: (sheetCtx) {
+      final activeTheme = GalleryModalSheetScope.themeOf(sheetCtx) ?? theme;
+      final bool isDesktopModal = GalleryModalSheetScope.isDesktopModalOf(
+        sheetCtx,
+      );
       var popped = false;
-      void popTarget(String albumId) {
+      void popTarget([String? albumId]) {
         if (popped || ModalRoute.of(sheetCtx)?.isCurrent != true) return;
         popped = true;
         Navigator.of(sheetCtx).pop(albumId);
@@ -1194,7 +1217,12 @@ Future<String?> showMovePhotosSheet(
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
           Padding(
-            padding: const EdgeInsets.fromLTRB(20, 4, 16, 10),
+            padding: EdgeInsets.fromLTRB(
+              20,
+              isDesktopModal ? 10 : 4,
+              isDesktopModal ? 10 : 16,
+              10,
+            ),
             child: Row(
               children: <Widget>[
                 Expanded(
@@ -1204,7 +1232,7 @@ Future<String?> showMovePhotosSheet(
                     overflow: TextOverflow.ellipsis,
                     style: ThemeTypography.sectionHeadingStyle(
                       fontSize: 16,
-                      color: theme.textPrimary,
+                      color: activeTheme.textPrimary,
                     ),
                   ),
                 ),
@@ -1217,34 +1245,79 @@ Future<String?> showMovePhotosSheet(
                     final created = await showCreateOrEditAlbumSheet(
                       sheetCtx,
                       libraryStore: libraryStore,
-                      theme: theme,
+                      theme: activeTheme,
                     );
                     if (created != null && sheetCtx.mounted) {
                       popTarget(created.albumId);
                     }
                   },
-                  icon: Icon(Icons.add_rounded, size: 18, color: theme.accent),
+                  icon: Icon(
+                    Icons.add_rounded,
+                    size: 18,
+                    color: activeTheme.accent,
+                  ),
                   label: Text(
                     '新建相册',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: ThemeTypography.metaStyle(
-                      color: theme.accent,
+                      color: activeTheme.accent,
                       fontSize: 13,
                       fontWeight: FontWeight.w500,
                     ),
                   ),
                 ),
+                if (isDesktopModal) ...<Widget>[
+                  const SizedBox(width: 2),
+                  Semantics(
+                    button: true,
+                    excludeSemantics: true,
+                    label: '关闭移动到相册',
+                    child: SpringPressable(
+                      key: const Key('move_photos_sheet_close_btn'),
+                      onTap: () => popTarget(),
+                      borderRadius: 999,
+                      rippleColor: activeTheme.accent,
+                      child: SizedBox(
+                        width: 44,
+                        height: 44,
+                        child: Center(
+                          child: Container(
+                            width: 32,
+                            height: 32,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: activeTheme.surfaceSecondary.withValues(
+                                alpha: activeTheme.isLight ? 0.80 : 0.88,
+                              ),
+                              border: Border.all(
+                                color: activeTheme.cardBorderColor,
+                                width: 0.6,
+                              ),
+                            ),
+                            child: Icon(
+                              Icons.close_rounded,
+                              size: 16,
+                              color: activeTheme.textSecondary,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
-          Divider(height: 1, color: theme.dividerColor),
+          Divider(height: 1, color: activeTheme.dividerColor),
           if (candidates.isEmpty)
-            GalleryEmptyState(
-              theme: theme,
-              illustration: GalleryEmptyIllustration.albumFrame,
-              title: '还没有其他相册',
-              subtitle: '点右上角新建一个吧',
+            Flexible(
+              child: GalleryEmptyState(
+                theme: activeTheme,
+                illustration: GalleryEmptyIllustration.albumFrame,
+                title: '还没有其他相册',
+                subtitle: '点右上角新建一个吧',
+              ),
             )
           else
             Flexible(
@@ -1276,18 +1349,21 @@ Future<String?> showMovePhotosSheet(
                                           cover.assetPath,
                                           tier: PhotoDecodeTier.microGrid,
                                           logicalScreenWidth: 360,
-                                          devicePixelRatio: 2,
+                                          devicePixelRatio:
+                                              MediaQuery.devicePixelRatioOf(
+                                                context,
+                                              ),
                                           isAnimated: cover.isAnimatedImage,
                                         ),
                                         fit: BoxFit.cover,
                                         alignment: cover.smartAlignment,
                                       )
                                     : ColoredBox(
-                                        color: theme.accentSoft,
+                                        color: activeTheme.accentSoft,
                                         child: Icon(
                                           Icons.photo_album_outlined,
                                           size: 20,
-                                          color: theme.accent,
+                                          color: activeTheme.accent,
                                         ),
                                       ),
                               ),
@@ -1302,7 +1378,7 @@ Future<String?> showMovePhotosSheet(
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: ThemeTypography.bodyStyle(
-                                      color: theme.textPrimary,
+                                      color: activeTheme.textPrimary,
                                       fontSize: 14.5,
                                     ),
                                   ),
@@ -1314,7 +1390,7 @@ Future<String?> showMovePhotosSheet(
                                     overflow: TextOverflow.ellipsis,
                                     style: ThemeTypography.metaStyle(
                                       fontSize: 11.5,
-                                      color: theme.textSecondary,
+                                      color: activeTheme.textSecondary,
                                     ),
                                   ),
                                 ],
@@ -1322,7 +1398,7 @@ Future<String?> showMovePhotosSheet(
                             ),
                             Icon(
                               Icons.chevron_right_rounded,
-                              color: theme.textSecondary,
+                              color: activeTheme.textSecondary,
                             ),
                           ],
                         ),
@@ -1418,13 +1494,16 @@ class _CategoryNameDialogState extends State<_CategoryNameDialog> {
     final theme = widget.theme;
     return Dialog(
       backgroundColor: Colors.transparent,
-      insetPadding: const EdgeInsets.symmetric(horizontal: 26),
-      child: LiquidGlassContainer(
-        theme: theme,
-        fillColor: theme.glassFillElevated,
-        borderRadius: theme.cardRadius,
-        blurSigma: 12,
-        padding: const EdgeInsets.fromLTRB(22, 20, 22, 16),
+      insetPadding: const EdgeInsets.symmetric(horizontal: 26, vertical: 16),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 440),
+        child: LiquidGlassContainer(
+          theme: theme,
+          fillColor: theme.glassFillElevated,
+          borderRadius: theme.cardRadius,
+          blurSigma: 12,
+          enableBlur: false,
+          padding: const EdgeInsets.fromLTRB(22, 20, 22, 16),
         child: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -1514,37 +1593,58 @@ class _CategoryNameDialogState extends State<_CategoryNameDialog> {
           ),
         ),
       ),
+      ),
     );
   }
 }
 
-/// 兼容旧调用入口：打开瘦身版 B 轻分段半屏面板并默认停留在「双人档案」页签。
+/// 兼容旧调用入口：打开瘦身版 B 轻分段半屏面板并默认停留在「我的档案 / 双人档案」页签。
 Future<void> showCoupleLabelDialog(
   BuildContext context, {
   required AlbumLibraryStore libraryStore,
   required AdaptivePhotoTheme theme,
   CoupleHubTab initialTab = CoupleHubTab.profile,
+  bool isPaired = false,
+  String? pairedSelfName,
+  String? pairedPartnerName,
+  VoidCallback? onOpenCoupleSpace,
+  void Function(String selfName, String? partnerName)? onProfileSaved,
 }) {
   return showCoupleAnniversarySheet(
     context,
     libraryStore: libraryStore,
     theme: theme,
     initialTab: initialTab,
+    isPaired: isPaired,
+    pairedSelfName: pairedSelfName,
+    pairedPartnerName: pairedPartnerName,
+    onOpenCoupleSpace: onOpenCoupleSpace,
+    onProfileSaved: onProfileSaved,
   );
 }
 
-/// 兼容别名：打开瘦身版 B 轻分段半屏面板（默认「双人档案」页签）。
+/// 兼容别名：打开瘦身版 B 轻分段半屏面板（默认「我的档案 / 双人档案」页签）。
 Future<void> showCoupleProfileDialog(
   BuildContext context, {
   required AlbumLibraryStore libraryStore,
   required AdaptivePhotoTheme theme,
   CoupleHubTab initialTab = CoupleHubTab.profile,
+  bool isPaired = false,
+  String? pairedSelfName,
+  String? pairedPartnerName,
+  VoidCallback? onOpenCoupleSpace,
+  void Function(String selfName, String? partnerName)? onProfileSaved,
 }) {
   return showCoupleAnniversarySheet(
     context,
     libraryStore: libraryStore,
     theme: theme,
     initialTab: initialTab,
+    isPaired: isPaired,
+    pairedSelfName: pairedSelfName,
+    pairedPartnerName: pairedPartnerName,
+    onOpenCoupleSpace: onOpenCoupleSpace,
+    onProfileSaved: onProfileSaved,
   );
 }
 

@@ -9,6 +9,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
 import android.system.Os
 import androidx.core.content.FileProvider
 import androidx.exifinterface.media.ExifInterface
@@ -18,9 +20,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.FilterOutputStream
 import java.io.IOException
 import java.io.OutputStream
 import java.nio.charset.StandardCharsets
@@ -85,6 +89,7 @@ internal object WaxEnvelopeVoiceCodec {
         entryName: String,
         tempDest: File,
         expectedSha256: String? = null,
+        onBytesRead: (Long) -> Unit = {},
     ): Pair<String, String> {
         if (!isSafeEnvelopeZipEntryName(entryName) || !entryName.startsWith(VOICE_ENTRY_PREFIX)) {
             throw WaxEnvelopeCrypto.EnvelopeException(
@@ -104,10 +109,10 @@ internal object WaxEnvelopeVoiceCodec {
                 WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE,
                 "Missing declared voice entry: $entryName",
             )
-        if (entry.size > VoiceNoteSupport.MAX_VOICE_FILE_BYTES.toLong()) {
+        if (entry.size < 0L || entry.size > VoiceNoteSupport.MAX_VOICE_FILE_BYTES.toLong()) {
             throw WaxEnvelopeCrypto.EnvelopeException(
                 WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE,
-                "Voice entry exceeds 2MB size limit",
+                "Voice entry size invalid or exceeds 2MB limit",
             )
         }
         tempDest.parentFile?.mkdirs()
@@ -117,12 +122,14 @@ internal object WaxEnvelopeVoiceCodec {
             var total = 0L
             zf.getInputStream(entry).use { input ->
                 FileOutputStream(tempDest).use { fos ->
-                    BufferedOutputStream(fos, COPY_BUF_SIZE).use { out ->
+                    val out = BufferedOutputStream(fos, COPY_BUF_SIZE)
+                    try {
                         val buf = ByteArray(COPY_BUF_SIZE)
                         while (true) {
                             val n = input.read(buf)
                             if (n <= 0) break
                             total += n.toLong()
+                            onBytesRead(n.toLong())
                             if (total > VoiceNoteSupport.MAX_VOICE_FILE_BYTES.toLong()) {
                                 throw WaxEnvelopeCrypto.EnvelopeException(
                                     WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE,
@@ -133,8 +140,11 @@ internal object WaxEnvelopeVoiceCodec {
                             digest.update(buf, 0, n)
                         }
                         out.flush()
+                        fos.flush()
+                        try { fos.fd.sync() } catch (_: Exception) {}
+                    } finally {
+                        try { out.close() } catch (_: Exception) {}
                     }
-                    try { fos.fd.sync() } catch (_: Exception) {}
                 }
             }
             if (!VoiceNoteSupport.isValidM4aFile(tempDest)) {
@@ -265,12 +275,22 @@ class WaxEnvelopeController(
 
         private const val ENVELOPES_CACHE_DIR = "shared_envelopes"
         private const val SESSIONS_CACHE_DIR = "envelope_sessions"
+        private const val PRIVATE_WORK_DIR = "envelope_work"
         private const val EXPIRE_CACHE_MS = 24L * 60L * 60L * 1000L
         private const val SPACE_SAFETY_MARGIN_BYTES = 32L * 1024L * 1024L
         private const val SHARE_COPY_TRIGGER_EDGE = 4096
         private const val SHARE_COPY_TARGET_EDGE = 3840
+        private const val SHARE_COPY_MAX_DECODE_PIXELS = 24_000_000L
         private const val SHARE_COPY_JPEG_QUALITY = 92
         private const val COPY_BUF_SIZE = 32 * 1024
+        private const val MAX_MANIFEST_JSON_BYTES = 4L * 1024L * 1024L
+        private const val MAX_PAYLOAD_JSON_BYTES = 16L * 1024L * 1024L
+        private const val FREE_UNLOCK_ATTEMPTS = 3
+        private const val MAX_UNLOCK_COOLDOWN_MS = 300_000L
+        private const val SAF_RESUME_RECLAIM_DELAY_MS = 1200L
+        private const val MULTI_WINDOW_RECLAIM_GRACE_MS = 2500L
+
+        private val ALLOWED_AUDIO_EXTS = setOf("mp3", "m4a", "ogg", "aac", "flac", "wav", "opus", "audio")
 
         private val PRESERVED_EXIF_TAGS = listOf(
             ExifInterface.TAG_DATETIME_ORIGINAL,
@@ -293,12 +313,49 @@ class WaxEnvelopeController(
 
         private val worker = Executors.newSingleThreadExecutor()
         private val mainHandler = Handler(Looper.getMainLooper())
+        private val activeWorkDirNames = ConcurrentHashMap.newKeySet<String>()
+        private val activeExportFileNames = ConcurrentHashMap.newKeySet<String>()
+
+        private fun monotonicNowMs(): Long = System.nanoTime() / 1_000_000L
+    }
+
+    private class NonClosingOutputStream(delegate: OutputStream) : FilterOutputStream(delegate) {
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            out.write(b, off, len)
+        }
+
+        override fun close() {
+            out.flush()
+        }
+    }
+
+    private class ExtractionBudget(private val maxBytes: Long) {
+        private var consumed: Long = 0L
+
+        fun consume(delta: Long) {
+            if (delta <= 0L) return
+            if (delta > maxBytes - consumed) {
+                throw WaxEnvelopeCrypto.EnvelopeException(
+                    WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE,
+                    "Envelope extraction exceeds total size limit",
+                )
+            }
+            consumed += delta
+        }
     }
 
     private data class PendingSafExport(
         val tempFile: File,
         val summaryPayload: Map<String, Any?>,
         val result: MethodChannel.Result,
+        val token: String = UUID.randomUUID().toString(),
+        val launchedAtMonoMs: Long = monotonicNowMs(),
+    )
+
+    private data class PendingOpenSaf(
+        val result: MethodChannel.Result,
+        val token: String = UUID.randomUUID().toString(),
+        val launchedAtMonoMs: Long = monotonicNowMs(),
     )
 
     private data class EnvelopeSession(
@@ -306,9 +363,11 @@ class WaxEnvelopeController(
         val sessionDir: File,
         val sourceFile: File,
         val encrypted: Boolean,
-        var decryptedZipFile: File?,
-        var headerInfo: WaxEnvelopeCrypto.EnvelopeHeaderInfo?,
-        var manifestJson: JSONObject?,
+        @Volatile var decryptedZipFile: File?,
+        @Volatile var headerInfo: WaxEnvelopeCrypto.EnvelopeHeaderInfo?,
+        @Volatile var manifestJson: JSONObject?,
+        var failedUnlockAttempts: Int = 0,
+        var unlockBlockedUntilMonoMs: Long = 0L,
         val createdAtMs: Long = System.currentTimeMillis(),
     )
 
@@ -320,11 +379,91 @@ class WaxEnvelopeController(
     @Volatile
     private var pendingSafExport: PendingSafExport? = null
     @Volatile
-    private var pendingOpenSafResult: MethodChannel.Result? = null
+    private var pendingOpenSaf: PendingOpenSaf? = null
     @Volatile
     private var disposed = false
+    private var pendingResumeCheck: Runnable? = null
+
+    fun onHostPaused() {
+        pendingResumeCheck?.let { mainHandler.removeCallbacks(it) }
+        pendingResumeCheck = null
+    }
+
+    fun onHostResumed() = scheduleSafResumeRecoveryIfEligible()
+
+    fun onHostWindowFocusGained() = scheduleSafResumeRecoveryIfEligible()
+
+    /** 切后台时立即清理已解密明文 ZIP 与非活跃私密工作区临时文件，杜绝明文滞留。 */
+    fun onAppBackgrounded() {
+        worker.execute {
+            for (session in sessions.values) {
+                val dec = session.decryptedZipFile
+                if (dec != null && dec !== session.sourceFile && dec.isFile) {
+                    try { VaultCryptoEngine.secureDeletePlainFile(dec) } catch (_: Exception) {
+                        try { dec.delete() } catch (_: Exception) {}
+                    }
+                    session.decryptedZipFile = null
+                }
+            }
+            val workRoot = privateWorkDir()
+            workRoot.listFiles()?.forEach { dir ->
+                if (!activeWorkDirNames.contains(dir.name)) {
+                    secureWipeDirectoryBestEffort(dir)
+                }
+            }
+        }
+    }
+
+    private fun isHostEligibleForSafReclaim(launchedAtMonoMs: Long): Boolean {
+        if (!activity.hasWindowFocus()) return false
+        val inMultiWindow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && activity.isInMultiWindowMode
+        if (!inMultiWindow) return true
+        return launchedAtMonoMs > 0L && (monotonicNowMs() - launchedAtMonoMs) >= MULTI_WINDOW_RECLAIM_GRACE_MS
+    }
+
+    private fun scheduleSafResumeRecoveryIfEligible() {
+        val exportPending = pendingSafExport
+        val openPending = pendingOpenSaf
+        if ((exportPending == null && openPending == null) || !activity.hasWindowFocus()) return
+        val expectedExportToken = exportPending?.token
+        val expectedOpenToken = openPending?.token
+        pendingResumeCheck?.let { mainHandler.removeCallbacks(it) }
+        val inMultiWindow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && activity.isInMultiWindowMode
+        val delayMs = if (inMultiWindow) MULTI_WINDOW_RECLAIM_GRACE_MS else SAF_RESUME_RECLAIM_DELAY_MS
+        val check = Runnable {
+            pendingResumeCheck = null
+            if (disposed) return@Runnable
+            if (expectedExportToken != null) {
+                val cur = pendingSafExport
+                if (cur != null && cur.token == expectedExportToken && isHostEligibleForSafReclaim(cur.launchedAtMonoMs)) {
+                    pendingSafExport = null
+                    val fileToDelete = cur.tempFile
+                    worker.execute {
+                        activeExportFileNames.remove(fileToDelete.name)
+                        try { fileToDelete.delete() } catch (_: Exception) {}
+                    }
+                    ErrorClassifier.DiagnosticRing.record("wax_envelope", "saf_export_reclaim", ErrorClassifier.CODE_CANCELLED)
+                    try { cur.result.success(mapOf("status" to "cancelled")) } catch (_: Exception) {}
+                }
+            }
+            if (expectedOpenToken != null) {
+                val cur = pendingOpenSaf
+                if (cur != null && cur.token == expectedOpenToken && isHostEligibleForSafReclaim(cur.launchedAtMonoMs)) {
+                    pendingOpenSaf = null
+                    ErrorClassifier.DiagnosticRing.record("wax_envelope", "saf_open_reclaim", ErrorClassifier.CODE_CANCELLED)
+                    try { cur.result.success(mapOf("status" to "cancelled")) } catch (_: Exception) {}
+                }
+            }
+        }
+        pendingResumeCheck = check
+        mainHandler.postDelayed(check, delayMs)
+    }
 
     fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
+        if (disposed) {
+            result.success(mapOf("status" to "cancelled"))
+            return
+        }
         when (call.method) {
             "exportSingleAlbum" -> handleExportSingleAlbum(call, result)
             "exportTimeCapsule" -> handleExportTimeCapsule(call, result)
@@ -359,36 +498,60 @@ class WaxEnvelopeController(
         }
     }
 
-    /** 捕获外部文件管理器/微信点击 `.withyou-album` 或 `.withyou-capsule` 的 `ACTION_VIEW` URI。 */
+    /** 捕获外部文件管理器/微信点击 `.withyou-album` 或 `.withyou-capsule` 的 `ACTION_VIEW` URI（严禁 substring 绕过）。 */
     fun captureEnvelopeIntent(intent: Intent?) {
         if (intent == null) return
         if (intent.action != Intent.ACTION_VIEW) return
         val dataUri = intent.data ?: return
         val uriText = dataUri.toString().trim()
-        if (uriText.isEmpty()) return
-        val scheme = dataUri.scheme?.lowercase() ?: ""
+        if (uriText.isEmpty() || uriText.indexOf('\u0000') >= 0) return
+        val scheme = dataUri.scheme?.lowercase(Locale.US) ?: ""
         if (scheme != "content" && scheme != "file") return
-        val lastSeg = dataUri.lastPathSegment ?: ""
-        val pathMatches = WaxEnvelopeCrypto.isEnvelopeFileName(uriText) ||
+        val ownAuthority = "${appContext.packageName}.fileprovider"
+        if (scheme == "content" && dataUri.authority.equals(ownAuthority, ignoreCase = true)) {
+            return
+        }
+        val rawPath = dataUri.path.orEmpty()
+        if (rawPath.contains("..") || rawPath.contains('\\') || rawPath.indexOf('\u0000') >= 0) {
+            return
+        }
+        val pathLeaf = rawPath.substringAfterLast('/')
+        val lastSeg = dataUri.lastPathSegment?.substringAfterLast('/') ?: ""
+        val displayName = if (scheme == "content") queryContentDisplayName(dataUri) else null
+        val pathMatches = WaxEnvelopeCrypto.isEnvelopeFileName(pathLeaf) ||
             WaxEnvelopeCrypto.isEnvelopeFileName(lastSeg) ||
-            uriText.contains("withyou-album", ignoreCase = true) ||
-            uriText.contains("withyou-capsule", ignoreCase = true)
+            WaxEnvelopeCrypto.isEnvelopeFileName(displayName)
         if (!pathMatches) return
         pendingEnvelopeUri = uriText
         intent.data = null
     }
 
+    private fun queryContentDisplayName(uri: Uri): String? = try {
+        appContext.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0)?.trim() else null
+        }
+    } catch (_: Exception) {
+        null
+    }
+
     fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
         if (requestCode == REQUEST_SAVE_ENVELOPE_SAF) {
+            onHostPaused()
             val pending = pendingSafExport ?: return true
             pendingSafExport = null
             if (resultCode != Activity.RESULT_OK || data?.data == null) {
-                pending.tempFile.delete()
-                pending.result.success(mapOf("status" to "cancelled"))
+                worker.execute {
+                    activeExportFileNames.remove(pending.tempFile.name)
+                    try { pending.tempFile.delete() } catch (_: Exception) {}
+                }
+                if (!disposed) {
+                    try { pending.result.success(mapOf("status" to "cancelled")) } catch (_: Exception) {}
+                }
                 return true
             }
             val targetUri = data.data!!
             worker.execute {
+                var writeCompleted = false
                 val payload = try {
                     activity.contentResolver.openOutputStream(targetUri, "w")?.use { out ->
                         BufferedInputStream(FileInputStream(pending.tempFile), COPY_BUF_SIZE).use { input ->
@@ -401,30 +564,38 @@ class WaxEnvelopeController(
                             out.flush()
                         }
                     } ?: throw IOException("Could not open destination SAF stream")
+                    writeCompleted = true
                     pending.summaryPayload.toMutableMap().apply {
                         put("status", "ok")
                         put("filePath", targetUri.toString())
                     }
                 } catch (error: Throwable) {
+                    if (!writeCompleted) {
+                        try { DocumentsContract.deleteDocument(activity.contentResolver, targetUri) } catch (_: Throwable) {}
+                    }
                     val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
                     ErrorClassifier.DiagnosticRing.record("wax_envelope", "save_saf", code)
                     mapOf("status" to "failure", "errorCode" to code)
                 } finally {
-                    pending.tempFile.delete()
+                    activeExportFileNames.remove(pending.tempFile.name)
+                    try { pending.tempFile.delete() } catch (_: Exception) {}
                 }
                 postResult(pending.result, payload)
             }
             return true
         }
         if (requestCode == REQUEST_OPEN_ENVELOPE_SAF) {
-            val pending = pendingOpenSafResult ?: return true
-            pendingOpenSafResult = null
+            onHostPaused()
+            val pending = pendingOpenSaf ?: return true
+            pendingOpenSaf = null
             if (resultCode != Activity.RESULT_OK || data?.data == null) {
-                pending.success(mapOf("status" to "cancelled"))
+                if (!disposed) {
+                    try { pending.result.success(mapOf("status" to "cancelled")) } catch (_: Exception) {}
+                }
                 return true
             }
             val selectedUri = data.data!!.toString()
-            inspectUriOnWorker(selectedUri, pending)
+            inspectUriOnWorker(selectedUri, pending.result)
             return true
         }
         return false
@@ -435,14 +606,20 @@ class WaxEnvelopeController(
             val now = System.currentTimeMillis()
             val envDir = envelopesCacheDir()
             envDir.listFiles()?.forEach { f ->
-                if (now - f.lastModified() > EXPIRE_CACHE_MS) {
+                if (!activeExportFileNames.contains(f.name) && now - f.lastModified() > EXPIRE_CACHE_MS) {
                     try { f.deleteRecursively() } catch (_: Exception) {}
+                }
+            }
+            val workDir = privateWorkDir()
+            workDir.listFiles()?.forEach { d ->
+                if (!activeWorkDirNames.contains(d.name) && now - d.lastModified() > EXPIRE_CACHE_MS) {
+                    secureWipeDirectoryBestEffort(d)
                 }
             }
             val sessDir = sessionsCacheDir()
             sessDir.listFiles()?.forEach { d ->
                 if (d.isDirectory && !sessions.containsKey(d.name) && now - d.lastModified() > EXPIRE_CACHE_MS) {
-                    try { d.deleteRecursively() } catch (_: Exception) {}
+                    secureWipeDirectoryBestEffort(d)
                 }
             }
         }
@@ -450,15 +627,19 @@ class WaxEnvelopeController(
 
     fun dispose() {
         disposed = true
-        pendingSafExport?.let {
-            it.tempFile.delete()
-            try { it.result.success(mapOf("status" to "cancelled")) } catch (_: Exception) {}
+        onHostPaused()
+        pendingSafExport?.let { pending ->
+            worker.execute {
+                activeExportFileNames.remove(pending.tempFile.name)
+                try { pending.tempFile.delete() } catch (_: Exception) {}
+            }
+            try { pending.result.success(mapOf("status" to "cancelled")) } catch (_: Exception) {}
         }
         pendingSafExport = null
-        pendingOpenSafResult?.let {
-            try { it.success(mapOf("status" to "cancelled")) } catch (_: Exception) {}
+        pendingOpenSaf?.let { pending ->
+            try { pending.result.success(mapOf("status" to "cancelled")) } catch (_: Exception) {}
         }
-        pendingOpenSafResult = null
+        pendingOpenSaf = null
         for (id in sessions.keys.toList()) {
             destroySession(id)
         }
@@ -466,6 +647,7 @@ class WaxEnvelopeController(
 
     private fun envelopesCacheDir(): File = File(appContext.cacheDir, ENVELOPES_CACHE_DIR).apply { mkdirs() }
     private fun sessionsCacheDir(): File = File(appContext.cacheDir, SESSIONS_CACHE_DIR).apply { mkdirs() }
+    private fun privateWorkDir(): File = File(appContext.cacheDir, PRIVATE_WORK_DIR).apply { mkdirs() }
     private fun userPhotosDir(): File = File(appContext.filesDir, "user_photos").apply { mkdirs() }
     private fun userAudioDir(): File = File(appContext.filesDir, "user_audio").apply { mkdirs() }
     private fun userVoiceDir(): File = File(appContext.filesDir, VoiceNoteSupport.USER_VOICE_DIR_NAME).apply { mkdirs() }
@@ -486,10 +668,10 @@ class WaxEnvelopeController(
         val audioPath = call.argument<String>("audioPath")?.trim()?.takeIf { it.isNotEmpty() }
         val explicitVoiceNames = LinkedHashSet<String>().apply {
             call.argument<List<*>>("voiceFileNames")
-                ?.mapNotNull { VoiceNoteSupport.extractValidVoiceFileName(it?.toString()) }
+                ?.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
                 ?.forEach(::add)
             call.argument<List<*>>("voicePaths")
-                ?.mapNotNull { VoiceNoteSupport.extractValidVoiceFileName(it?.toString()) }
+                ?.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
                 ?.forEach(::add)
         }
         val greeting = call.argument<String>("greeting")?.trim().orEmpty()
@@ -610,13 +792,19 @@ class WaxEnvelopeController(
 
         mainHandler.post {
             if (disposed) {
-                outFile.delete()
+                worker.execute {
+                    activeExportFileNames.remove(outFile.name)
+                    try { outFile.delete() } catch (_: Exception) {}
+                }
                 return@post
             }
             if (deliveryMode == "save_saf") {
                 if (pendingSafExport != null) {
-                    outFile.delete()
-                    result.success(mapOf("status" to "failure", "errorCode" to ErrorClassifier.CODE_BUSY))
+                    worker.execute {
+                        activeExportFileNames.remove(outFile.name)
+                        try { outFile.delete() } catch (_: Exception) {}
+                    }
+                    try { result.success(mapOf("status" to "failure", "errorCode" to ErrorClassifier.CODE_BUSY)) } catch (_: Exception) {}
                     return@post
                 }
                 pendingSafExport = PendingSafExport(
@@ -634,13 +822,18 @@ class WaxEnvelopeController(
                     activity.startActivityForResult(intent, REQUEST_SAVE_ENVELOPE_SAF)
                 } catch (error: Throwable) {
                     pendingSafExport = null
-                    outFile.delete()
-                    result.success(
-                        mapOf(
-                            "status" to "failure",
-                            "errorCode" to ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR),
-                        ),
-                    )
+                    worker.execute {
+                        activeExportFileNames.remove(outFile.name)
+                        try { outFile.delete() } catch (_: Exception) {}
+                    }
+                    try {
+                        result.success(
+                            mapOf(
+                                "status" to "failure",
+                                "errorCode" to ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR),
+                            ),
+                        )
+                    } catch (_: Exception) {}
                 }
             } else {
                 // deliveryMode == "share"
@@ -660,19 +853,39 @@ class WaxEnvelopeController(
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
                     activity.startActivity(chooser)
-                    result.success(outcome.payload)
+                    activeExportFileNames.remove(outFile.name)
+                    try { result.success(outcome.payload) } catch (_: Exception) {}
                 } catch (error: Throwable) {
-                    outFile.delete()
-                    result.success(
-                        mapOf(
-                            "status" to "failure",
-                            "errorCode" to ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR),
-                        ),
-                    )
+                    worker.execute {
+                        activeExportFileNames.remove(outFile.name)
+                        try { outFile.delete() } catch (_: Exception) {}
+                    }
+                    try {
+                        result.success(
+                            mapOf(
+                                "status" to "failure",
+                                "errorCode" to ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR),
+                            ),
+                        )
+                    } catch (_: Exception) {}
                 }
             }
         }
     }
+
+    private data class PlannedMediaSource(
+        val rawPath: String,
+        val file: File,
+        val isVault: Boolean,
+        val sizeBytes: Long,
+    )
+
+    private data class PlannedVoiceSource(
+        val publicVoiceName: String,
+        val file: File,
+        val isVault: Boolean,
+        val sizeBytes: Long,
+    )
 
     private fun exportAlbumOnWorker(
         albumPayloadJson: String,
@@ -689,7 +902,8 @@ class WaxEnvelopeController(
         deliveryMode: String,
     ): ExportOutcome {
         val envDir = envelopesCacheDir()
-        if (envDir.usableSpace in 1L until SPACE_SAFETY_MARGIN_BYTES) {
+        val workRoot = privateWorkDir()
+        if (envDir.usableSpace < SPACE_SAFETY_MARGIN_BYTES || workRoot.usableSpace < SPACE_SAFETY_MARGIN_BYTES) {
             throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_DISK_FULL, "Insufficient cache space")
         }
 
@@ -699,23 +913,195 @@ class WaxEnvelopeController(
         } else {
             null
         }
-        val declaredVoiceNames = LinkedHashSet<String>().apply {
-            voiceFileNames.mapNotNull(VoiceNoteSupport::extractValidVoiceFileName).forEach(::add)
+        val voiceToPhotoIdMap = collectVoiceToPhotoIdMapping(albumJsonObj, whispersJsonObj)
+        val declaredVoiceRaw = LinkedHashSet<String>().apply {
+            voiceFileNames.forEach(::add)
             addAll(VoiceNoteSupport.collectVoiceFileNamesFromJson(albumJsonObj))
             addAll(VoiceNoteSupport.collectVoiceFileNamesFromJson(whispersJsonObj))
+            addAll(voiceToPhotoIdMap.keys)
         }
         val albumTitle = albumJsonObj.optString("title", "").trim().ifEmpty { "与你同框相册" }
         val whisperCount = WaxEnvelopeCrypto.countWhispersInSnapshotJson(whispersJson)
 
-        val workTempDir = File(envDir, "build_${UUID.randomUUID()}").apply { mkdirs() }
+        val workTempDir = File(workRoot, "build_${UUID.randomUUID()}").apply { mkdirs() }
+        activeWorkDirNames.add(workTempDir.name)
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val finalFile = File(envDir, "withyou_album_${stamp}_${UUID.randomUUID().toString().take(6)}.withyou-album")
-        var vaultSession: Pair<ByteArray, VaultMode>? = null
+        val partFile = File(envDir, "${finalFile.name}.part")
+        activeExportFileNames.add(finalFile.name)
+        activeExportFileNames.add(partFile.name)
+        var vaultSession: Triple<ByteArray, VaultMode, Long>? = null
         var committed = false
 
+        fun ensureVaultSession(): Triple<ByteArray, VaultMode, Long> {
+            val existing = vaultSession
+            if (existing != null) {
+                assertVaultSessionUnchanged(existing)
+                return existing
+            }
+            val acquired = vaultController.copyUnlockedSessionWithEpochOrNull()
+                ?: throw WaxEnvelopeCrypto.EnvelopeException(
+                    WaxEnvelopeCrypto.ERR_VAULT_LOCKED,
+                    "Vault must be unlocked to seal vault album",
+                )
+            vaultSession = acquired
+            assertVaultSessionUnchanged(acquired)
+            return acquired
+        }
+
         try {
+            // 阶段 1：短持锁规划全部可打包源并校验暗室强制加密红线（全程绝不写明文 plain.zip）
+            val plannedPhotos = mutableListOf<PlannedMediaSource>()
+            val plannedMotions = mutableListOf<PlannedMediaSource>()
+            var plannedAudio: PlannedMediaSource? = null
+            val plannedVoices = mutableListOf<PlannedVoiceSource>()
+            var containsVaultMedia = false
+
+            val publicVoiceDir = userVoiceDir()
+            storageGate.withSharedAccess {
+                for (rawPath in photoPaths.distinct()) {
+                    val pub = resolvePublicUserFile(rawPath)
+                    if (pub != null) {
+                        plannedPhotos.add(PlannedMediaSource(rawPath, pub, isVault = false, sizeBytes = pub.length()))
+                    } else if (looksLikeVaultPath(rawPath)) {
+                        containsVaultMedia = true
+                        if (passphrase.isEmpty()) {
+                            throw WaxEnvelopeCrypto.EnvelopeException(
+                                WaxEnvelopeCrypto.ERR_WRONG_PASSPHRASE,
+                                "Passphrase is required when exporting vault media",
+                            )
+                        }
+                        val session = ensureVaultSession()
+                        val wyvm = resolveVaultMediaFileForSession(rawPath, session.second) ?: continue
+                        plannedPhotos.add(PlannedMediaSource(rawPath, wyvm, isVault = true, sizeBytes = wyvm.length()))
+                    }
+                }
+                for (rawPath in motionPaths.distinct()) {
+                    val pub = resolvePublicUserFile(rawPath)
+                    if (pub != null) {
+                        plannedMotions.add(PlannedMediaSource(rawPath, pub, isVault = false, sizeBytes = pub.length()))
+                    } else if (looksLikeVaultPath(rawPath)) {
+                        containsVaultMedia = true
+                        if (passphrase.isEmpty()) {
+                            throw WaxEnvelopeCrypto.EnvelopeException(
+                                WaxEnvelopeCrypto.ERR_WRONG_PASSPHRASE,
+                                "Passphrase is required when exporting vault media",
+                            )
+                        }
+                        val session = ensureVaultSession()
+                        val wyvm = resolveVaultMediaFileForSession(rawPath, session.second) ?: continue
+                        plannedMotions.add(PlannedMediaSource(rawPath, wyvm, isVault = true, sizeBytes = wyvm.length()))
+                    }
+                }
+                if (audioPath != null) {
+                    val pubAudio = resolvePublicUserFile(audioPath)
+                    if (pubAudio != null) {
+                        plannedAudio = PlannedMediaSource(audioPath, pubAudio, isVault = false, sizeBytes = pubAudio.length())
+                    } else if (looksLikeVaultPath(audioPath)) {
+                        containsVaultMedia = true
+                        if (passphrase.isEmpty()) {
+                            throw WaxEnvelopeCrypto.EnvelopeException(
+                                WaxEnvelopeCrypto.ERR_WRONG_PASSPHRASE,
+                                "Passphrase is required when exporting vault media",
+                            )
+                        }
+                        val session = ensureVaultSession()
+                        val wyvm = resolveVaultMediaFileForSession(audioPath, session.second)
+                        if (wyvm != null) {
+                            plannedAudio = PlannedMediaSource(audioPath, wyvm, isVault = true, sizeBytes = wyvm.length())
+                        }
+                    }
+                }
+
+                val seenPublicVoiceNames = LinkedHashSet<String>()
+                for (rawVoice in declaredVoiceRaw) {
+                    val pubVoice = WaxEnvelopeVoiceCodec.resolvePackablePublicVoiceFile(publicVoiceDir, rawVoice)
+                    if (pubVoice != null) {
+                        if (seenPublicVoiceNames.add(pubVoice.first)) {
+                            plannedVoices.add(
+                                PlannedVoiceSource(
+                                    publicVoiceName = pubVoice.first,
+                                    file = pubVoice.second,
+                                    isVault = false,
+                                    sizeBytes = pubVoice.second.length(),
+                                ),
+                            )
+                        }
+                        continue
+                    }
+                    // 尝试解析暗室留声密文（支持公开名关联 photoId -> vv_<photoId>.voice.wyvm，或直接 .voice.wyvm）
+                    val targetPublicName = resolveTargetPublicVoiceName(rawVoice)
+                    val vaultMode = vaultSession?.second ?: vaultController.copyUnlockedSessionWithEpochOrNull()?.also {
+                        vaultSession = it
+                    }?.second
+                    val candidateWyvm = if (vaultMode != null) {
+                        resolveVaultVoiceCandidate(
+                            rawVoice = rawVoice,
+                            publicVoiceName = targetPublicName,
+                            associatedPhotoIds = voiceToPhotoIdMap[targetPublicName].orEmpty(),
+                            mode = vaultMode,
+                        )
+                    } else {
+                        null
+                    }
+                    if (candidateWyvm != null) {
+                        containsVaultMedia = true
+                        if (passphrase.isEmpty()) {
+                            throw WaxEnvelopeCrypto.EnvelopeException(
+                                WaxEnvelopeCrypto.ERR_WRONG_PASSPHRASE,
+                                "Passphrase is required when exporting vault voice",
+                            )
+                        }
+                        ensureVaultSession()
+                        if (seenPublicVoiceNames.add(targetPublicName)) {
+                            plannedVoices.add(
+                                PlannedVoiceSource(
+                                    publicVoiceName = targetPublicName,
+                                    file = candidateWyvm,
+                                    isVault = true,
+                                    sizeBytes = candidateWyvm.length(),
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (containsVaultMedia && passphrase.isEmpty()) {
+                throw WaxEnvelopeCrypto.EnvelopeException(
+                    WaxEnvelopeCrypto.ERR_WRONG_PASSPHRASE,
+                    "Passphrase is required when exporting vault media",
+                )
+            }
+
             val encrypted = passphrase.isNotEmpty()
-            val stagingZip = if (encrypted) File(workTempDir, "plain.zip") else finalFile
+            var estimatedPlainBytes = albumPayloadJson.toByteArray(StandardCharsets.UTF_8).size.toLong() +
+                whispersJson.toByteArray(StandardCharsets.UTF_8).size.toLong()
+            plannedPhotos.forEach { estimatedPlainBytes += it.sizeBytes }
+            plannedMotions.forEach { estimatedPlainBytes += it.sizeBytes }
+            plannedAudio?.let { estimatedPlainBytes += it.sizeBytes }
+            plannedVoices.forEach { estimatedPlainBytes += it.sizeBytes }
+
+            if (envDir.usableSpace < estimatedPlainBytes + SPACE_SAFETY_MARGIN_BYTES) {
+                throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_DISK_FULL, "Insufficient cache space for envelope")
+            }
+
+            val createdAtMs = System.currentTimeMillis()
+            val coverMeta = WaxEnvelopeCrypto.sanitizeCoverMeta(
+                JSONObject().apply {
+                    put("packageType", WaxEnvelopeCrypto.PACKAGE_TYPE_SINGLE_ALBUM)
+                    put("greeting", greeting)
+                    put("senderLabel", senderLabel)
+                    put("themeId", themeId)
+                    put("albumTitle", albumTitle)
+                    put("photoCount", plannedPhotos.size)
+                    put("motionCount", plannedMotions.size)
+                    put("whisperCount", whisperCount)
+                    put("hasBgm", plannedAudio != null)
+                    put("estimatedBytes", estimatedPlainBytes)
+                    put("createdAtMs", createdAtMs)
+                },
+            )
 
             val manifestPhotos = JSONArray()
             val manifestMotions = JSONArray()
@@ -725,189 +1111,223 @@ class WaxEnvelopeController(
             var exportedMotionCount = 0
             var exportedVoiceCount = 0
 
-            storageGate.withSharedAccess {
-                FileOutputStream(stagingZip).use { fos ->
-                    ZipOutputStream(BufferedOutputStream(fos, COPY_BUF_SIZE)).use { zos ->
-                        zos.setLevel(Deflater.NO_COMPRESSION)
+            // 阶段 2：零明文直套加密流写出（单文件极短持 storageGate 拷贝/硬链接，压缩与加密全在锁外）
+            FileOutputStream(partFile).use { fos ->
+                val encOut: OutputStream? = if (encrypted) {
+                    WaxEnvelopeCrypto.openEncryptingOutputStream(
+                        delegate = NonClosingOutputStream(fos),
+                        packageType = WaxEnvelopeCrypto.PACKAGE_TYPE_SINGLE_ALBUM,
+                        coverMeta = coverMeta,
+                        passphrase = passphrase,
+                    )
+                } else {
+                    null
+                }
+                val zipUnderlying: OutputStream = encOut ?: fos
+                val zos = ZipOutputStream(BufferedOutputStream(NonClosingOutputStream(zipUnderlying), COPY_BUF_SIZE))
+                try {
+                    zos.setLevel(Deflater.NO_COMPRESSION)
 
-                        // 1. 写入照片（支持公开目录及已解锁暗室密文流式解密导出）
-                        for ((idx, rawPath) in photoPaths.distinct().withIndex()) {
-                            val resolved = resolveExportSourceFile(rawPath, workTempDir) {
-                                if (vaultSession == null) {
-                                    vaultSession = vaultController.copyUnlockedSessionOrNull()
-                                }
-                                vaultSession
-                            } ?: continue
-
-                            var fileToPack = resolved.file
-                            var tempCompressed: File? = null
-                            if (compressCopyForShare && !resolved.isMotionOrAnimated) {
-                                tempCompressed = maybeCreateCompressedShareCopy(resolved.file, workTempDir, idx)
+                    // 1. 写入照片（统一强制 .photo 扩展名，彻底杜绝 .jpg/.tmp 污染）
+                    for ((idx, src) in plannedPhotos.withIndex()) {
+                        val prepared = prepareExportMediaForPacking(
+                            src = src,
+                            workTempDir = workTempDir,
+                            vaultSessionProvider = ::ensureVaultSession,
+                        ) ?: continue
+                        var fileToPack = prepared.file
+                        var tempCompressed: File? = null
+                        try {
+                            if (compressCopyForShare && !prepared.isMotionOrAnimated) {
+                                tempCompressed = maybeCreateCompressedShareCopy(prepared.file, workTempDir, idx)
                                 if (tempCompressed != null) {
                                     fileToPack = tempCompressed
                                 }
                             }
+                            if (src.isVault) {
+                                ensureVaultSession()
+                            }
+                            val fileName = "p_${idx.toString().padStart(4, '0')}.photo"
+                            val entryName = "media/$fileName"
+                            val sha256 = writeFileToZipAndHash(zos, entryName, fileToPack)
+                            manifestPhotos.put(
+                                JSONObject().apply {
+                                    put("entryName", entryName)
+                                    put("fileName", fileName)
+                                    put("originalPath", src.rawPath)
+                                    put("sha256", sha256)
+                                    put("sizeBytes", fileToPack.length())
+                                },
+                            )
+                            exportedPhotoCount++
+                        } finally {
+                            if (tempCompressed != null) {
+                                if (src.isVault) {
+                                    VaultCryptoEngine.secureDeletePlainFile(tempCompressed)
+                                } else {
+                                    try { tempCompressed.delete() } catch (_: Exception) {}
+                                }
+                            }
+                            cleanupPreparedTemp(prepared, secureWipe = src.isVault)
+                        }
+                    }
+
+                    // 2. 写入实况伴生视频（统一强制 .motion.mp4 扩展名）
+                    for ((idx, src) in plannedMotions.withIndex()) {
+                        val prepared = prepareExportMediaForPacking(
+                            src = src,
+                            workTempDir = workTempDir,
+                            vaultSessionProvider = ::ensureVaultSession,
+                        ) ?: continue
+                        try {
+                            if (src.isVault) {
+                                ensureVaultSession()
+                            }
+                            val fileName = "m_${idx.toString().padStart(4, '0')}.motion.mp4"
+                            val entryName = "motions/$fileName"
+                            val sha256 = writeFileToZipAndHash(zos, entryName, prepared.file)
+                            manifestMotions.put(
+                                JSONObject().apply {
+                                    put("entryName", entryName)
+                                    put("fileName", fileName)
+                                    put("originalPath", src.rawPath)
+                                    put("sha256", sha256)
+                                    put("sizeBytes", prepared.file.length())
+                                },
+                            )
+                            exportedMotionCount++
+                        } finally {
+                            cleanupPreparedTemp(prepared, secureWipe = src.isVault)
+                        }
+                    }
+
+                    // 3. 写入可选相册专属 BGM
+                    val audioSrc = plannedAudio
+                    if (audioSrc != null) {
+                        val preparedAudio = prepareExportMediaForPacking(
+                            src = audioSrc,
+                            workTempDir = workTempDir,
+                            vaultSessionProvider = ::ensureVaultSession,
+                        )
+                        if (preparedAudio != null) {
                             try {
-                                val ext = sanitizeExt(fileToPack.extension, "photo")
-                                val fileName = "p_${idx.toString().padStart(4, '0')}.$ext"
-                                val entryName = "media/$fileName"
-                                val sha256 = writeFileToZipAndHash(zos, entryName, fileToPack)
-                                manifestPhotos.put(
-                                    JSONObject().apply {
-                                        put("entryName", entryName)
-                                        put("fileName", fileName)
-                                        put("originalPath", rawPath)
-                                        put("sha256", sha256)
-                                        put("sizeBytes", fileToPack.length())
-                                    },
+                                if (audioSrc.isVault) {
+                                    ensureVaultSession()
+                                }
+                                val ext = sanitizeAudioExt(
+                                    if (audioSrc.isVault) "m4a" else audioSrc.file.extension,
+                                    "m4a",
                                 )
-                                exportedPhotoCount++
+                                val fileName = "bgm.$ext"
+                                val entryName = "audio/$fileName"
+                                val sha256 = writeFileToZipAndHash(zos, entryName, preparedAudio.file)
+                                manifestAudio = JSONObject().apply {
+                                    put("entryName", entryName)
+                                    put("fileName", fileName)
+                                    put("originalPath", audioSrc.rawPath)
+                                    put("sha256", sha256)
+                                    put("sizeBytes", preparedAudio.file.length())
+                                }
                             } finally {
-                                tempCompressed?.delete()
-                                if (resolved.deleteAfterPack) resolved.file.delete()
+                                cleanupPreparedTemp(preparedAudio, secureWipe = audioSrc.isVault)
                             }
                         }
+                    }
 
-                        // 2. 写入实况伴生视频
-                        for ((idx, rawPath) in motionPaths.distinct().withIndex()) {
-                            val resolved = resolveExportSourceFile(rawPath, workTempDir) {
-                                if (vaultSession == null) {
-                                    vaultSession = vaultController.copyUnlockedSessionOrNull()
-                                }
-                                vaultSession
-                            } ?: continue
-                            try {
-                                val fileName = "m_${idx.toString().padStart(4, '0')}.mp4"
-                                val entryName = "motions/$fileName"
-                                val sha256 = writeFileToZipAndHash(zos, entryName, resolved.file)
-                                manifestMotions.put(
-                                    JSONObject().apply {
-                                        put("entryName", entryName)
-                                        put("fileName", fileName)
-                                        put("originalPath", rawPath)
-                                        put("sha256", sha256)
-                                        put("sizeBytes", resolved.file.length())
-                                    },
-                                )
-                                exportedMotionCount++
-                            } finally {
-                                if (resolved.deleteAfterPack) resolved.file.delete()
+                    // 3.5 写入公开及暗室留声语音（暗室语音在 envelope_work 瞬态解密打包后立即覆写擦除）
+                    for (voiceSrc in plannedVoices) {
+                        val tempVoice: File
+                        val shouldSecureWipe: Boolean
+                        if (voiceSrc.isVault) {
+                            val session = ensureVaultSession()
+                            tempVoice = File(workTempDir, "dec_voice_${UUID.randomUUID()}.m4a")
+                            storageGate.withSharedAccess {
+                                assertVaultSessionUnchanged(session)
+                                VaultCryptoEngine.decryptWyvmToFile(voiceSrc.file, tempVoice, session.first)
                             }
+                            shouldSecureWipe = true
+                        } else {
+                            tempVoice = stagePublicFileShortLocked(voiceSrc.file, workTempDir)
+                            shouldSecureWipe = false
                         }
-
-                        // 3. 写入可选相册专属 BGM
-                        if (audioPath != null) {
-                            val resolvedAudio = resolveExportSourceFile(audioPath, workTempDir) {
-                                if (vaultSession == null) {
-                                    vaultSession = vaultController.copyUnlockedSessionOrNull()
-                                }
-                                vaultSession
-                            }
-                            if (resolvedAudio != null) {
-                                try {
-                                    val ext = sanitizeExt(resolvedAudio.file.extension, "m4a")
-                                    val fileName = "bgm.$ext"
-                                    val entryName = "audio/$fileName"
-                                    val sha256 = writeFileToZipAndHash(zos, entryName, resolvedAudio.file)
-                                    manifestAudio = JSONObject().apply {
-                                        put("entryName", entryName)
-                                        put("fileName", fileName)
-                                        put("originalPath", audioPath)
-                                        put("sha256", sha256)
-                                        put("sizeBytes", resolvedAudio.file.length())
-                                    }
-                                } finally {
-                                    if (resolvedAudio.deleteAfterPack) resolvedAudio.file.delete()
-                                }
-                            }
-                        }
-
-                        // 3.5 写入声明且存在合法白名单的公开留声语音（filesDir/user_voice/ -> voice/）
-                        val publicVoiceDir = userVoiceDir()
-                        for (voiceName in declaredVoiceNames) {
-                            val resolvedVoice = WaxEnvelopeVoiceCodec.resolvePackablePublicVoiceFile(publicVoiceDir, voiceName)
-                                ?: continue
-                            val (safeVoiceName, voiceFile) = resolvedVoice
-                            val entryName = "${WaxEnvelopeVoiceCodec.VOICE_ENTRY_PREFIX}$safeVoiceName"
-                            val sha256 = writeFileToZipAndHash(zos, entryName, voiceFile)
+                        try {
+                            if (!VoiceNoteSupport.isValidM4aFile(tempVoice)) continue
+                            if (voiceSrc.isVault) ensureVaultSession()
+                            val entryName = "${WaxEnvelopeVoiceCodec.VOICE_ENTRY_PREFIX}${voiceSrc.publicVoiceName}"
+                            val sha256 = writeFileToZipAndHash(zos, entryName, tempVoice)
                             manifestVoices.put(
                                 JSONObject().apply {
                                     put("entryName", entryName)
-                                    put("fileName", safeVoiceName)
+                                    put("fileName", voiceSrc.publicVoiceName)
                                     put("sha256", sha256)
-                                    put("sizeBytes", voiceFile.length())
+                                    put("sizeBytes", tempVoice.length())
                                 },
                             )
                             exportedVoiceCount++
+                        } finally {
+                            if (shouldSecureWipe) {
+                                VaultCryptoEngine.secureDeletePlainFile(tempVoice)
+                            } else {
+                                try { tempVoice.delete() } catch (_: Exception) {}
+                            }
                         }
+                    }
 
-                        // 4. 写入业务 JSON 与 manifest.json
-                        writeBytesToZip(zos, "album_payload.json", albumPayloadJson.toByteArray(StandardCharsets.UTF_8))
-                        if (whispersJson.isNotEmpty()) {
-                            writeBytesToZip(zos, "whispers.json", whispersJson.toByteArray(StandardCharsets.UTF_8))
-                        }
+                    // 4. 写入业务 JSON 与 manifest.json
+                    zos.setLevel(Deflater.DEFAULT_COMPRESSION)
+                    writeBytesToZip(zos, "album_payload.json", albumPayloadJson.toByteArray(StandardCharsets.UTF_8))
+                    if (whispersJson.isNotEmpty()) {
+                        writeBytesToZip(zos, "whispers.json", whispersJson.toByteArray(StandardCharsets.UTF_8))
+                    }
 
-                        val coverMeta = WaxEnvelopeCrypto.sanitizeCoverMeta(
-                            JSONObject().apply {
-                                put("packageType", WaxEnvelopeCrypto.PACKAGE_TYPE_SINGLE_ALBUM)
-                                put("greeting", greeting)
-                                put("senderLabel", senderLabel)
-                                put("themeId", themeId)
-                                put("albumTitle", albumTitle)
-                                put("photoCount", exportedPhotoCount)
-                                put("motionCount", exportedMotionCount)
-                                put("whisperCount", whisperCount)
-                                put("hasBgm", manifestAudio != null)
-                                put("createdAtMs", System.currentTimeMillis())
-                            },
-                        )
-
-                        val manifest = JSONObject().apply {
-                            put("formatVersion", WaxEnvelopeCrypto.FORMAT_VERSION)
+                    val manifestCover = WaxEnvelopeCrypto.sanitizeCoverMeta(
+                        JSONObject().apply {
                             put("packageType", WaxEnvelopeCrypto.PACKAGE_TYPE_SINGLE_ALBUM)
+                            put("greeting", greeting)
+                            put("senderLabel", senderLabel)
+                            put("themeId", themeId)
                             put("albumTitle", albumTitle)
                             put("photoCount", exportedPhotoCount)
                             put("motionCount", exportedMotionCount)
                             put("whisperCount", whisperCount)
-                            put("voiceCount", exportedVoiceCount)
                             put("hasBgm", manifestAudio != null)
-                            put("coverMeta", coverMeta)
-                            put("photos", manifestPhotos)
-                            put("motions", manifestMotions)
-                            if (manifestVoices.length() > 0) put("voices", manifestVoices)
-                            if (manifestAudio != null) put("audio", manifestAudio)
-                        }
-                        writeBytesToZip(zos, "manifest.json", manifest.toString().toByteArray(StandardCharsets.UTF_8))
-                    }
-                    try { fos.fd.sync() } catch (_: Exception) {}
-                }
-            }
-
-            if (encrypted) {
-                val coverMeta = WaxEnvelopeCrypto.sanitizeCoverMeta(
-                    JSONObject().apply {
+                            put("createdAtMs", createdAtMs)
+                        },
+                    )
+                    val manifest = JSONObject().apply {
+                        put("formatVersion", WaxEnvelopeCrypto.FORMAT_VERSION)
                         put("packageType", WaxEnvelopeCrypto.PACKAGE_TYPE_SINGLE_ALBUM)
-                        put("greeting", greeting)
-                        put("senderLabel", senderLabel)
-                        put("themeId", themeId)
                         put("albumTitle", albumTitle)
                         put("photoCount", exportedPhotoCount)
                         put("motionCount", exportedMotionCount)
                         put("whisperCount", whisperCount)
+                        put("voiceCount", exportedVoiceCount)
                         put("hasBgm", manifestAudio != null)
-                        put("estimatedBytes", stagingZip.length())
-                        put("createdAtMs", System.currentTimeMillis())
-                    },
-                )
-                WaxEnvelopeCrypto.encryptFile(
-                    plainSourceFile = stagingZip,
-                    encryptedDestFile = finalFile,
-                    packageType = WaxEnvelopeCrypto.PACKAGE_TYPE_SINGLE_ALBUM,
-                    coverMeta = coverMeta,
-                    passphrase = passphrase,
-                )
+                        put("coverMeta", manifestCover)
+                        put("photos", manifestPhotos)
+                        put("motions", manifestMotions)
+                        if (manifestVoices.length() > 0) put("voices", manifestVoices)
+                        if (manifestAudio != null) put("audio", manifestAudio)
+                    }
+                    writeBytesToZip(zos, "manifest.json", manifest.toString().toByteArray(StandardCharsets.UTF_8))
+
+                    // 严守关流前刷盘顺序：zos.finish -> zos.flush -> encOut.close(不关fos) -> fos.flush -> fos.fd.sync
+                    zos.finish()
+                    zos.flush()
+                    if (encOut != null) {
+                        encOut.close()
+                    }
+                    fos.flush()
+                    try { fos.fd.sync() } catch (_: Exception) {}
+                } finally {
+                    try { zos.close() } catch (_: Exception) {}
+                    if (encOut != null) {
+                        try { encOut.close() } catch (_: Exception) {}
+                    }
+                }
             }
 
+            Os.rename(partFile.absolutePath, finalFile.absolutePath)
             committed = true
             val safeTitle = albumTitle.replace(Regex("[\\\\/:*?\"<>|\\s]+"), "_").take(28).ifEmpty { "withyou_album" }
             val suggestedName = "${safeTitle}.withyou-album"
@@ -923,8 +1343,14 @@ class WaxEnvelopeController(
             return ExportOutcome(payload = summary, outputFile = finalFile, suggestedFileName = suggestedName)
         } finally {
             vaultSession?.first?.let { Arrays.fill(it, 0.toByte()) }
-            workTempDir.deleteRecursively()
-            if (!committed) finalFile.delete()
+            activeWorkDirNames.remove(workTempDir.name)
+            secureWipeDirectoryBestEffort(workTempDir)
+            activeExportFileNames.remove(partFile.name)
+            try { partFile.delete() } catch (_: Exception) {}
+            if (!committed) {
+                activeExportFileNames.remove(finalFile.name)
+                try { finalFile.delete() } catch (_: Exception) {}
+            }
         }
     }
 
@@ -940,141 +1366,209 @@ class WaxEnvelopeController(
         passphrase: String,
     ): ExportOutcome {
         val envDir = envelopesCacheDir()
-        if (envDir.usableSpace in 1L until SPACE_SAFETY_MARGIN_BYTES) {
+        val workRoot = privateWorkDir()
+        if (envDir.usableSpace < SPACE_SAFETY_MARGIN_BYTES || workRoot.usableSpace < SPACE_SAFETY_MARGIN_BYTES) {
             throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_DISK_FULL, "Insufficient cache space")
         }
 
-        val capsuleObj = try { JSONObject(capsulePayloadJson) } catch (_: Exception) { JSONObject() }
+        val capsuleObj = try {
+            JSONObject(capsulePayloadJson)
+        } catch (_: Exception) {
+            throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_INVALID_ARGUMENT, "Invalid capsulePayloadJson")
+        }
+        val payloadUnlockAtMs = capsuleObj.optLong("unlockAtMs", 0L)
+        if (unlockAtMs > 0L && payloadUnlockAtMs > 0L && unlockAtMs != payloadUnlockAtMs) {
+            throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_INVALID_ARGUMENT, "Mismatched capsule unlockAtMs")
+        }
+        val effectiveUnlockAtMs = if (unlockAtMs > 0L) unlockAtMs else payloadUnlockAtMs
+        if (effectiveUnlockAtMs <= 0L) {
+            throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_INVALID_ARGUMENT, "Invalid capsule unlockAtMs")
+        }
+        capsuleObj.put("unlockAtMs", effectiveUnlockAtMs)
+        val normalizedCapsuleJson = capsuleObj.toString()
+
         val declaredVoiceNames = LinkedHashSet<String>().apply {
             voiceFileNames.mapNotNull(VoiceNoteSupport::extractValidVoiceFileName).forEach(::add)
             addAll(VoiceNoteSupport.collectVoiceFileNamesFromJson(capsuleObj))
         }
         val capsuleTitle = capsuleObj.optString("title", "").trim().ifEmpty { "时光胶囊信" }
 
-        val workTempDir = File(envDir, "build_cap_${UUID.randomUUID()}").apply { mkdirs() }
+        val workTempDir = File(workRoot, "build_cap_${UUID.randomUUID()}").apply { mkdirs() }
+        activeWorkDirNames.add(workTempDir.name)
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val finalFile = File(envDir, "withyou_capsule_${stamp}_${UUID.randomUUID().toString().take(6)}.withyou-capsule")
+        val partFile = File(envDir, "${finalFile.name}.part")
+        activeExportFileNames.add(finalFile.name)
+        activeExportFileNames.add(partFile.name)
         var committed = false
 
         try {
+            val plannedPhotos = mutableListOf<PlannedMediaSource>()
+            val plannedVoices = mutableListOf<PlannedVoiceSource>()
+            val publicVoiceDir = userVoiceDir()
+
+            storageGate.withSharedAccess {
+                for (rawPath in photoPaths.distinct()) {
+                    // 时光胶囊附图仅允许公开图库路径，严禁打包暗室密文
+                    if (!VisionLabelMapper.isAllowedVisionPath(rawPath) ||
+                        VisionLabelMapper.isContentUri(rawPath) ||
+                        VisionLabelMapper.isFlutterAssetPath(rawPath)
+                    ) {
+                        continue
+                    }
+                    val file = resolvePublicUserFile(rawPath) ?: continue
+                    plannedPhotos.add(PlannedMediaSource(rawPath, file, isVault = false, sizeBytes = file.length()))
+                }
+                for (voiceName in declaredVoiceNames) {
+                    val resolvedVoice = WaxEnvelopeVoiceCodec.resolvePackablePublicVoiceFile(publicVoiceDir, voiceName)
+                        ?: continue
+                    plannedVoices.add(
+                        PlannedVoiceSource(
+                            publicVoiceName = resolvedVoice.first,
+                            file = resolvedVoice.second,
+                            isVault = false,
+                            sizeBytes = resolvedVoice.second.length(),
+                        ),
+                    )
+                }
+            }
+
             val encrypted = passphrase.isNotEmpty()
-            val stagingZip = if (encrypted) File(workTempDir, "plain_capsule.zip") else finalFile
+            var estimatedPlainBytes = normalizedCapsuleJson.toByteArray(StandardCharsets.UTF_8).size.toLong()
+            plannedPhotos.forEach { estimatedPlainBytes += it.sizeBytes }
+            plannedVoices.forEach { estimatedPlainBytes += it.sizeBytes }
+            if (envDir.usableSpace < estimatedPlainBytes + SPACE_SAFETY_MARGIN_BYTES) {
+                throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_DISK_FULL, "Insufficient cache space for capsule")
+            }
+
+            val createdAtMs = System.currentTimeMillis()
+            val coverMeta = WaxEnvelopeCrypto.sanitizeCoverMeta(
+                JSONObject().apply {
+                    put("packageType", WaxEnvelopeCrypto.PACKAGE_TYPE_TIME_CAPSULE)
+                    put("greeting", greeting.ifEmpty { capsuleTitle })
+                    put("senderLabel", senderLabel)
+                    put("themeId", themeId)
+                    put("albumTitle", capsuleTitle)
+                    put("photoCount", plannedPhotos.size)
+                    put("unlockAtMs", effectiveUnlockAtMs)
+                    put("sealStyle", sealStyle)
+                    put("estimatedBytes", estimatedPlainBytes)
+                    put("createdAtMs", createdAtMs)
+                },
+            )
+
             val manifestPhotos = JSONArray()
             val manifestVoices = JSONArray()
             var exportedPhotoCount = 0
             var exportedVoiceCount = 0
 
-            storageGate.withSharedAccess {
-                FileOutputStream(stagingZip).use { fos ->
-                    ZipOutputStream(BufferedOutputStream(fos, COPY_BUF_SIZE)).use { zos ->
-                        zos.setLevel(Deflater.NO_COMPRESSION)
+            FileOutputStream(partFile).use { fos ->
+                val encOut: OutputStream? = if (encrypted) {
+                    WaxEnvelopeCrypto.openEncryptingOutputStream(
+                        delegate = NonClosingOutputStream(fos),
+                        packageType = WaxEnvelopeCrypto.PACKAGE_TYPE_TIME_CAPSULE,
+                        coverMeta = coverMeta,
+                        passphrase = passphrase,
+                    )
+                } else {
+                    null
+                }
+                val zipUnderlying: OutputStream = encOut ?: fos
+                val zos = ZipOutputStream(BufferedOutputStream(NonClosingOutputStream(zipUnderlying), COPY_BUF_SIZE))
+                try {
+                    zos.setLevel(Deflater.NO_COMPRESSION)
 
-                        for ((idx, rawPath) in photoPaths.distinct().withIndex()) {
-                            // 时光胶囊附图仅允许公开图库路径，严禁打包暗室密文
-                            if (!VisionLabelMapper.isAllowedVisionPath(rawPath) ||
-                                VisionLabelMapper.isContentUri(rawPath) ||
-                                VisionLabelMapper.isFlutterAssetPath(rawPath)
-                            ) {
-                                continue
-                            }
-                            val file = resolvePublicUserFile(rawPath) ?: continue
-                            val ext = sanitizeExt(file.extension, "photo")
-                            val fileName = "c_${idx.toString().padStart(3, '0')}.$ext"
+                    for ((idx, src) in plannedPhotos.withIndex()) {
+                        val stagedPhoto = stagePublicFileShortLocked(src.file, workTempDir)
+                        try {
+                            val fileName = "c_${idx.toString().padStart(3, '0')}.photo"
                             val entryName = "media/$fileName"
-                            val sha256 = writeFileToZipAndHash(zos, entryName, file)
+                            val sha256 = writeFileToZipAndHash(zos, entryName, stagedPhoto)
                             manifestPhotos.put(
                                 JSONObject().apply {
                                     put("entryName", entryName)
                                     put("fileName", fileName)
-                                    put("originalPath", rawPath)
+                                    put("originalPath", src.rawPath)
                                     put("sha256", sha256)
-                                    put("sizeBytes", file.length())
+                                    put("sizeBytes", stagedPhoto.length())
                                 },
                             )
                             exportedPhotoCount++
+                        } finally {
+                            try { stagedPhoto.delete() } catch (_: Exception) {}
                         }
+                    }
 
-                        // 写入声明且合法的公开时光胶囊伴信语音（严禁打包暗室密文）
-                        val publicVoiceDir = userVoiceDir()
-                        for (voiceName in declaredVoiceNames) {
-                            val resolvedVoice = WaxEnvelopeVoiceCodec.resolvePackablePublicVoiceFile(publicVoiceDir, voiceName)
-                                ?: continue
-                            val (safeVoiceName, voiceFile) = resolvedVoice
-                            val entryName = "${WaxEnvelopeVoiceCodec.VOICE_ENTRY_PREFIX}$safeVoiceName"
-                            val sha256 = writeFileToZipAndHash(zos, entryName, voiceFile)
+                    for (voiceSrc in plannedVoices) {
+                        val stagedVoice = stagePublicFileShortLocked(voiceSrc.file, workTempDir)
+                        try {
+                            if (!VoiceNoteSupport.isValidM4aFile(stagedVoice)) continue
+                            val entryName = "${WaxEnvelopeVoiceCodec.VOICE_ENTRY_PREFIX}${voiceSrc.publicVoiceName}"
+                            val sha256 = writeFileToZipAndHash(zos, entryName, stagedVoice)
                             manifestVoices.put(
                                 JSONObject().apply {
                                     put("entryName", entryName)
-                                    put("fileName", safeVoiceName)
+                                    put("fileName", voiceSrc.publicVoiceName)
                                     put("sha256", sha256)
-                                    put("sizeBytes", voiceFile.length())
+                                    put("sizeBytes", stagedVoice.length())
                                 },
                             )
                             exportedVoiceCount++
+                        } finally {
+                            try { stagedVoice.delete() } catch (_: Exception) {}
                         }
+                    }
 
-                        writeBytesToZip(zos, "capsule_payload.json", capsulePayloadJson.toByteArray(StandardCharsets.UTF_8))
+                    zos.setLevel(Deflater.DEFAULT_COMPRESSION)
+                    writeBytesToZip(zos, "capsule_payload.json", normalizedCapsuleJson.toByteArray(StandardCharsets.UTF_8))
 
-                        val coverMeta = WaxEnvelopeCrypto.sanitizeCoverMeta(
-                            JSONObject().apply {
-                                put("packageType", WaxEnvelopeCrypto.PACKAGE_TYPE_TIME_CAPSULE)
-                                put("greeting", greeting.ifEmpty { capsuleTitle })
-                                put("senderLabel", senderLabel)
-                                put("themeId", themeId)
-                                put("albumTitle", capsuleTitle)
-                                put("photoCount", exportedPhotoCount)
-                                put("unlockAtMs", unlockAtMs)
-                                put("sealStyle", sealStyle)
-                                put("createdAtMs", System.currentTimeMillis())
-                            },
-                        )
-
-                        val manifest = JSONObject().apply {
-                            put("formatVersion", WaxEnvelopeCrypto.FORMAT_VERSION)
+                    val manifestCover = WaxEnvelopeCrypto.sanitizeCoverMeta(
+                        JSONObject().apply {
                             put("packageType", WaxEnvelopeCrypto.PACKAGE_TYPE_TIME_CAPSULE)
+                            put("greeting", greeting.ifEmpty { capsuleTitle })
+                            put("senderLabel", senderLabel)
+                            put("themeId", themeId)
                             put("albumTitle", capsuleTitle)
                             put("photoCount", exportedPhotoCount)
-                            put("motionCount", 0)
-                            put("whisperCount", 0)
-                            put("voiceCount", exportedVoiceCount)
-                            put("hasBgm", false)
-                            put("unlockAtMs", unlockAtMs)
+                            put("unlockAtMs", effectiveUnlockAtMs)
                             put("sealStyle", sealStyle)
-                            put("coverMeta", coverMeta)
-                            put("photos", manifestPhotos)
-                            put("motions", JSONArray())
-                            if (manifestVoices.length() > 0) put("voices", manifestVoices)
-                        }
-                        writeBytesToZip(zos, "manifest.json", manifest.toString().toByteArray(StandardCharsets.UTF_8))
+                            put("createdAtMs", createdAtMs)
+                        },
+                    )
+                    val manifest = JSONObject().apply {
+                        put("formatVersion", WaxEnvelopeCrypto.FORMAT_VERSION)
+                        put("packageType", WaxEnvelopeCrypto.PACKAGE_TYPE_TIME_CAPSULE)
+                        put("albumTitle", capsuleTitle)
+                        put("photoCount", exportedPhotoCount)
+                        put("motionCount", 0)
+                        put("whisperCount", 0)
+                        put("voiceCount", exportedVoiceCount)
+                        put("hasBgm", false)
+                        put("unlockAtMs", effectiveUnlockAtMs)
+                        put("sealStyle", sealStyle)
+                        put("coverMeta", manifestCover)
+                        put("photos", manifestPhotos)
+                        put("motions", JSONArray())
+                        if (manifestVoices.length() > 0) put("voices", manifestVoices)
                     }
+                    writeBytesToZip(zos, "manifest.json", manifest.toString().toByteArray(StandardCharsets.UTF_8))
+
+                    zos.finish()
+                    zos.flush()
+                    if (encOut != null) {
+                        encOut.close()
+                    }
+                    fos.flush()
                     try { fos.fd.sync() } catch (_: Exception) {}
+                } finally {
+                    try { zos.close() } catch (_: Exception) {}
+                    if (encOut != null) {
+                        try { encOut.close() } catch (_: Exception) {}
+                    }
                 }
             }
 
-            if (encrypted) {
-                val coverMeta = WaxEnvelopeCrypto.sanitizeCoverMeta(
-                    JSONObject().apply {
-                        put("packageType", WaxEnvelopeCrypto.PACKAGE_TYPE_TIME_CAPSULE)
-                        put("greeting", greeting.ifEmpty { capsuleTitle })
-                        put("senderLabel", senderLabel)
-                        put("themeId", themeId)
-                        put("albumTitle", capsuleTitle)
-                        put("photoCount", exportedPhotoCount)
-                        put("unlockAtMs", unlockAtMs)
-                        put("sealStyle", sealStyle)
-                        put("estimatedBytes", stagingZip.length())
-                        put("createdAtMs", System.currentTimeMillis())
-                    },
-                )
-                WaxEnvelopeCrypto.encryptFile(
-                    plainSourceFile = stagingZip,
-                    encryptedDestFile = finalFile,
-                    packageType = WaxEnvelopeCrypto.PACKAGE_TYPE_TIME_CAPSULE,
-                    coverMeta = coverMeta,
-                    passphrase = passphrase,
-                )
-            }
-
+            Os.rename(partFile.absolutePath, finalFile.absolutePath)
             committed = true
             val safeTitle = capsuleTitle.replace(Regex("[\\\\/:*?\"<>|\\s]+"), "_").take(28).ifEmpty { "time_capsule" }
             val suggestedName = "${safeTitle}.withyou-capsule"
@@ -1088,18 +1582,24 @@ class WaxEnvelopeController(
             )
             return ExportOutcome(payload = summary, outputFile = finalFile, suggestedFileName = suggestedName)
         } finally {
-            workTempDir.deleteRecursively()
-            if (!committed) finalFile.delete()
+            activeWorkDirNames.remove(workTempDir.name)
+            secureWipeDirectoryBestEffort(workTempDir)
+            activeExportFileNames.remove(partFile.name)
+            try { partFile.delete() } catch (_: Exception) {}
+            if (!committed) {
+                activeExportFileNames.remove(finalFile.name)
+                try { finalFile.delete() } catch (_: Exception) {}
+            }
         }
     }
 
     private fun handleInspectEnvelope(uriStr: String?, result: MethodChannel.Result) {
         if (uriStr.isNullOrEmpty()) {
-            if (pendingOpenSafResult != null) {
+            if (pendingOpenSaf != null) {
                 result.success(mapOf("status" to "failure", "errorCode" to ErrorClassifier.CODE_BUSY))
                 return
             }
-            pendingOpenSafResult = result
+            pendingOpenSaf = PendingOpenSaf(result = result)
             try {
                 val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
@@ -1108,7 +1608,7 @@ class WaxEnvelopeController(
                 @Suppress("DEPRECATION")
                 activity.startActivityForResult(intent, REQUEST_OPEN_ENVELOPE_SAF)
             } catch (error: Throwable) {
-                pendingOpenSafResult = null
+                pendingOpenSaf = null
                 result.success(
                     mapOf(
                         "status" to "failure",
@@ -1140,6 +1640,15 @@ class WaxEnvelopeController(
                     }
                     WaxEnvelopeCrypto.ContainerKind.WYE1 -> {
                         val header = WaxEnvelopeCrypto.readWye1Header(sourceFile)
+                        if (header.packageType == WaxEnvelopeCrypto.PACKAGE_TYPE_TIME_CAPSULE) {
+                            val coverUnlock = header.coverMeta.optLong("unlockAtMs", 0L)
+                            if (coverUnlock <= 0L) {
+                                throw WaxEnvelopeCrypto.EnvelopeException(
+                                    WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE,
+                                    "Missing valid unlockAtMs in encrypted capsule header",
+                                )
+                            }
+                        }
                         val session = EnvelopeSession(
                             sessionId = sessionId,
                             sessionDir = sessionDir,
@@ -1170,6 +1679,13 @@ class WaxEnvelopeController(
                                 "Unsupported envelope type: $packageType",
                             )
                         }
+                        if (packageType == WaxEnvelopeCrypto.PACKAGE_TYPE_TIME_CAPSULE) {
+                            validateCapsuleUnlockAtConsistency(
+                                headerCoverMeta = null,
+                                manifest = manifest,
+                                zipFile = sourceFile,
+                            )
+                        }
                         val session = EnvelopeSession(
                             sessionId = sessionId,
                             sessionDir = sessionDir,
@@ -1198,7 +1714,7 @@ class WaxEnvelopeController(
                 mapOf("status" to "failure", "encrypted" to false, "errorCode" to code)
             } finally {
                 if (!keepSession) {
-                    sessionDir.deleteRecursively()
+                    secureWipeDirectoryBestEffort(sessionDir)
                 }
             }
             postResult(result, payload)
@@ -1216,17 +1732,91 @@ class WaxEnvelopeController(
                 val header = session.headerInfo ?: WaxEnvelopeCrypto.readWye1Header(session.sourceFile).also {
                     session.headerInfo = it
                 }
+                val nowMono = monotonicNowMs()
+                val remainingCooldown = session.unlockBlockedUntilMonoMs - nowMono
+                if (remainingCooldown > 0L) {
+                    val cooldownPayload = buildInspectPayload(
+                        status = "needs_passphrase",
+                        sessionId = sessionId,
+                        encrypted = true,
+                        packageType = header.packageType,
+                        coverMeta = header.coverMeta,
+                        manifest = null,
+                        fileBytes = session.sourceFile.length(),
+                        errorCode = WaxEnvelopeCrypto.ERR_WRONG_PASSPHRASE,
+                    ).toMutableMap()
+                    cooldownPayload["cooldownRemainingMs"] = remainingCooldown
+                    postResult(result, cooldownPayload)
+                    return@execute
+                }
+
                 val key = WaxEnvelopeCrypto.verifyPassphraseFast(header, passphrase)
+                session.failedUnlockAttempts = 0
+                session.unlockBlockedUntilMonoMs = 0L
+
+                session.sessionDir.mkdirs()
+                val usable = session.sessionDir.usableSpace
+                if (usable < SPACE_SAFETY_MARGIN_BYTES) {
+                    throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_DISK_FULL, "Insufficient cache space to unlock envelope")
+                }
+                val maxDecryptBytes = minOf(
+                    WaxEnvelopeCrypto.MAX_TOTAL_UNCOMPRESSED_BYTES,
+                    usable - SPACE_SAFETY_MARGIN_BYTES,
+                )
                 val decryptedZip = File(session.sessionDir, "decrypted.zip")
-                WaxEnvelopeCrypto.decryptToFile(session.sourceFile, header, key, decryptedZip)
-                val manifest = validateAndReadManifestFromZip(decryptedZip)
-                val packageType = manifest.optString("packageType", header.packageType)
-                if (!WaxEnvelopeCrypto.isSupportedPackageType(packageType)) {
-                    decryptedZip.delete()
+                val encryptedPayloadBytes = (session.sourceFile.length() - header.dataStartOffset).coerceAtLeast(0L)
+                if (encryptedPayloadBytes > maxDecryptBytes) {
                     throw WaxEnvelopeCrypto.EnvelopeException(
-                        WaxEnvelopeCrypto.ERR_UNSUPPORTED_VERSION,
-                        "Unsupported envelope packageType",
+                        if (encryptedPayloadBytes > WaxEnvelopeCrypto.MAX_TOTAL_UNCOMPRESSED_BYTES) {
+                            WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE
+                        } else {
+                            WaxEnvelopeCrypto.ERR_DISK_FULL
+                        },
+                        "Encrypted envelope payload exceeds available space or size limit",
                     )
+                }
+                WaxEnvelopeCrypto.decryptToFile(
+                    encryptedFile = session.sourceFile,
+                    header = header,
+                    key = key,
+                    destFile = decryptedZip,
+                )
+                if (decryptedZip.length() > maxDecryptBytes) {
+                    VaultCryptoEngine.secureDeletePlainFile(decryptedZip)
+                    throw WaxEnvelopeCrypto.EnvelopeException(
+                        if (decryptedZip.length() > WaxEnvelopeCrypto.MAX_TOTAL_UNCOMPRESSED_BYTES) {
+                            WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE
+                        } else {
+                            WaxEnvelopeCrypto.ERR_DISK_FULL
+                        },
+                        "Decrypted envelope exceeds available space or size limit",
+                    )
+                }
+                val manifest = try {
+                    validateAndReadManifestFromZip(decryptedZip)
+                } catch (error: Throwable) {
+                    VaultCryptoEngine.secureDeletePlainFile(decryptedZip)
+                    throw error
+                }
+                val packageType = manifest.optString("packageType", header.packageType)
+                if (!WaxEnvelopeCrypto.isSupportedPackageType(packageType) || packageType != header.packageType) {
+                    VaultCryptoEngine.secureDeletePlainFile(decryptedZip)
+                    throw WaxEnvelopeCrypto.EnvelopeException(
+                        WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE,
+                        "Envelope packageType mismatch",
+                    )
+                }
+                if (packageType == WaxEnvelopeCrypto.PACKAGE_TYPE_TIME_CAPSULE) {
+                    try {
+                        validateCapsuleUnlockAtConsistency(
+                            headerCoverMeta = header.coverMeta,
+                            manifest = manifest,
+                            zipFile = decryptedZip,
+                        )
+                    } catch (error: Throwable) {
+                        VaultCryptoEngine.secureDeletePlainFile(decryptedZip)
+                        throw error
+                    }
                 }
                 session.decryptedZipFile = decryptedZip
                 session.manifestJson = manifest
@@ -1241,8 +1831,19 @@ class WaxEnvelopeController(
                 )
             } catch (error: WaxEnvelopeCrypto.EnvelopeException) {
                 if (error.errorCode == WaxEnvelopeCrypto.ERR_WRONG_PASSPHRASE) {
+                    session.failedUnlockAttempts++
+                    val penaltySteps = (session.failedUnlockAttempts - FREE_UNLOCK_ATTEMPTS).coerceAtLeast(0)
+                    val cooldownMs = if (penaltySteps <= 0) {
+                        0L
+                    } else {
+                        val shift = (penaltySteps - 1).coerceAtMost(8)
+                        minOf(MAX_UNLOCK_COOLDOWN_MS, 2_000L shl shift)
+                    }
+                    if (cooldownMs > 0L) {
+                        session.unlockBlockedUntilMonoMs = monotonicNowMs() + cooldownMs
+                    }
                     val header = session.headerInfo
-                    buildInspectPayload(
+                    val resp = buildInspectPayload(
                         status = "needs_passphrase",
                         sessionId = sessionId,
                         encrypted = true,
@@ -1251,7 +1852,11 @@ class WaxEnvelopeController(
                         manifest = null,
                         fileBytes = session.sourceFile.length(),
                         errorCode = WaxEnvelopeCrypto.ERR_WRONG_PASSPHRASE,
-                    )
+                    ).toMutableMap()
+                    if (cooldownMs > 0L) {
+                        resp["cooldownRemainingMs"] = cooldownMs
+                    }
+                    resp
                 } else {
                     mapOf("status" to "failure", "encrypted" to true, "errorCode" to error.errorCode)
                 }
@@ -1295,6 +1900,12 @@ class WaxEnvelopeController(
         }
     }
 
+    private data class StagedCommitFile(
+        val stagedFile: File,
+        val targetFile: File,
+        val isVault: Boolean,
+    )
+
     private fun commitSessionOnWorker(
         session: EnvelopeSession,
         zipFile: File,
@@ -1304,16 +1915,26 @@ class WaxEnvelopeController(
     ): Map<String, Any?> {
         val packageType = manifest.optString("packageType", WaxEnvelopeCrypto.PACKAGE_TYPE_SINGLE_ALBUM)
         val createdFiles = mutableListOf<File>()
-        var vaultSession: Pair<ByteArray, VaultMode>? = null
+        val createdPartFiles = mutableListOf<File>()
+        var vaultSession: Triple<ByteArray, VaultMode, Long>? = null
 
         if (importToVault) {
-            vaultSession = vaultController.copyUnlockedSessionOrNull()
+            vaultSession = vaultController.copyUnlockedSessionWithEpochOrNull()
                 ?: throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_VAULT_LOCKED, "Vault is locked")
+            assertVaultSessionUnchanged(vaultSession)
         }
+
+        val batchId = "env_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+        val extractTmpDir = File(privateWorkDir(), "extract_${batchId}_${UUID.randomUUID().toString().take(6)}").apply {
+            mkdirs()
+        }
+        activeWorkDirNames.add(extractTmpDir.name)
 
         try {
             val photosDir = userPhotosDir()
-            if (photosDir.usableSpace in 1L until SPACE_SAFETY_MARGIN_BYTES) {
+            val audioDir = userAudioDir()
+            val publicVoiceDir = userVoiceDir()
+            if (photosDir.usableSpace < SPACE_SAFETY_MARGIN_BYTES) {
                 throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_DISK_FULL, "Insufficient storage space")
             }
 
@@ -1323,8 +1944,15 @@ class WaxEnvelopeController(
             } else {
                 WaxEnvelopeCrypto.planSha256Deduplication(manifestPhotoRefs, existingSha256List.toSet())
             }
+            val seenPublicShas = HashSet<String>(existingSha256List.size + manifestPhotoRefs.size)
+            for (s in existingSha256List) {
+                val norm = WaxEnvelopeCrypto.normalizeSha256(s)
+                if (norm.isNotEmpty()) seenPublicShas.add(norm)
+            }
+            var extraSkippedDuplicates = 0
 
             val importedPhotoFiles = LinkedHashMap<String, String>()
+            val importedPhotoSha256s = LinkedHashMap<String, String>()
             val importedMotionFiles = LinkedHashMap<String, String>()
             val importedVoiceFiles = LinkedHashMap<String, String>()
             var importedAudioPath: String? = null
@@ -1332,202 +1960,336 @@ class WaxEnvelopeController(
             var whispersJson: String? = null
             var capsulePayloadJson: String? = null
 
-            val batchId = "env_${UUID.randomUUID().toString().replace("-", "").take(12)}"
-            val extractTmpDir = File(session.sessionDir, "extract_tmp").apply { mkdirs() }
+            val extractionBudget = ExtractionBudget(WaxEnvelopeCrypto.MAX_TOTAL_UNCOMPRESSED_BYTES)
+            val stagedRegularCommits = mutableListOf<StagedCommitFile>()
+            val stagedPublicVoices = mutableListOf<Triple<File, String, String>>() // (validatedTemp, leafName, actualSha)
+            val stagedPublicVoiceEntryKeys = LinkedHashMap<String, String>() // leafName -> entryName
 
+            val targetVaultDir = vaultSession?.let { (_, mode, _) ->
+                File(File(appContext.filesDir, "vault_media"), mode.wireValue).apply { mkdirs() }
+            }
+
+            // 阶段 A（storageGate 锁外）：全量解压、流式计算实测 SHA-256、核对 manifest 与媒体头，暗室预加密至暂存区
             ZipFile(zipFile).use { zf ->
-                albumPayloadJson = readOptionalZipEntryUtf8(zf, "album_payload.json")
-                whispersJson = readOptionalZipEntryUtf8(zf, "whispers.json")
-                capsulePayloadJson = readOptionalZipEntryUtf8(zf, "capsule_payload.json")
+                albumPayloadJson = readOptionalZipEntryUtf8Bounded(zf, "album_payload.json", MAX_PAYLOAD_JSON_BYTES, extractionBudget)
+                whispersJson = readOptionalZipEntryUtf8Bounded(zf, "whispers.json", MAX_PAYLOAD_JSON_BYTES, extractionBudget)
+                capsulePayloadJson = readOptionalZipEntryUtf8Bounded(zf, "capsule_payload.json", MAX_PAYLOAD_JSON_BYTES, extractionBudget)
 
-                val targetVaultDir = vaultSession?.let { (_, mode) ->
-                    File(File(appContext.filesDir, "vault_media"), mode.wireValue).apply { mkdirs() }
+                if (packageType == WaxEnvelopeCrypto.PACKAGE_TYPE_TIME_CAPSULE) {
+                    validateCapsuleUnlockAtConsistency(
+                        headerCoverMeta = session.headerInfo?.coverMeta,
+                        manifest = manifest,
+                        capsulePayloadJson = capsulePayloadJson,
+                    )
                 }
 
-                storageGate.withSharedAccess {
-                    // 1. 提取未去重的照片
-                    for ((idx, ref) in dedupPlan.toImport.withIndex()) {
-                        if (!WaxEnvelopeCrypto.isSafeZipEntryName(ref.entryName)) {
-                            throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE, "Unsafe entry")
+                // 1. 提取未去重的照片（单趟实测 SHA-256 + 体积/哈希/图像头强校验 + 公开强制 .photo 后缀）
+                for ((idx, ref) in dedupPlan.toImport.withIndex()) {
+                    if (!WaxEnvelopeCrypto.isSafeZipEntryName(ref.entryName)) {
+                        throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE, "Unsafe entry")
+                    }
+                    val entry = zf.getEntry(ref.entryName) ?: continue
+                    val plainTmp = File(extractTmpDir, "photo_${idx}.tmp")
+                    val (_, actualSha) = extractZipEntryWithBudgetAndHash(
+                        zf = zf,
+                        entry = entry,
+                        dest = plainTmp,
+                        budget = extractionBudget,
+                        expectedSize = ref.sizeBytes.takeIf { it > 0L },
+                        expectedSha256 = ref.sha256.takeIf { it.isNotBlank() },
+                    )
+                    if (!isValidDecodedImage(plainTmp)) {
+                        VaultCryptoEngine.secureDeletePlainFile(plainTmp)
+                        throw WaxEnvelopeCrypto.EnvelopeException(
+                            WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE,
+                            "Unreadable photo in envelope: ${ref.entryName}",
+                        )
+                    }
+
+                    val targetPath: String = if (importToVault && vaultSession != null && targetVaultDir != null) {
+                        assertVaultSessionUnchanged(vaultSession)
+                        try {
+                            val wyvmName = "${batchId}_p${idx}.wyvm"
+                            val stagedWyvm = File(extractTmpDir, wyvmName)
+                            VaultCryptoEngine.encryptFileToWyvm(
+                                sourceFile = plainTmp,
+                                destFile = stagedWyvm,
+                                dek = vaultSession.first,
+                                atomicRename = { src, dst -> Os.rename(src.absolutePath, dst.absolutePath) },
+                            )
+                            assertVaultSessionUnchanged(vaultSession)
+                            stagedRegularCommits.add(
+                                StagedCommitFile(
+                                    stagedFile = stagedWyvm,
+                                    targetFile = File(targetVaultDir, wyvmName),
+                                    isVault = true,
+                                ),
+                            )
+                            wyvmName
+                        } finally {
+                            VaultCryptoEngine.secureDeletePlainFile(plainTmp)
                         }
-                        val entry = zf.getEntry(ref.entryName) ?: continue
+                    } else {
+                        // 公开相册按实测 SHA-256 二次校正去重，拦截缺省或伪造 manifest sha256 的重复图
+                        if (packageType != WaxEnvelopeCrypto.PACKAGE_TYPE_TIME_CAPSULE && !seenPublicShas.add(actualSha)) {
+                            try { plainTmp.delete() } catch (_: Exception) {}
+                            extraSkippedDuplicates++
+                            continue
+                        }
+                        val finalPhoto = File(photosDir, "${batchId}_p${idx}.photo")
+                        stagedRegularCommits.add(
+                            StagedCommitFile(
+                                stagedFile = plainTmp,
+                                targetFile = finalPhoto,
+                                isVault = false,
+                            ),
+                        )
+                        finalPhoto.absolutePath
+                    }
+
+                    if (ref.originalPath.isNotEmpty()) {
+                        importedPhotoFiles[ref.originalPath] = targetPath
+                        importedPhotoSha256s[ref.originalPath] = actualSha
+                    }
+                    importedPhotoFiles[ref.entryName] = targetPath
+                    importedPhotoSha256s[ref.entryName] = actualSha
+                    importedPhotoSha256s[targetPath] = actualSha
+                }
+
+                // 2. 提取实况伴生视频（核对 manifest size/sha256 + MP4 ftyp 头校验 + 统一 .motion.mp4 后缀）
+                val motionsArr = manifest.optJSONArray("motions")
+                if (motionsArr != null) {
+                    for (i in 0 until motionsArr.length()) {
+                        val obj = motionsArr.optJSONObject(i) ?: continue
+                        val entryName = obj.optString("entryName", "").trim()
+                        val origPath = obj.optString("originalPath", "").trim()
+                        val expectedSize = obj.optLong("sizeBytes", 0L).takeIf { it > 0L }
+                        val expectedSha = obj.optString("sha256", "").trim().takeIf { it.isNotEmpty() }
+                        if (!WaxEnvelopeCrypto.isSafeZipEntryName(entryName)) continue
+                        val entry = zf.getEntry(entryName) ?: continue
+                        val plainTmp = File(extractTmpDir, "motion_${i}.tmp")
+                        extractZipEntryWithBudgetAndHash(
+                            zf = zf,
+                            entry = entry,
+                            dest = plainTmp,
+                            budget = extractionBudget,
+                            expectedSize = expectedSize,
+                            expectedSha256 = expectedSha,
+                        )
+                        if (!isValidMp4Header(plainTmp)) {
+                            VaultCryptoEngine.secureDeletePlainFile(plainTmp)
+                            throw WaxEnvelopeCrypto.EnvelopeException(
+                                WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE,
+                                "Invalid MP4 header for motion video: $entryName",
+                            )
+                        }
                         val targetPath: String = if (importToVault && vaultSession != null && targetVaultDir != null) {
-                            val plainTmp = File(extractTmpDir, "vp_$idx.tmp")
-                            extractZipEntryToFile(zf, entry, plainTmp)
+                            assertVaultSessionUnchanged(vaultSession)
                             try {
-                                val wyvmName = "${batchId}_p${idx}.wyvm"
-                                val wyvmFile = File(targetVaultDir, wyvmName)
+                                val wyvmName = "${batchId}_m${i}.wyvm"
+                                val stagedWyvm = File(extractTmpDir, wyvmName)
                                 VaultCryptoEngine.encryptFileToWyvm(
                                     sourceFile = plainTmp,
-                                    destFile = wyvmFile,
+                                    destFile = stagedWyvm,
                                     dek = vaultSession.first,
                                     atomicRename = { src, dst -> Os.rename(src.absolutePath, dst.absolutePath) },
                                 )
-                                createdFiles.add(wyvmFile)
+                                assertVaultSessionUnchanged(vaultSession)
+                                stagedRegularCommits.add(
+                                    StagedCommitFile(
+                                        stagedFile = stagedWyvm,
+                                        targetFile = File(targetVaultDir, wyvmName),
+                                        isVault = true,
+                                    ),
+                                )
                                 wyvmName
                             } finally {
-                                plainTmp.delete()
+                                VaultCryptoEngine.secureDeletePlainFile(plainTmp)
                             }
                         } else {
-                            val ext = sanitizeExt(File(ref.fileName).extension, "photo")
-                            val partFile = File(photosDir, "${batchId}_p${idx}.part")
-                            val finalPhoto = File(photosDir, "${batchId}_p${idx}.$ext")
-                            extractZipEntryToFile(zf, entry, partFile)
-                            Os.rename(partFile.absolutePath, finalPhoto.absolutePath)
-                            createdFiles.add(finalPhoto)
-                            finalPhoto.absolutePath
+                            val finalMotion = File(photosDir, "${batchId}_m${i}.motion.mp4")
+                            stagedRegularCommits.add(
+                                StagedCommitFile(
+                                    stagedFile = plainTmp,
+                                    targetFile = finalMotion,
+                                    isVault = false,
+                                ),
+                            )
+                            finalMotion.absolutePath
                         }
-
-                        if (ref.originalPath.isNotEmpty()) {
-                            importedPhotoFiles[ref.originalPath] = targetPath
+                        if (origPath.isNotEmpty()) {
+                            importedMotionFiles[origPath] = targetPath
                         }
-                        importedPhotoFiles[ref.entryName] = targetPath
+                        importedMotionFiles[entryName] = targetPath
                     }
+                }
 
-                    // 2. 提取实况伴生视频
-                    val motionsArr = manifest.optJSONArray("motions")
-                    if (motionsArr != null) {
-                        for (i in 0 until motionsArr.length()) {
-                            val obj = motionsArr.optJSONObject(i) ?: continue
-                            val entryName = obj.optString("entryName", "")
-                            val origPath = obj.optString("originalPath", "")
-                            if (!WaxEnvelopeCrypto.isSafeZipEntryName(entryName)) continue
-                            val entry = zf.getEntry(entryName) ?: continue
-                            val targetPath: String = if (importToVault && vaultSession != null && targetVaultDir != null) {
-                                val plainTmp = File(extractTmpDir, "vm_$i.tmp")
-                                extractZipEntryToFile(zf, entry, plainTmp)
+                // 3. 提取可选相册 BGM（核对 manifest size/sha256 + 非空校验）
+                val audioObj = manifest.optJSONObject("audio")
+                if (audioObj != null) {
+                    val entryName = audioObj.optString("entryName", "").trim()
+                    val fileName = audioObj.optString("fileName", "bgm.m4a")
+                    val expectedSize = audioObj.optLong("sizeBytes", 0L).takeIf { it > 0L }
+                    val expectedSha = audioObj.optString("sha256", "").trim().takeIf { it.isNotEmpty() }
+                    if (WaxEnvelopeCrypto.isSafeZipEntryName(entryName)) {
+                        val entry = zf.getEntry(entryName)
+                        if (entry != null) {
+                            val plainTmp = File(extractTmpDir, "audio_bgm.tmp")
+                            extractZipEntryWithBudgetAndHash(
+                                zf = zf,
+                                entry = entry,
+                                dest = plainTmp,
+                                budget = extractionBudget,
+                                expectedSize = expectedSize,
+                                expectedSha256 = expectedSha,
+                            )
+                            if (!plainTmp.isFile || plainTmp.length() <= 0L) {
+                                VaultCryptoEngine.secureDeletePlainFile(plainTmp)
+                                throw WaxEnvelopeCrypto.EnvelopeException(
+                                    WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE,
+                                    "Empty BGM entry in envelope",
+                                )
+                            }
+                            if (importToVault && vaultSession != null && targetVaultDir != null) {
+                                assertVaultSessionUnchanged(vaultSession)
                                 try {
-                                    val wyvmName = "${batchId}_m${i}.wyvm"
-                                    val wyvmFile = File(targetVaultDir, wyvmName)
+                                    val wyvmName = "${batchId}_bgm.wyvm"
+                                    val stagedWyvm = File(extractTmpDir, wyvmName)
                                     VaultCryptoEngine.encryptFileToWyvm(
                                         sourceFile = plainTmp,
-                                        destFile = wyvmFile,
+                                        destFile = stagedWyvm,
                                         dek = vaultSession.first,
                                         atomicRename = { src, dst -> Os.rename(src.absolutePath, dst.absolutePath) },
                                     )
-                                    createdFiles.add(wyvmFile)
-                                    wyvmName
+                                    assertVaultSessionUnchanged(vaultSession)
+                                    stagedRegularCommits.add(
+                                        StagedCommitFile(
+                                            stagedFile = stagedWyvm,
+                                            targetFile = File(targetVaultDir, wyvmName),
+                                            isVault = true,
+                                        ),
+                                    )
+                                    importedAudioPath = wyvmName
                                 } finally {
-                                    plainTmp.delete()
+                                    VaultCryptoEngine.secureDeletePlainFile(plainTmp)
                                 }
                             } else {
-                                val partFile = File(photosDir, "${batchId}_m${i}.mp4.part")
-                                val finalMotion = File(photosDir, "${batchId}_m${i}.motion.mp4")
-                                extractZipEntryToFile(zf, entry, partFile)
-                                Os.rename(partFile.absolutePath, finalMotion.absolutePath)
-                                createdFiles.add(finalMotion)
-                                finalMotion.absolutePath
-                            }
-                            if (origPath.isNotEmpty()) {
-                                importedMotionFiles[origPath] = targetPath
-                            }
-                            importedMotionFiles[entryName] = targetPath
-                        }
-                    }
-
-                    // 3. 提取可选相册 BGM
-                    val audioObj = manifest.optJSONObject("audio")
-                    if (audioObj != null) {
-                        val entryName = audioObj.optString("entryName", "")
-                        val fileName = audioObj.optString("fileName", "bgm.m4a")
-                        if (WaxEnvelopeCrypto.isSafeZipEntryName(entryName)) {
-                            val entry = zf.getEntry(entryName)
-                            if (entry != null) {
-                                if (importToVault && vaultSession != null && targetVaultDir != null) {
-                                    val plainTmp = File(extractTmpDir, "va_bgm.tmp")
-                                    extractZipEntryToFile(zf, entry, plainTmp)
-                                    try {
-                                        val wyvmName = "${batchId}_bgm.wyvm"
-                                        val wyvmFile = File(targetVaultDir, wyvmName)
-                                        VaultCryptoEngine.encryptFileToWyvm(
-                                            sourceFile = plainTmp,
-                                            destFile = wyvmFile,
-                                            dek = vaultSession.first,
-                                            atomicRename = { src, dst -> Os.rename(src.absolutePath, dst.absolutePath) },
-                                        )
-                                        createdFiles.add(wyvmFile)
-                                        importedAudioPath = wyvmName
-                                    } finally {
-                                        plainTmp.delete()
-                                    }
-                                } else {
-                                    val ext = sanitizeExt(File(fileName).extension, "m4a")
-                                    val partFile = File(userAudioDir(), "${batchId}_bgm.$ext.part")
-                                    val finalAudio = File(userAudioDir(), "${batchId}_bgm.$ext")
-                                    extractZipEntryToFile(zf, entry, partFile)
-                                    Os.rename(partFile.absolutePath, finalAudio.absolutePath)
-                                    createdFiles.add(finalAudio)
-                                    importedAudioPath = finalAudio.absolutePath
-                                }
-                            }
-                        }
-                    }
-
-                    // 4. 提取可选留声语音（严格 Zip Slip + 白名单 + 2MB 上限 + M4A ftyp 魔数校验，100% 兼容 V8 旧信封）
-                    val voiceRefs = LinkedHashMap<String, String?>() // entryName -> expectedSha256
-                    val voicesArr = manifest.optJSONArray("voices")
-                    if (voicesArr != null) {
-                        for (i in 0 until voicesArr.length()) {
-                            val obj = voicesArr.optJSONObject(i) ?: continue
-                            val entryName = obj.optString("entryName", "").trim()
-                            if (entryName.isNotEmpty()) {
-                                val sha = obj.optString("sha256", "").trim().takeIf { it.isNotEmpty() }
-                                voiceRefs[entryName] = sha
-                            }
-                        }
-                    }
-                    // 同时兜底扫描归档中所有 voice/ 条目，防止未在 manifest 声明的恶意 voice/ 绕过校验
-                    val allEntries = zf.entries()
-                    while (allEntries.hasMoreElements()) {
-                        val e = allEntries.nextElement()
-                        if (!e.isDirectory && e.name.startsWith(WaxEnvelopeVoiceCodec.VOICE_ENTRY_PREFIX)) {
-                            voiceRefs.putIfAbsent(e.name, null)
-                        }
-                    }
-
-                    if (voiceRefs.isNotEmpty()) {
-                        val publicVoiceDir = userVoiceDir()
-                        var voiceIdx = 0
-                        for ((entryName, expectedSha) in voiceRefs) {
-                            val plainTmp = File(extractTmpDir, "voice_${voiceIdx++}.tmp")
-                            try {
-                                val (leafName, actualSha) = WaxEnvelopeVoiceCodec.extractAndValidateVoiceEntry(
-                                    zf = zf,
-                                    entryName = entryName,
-                                    tempDest = plainTmp,
-                                    expectedSha256 = expectedSha,
+                                val ext = sanitizeAudioExt(File(fileName).extension, "m4a")
+                                val finalAudio = File(audioDir, "${batchId}_bgm.$ext")
+                                stagedRegularCommits.add(
+                                    StagedCommitFile(
+                                        stagedFile = plainTmp,
+                                        targetFile = finalAudio,
+                                        isVault = false,
+                                    ),
                                 )
-                                val targetMapped: String = if (importToVault && vaultSession != null && targetVaultDir != null) {
-                                    // 零明文直入暗室：以原合法文件名对应的规范暗室密文名预加密落盘，由 VaultStore.encryptVoiceToVault 原子绑定至条目 vaultId
-                                    val wyvmName = VaultCryptoEngine.resolveVaultVoiceFileName(leafName)
-                                    val wyvmFile = File(targetVaultDir, wyvmName)
-                                    VaultCryptoEngine.encryptFileToWyvm(
-                                        sourceFile = plainTmp,
-                                        destFile = wyvmFile,
-                                        dek = vaultSession.first,
-                                        atomicRename = { src, dst -> Os.rename(src.absolutePath, dst.absolutePath) },
-                                    )
-                                    createdFiles.add(wyvmFile)
-                                    wyvmName
-                                } else {
-                                    val (finalName, createdVoiceFile) = WaxEnvelopeVoiceCodec.commitValidatedVoiceToPublicDir(
-                                        validatedTempFile = plainTmp,
-                                        originalFileName = leafName,
-                                        actualSha256 = actualSha,
-                                        targetVoiceDir = publicVoiceDir,
-                                        atomicRename = { src, dst -> Os.rename(src.absolutePath, dst.absolutePath) },
-                                    )
-                                    if (createdVoiceFile != null) {
-                                        createdFiles.add(createdVoiceFile)
-                                    }
-                                    finalName
-                                }
-                                importedVoiceFiles[leafName] = targetMapped
-                                importedVoiceFiles[entryName] = targetMapped
-                            } finally {
-                                plainTmp.delete()
+                                importedAudioPath = finalAudio.absolutePath
                             }
                         }
+                    }
+                }
+
+                // 4. 提取可选留声语音（严格 Zip Slip + 白名单 + 2MB 上限 + M4A ftyp 魔数 + 全会话预算）
+                val voiceRefs = LinkedHashMap<String, String?>()
+                val voicesArr = manifest.optJSONArray("voices")
+                if (voicesArr != null) {
+                    for (i in 0 until voicesArr.length()) {
+                        val obj = voicesArr.optJSONObject(i) ?: continue
+                        val entryName = obj.optString("entryName", "").trim()
+                        if (entryName.isNotEmpty()) {
+                            val sha = obj.optString("sha256", "").trim().takeIf { it.isNotEmpty() }
+                            voiceRefs[entryName] = sha
+                        }
+                    }
+                }
+                val allEntries = zf.entries()
+                while (allEntries.hasMoreElements()) {
+                    val e = allEntries.nextElement()
+                    if (!e.isDirectory && e.name.startsWith(WaxEnvelopeVoiceCodec.VOICE_ENTRY_PREFIX)) {
+                        voiceRefs.putIfAbsent(e.name, null)
+                    }
+                }
+
+                if (voiceRefs.isNotEmpty()) {
+                    var voiceIdx = 0
+                    for ((entryName, expectedSha) in voiceRefs) {
+                        val plainTmp = File(extractTmpDir, "voice_${voiceIdx++}.tmp")
+                        val (leafName, actualSha) = WaxEnvelopeVoiceCodec.extractAndValidateVoiceEntry(
+                            zf = zf,
+                            entryName = entryName,
+                            tempDest = plainTmp,
+                            expectedSha256 = expectedSha,
+                            onBytesRead = extractionBudget::consume,
+                        )
+                        if (importToVault && vaultSession != null && targetVaultDir != null) {
+                            assertVaultSessionUnchanged(vaultSession)
+                            try {
+                                // 按批次 batchId 隔离命名（vv_<batchId>_<leafName>.voice.wyvm），绝不覆盖本机已有文件或回滚误删
+                                val wyvmName = "vv_${batchId}_${leafName}.voice.wyvm"
+                                if (!VaultCryptoEngine.isSafeVaultFileName(wyvmName)) {
+                                    throw WaxEnvelopeCrypto.EnvelopeException(
+                                        WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE,
+                                        "Unsafe batch-isolated vault voice name",
+                                    )
+                                }
+                                val stagedWyvm = File(extractTmpDir, wyvmName)
+                                VaultCryptoEngine.encryptFileToWyvm(
+                                    sourceFile = plainTmp,
+                                    destFile = stagedWyvm,
+                                    dek = vaultSession.first,
+                                    atomicRename = { src, dst -> Os.rename(src.absolutePath, dst.absolutePath) },
+                                )
+                                assertVaultSessionUnchanged(vaultSession)
+                                stagedRegularCommits.add(
+                                    StagedCommitFile(
+                                        stagedFile = stagedWyvm,
+                                        targetFile = File(targetVaultDir, wyvmName),
+                                        isVault = true,
+                                    ),
+                                )
+                                importedVoiceFiles[leafName] = wyvmName
+                                importedVoiceFiles[entryName] = wyvmName
+                            } finally {
+                                VaultCryptoEngine.secureDeletePlainFile(plainTmp)
+                            }
+                        } else {
+                            stagedPublicVoices.add(Triple(plainTmp, leafName, actualSha))
+                            stagedPublicVoiceEntryKeys[leafName] = entryName
+                        }
+                    }
+                }
+            }
+
+            // 阶段 B（毫秒级极短持有 storageGate）：将已通过全量校验的暂存文件原子提交到正式存储目录
+            storageGate.withSharedAccess {
+                if (importToVault && vaultSession != null) {
+                    assertVaultSessionUnchanged(vaultSession)
+                }
+                for (item in stagedRegularCommits) {
+                    if (item.isVault && vaultSession != null) {
+                        assertVaultSessionUnchanged(vaultSession)
+                    }
+                    commitStagedFileAtomically(
+                        stagedFile = item.stagedFile,
+                        targetFile = item.targetFile,
+                        createdPartFiles = createdPartFiles,
+                        createdFiles = createdFiles,
+                    )
+                }
+                for ((validatedTmp, leafName, actualSha) in stagedPublicVoices) {
+                    val (finalName, createdVoiceFile) = WaxEnvelopeVoiceCodec.commitValidatedVoiceToPublicDir(
+                        validatedTempFile = validatedTmp,
+                        originalFileName = leafName,
+                        actualSha256 = actualSha,
+                        targetVoiceDir = publicVoiceDir,
+                        atomicRename = { src, dst -> Os.rename(src.absolutePath, dst.absolutePath) },
+                    )
+                    if (createdVoiceFile != null) {
+                        createdFiles.add(createdVoiceFile)
+                    }
+                    importedVoiceFiles[leafName] = finalName
+                    stagedPublicVoiceEntryKeys[leafName]?.let { entryKey ->
+                        importedVoiceFiles[entryKey] = finalName
                     }
                 }
             }
@@ -1536,22 +2298,28 @@ class WaxEnvelopeController(
                 "status" to "ok",
                 "packageType" to packageType,
                 "importedPhotoFiles" to importedPhotoFiles,
+                "importedPhotoSha256s" to importedPhotoSha256s,
                 "importedMotionFiles" to importedMotionFiles,
                 "importedVoiceFiles" to importedVoiceFiles,
                 "importedAudioPath" to importedAudioPath,
                 "albumPayloadJson" to albumPayloadJson,
                 "whispersJson" to whispersJson,
                 "capsulePayloadJson" to capsulePayloadJson,
-                "skippedDuplicateCount" to dedupPlan.skippedDuplicates.size,
+                "skippedDuplicateCount" to (dedupPlan.skippedDuplicates.size + extraSkippedDuplicates),
             )
         } catch (error: Throwable) {
-            // 100% 原子回滚：任一步失败立即删除本批次已写入的所有文件，绝不污染现有图库
+            // 100% 原子回滚：任一步失败立即删除本批次已写入的所有正式与 .part 文件，绝不污染现有图库或本机暗室
+            for (p in createdPartFiles) {
+                try { p.delete() } catch (_: Exception) {}
+            }
             for (f in createdFiles) {
                 try { f.delete() } catch (_: Exception) {}
             }
             throw error
         } finally {
             vaultSession?.first?.let { Arrays.fill(it, 0.toByte()) }
+            activeWorkDirNames.remove(extractTmpDir.name)
+            secureWipeDirectoryBestEffort(extractTmpDir)
         }
     }
 
@@ -1614,6 +2382,7 @@ class WaxEnvelopeController(
             var count = 0
             var totalBytes = 0L
             var manifestEntry: ZipEntry? = null
+            val seenNames = HashSet<String>()
             val entries = zf.entries()
             while (entries.hasMoreElements()) {
                 val e = entries.nextElement()
@@ -1621,23 +2390,27 @@ class WaxEnvelopeController(
                 if (count > WaxEnvelopeCrypto.MAX_ZIP_ENTRIES) {
                     throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE, "Too many entries")
                 }
-                if (!WaxEnvelopeVoiceCodec.isSafeEnvelopeZipEntryName(e.name)) {
+                if (e.isDirectory || !WaxEnvelopeVoiceCodec.isSafeEnvelopeZipEntryName(e.name)) {
                     throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE, "Unsafe entry: ${e.name}")
                 }
-                val entrySize = e.size
-                if (entrySize > 0L) {
-                    totalBytes += entrySize
-                    if (totalBytes > WaxEnvelopeCrypto.MAX_TOTAL_UNCOMPRESSED_BYTES) {
-                        throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE, "Envelope exceeds size limit")
-                    }
+                if (!seenNames.add(e.name)) {
+                    throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE, "Duplicate entry: ${e.name}")
                 }
+                val entrySize = e.size
+                if (entrySize < 0L) {
+                    throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE, "Unknown entry size rejected: ${e.name}")
+                }
+                if (entrySize > WaxEnvelopeCrypto.MAX_TOTAL_UNCOMPRESSED_BYTES - totalBytes) {
+                    throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE, "Envelope exceeds size limit")
+                }
+                totalBytes += entrySize
                 if (e.name == "manifest.json") {
                     manifestEntry = e
                 }
             }
             val me = manifestEntry
                 ?: throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE, "Missing manifest.json")
-            val text = zf.getInputStream(me).use { it.readBytes().toString(StandardCharsets.UTF_8) }
+            val text = readZipEntryUtf8Bounded(zf, me, MAX_MANIFEST_JSON_BYTES, budget = null)
             val json = try {
                 JSONObject(text)
             } catch (_: Exception) {
@@ -1648,6 +2421,52 @@ class WaxEnvelopeController(
                 throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_UNSUPPORTED_VERSION, "Unsupported formatVersion: $fmtVer")
             }
             return json
+        }
+    }
+
+    private fun validateCapsuleUnlockAtConsistency(
+        headerCoverMeta: JSONObject?,
+        manifest: JSONObject,
+        zipFile: File? = null,
+        capsulePayloadJson: String? = null,
+    ) {
+        val headerUnlock = headerCoverMeta?.optLong("unlockAtMs", 0L) ?: 0L
+        val manifestUnlock = manifest.optLong("unlockAtMs", 0L)
+        val manifestCoverUnlock = manifest.optJSONObject("coverMeta")?.optLong("unlockAtMs", 0L) ?: 0L
+
+        val payloadStr = capsulePayloadJson ?: if (zipFile != null) {
+            ZipFile(zipFile).use { zf ->
+                readOptionalZipEntryUtf8Bounded(zf, "capsule_payload.json", MAX_PAYLOAD_JSON_BYTES, budget = null)
+            }
+        } else {
+            null
+        }
+        val payloadUnlock = if (!payloadStr.isNullOrBlank()) {
+            try {
+                JSONObject(payloadStr).optLong("unlockAtMs", 0L)
+            } catch (_: Exception) {
+                throw WaxEnvelopeCrypto.EnvelopeException(
+                    WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE,
+                    "Malformed capsule_payload.json",
+                )
+            }
+        } else {
+            0L
+        }
+
+        val positives = listOf(headerUnlock, manifestUnlock, manifestCoverUnlock, payloadUnlock).filter { it > 0L }
+        if (positives.isEmpty()) {
+            throw WaxEnvelopeCrypto.EnvelopeException(
+                WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE,
+                "Missing valid unlockAtMs in time capsule",
+            )
+        }
+        val expected = positives.first()
+        if (positives.any { it != expected }) {
+            throw WaxEnvelopeCrypto.EnvelopeException(
+                WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE,
+                "Inconsistent unlockAtMs across capsule header/manifest/payload",
+            )
         }
     }
 
@@ -1671,63 +2490,299 @@ class WaxEnvelopeController(
         return out
     }
 
-    private fun readOptionalZipEntryUtf8(zf: ZipFile, name: String): String? {
+    private fun readOptionalZipEntryUtf8Bounded(
+        zf: ZipFile,
+        name: String,
+        maxBytes: Long,
+        budget: ExtractionBudget?,
+    ): String? {
         val entry = zf.getEntry(name) ?: return null
-        return zf.getInputStream(entry).use { it.readBytes().toString(StandardCharsets.UTF_8) }
+        return readZipEntryUtf8Bounded(zf, entry, maxBytes, budget)
     }
 
-    private fun extractZipEntryToFile(zf: ZipFile, entry: ZipEntry, dest: File) {
+    private fun readZipEntryUtf8Bounded(
+        zf: ZipFile,
+        entry: ZipEntry,
+        maxBytes: Long,
+        budget: ExtractionBudget?,
+    ): String {
+        if (entry.size < 0L || entry.size > maxBytes) {
+            throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE, "JSON entry size invalid or too large: ${entry.name}")
+        }
+        val baos = ByteArrayOutputStream(minOf(entry.size.coerceAtLeast(256L), 64L * 1024L).toInt())
         var total = 0L
         zf.getInputStream(entry).use { input ->
-            FileOutputStream(dest).use { fos ->
-                BufferedOutputStream(fos, COPY_BUF_SIZE).use { out ->
+            val buf = ByteArray(8192)
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                total += n.toLong()
+                if (total > maxBytes) {
+                    throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE, "JSON entry exceeds limit: ${entry.name}")
+                }
+                budget?.consume(n.toLong())
+                baos.write(buf, 0, n)
+            }
+        }
+        return baos.toString(StandardCharsets.UTF_8.name())
+    }
+
+    private fun extractZipEntryWithBudgetAndHash(
+        zf: ZipFile,
+        entry: ZipEntry,
+        dest: File,
+        budget: ExtractionBudget,
+        expectedSize: Long?,
+        expectedSha256: String?,
+    ): Pair<Long, String> {
+        if (entry.size < 0L || entry.size > WaxEnvelopeCrypto.MAX_TOTAL_UNCOMPRESSED_BYTES) {
+            throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE, "Invalid entry size: ${entry.name}")
+        }
+        dest.parentFile?.mkdirs()
+        var succeeded = false
+        try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            var total = 0L
+            zf.getInputStream(entry).use { input ->
+                FileOutputStream(dest).use { fos ->
+                    val out = BufferedOutputStream(fos, COPY_BUF_SIZE)
+                    try {
+                        val buf = ByteArray(COPY_BUF_SIZE)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            total += n.toLong()
+                            budget.consume(n.toLong())
+                            if (total > WaxEnvelopeCrypto.MAX_TOTAL_UNCOMPRESSED_BYTES) {
+                                throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE, "Entry exceeds size limit")
+                            }
+                            out.write(buf, 0, n)
+                            digest.update(buf, 0, n)
+                        }
+                        out.flush()
+                        fos.flush()
+                        try { fos.fd.sync() } catch (_: Exception) {}
+                    } finally {
+                        try { out.close() } catch (_: Exception) {}
+                    }
+                }
+            }
+            if (expectedSize != null && expectedSize > 0L && total != expectedSize) {
+                throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE, "Entry size mismatch: ${entry.name}")
+            }
+            val actualSha = MediaFingerprintMath.toHex(digest.digest())
+            val normExpected = WaxEnvelopeCrypto.normalizeSha256(expectedSha256)
+            if (normExpected.isNotEmpty() && !actualSha.equals(normExpected, ignoreCase = true)) {
+                throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE, "Entry SHA-256 mismatch: ${entry.name}")
+            }
+            succeeded = true
+            return total to actualSha
+        } finally {
+            if (!succeeded) {
+                try { dest.delete() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun isValidDecodedImage(file: File): Boolean {
+        if (!file.isFile || file.length() <= 0L) return false
+        return try {
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, opts)
+            opts.outWidth > 0 && opts.outHeight > 0
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun isValidMp4Header(file: File): Boolean {
+        if (!file.isFile || file.length() < 12L || !file.canRead()) return false
+        return try {
+            FileInputStream(file).use { input ->
+                val head = ByteArray(12)
+                var read = 0
+                while (read < head.size) {
+                    val n = input.read(head, read, head.size - read)
+                    if (n <= 0) return false
+                    read += n
+                }
+                head[4] == 'f'.code.toByte() &&
+                    head[5] == 't'.code.toByte() &&
+                    head[6] == 'y'.code.toByte() &&
+                    head[7] == 'p'.code.toByte()
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun commitStagedFileAtomically(
+        stagedFile: File,
+        targetFile: File,
+        createdPartFiles: MutableList<File>,
+        createdFiles: MutableList<File>,
+    ) {
+        targetFile.parentFile?.mkdirs()
+        try {
+            Os.rename(stagedFile.absolutePath, targetFile.absolutePath)
+            createdFiles.add(targetFile)
+            return
+        } catch (_: Throwable) {
+        }
+        val partFile = File(targetFile.parentFile ?: appContext.filesDir, ".${targetFile.name}.${UUID.randomUUID().toString().take(8)}.part")
+        createdPartFiles.add(partFile)
+        var committed = false
+        try {
+            BufferedInputStream(FileInputStream(stagedFile), COPY_BUF_SIZE).use { input ->
+                FileOutputStream(partFile).use { fos ->
                     val buf = ByteArray(COPY_BUF_SIZE)
                     while (true) {
                         val n = input.read(buf)
                         if (n <= 0) break
-                        total += n.toLong()
-                        if (total > WaxEnvelopeCrypto.MAX_TOTAL_UNCOMPRESSED_BYTES) {
-                            throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE, "Entry exceeds size limit")
-                        }
-                        out.write(buf, 0, n)
+                        fos.write(buf, 0, n)
                     }
-                    out.flush()
+                    fos.flush()
+                    try { fos.fd.sync() } catch (_: Exception) {}
                 }
-                try { fos.fd.sync() } catch (_: Exception) {}
+            }
+            Os.rename(partFile.absolutePath, targetFile.absolutePath)
+            createdPartFiles.remove(partFile)
+            createdFiles.add(targetFile)
+            committed = true
+            try { stagedFile.delete() } catch (_: Exception) {}
+        } finally {
+            if (!committed) {
+                try { partFile.delete() } catch (_: Exception) {}
             }
         }
+    }
+
+    private fun isForbiddenLocalFilePath(file: File): Boolean {
+        val canon = try {
+            file.canonicalPath.replace('\\', '/')
+        } catch (_: Exception) {
+            return true
+        }
+        val lower = canon.lowercase(Locale.US)
+        if (lower == "/proc" || lower.startsWith("/proc/") ||
+            lower == "/sys" || lower.startsWith("/sys/") ||
+            lower == "/dev" || lower.startsWith("/dev/")
+        ) {
+            return true
+        }
+        val privateRoots = mutableListOf<String>()
+        fun addRoot(dir: File?) {
+            if (dir == null) return
+            try {
+                privateRoots.add(dir.canonicalPath.replace('\\', '/').trimEnd('/'))
+            } catch (_: Exception) {
+            }
+        }
+        addRoot(appContext.filesDir)
+        addRoot(appContext.cacheDir)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            addRoot(appContext.dataDir)
+        } else {
+            addRoot(appContext.filesDir.parentFile)
+        }
+        addRoot(appContext.getExternalFilesDir(null))
+        addRoot(appContext.externalCacheDir)
+        for (root in privateRoots) {
+            if (root.isNotEmpty() && (canon == root || canon.startsWith("$root/"))) {
+                return true
+            }
+        }
+        val pkg = appContext.packageName.lowercase(Locale.US)
+        if (lower.startsWith("/data/user/") && lower.contains("/$pkg/")) return true
+        if (lower.startsWith("/data/data/$pkg")) return true
+        if (lower.startsWith("/data/user_de/") && lower.contains("/$pkg/")) return true
+        return false
     }
 
     private fun copyInputUriToFile(uriStr: String, dest: File) {
-        val uri = Uri.parse(uriStr)
-        val inputStream = if (uri.scheme.equals("file", ignoreCase = true) || uri.scheme.isNullOrEmpty()) {
-            val path = uri.path ?: uriStr
-            val file = File(path).canonicalFile
-            if (!file.isFile || !file.canRead()) {
-                throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE, "Source file unreadable")
-            }
-            FileInputStream(file)
-        } else {
-            activity.contentResolver.openInputStream(uri)
-                ?: throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE, "Cannot open envelope URI")
+        if (uriStr.isBlank() || uriStr.indexOf('\u0000') >= 0) {
+            throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE, "Invalid envelope URI")
         }
-        var total = 0L
-        inputStream.use { input ->
-            FileOutputStream(dest).use { fos ->
-                BufferedOutputStream(fos, COPY_BUF_SIZE).use { out ->
-                    val buf = ByteArray(COPY_BUF_SIZE)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        total += n.toLong()
-                        if (total > WaxEnvelopeCrypto.MAX_TOTAL_UNCOMPRESSED_BYTES) {
-                            throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE, "Envelope too large")
-                        }
-                        out.write(buf, 0, n)
-                    }
-                    out.flush()
+        val uri = Uri.parse(uriStr)
+        val scheme = uri.scheme?.lowercase(Locale.US).orEmpty()
+        val ownAuthority = "${appContext.packageName}.fileprovider"
+        if (scheme == "content" && uri.authority.equals(ownAuthority, ignoreCase = true)) {
+            throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE, "Self FileProvider URI rejected")
+        }
+
+        val destParent = (dest.parentFile ?: sessionsCacheDir()).apply { mkdirs() }
+        val usable = destParent.usableSpace
+        if (usable < SPACE_SAFETY_MARGIN_BYTES) {
+            throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_DISK_FULL, "Insufficient cache space to stage envelope")
+        }
+        val maxCopyBytes = minOf(
+            WaxEnvelopeCrypto.MAX_TOTAL_UNCOMPRESSED_BYTES,
+            usable - SPACE_SAFETY_MARGIN_BYTES,
+        )
+
+        val inputStream = when {
+            scheme == "file" || scheme.isEmpty() -> {
+                val path = uri.path ?: uriStr
+                if (path.indexOf('\u0000') >= 0 || path.contains('\\')) {
+                    throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE, "Unsafe source path")
                 }
-                try { fos.fd.sync() } catch (_: Exception) {}
+                val file = File(path).canonicalFile
+                if (isForbiddenLocalFilePath(file)) {
+                    throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE, "Access to private or system path denied")
+                }
+                if (!file.isFile || !file.canRead()) {
+                    throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE, "Source file unreadable")
+                }
+                if (file.length() > maxCopyBytes) {
+                    throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_DISK_FULL, "Envelope exceeds available space")
+                }
+                FileInputStream(file)
+            }
+            scheme == "content" -> {
+                activity.contentResolver.openInputStream(uri)
+                    ?: throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE, "Cannot open envelope URI")
+            }
+            else -> {
+                throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE, "Unsupported URI scheme")
+            }
+        }
+
+        var succeeded = false
+        var total = 0L
+        try {
+            inputStream.use { input ->
+                FileOutputStream(dest).use { fos ->
+                    val out = BufferedOutputStream(fos, COPY_BUF_SIZE)
+                    try {
+                        val buf = ByteArray(COPY_BUF_SIZE)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            total += n.toLong()
+                            if (total > maxCopyBytes) {
+                                throw WaxEnvelopeCrypto.EnvelopeException(
+                                    if (total > WaxEnvelopeCrypto.MAX_TOTAL_UNCOMPRESSED_BYTES) {
+                                        WaxEnvelopeCrypto.ERR_CORRUPT_ARCHIVE
+                                    } else {
+                                        WaxEnvelopeCrypto.ERR_DISK_FULL
+                                    },
+                                    "Envelope exceeds size or space limit",
+                                )
+                            }
+                            out.write(buf, 0, n)
+                        }
+                        out.flush()
+                        fos.flush()
+                        try { fos.fd.sync() } catch (_: Exception) {}
+                    } finally {
+                        try { out.close() } catch (_: Exception) {}
+                    }
+                }
+            }
+            succeeded = true
+        } finally {
+            if (!succeeded) {
+                try { dest.delete() } catch (_: Exception) {}
             }
         }
     }
@@ -1738,24 +2793,91 @@ class WaxEnvelopeController(
         val isMotionOrAnimated: Boolean,
     )
 
-    private fun resolveExportSourceFile(
-        rawPath: String,
-        workTempDir: File,
-        vaultSessionProvider: () -> Pair<ByteArray, VaultMode>?,
-    ): ResolvedExportSource? {
-        // 1. 优先检查公开目录文件（user_photos / user_audio）
-        val publicFile = resolvePublicUserFile(rawPath)
-        if (publicFile != null) {
-            val isAnim = isAnimatedOrMotion(publicFile)
-            return ResolvedExportSource(file = publicFile, deleteAfterPack = false, isMotionOrAnimated = isAnim)
+    private fun assertVaultSessionUnchanged(session: Triple<ByteArray, VaultMode, Long>) {
+        if (disposed || vaultController.currentSessionEpoch() != session.third) {
+            throw WaxEnvelopeCrypto.EnvelopeException(
+                WaxEnvelopeCrypto.ERR_VAULT_LOCKED,
+                "Vault session locked or changed during envelope operation",
+            )
         }
-        // 2. 若为暗室密文文件名或暗室路径，则须校验暗室已解锁后流式解密至私有临时文件（打包后立即删除）
-        val vaultCandidate = resolveVaultMediaFile(rawPath, vaultSessionProvider) ?: return null
-        val (wyvmFile, dek) = vaultCandidate
-        val plainTmp = File(workTempDir, "dec_${UUID.randomUUID()}.tmp")
-        VaultCryptoEngine.decryptWyvmToFile(wyvmFile, plainTmp, dek)
-        val isAnim = isAnimatedOrMotion(plainTmp)
-        return ResolvedExportSource(file = plainTmp, deleteAfterPack = true, isMotionOrAnimated = isAnim)
+    }
+
+    private fun stagePublicFileShortLocked(sourceFile: File, workTempDir: File): File {
+        val staged = File(workTempDir, "pub_${UUID.randomUUID()}.bin")
+        storageGate.withSharedAccess {
+            if (!sourceFile.isFile || !sourceFile.canRead()) {
+                throw IOException("Source media disappeared: ${sourceFile.name}")
+            }
+            try {
+                Os.link(sourceFile.absolutePath, staged.absolutePath)
+                if (staged.isFile && staged.length() == sourceFile.length()) {
+                    return@withSharedAccess
+                }
+            } catch (_: Throwable) {
+                try { staged.delete() } catch (_: Exception) {}
+            }
+            BufferedInputStream(FileInputStream(sourceFile), COPY_BUF_SIZE).use { input ->
+                FileOutputStream(staged).use { fos ->
+                    val buf = ByteArray(COPY_BUF_SIZE)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        fos.write(buf, 0, n)
+                    }
+                    fos.flush()
+                }
+            }
+        }
+        return staged
+    }
+
+    private fun prepareExportMediaForPacking(
+        src: PlannedMediaSource,
+        workTempDir: File,
+        vaultSessionProvider: () -> Triple<ByteArray, VaultMode, Long>,
+    ): ResolvedExportSource? {
+        if (!src.isVault) {
+            val staged = try {
+                stagePublicFileShortLocked(src.file, workTempDir)
+            } catch (_: Exception) {
+                return null
+            }
+            val isAnim = isAnimatedOrMotion(staged)
+            return ResolvedExportSource(file = staged, deleteAfterPack = true, isMotionOrAnimated = isAnim)
+        }
+        val session = vaultSessionProvider()
+        val plainTmp = File(workTempDir, "dec_${UUID.randomUUID()}.bin")
+        var decrypted = false
+        try {
+            storageGate.withSharedAccess {
+                assertVaultSessionUnchanged(session)
+                VaultCryptoEngine.decryptWyvmToFile(src.file, plainTmp, session.first)
+            }
+            assertVaultSessionUnchanged(session)
+            decrypted = true
+            val isAnim = isAnimatedOrMotion(plainTmp)
+            return ResolvedExportSource(file = plainTmp, deleteAfterPack = true, isMotionOrAnimated = isAnim)
+        } finally {
+            if (!decrypted) {
+                VaultCryptoEngine.secureDeletePlainFile(plainTmp)
+            }
+        }
+    }
+
+    private fun cleanupPreparedTemp(prepared: ResolvedExportSource, secureWipe: Boolean) {
+        if (!prepared.deleteAfterPack) return
+        if (secureWipe) {
+            VaultCryptoEngine.secureDeletePlainFile(prepared.file)
+        } else {
+            try { prepared.file.delete() } catch (_: Exception) {}
+        }
+    }
+
+    private fun looksLikeVaultPath(rawPath: String): Boolean {
+        val trimmed = rawPath.trim()
+        if (trimmed.isEmpty()) return false
+        return trimmed.endsWith(".wyvm", ignoreCase = true) ||
+            trimmed.replace('\\', '/').contains("/vault_media/", ignoreCase = true)
     }
 
     private fun resolvePublicUserFile(rawPath: String): File? {
@@ -1771,28 +2893,141 @@ class WaxEnvelopeController(
         }
     }
 
-    private fun resolveVaultMediaFile(
-        rawPath: String,
-        vaultSessionProvider: () -> Pair<ByteArray, VaultMode>?,
-    ): Pair<File, ByteArray>? {
+    private fun resolveVaultMediaFileForSession(rawPath: String, mode: VaultMode): File? {
+        if (mode == VaultMode.NONE) return null
         val trimmed = rawPath.trim()
-        if (trimmed.isEmpty()) return null
-        val looksVault = trimmed.endsWith(".wyvm", ignoreCase = true) ||
-            trimmed.replace('\\', '/').contains("/vault_media/", ignoreCase = true)
-        if (!looksVault) return null
-        val session = vaultSessionProvider()
-            ?: throw WaxEnvelopeCrypto.EnvelopeException(WaxEnvelopeCrypto.ERR_VAULT_LOCKED, "Vault must be unlocked to seal vault album")
-        val (dek, mode) = session
-        val modeDir = File(File(appContext.filesDir, "vault_media"), mode.wireValue).canonicalFile
-        val candidate = if (trimmed.contains('/') || trimmed.contains('\\')) {
-            File(trimmed).canonicalFile
-        } else {
-            File(modeDir, trimmed).canonicalFile
+        if (!looksLikeVaultPath(trimmed)) return null
+        return try {
+            val modeDir = File(File(appContext.filesDir, "vault_media"), mode.wireValue).canonicalFile
+            val candidate = if (trimmed.contains('/') || trimmed.contains('\\')) {
+                File(trimmed).canonicalFile
+            } else {
+                File(modeDir, trimmed).canonicalFile
+            }
+            if (candidate.parentFile != modeDir || !candidate.isFile || !candidate.canRead()) {
+                null
+            } else {
+                candidate
+            }
+        } catch (_: Exception) {
+            null
         }
-        if (candidate.parentFile != modeDir || !candidate.isFile || !candidate.canRead()) {
+    }
+
+    private fun collectVoiceToPhotoIdMapping(
+        albumJsonObj: JSONObject,
+        whispersJsonObj: JSONObject?,
+    ): Map<String, MutableSet<String>> {
+        val out = LinkedHashMap<String, MutableSet<String>>()
+        fun link(voiceRaw: String?, photoId: String?) {
+            val validVoice = VoiceNoteSupport.extractValidVoiceFileName(voiceRaw) ?: return
+            val cleanId = photoId?.trim()?.takeIf { it.isNotEmpty() } ?: return
+            out.getOrPut(validVoice) { LinkedHashSet() }.add(cleanId)
+        }
+        val photos = albumJsonObj.optJSONArray("photos")
+        if (photos != null) {
+            for (i in 0 until photos.length()) {
+                val p = photos.optJSONObject(i) ?: continue
+                val pid = p.optString("id", "").trim()
+                if (pid.isEmpty()) continue
+                link(p.optString("voiceFileName", ""), pid)
+                val vn = p.optJSONObject("voiceNote")
+                if (vn != null) {
+                    link(vn.optString("voiceFileName", ""), pid)
+                    link(vn.optString("fileName", ""), pid)
+                } else {
+                    link(p.optString("voiceNote", ""), pid)
+                }
+            }
+        }
+        fun scanVoiceNotesMap(mapObj: JSONObject?) {
+            if (mapObj == null) return
+            val keys = mapObj.keys()
+            while (keys.hasNext()) {
+                val pid = keys.next()
+                val child = mapObj.optJSONObject(pid)
+                if (child != null) {
+                    link(child.optString("voiceFileName", ""), pid)
+                    link(child.optString("fileName", ""), pid)
+                } else {
+                    link(mapObj.optString(pid, ""), pid)
+                }
+            }
+        }
+        scanVoiceNotesMap(albumJsonObj.optJSONObject("voiceNotes"))
+        scanVoiceNotesMap(whispersJsonObj?.optJSONObject("voiceNotes"))
+        return out
+    }
+
+    private fun resolveTargetPublicVoiceName(rawVoice: String): String {
+        VoiceNoteSupport.extractValidVoiceFileName(rawVoice)?.let { return it }
+        val leaf = rawVoice.trim().replace('\\', '/').substringAfterLast('/')
+        if (leaf.startsWith("vv_") && leaf.endsWith(".voice.wyvm")) {
+            val inner = leaf.removePrefix("vv_").removeSuffix(".voice.wyvm")
+            VoiceNoteSupport.extractValidVoiceFileName(inner)?.let { return it }
+            val afterBatch = inner.substringAfter("_vn_", "")
+            if (afterBatch.isNotEmpty()) {
+                VoiceNoteSupport.extractValidVoiceFileName("vn_$afterBatch")?.let { return it }
+            }
+        }
+        return VoiceNoteSupport.generateVoiceFileName()
+    }
+
+    private fun resolveVaultVoiceCandidate(
+        rawVoice: String,
+        publicVoiceName: String,
+        associatedPhotoIds: Set<String>,
+        mode: VaultMode,
+    ): File? {
+        if (mode == VaultMode.NONE) return null
+        val modeDir = try {
+            File(File(appContext.filesDir, "vault_media"), mode.wireValue).canonicalFile
+        } catch (_: Exception) {
             return null
         }
-        return candidate to dek
+        if (!modeDir.isDirectory) return null
+
+        fun checkCandidate(fileName: String): File? {
+            if (!VaultCryptoEngine.isSafeVaultFileName(fileName)) return null
+            val f = try { File(modeDir, fileName).canonicalFile } catch (_: Exception) { return null }
+            return if (f.parentFile == modeDir && f.isFile && f.canRead()) f else null
+        }
+
+        if (looksLikeVaultPath(rawVoice)) {
+            resolveVaultMediaFileForSession(rawVoice, mode)?.let { return it }
+        }
+        for (pid in associatedPhotoIds) {
+            if (VaultCryptoEngine.isSafeVaultVoiceId(pid)) {
+                checkCandidate(VaultCryptoEngine.resolveVaultVoiceFileName(pid))?.let { return it }
+            }
+        }
+        if (VaultCryptoEngine.isSafeVaultVoiceId(publicVoiceName)) {
+            checkCandidate(VaultCryptoEngine.resolveVaultVoiceFileName(publicVoiceName))?.let { return it }
+        }
+        return null
+    }
+
+    private fun secureWipeDirectoryBestEffort(dir: File) {
+        if (!dir.exists()) return
+        try {
+            if (dir.isFile) {
+                VaultCryptoEngine.secureDeletePlainFile(dir)
+                return
+            }
+            dir.walkBottomUp().forEach { f ->
+                try {
+                    if (f.isFile) {
+                        VaultCryptoEngine.secureDeletePlainFile(f)
+                    } else {
+                        f.delete()
+                    }
+                } catch (_: Exception) {
+                    try { f.delete() } catch (_: Exception) {}
+                }
+            }
+        } catch (_: Exception) {
+            try { dir.deleteRecursively() } catch (_: Exception) {}
+        }
     }
 
     private fun isAnimatedOrMotion(file: File): Boolean {
@@ -1807,12 +3042,14 @@ class WaxEnvelopeController(
     private fun maybeCreateCompressedShareCopy(sourceFile: File, workTempDir: File, idx: Int): File? {
         var decoded: Bitmap? = null
         var output: Bitmap? = null
-        val outFile = File(workTempDir, "share_3840_$idx.jpg")
+        val outFile = File(workTempDir, "share_3840_${idx}_${UUID.randomUUID().toString().take(6)}.photo")
         return try {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(sourceFile.absolutePath, bounds)
-            val rawLong = maxOf(bounds.outWidth, bounds.outHeight)
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0 || rawLong <= SHARE_COPY_TRIGGER_EDGE) {
+            val rawW = bounds.outWidth
+            val rawH = bounds.outHeight
+            val rawLong = maxOf(rawW, rawH)
+            if (rawW <= 0 || rawH <= 0 || rawLong <= SHARE_COPY_TRIGGER_EDGE) {
                 return null
             }
             val srcExif = try { ExifInterface(sourceFile.absolutePath) } catch (_: Exception) { null }
@@ -1827,7 +3064,9 @@ class WaxEnvelopeController(
                 }
             }
             var sampleSize = 1
-            while (rawLong / (sampleSize * 2) >= SHARE_COPY_TARGET_EDGE) {
+            while (rawLong / (sampleSize * 2) >= SHARE_COPY_TARGET_EDGE ||
+                ((rawW.toLong() / sampleSize) * (rawH.toLong() / sampleSize)) > SHARE_COPY_MAX_DECODE_PIXELS
+            ) {
                 sampleSize *= 2
             }
             decoded = BitmapFactory.decodeFile(
@@ -1845,6 +3084,14 @@ class WaxEnvelopeController(
                 ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
                 ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
                 ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+                ExifInterface.ORIENTATION_TRANSPOSE -> {
+                    matrix.postRotate(90f)
+                    matrix.postScale(-1f, 1f)
+                }
+                ExifInterface.ORIENTATION_TRANSVERSE -> {
+                    matrix.postRotate(270f)
+                    matrix.postScale(-1f, 1f)
+                }
             }
             val curLong = maxOf(decoded.width, decoded.height)
             if (curLong > SHARE_COPY_TARGET_EDGE) {
@@ -1862,6 +3109,7 @@ class WaxEnvelopeController(
                     return null
                 }
                 fos.flush()
+                try { fos.fd.sync() } catch (_: Exception) {}
             }
             try {
                 val dstExif = ExifInterface(outFile.absolutePath)
@@ -1905,17 +3153,17 @@ class WaxEnvelopeController(
         zos.closeEntry()
     }
 
-    private fun sanitizeExt(raw: String?, fallback: String): String {
-        val cleaned = raw?.trim()?.lowercase()?.filter { it in 'a'..'z' || it in '0'..'9' }.orEmpty()
-        return if (cleaned.length in 1..10) cleaned else fallback
+    private fun sanitizeAudioExt(raw: String?, fallback: String): String {
+        val cleaned = raw?.trim()?.lowercase(Locale.US)?.filter { it in 'a'..'z' || it in '0'..'9' }.orEmpty()
+        return if (cleaned in ALLOWED_AUDIO_EXTS) cleaned else fallback
     }
 
     private fun destroySession(sessionId: String) {
         if (sessionId.isEmpty()) return
-        val removed = sessions.remove(sessionId)
-        try {
-            removed?.sessionDir?.deleteRecursively()
-        } catch (_: Exception) {
+        val removed = sessions.remove(sessionId) ?: return
+        val dir = removed.sessionDir
+        worker.execute {
+            secureWipeDirectoryBestEffort(dir)
         }
     }
 

@@ -11,6 +11,7 @@ enum PhotoDecodeTier {
   editorialCard,
   polaroidStage,
   fullHero,
+  viewerFit,
   fullZoomable,
 }
 
@@ -23,12 +24,14 @@ class FirstFrameImageProvider extends ImageProvider<FirstFrameImageProvider> {
     this.targetWidth,
     this.targetHeight,
     this.scale = 1.0,
+    this.preferOriginal = false,
   });
 
   final String assetPath;
   final int? targetWidth;
   final int? targetHeight;
   final double scale;
+  final bool preferOriginal;
 
   @override
   Future<FirstFrameImageProvider> obtainKey(ImageConfiguration configuration) {
@@ -59,11 +62,16 @@ class FirstFrameImageProvider extends ImageProvider<FirstFrameImageProvider> {
     ui.ImageDescriptor? descriptor;
     ui.Codec? codec;
     try {
-      if (key.assetPath.startsWith('assets/')) {
+      final blobKey = PhotoImageProviders.extractSyncBlobKey(key.assetPath);
+      final effectivePath = PhotoImageProviders.resolveEffectivePath(
+        key.assetPath,
+        preferOriginal: key.preferOriginal,
+      );
+      if (effectivePath.startsWith('assets/')) {
         try {
-          buffer = await ui.ImmutableBuffer.fromAsset(key.assetPath);
+          buffer = await ui.ImmutableBuffer.fromAsset(effectivePath);
         } catch (_) {
-          final data = await rootBundle.load(key.assetPath);
+          final data = await rootBundle.load(effectivePath);
           final bytes = data.buffer.asUint8List(
             data.offsetInBytes,
             data.lengthInBytes,
@@ -71,12 +79,27 @@ class FirstFrameImageProvider extends ImageProvider<FirstFrameImageProvider> {
           buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
         }
       } else {
-        final file = File(key.assetPath);
+        if (effectivePath.startsWith(PhotoImageProviders.syncBlobScheme)) {
+          PhotoImageProviders.notifyMissingSyncBlob(
+            effectivePath,
+            preferOriginal: key.preferOriginal,
+          );
+          throw StateError('Sync media blob pending download: $effectivePath');
+        }
+        if (key.preferOriginal &&
+            blobKey != null &&
+            !PhotoImageProviders.hasCachedSyncBlobOriginal(blobKey)) {
+          PhotoImageProviders.notifyMissingSyncBlob(
+            key.assetPath,
+            preferOriginal: true,
+          );
+        }
+        final file = File(effectivePath);
         final lengthInBytes = await file.length();
         if (lengthInBytes == 0) {
           throw StateError('$file is empty and cannot be loaded as an image.');
         }
-        buffer = await ui.ImmutableBuffer.fromFilePath(key.assetPath);
+        buffer = await ui.ImmutableBuffer.fromFilePath(effectivePath);
       }
 
       descriptor = await ui.ImageDescriptor.encoded(buffer);
@@ -127,17 +150,20 @@ class FirstFrameImageProvider extends ImageProvider<FirstFrameImageProvider> {
         other.assetPath == assetPath &&
         other.targetWidth == targetWidth &&
         other.targetHeight == targetHeight &&
-        other.scale == scale;
+        other.scale == scale &&
+        other.preferOriginal == preferOriginal;
   }
 
   @override
-  int get hashCode => Object.hash(assetPath, targetWidth, targetHeight, scale);
+  int get hashCode =>
+      Object.hash(assetPath, targetWidth, targetHeight, scale, preferOriginal);
 
   @override
   String toString() =>
       '${objectRuntimeType(this, 'FirstFrameImageProvider')}('
       '"$assetPath", targetWidth: $targetWidth, '
-      'targetHeight: $targetHeight, scale: $scale)';
+      'targetHeight: $targetHeight, scale: $scale, '
+      'preferOriginal: $preferOriginal)';
 }
 
 /// 磁盘缩略图优先解码器：热路径零同步 `File.existsSync()`，
@@ -208,6 +234,10 @@ class _DiskThumbnailImageProvider
     required int targetWidth,
     required int targetHeight,
   }) async {
+    if (path.startsWith(PhotoImageProviders.syncBlobScheme)) {
+      PhotoImageProviders.notifyMissingSyncBlob(path);
+      throw StateError('Sync media blob pending download: $path');
+    }
     if (!path.startsWith('assets/')) {
       return _decodeFileWithFit(
         path,
@@ -307,9 +337,117 @@ class PhotoImageProviders {
 
   static const int _maximumProviders = 256;
   static const int _maximumThumbEntries = 4096;
+  static const String syncBlobScheme = 'sync://blob/';
   static final _cache = <(String, int, bool), ImageProvider>{};
   static final _diskThumbProviderCache = <(String, String, int), ImageProvider>{};
   static final Map<String, String> _diskThumbPathBySha256 = <String, String>{};
+  static final Map<String, String> _syncBlobThumbPathByKey = <String, String>{};
+  static final Map<String, String> _syncBlobOriginalPathByKey =
+      <String, String>{};
+
+  /// 当同步解密媒体 Blob 落盘后递增，供关注同步图的视图即时刷新。
+  static final ValueNotifier<int> syncBlobRevision = ValueNotifier<int>(0);
+
+  /// 外部桥接层可注册缺失同步媒体按需补拉钩子（兼容旧签名，默认按缩略图档位触发）。
+  static void Function(String blobKey)? onMissingSyncBlobRequested;
+
+  /// 外部桥接层可注册带档位信息的缺失同步媒体按需补拉钩子（`preferOriginal == true` 时请求原图）。
+  static void Function(String blobKey, bool preferOriginal)?
+      onMissingSyncBlobRequestedWithTier;
+
+  static String? extractSyncBlobKey(String path) {
+    final trimmed = path.trim();
+    if (!trimmed.startsWith(syncBlobScheme)) return null;
+    final key = trimmed.substring(syncBlobScheme.length).trim().toLowerCase();
+    return key.isEmpty ? null : key;
+  }
+
+  /// 查询指定 `blobKey` 或 `sync://blob/<key>` 是否已在本地缓存原图文件。
+  static bool hasCachedSyncBlobOriginal(String blobKeyOrUri) {
+    final cleanKey =
+        extractSyncBlobKey(blobKeyOrUri) ?? blobKeyOrUri.trim().toLowerCase();
+    if (cleanKey.isEmpty) return false;
+    final path = _syncBlobOriginalPathByKey[cleanKey];
+    return path != null && path.isNotEmpty;
+  }
+
+  /// 注册已解密落盘的同步媒体文件路径（`isOriginal == true` 优先级高于缩略图）。
+  static void registerSyncBlobFile(
+    String blobKeyOrSha,
+    String localFilePath, {
+    bool isOriginal = false,
+  }) {
+    final cleanKey = blobKeyOrSha.trim().toLowerCase();
+    final cleanPath = localFilePath.trim();
+    if (cleanKey.isEmpty || cleanPath.isEmpty) return;
+    final map = isOriginal ? _syncBlobOriginalPathByKey : _syncBlobThumbPathByKey;
+    final previousPath = map.remove(cleanKey);
+    final previousThumbPath = _syncBlobThumbPathByKey[cleanKey];
+    if (map.length >= _maximumThumbEntries) {
+      map.remove(map.keys.first);
+    }
+    map[cleanKey] = cleanPath;
+    if (!isOriginal) {
+      registerDiskThumbnail(cleanKey, cleanPath);
+    }
+    final virtualUri = '$syncBlobScheme$cleanKey';
+    bool matchesEntryPath(String candidate) {
+      if (candidate == cleanPath) return true;
+      if (previousPath != null && candidate == previousPath) return true;
+      if (isOriginal &&
+          previousThumbPath != null &&
+          candidate == previousThumbPath) {
+        return true;
+      }
+      return candidate.trim().toLowerCase() == virtualUri;
+    }
+
+    _cache.removeWhere((k, _) => matchesEntryPath(k.$1));
+    _diskThumbProviderCache.removeWhere(
+      (k, _) => matchesEntryPath(k.$1) || matchesEntryPath(k.$2),
+    );
+    syncBlobRevision.value += 1;
+  }
+
+  static String? cachedSyncBlobPath(
+    String blobKeyOrSha, {
+    bool preferOriginal = false,
+  }) {
+    final cleanKey = blobKeyOrSha.trim().toLowerCase();
+    if (cleanKey.isEmpty) return null;
+    if (preferOriginal) {
+      return _syncBlobOriginalPathByKey[cleanKey] ??
+          _syncBlobThumbPathByKey[cleanKey] ??
+          _diskThumbPathBySha256[cleanKey];
+    }
+    return _syncBlobThumbPathByKey[cleanKey] ??
+        _syncBlobOriginalPathByKey[cleanKey] ??
+        _diskThumbPathBySha256[cleanKey];
+  }
+
+  /// 将虚拟 `sync://blob/<key>` 解析为真实本地已缓存文件路径；未落盘时返回原 URI。
+  static String resolveEffectivePath(
+    String rawPath, {
+    bool preferOriginal = false,
+  }) {
+    final blobKey = extractSyncBlobKey(rawPath);
+    if (blobKey == null) return rawPath;
+    final resolved = cachedSyncBlobPath(
+      blobKey,
+      preferOriginal: preferOriginal,
+    );
+    return (resolved != null && resolved.isNotEmpty) ? resolved : rawPath;
+  }
+
+  static void notifyMissingSyncBlob(
+    String virtualUri, {
+    bool preferOriginal = false,
+  }) {
+    final key = extractSyncBlobKey(virtualUri);
+    if (key == null) return;
+    onMissingSyncBlobRequestedWithTier?.call(key, preferOriginal);
+    onMissingSyncBlobRequested?.call(key);
+  }
 
   static void registerDiskThumbnail(String sha256, String thumbPath) {
     final normalizedKey = sha256.trim().toLowerCase();
@@ -348,28 +486,55 @@ class PhotoImageProviders {
     }
   }
 
-  static ImageProvider<Object> resolveBase(String path) {
-    if (path.startsWith('assets/')) {
-      return AssetImage(path);
+  static ImageProvider<Object> resolveBase(
+    String path, {
+    bool preferOriginal = false,
+  }) {
+    final blobKey = extractSyncBlobKey(path);
+    final effective = resolveEffectivePath(
+      path,
+      preferOriginal: preferOriginal,
+    );
+    if (effective.startsWith('assets/')) {
+      return AssetImage(effective);
     }
-    return FileImage(File(path));
+    if (effective.startsWith(syncBlobScheme)) {
+      notifyMissingSyncBlob(effective, preferOriginal: preferOriginal);
+    } else if (preferOriginal &&
+        blobKey != null &&
+        !hasCachedSyncBlobOriginal(blobKey)) {
+      notifyMissingSyncBlob(path, preferOriginal: true);
+    }
+    return FileImage(File(effective));
   }
 
   static const List<int> microGridBuckets = <int>[240, 360, 480];
 
+  /// 平板高密度 5–12 列微网格离散降采样像素桶，避免 6/8 列同屏解码击穿 `ImageCache`。
+  static const List<int> denseMicroGridBuckets = <int>[160, 200, 240, 320];
+
   /// V10.0 共享标准网格离散像素解码桶：
-  /// 无论 2 列 / 3 列 / 4 列或轻微屏幕宽差异，均收敛到标准离散桶 `[240, 360, 480]`，
-  /// 切列与连续双指段落缩放时 100% 命中同一解码缓存键，根治重解码闪烁与掉帧。
+  /// - 2/3/4 列（或未传 [columns]）严格收敛到 `[240, 360, 480]`，切列与双指缩放 100% 命中缓存零回归；
+  /// - 平板 6/8 列（`columns >= 5`）自动收敛到高密度降采样桶 `[160, 200, 240, 320]`，防止内存击穿 `ImageCache`。
   static int microGridBucketWidth(
     double logicalScreenWidth,
-    double devicePixelRatio,
-  ) {
+    double devicePixelRatio, {
+    int? columns,
+  }) {
     final width = logicalScreenWidth.isNaN || devicePixelRatio.isNaN
         ? 0.0
         : logicalScreenWidth * devicePixelRatio;
     final safeWidth = width.isNaN || !width.isFinite || width < 0.0
         ? 0.0
         : width;
+    if (columns != null && columns >= 5) {
+      final int effectiveColumns = columns.clamp(5, 12);
+      final double rawDense = (safeWidth / effectiveColumns) * 1.1;
+      for (final bucket in denseMicroGridBuckets) {
+        if (rawDense <= bucket) return bucket;
+      }
+      return denseMicroGridBuckets.last;
+    }
     final double raw = safeWidth / 3.0;
     for (final bucket in microGridBuckets) {
       if (raw <= bucket) return bucket;
@@ -380,10 +545,15 @@ class PhotoImageProviders {
   static int _resolveWidthForTier(
     PhotoDecodeTier tier,
     double logicalScreenWidth,
-    double devicePixelRatio,
-  ) {
+    double devicePixelRatio, {
+    int? columns,
+  }) {
     if (tier == PhotoDecodeTier.microGrid) {
-      return microGridBucketWidth(logicalScreenWidth, devicePixelRatio);
+      return microGridBucketWidth(
+        logicalScreenWidth,
+        devicePixelRatio,
+        columns: columns,
+      );
     }
     final width = logicalScreenWidth.isNaN || devicePixelRatio.isNaN
         ? 0.0
@@ -391,22 +561,61 @@ class PhotoImageProviders {
     final safeWidth = width.isNaN || !width.isFinite || width < 0.0
         ? 0.0
         : width;
+    if (tier == PhotoDecodeTier.viewerFit) {
+      final double maxCap = logicalScreenWidth >= 600.0 ? 1600.0 : 1280.0;
+      return (safeWidth * 1.0).clamp(720.0, maxCap).round();
+    }
     final (scale, minimum, maximum) = switch (tier) {
       PhotoDecodeTier.microGrid => (1 / 3, 240.0, 480.0),
       PhotoDecodeTier.editorialCard => (1.0, 480.0, 1080.0),
       PhotoDecodeTier.polaroidStage => (0.5, 520.0, 960.0),
       PhotoDecodeTier.fullHero => (1.0, 720.0, 1440.0),
+      PhotoDecodeTier.viewerFit => (1.0, 720.0, 1600.0),
       PhotoDecodeTier.fullZoomable => (2.2, 1080.0, 2600.0),
     };
     return (safeWidth * scale).clamp(minimum, maximum).round();
   }
 
+  static bool _tierPrefersOriginal(PhotoDecodeTier tier) =>
+      tier == PhotoDecodeTier.fullHero ||
+      tier == PhotoDecodeTier.viewerFit ||
+      tier == PhotoDecodeTier.fullZoomable;
+
   static ImageProvider _provider(
     String assetPath,
     int width, {
     bool firstFrameOnly = false,
+    bool preferOriginal = false,
   }) {
-    final key = (assetPath, width, firstFrameOnly);
+    final blobKey = extractSyncBlobKey(assetPath);
+    final effectivePath = resolveEffectivePath(
+      assetPath,
+      preferOriginal: preferOriginal,
+    );
+    // 未落盘的 sync://blob/<key> 严禁写入 _cache，避免坏 FileImage 锁死缓存导致断网恢复后不再触发补拉。
+    if (effectivePath.startsWith(syncBlobScheme)) {
+      if (firstFrameOnly) {
+        notifyMissingSyncBlob(effectivePath, preferOriginal: preferOriginal);
+        return FirstFrameImageProvider(
+          effectivePath,
+          targetWidth: width,
+          targetHeight: width * 2,
+          preferOriginal: preferOriginal,
+        );
+      }
+      return ResizeImage(
+        resolveBase(effectivePath, preferOriginal: preferOriginal),
+        width: width,
+        height: width * 2,
+        policy: ResizeImagePolicy.fit,
+      );
+    }
+    if (preferOriginal &&
+        blobKey != null &&
+        !hasCachedSyncBlobOriginal(blobKey)) {
+      notifyMissingSyncBlob(assetPath, preferOriginal: true);
+    }
+    final key = (effectivePath, width, firstFrameOnly);
     final existing = _cache.remove(key);
     if (existing != null) {
       _cache[key] = existing;
@@ -414,12 +623,13 @@ class PhotoImageProviders {
     }
     final ImageProvider provider = firstFrameOnly
         ? FirstFrameImageProvider(
-            assetPath,
+            effectivePath,
             targetWidth: width,
             targetHeight: width * 2,
+            preferOriginal: preferOriginal,
           )
         : ResizeImage(
-            resolveBase(assetPath),
+            resolveBase(effectivePath, preferOriginal: preferOriginal),
             width: width,
             height: width * 2,
             policy: ResizeImagePolicy.fit,
@@ -433,6 +643,8 @@ class PhotoImageProviders {
     _cache.clear();
     _diskThumbProviderCache.clear();
     _diskThumbPathBySha256.clear();
+    _syncBlobThumbPathByKey.clear();
+    _syncBlobOriginalPathByKey.clear();
     if (clearImageCache) {
       try {
         final imageCache = PaintingBinding.instance.imageCache;
@@ -449,9 +661,16 @@ class PhotoImageProviders {
     required PhotoDecodeTier tier,
     required double logicalScreenWidth,
     required double devicePixelRatio,
+    int? columns,
   }) => _provider(
     assetPath,
-    _resolveWidthForTier(tier, logicalScreenWidth, devicePixelRatio),
+    _resolveWidthForTier(
+      tier,
+      logicalScreenWidth,
+      devicePixelRatio,
+      columns: columns,
+    ),
+    preferOriginal: _tierPrefersOriginal(tier),
   );
 
   /// 网格与叠牌封面专用：当 [isAnimated] 为 true 时强制走 [FirstFrameImageProvider]
@@ -465,29 +684,45 @@ class PhotoImageProviders {
     bool isAnimated = false,
     String? diskThumbnailPath,
     String? sha256,
+    int? columns,
   }) {
     final width = _resolveWidthForTier(
       tier,
       logicalScreenWidth,
       devicePixelRatio,
+      columns: columns,
+    );
+    final bool preferOriginal = _tierPrefersOriginal(tier);
+    final effectiveAssetPath = resolveEffectivePath(
+      assetPath,
+      preferOriginal: preferOriginal,
     );
     if (!isAnimated) {
       final preferredThumb = _resolvePreferredDiskThumbPath(
         tier: tier,
         diskThumbnailPath: diskThumbnailPath,
-        sha256: sha256,
+        sha256: sha256 ?? extractSyncBlobKey(assetPath),
       );
-      if (preferredThumb != null && preferredThumb != assetPath) {
+      if (preferredThumb != null && preferredThumb != effectiveAssetPath) {
         return _diskThumbProvider(
           thumbPath: preferredThumb,
-          fallbackPath: assetPath,
+          fallbackPath: effectiveAssetPath,
           width: width,
-          sha256: sha256,
+          sha256: sha256 ?? extractSyncBlobKey(assetPath),
         );
       }
-      return _provider(assetPath, width);
+      return _provider(
+        assetPath,
+        width,
+        preferOriginal: preferOriginal,
+      );
     }
-    return _provider(assetPath, width, firstFrameOnly: true);
+    return _provider(
+      assetPath,
+      width,
+      firstFrameOnly: true,
+      preferOriginal: preferOriginal,
+    );
   }
 
   static ImageProvider _diskThumbProvider({
@@ -551,7 +786,8 @@ class PhotoImageProviders {
 
   /// V10.0 共享标准网格缩略图入口：
   /// 传入整屏 [logicalScreenWidth] 与 [devicePixelRatio]，在 2 列 / 3 列 / 4 列及月视图之间
-  /// 100% 复用同一离散标准像素桶，彻底消除双指段落缩放切列时的重解码卡顿与闪烁。
+  /// 100% 复用同一离散标准像素桶，彻底消除双指段落缩放切列时的重解码卡顿与闪烁；
+  /// 传入平板高密度 [columns]（>= 5）时自动降采样以保护 `ImageCache` 预算。
   static ImageProvider sharedGridTile(
     String assetPath, {
     required double logicalScreenWidth,
@@ -559,6 +795,7 @@ class PhotoImageProviders {
     bool isAnimated = false,
     String? diskThumbnailPath,
     String? sha256,
+    int? columns,
   }) => stillForTier(
     assetPath,
     tier: PhotoDecodeTier.microGrid,
@@ -567,6 +804,7 @@ class PhotoImageProviders {
     isAnimated: isAnimated,
     diskThumbnailPath: diskThumbnailPath,
     sha256: sha256,
+    columns: columns,
   );
 
   static ImageProvider thumbnail(String assetPath, {required int cacheWidth}) =>
@@ -575,7 +813,38 @@ class PhotoImageProviders {
   static ImageProvider cover(String assetPath, {required int cacheWidth}) =>
       _provider(assetPath, cacheWidth.clamp(600, 1800));
 
+  /// 为平板/大屏动态设置全局 `ImageCache` 预算，减少 6/8 列同时在屏时的纹理反复淘汰重载。
+  static void configureImageCacheBudget({required bool isTablet}) {
+    try {
+      final imageCache = PaintingBinding.instance.imageCache;
+      if (isTablet) {
+        if (imageCache.maximumSizeBytes < 200 * 1024 * 1024) {
+          imageCache.maximumSizeBytes = 200 * 1024 * 1024;
+        }
+        if (imageCache.maximumSize < 400) {
+          imageCache.maximumSize = 400;
+        }
+      }
+    } catch (_) {
+      // 无 WidgetsBinding 的纯 Dart 测试环境下安全忽略。
+    }
+  }
+
+  /// 1x 看图与邻页预热默认档位（V11.2）：走 [PhotoDecodeTier.viewerFit]（平板上限 1600 / 手机 1280），
+  /// 将单张纹理显存降低 60%+；双指缩放超过 1.35x 时按需升档 [fullZoomable]。
   static ImageProvider fullScreen(
+    String assetPath, {
+    required double logicalScreenWidth,
+    required double devicePixelRatio,
+  }) => forTier(
+    assetPath,
+    tier: PhotoDecodeTier.viewerFit,
+    logicalScreenWidth: logicalScreenWidth,
+    devicePixelRatio: devicePixelRatio,
+  );
+
+  /// 双指高清放大（`scale > 1.35`）专用高分辨率档位（`fullZoomable`，最高 2600px）。
+  static ImageProvider fullZoomable(
     String assetPath, {
     required double logicalScreenWidth,
     required double devicePixelRatio,
@@ -591,13 +860,15 @@ class PhotoImageProviders {
     String assetPath, {
     required double logicalScreenWidth,
     required double devicePixelRatio,
+    PhotoDecodeTier tier = PhotoDecodeTier.viewerFit,
   }) => _provider(
     assetPath,
     _resolveWidthForTier(
-      PhotoDecodeTier.fullZoomable,
+      tier,
       logicalScreenWidth,
       devicePixelRatio,
     ),
     firstFrameOnly: true,
+    preferOriginal: true,
   );
 }

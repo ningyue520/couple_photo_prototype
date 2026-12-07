@@ -12,6 +12,7 @@ import '../services/memory_interaction_store.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
+import '../utils/couple_label_parser.dart';
 import '../utils/image_providers.dart';
 import 'gallery_modal_sheet.dart';
 import 'glass_toast.dart';
@@ -33,6 +34,9 @@ Future<void> showPostcardExportSheet(
   required AlbumLibraryStore libraryStore,
   required MemoryInteractionStore interactionStore,
   required AdaptivePhotoTheme theme,
+  bool isPaired = false,
+  String? pairedSelfName,
+  String? pairedPartnerName,
 }) {
   V3HapticsBridge.trigger('light_tap');
   return showGalleryModalSheet<void>(
@@ -40,12 +44,20 @@ Future<void> showPostcardExportSheet(
     theme: theme,
     maxHeightFactor: 0.92,
     contentPadding: const EdgeInsets.fromLTRB(18, 0, 18, 14),
+    themeListenable: libraryStore,
+    themeResolver: () => AdaptivePhotoTheme.fromGalleryTheme(
+      themeId: libraryStore.effectiveGalleryTheme(),
+      ambientTintEnabled: libraryStore.ambientTintEnabled,
+    ),
     builder: (sheetCtx) {
       return _PostcardExportSheetBody(
         entry: entry,
         libraryStore: libraryStore,
         interactionStore: interactionStore,
         theme: theme,
+        isPaired: isPaired,
+        pairedSelfName: pairedSelfName,
+        pairedPartnerName: pairedPartnerName,
       );
     },
   );
@@ -57,12 +69,18 @@ class _PostcardExportSheetBody extends StatefulWidget {
     required this.libraryStore,
     required this.interactionStore,
     required this.theme,
+    required this.isPaired,
+    this.pairedSelfName,
+    this.pairedPartnerName,
   });
 
   final LibraryPhotoEntry entry;
   final AlbumLibraryStore libraryStore;
   final MemoryInteractionStore interactionStore;
   final AdaptivePhotoTheme theme;
+  final bool isPaired;
+  final String? pairedSelfName;
+  final String? pairedPartnerName;
 
   @override
   State<_PostcardExportSheetBody> createState() =>
@@ -76,6 +94,14 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
   bool _exporting = false;
   bool _imageFailed = false;
   bool _popped = false;
+
+  String get _effectiveProfileLabel => CoupleLabelParser.displayLabelForMode(
+    widget.libraryStore.coupleLabel,
+    isPaired: widget.isPaired,
+    selfNameOverride: widget.pairedSelfName,
+    partnerNameOverride: widget.pairedPartnerName,
+    soloFallback: '我的回忆',
+  );
 
   void _popSafely() {
     if (_popped || _exporting || !mounted) return;
@@ -104,13 +130,14 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
   }
 
   Future<Uint8List?> _renderPngBytes() async {
-    final media = MediaQuery.of(context);
+    final double logicalWidth = MediaQuery.sizeOf(context).width;
+    final double dpr = MediaQuery.devicePixelRatioOf(context);
     final photo = widget.entry.photo;
     final provider = PhotoImageProviders.stillForTier(
       photo.assetPath,
       tier: PhotoDecodeTier.fullHero,
-      logicalScreenWidth: media.size.width,
-      devicePixelRatio: media.devicePixelRatio,
+      logicalScreenWidth: logicalWidth,
+      devicePixelRatio: dpr,
       isAnimated: photo.isAnimatedImage,
     );
     _imageFailed = false;
@@ -227,11 +254,14 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
         return;
       }
       final ts = DateTime.now().millisecondsSinceEpoch;
+      final String shareText = <String>[
+        _effectiveProfileLabel,
+        widget.entry.photo.caption,
+      ].map((s) => s.trim()).where((s) => s.isNotEmpty).join(' · ');
       final ok = await MediaImportService.instance.sharePostcard(
         bytes,
         fileName: 'withyou_share_$ts.png',
-        text:
-            '${widget.libraryStore.coupleLabel} · ${widget.entry.photo.caption}',
+        text: shareText,
       );
       if (!mounted) return;
       if (!ok) {
@@ -258,8 +288,9 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = widget.theme;
-    final media = MediaQuery.of(context);
+    final theme = GalleryModalSheetScope.themeOf(context) ?? widget.theme;
+    final double screenWidth = MediaQuery.sizeOf(context).width;
+    final double dpr = MediaQuery.devicePixelRatioOf(context);
     final whispers = widget.interactionStore.whispersFor(widget.entry.photo);
 
     return PopScope(
@@ -269,28 +300,32 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
           Row(
-                children: <Widget>[
-                  Expanded(
-                    child: Text(
-                      '制作回忆明信片',
-                      style: ThemeTypography.titleStyle(
-                        fontSize: 20,
-                        color: theme.textPrimary,
-                      ),
-                    ),
+            children: <Widget>[
+              Expanded(
+                child: Text(
+                  '制作回忆明信片',
+                  style: ThemeTypography.titleStyle(
+                    fontSize: 20,
+                    color: theme.textPrimary,
                   ),
-                  IconButton(
-                    tooltip: '关闭',
-                    onPressed: _exporting ? null : _popSafely,
-                    icon: Icon(
-                      Icons.close_rounded,
-                      color: _exporting
-                          ? theme.textSecondary.withValues(alpha: 0.35)
-                          : theme.textSecondary,
-                    ),
-                  ),
-                ],
+                ),
               ),
+              IconButton(
+                tooltip: '关闭',
+                constraints: const BoxConstraints(
+                  minWidth: 44,
+                  minHeight: 44,
+                ),
+                onPressed: _exporting ? null : _popSafely,
+                icon: Icon(
+                  Icons.close_rounded,
+                  color: _exporting
+                      ? theme.textSecondary.withValues(alpha: 0.35)
+                      : theme.textSecondary,
+                ),
+              ),
+            ],
+          ),
               // 版式分段切换 + 悄悄话开关
               Row(
                 children: <Widget>[
@@ -387,55 +422,87 @@ class _PostcardExportSheetBodyState extends State<_PostcardExportSheetBody> {
                 ],
               ),
               const SizedBox(height: 14),
-              // 明信片 3:4 画布预览（RepaintBoundary 内部绝不放 BackdropFilter）
+              // 明信片 3:4 画布预览（展示用外阴影/圆角置放于 RepaintBoundary 外部展示台，
+              // 导出版采用完整实底色铺满以彻底消除 PNG 四角透明缺角，内部绝不放 BackdropFilter）
               Flexible(
                 child: SingleChildScrollView(
+                  padding: const EdgeInsets.symmetric(vertical: 6),
                   child: Center(
                     child: ConstrainedBox(
                       constraints: const BoxConstraints(maxWidth: 320),
                       child: MediaQuery.withClampedTextScaling(
                         maxScaleFactor: 1.1,
-                        child: RepaintBoundary(
-                          key: _boundaryKey,
-                          child: AspectRatio(
-                            aspectRatio: 3 / 4,
-                            child: AnimatedSwitcher(
-                              duration: AppMotion.reduceMotionOf(context)
-                                  ? Duration.zero
-                                  : AppMotion.quickSwitch,
-                              switchInCurve: AppMotion.switchCurve,
-                              switchOutCurve: AppMotion.switchCurve,
-                              child: _style == PostcardStyle.polaroid
-                                  ? _PolaroidPostcardCanvas(
-                                      key: const ValueKey<String>(
-                                        'polaroid_card',
-                                      ),
-                                      entry: widget.entry,
-                                      whispers: _includeWhispers
-                                          ? whispers
-                                          : const <WhisperNote>[],
-                                      coupleLabel:
-                                          widget.libraryStore.coupleLabel,
-                                      togetherDays:
-                                          widget.libraryStore.togetherDays,
-                                      theme: theme,
-                                      screenWidth: media.size.width,
-                                      dpr: media.devicePixelRatio,
-                                    )
-                                  : _EditorialFilmPostcardCanvas(
-                                      key: const ValueKey<String>('film_card'),
-                                      entry: widget.entry,
-                                      whispers: _includeWhispers
-                                          ? whispers
-                                          : const <WhisperNote>[],
-                                      coupleLabel:
-                                          widget.libraryStore.coupleLabel,
-                                      togetherDays:
-                                          widget.libraryStore.togetherDays,
-                                      theme: theme,
-                                      screenWidth: media.size.width,
-                                      dpr: media.devicePixelRatio,
+                        child: Container(
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(18),
+                            border: Border.all(
+                              color: _style == PostcardStyle.polaroid
+                                  ? const Color(0x14241F1B)
+                                  : Colors.white.withValues(alpha: 0.14),
+                            ),
+                            boxShadow: _style == PostcardStyle.polaroid
+                                ? const <BoxShadow>[
+                                    BoxShadow(
+                                      color: Color(0x26241F1B),
+                                      blurRadius: 22,
+                                      offset: Offset(0, 10),
                                     ),
+                                  ]
+                                : const <BoxShadow>[
+                                    BoxShadow(
+                                      color: Color(0x4A000000),
+                                      blurRadius: 24,
+                                      offset: Offset(0, 12),
+                                    ),
+                                  ],
+                          ),
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(17.5),
+                            child: RepaintBoundary(
+                              key: _boundaryKey,
+                              child: AspectRatio(
+                                aspectRatio: 3 / 4,
+                                child: AnimatedSwitcher(
+                                  duration: AppMotion.reduceMotionOf(context)
+                                      ? Duration.zero
+                                      : AppMotion.quickSwitch,
+                                  switchInCurve: AppMotion.switchCurve,
+                                  switchOutCurve: AppMotion.switchCurve,
+                                  child: _style == PostcardStyle.polaroid
+                                      ? _PolaroidPostcardCanvas(
+                                          key: const ValueKey<String>(
+                                            'polaroid_card',
+                                          ),
+                                          entry: widget.entry,
+                                          whispers: _includeWhispers
+                                              ? whispers
+                                              : const <WhisperNote>[],
+                                          coupleLabel: _effectiveProfileLabel,
+                                          togetherDays: widget.isPaired
+                                              ? widget.libraryStore.togetherDays
+                                              : null,
+                                          theme: theme,
+                                          screenWidth: screenWidth,
+                                          dpr: dpr,
+                                        )
+                                      : _EditorialFilmPostcardCanvas(
+                                          key: const ValueKey<String>(
+                                            'film_card',
+                                          ),
+                                          entry: widget.entry,
+                                          whispers: _includeWhispers
+                                              ? whispers
+                                              : const <WhisperNote>[],
+                                          coupleLabel: _effectiveProfileLabel,
+                                          togetherDays: widget.isPaired
+                                              ? widget.libraryStore.togetherDays
+                                              : null,
+                                          theme: theme,
+                                          screenWidth: screenWidth,
+                                          dpr: dpr,
+                                        ),
+                                ),
+                              ),
                             ),
                           ),
                         ),
@@ -559,75 +626,75 @@ class _PolaroidPostcardCanvas extends StatelessWidget {
     final photo = entry.photo;
     final WhisperNote? featuredWhisper =
         whispers.isNotEmpty ? whispers.first : null;
+    final String locationWeatherMeta = <String>[
+      photo.location,
+      photo.weatherTag,
+    ].map((s) => s.trim()).where((s) => s.isNotEmpty).join(' · ');
+    final String footerLeftMeta = <String>[
+      coupleLabel,
+      if (togetherDays != null) '相伴 $togetherDays 天' else entry.album.title,
+    ].map((s) => s.trim()).where((s) => s.isNotEmpty).join(' · ');
 
-    return Container(
-      decoration: BoxDecoration(
-        color: const Color(0xFFFCF9F4),
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: const Color(0x14241F1B)),
-        boxShadow: const <BoxShadow>[
-          BoxShadow(
-            color: Color(0x26241F1B),
-            blurRadius: 22,
-            offset: Offset(0, 10),
-          ),
-        ],
-      ),
-      padding: const EdgeInsets.fromLTRB(16, 16, 16, 14),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          Expanded(
-            flex: 11,
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(10),
-              child: Stack(
-                fit: StackFit.expand,
-                children: <Widget>[
-                  Image(
-                    image: PhotoImageProviders.stillForTier(
-                      photo.assetPath,
-                      tier: PhotoDecodeTier.fullHero,
-                      logicalScreenWidth: screenWidth,
-                      devicePixelRatio: dpr,
-                      isAnimated: photo.isAnimatedImage,
+    return ColoredBox(
+      color: const Color(0xFFFCF9F4),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 16, 16, 14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Expanded(
+              flex: 11,
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(10),
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: <Widget>[
+                    Image(
+                      image: PhotoImageProviders.stillForTier(
+                        photo.assetPath,
+                        tier: PhotoDecodeTier.fullHero,
+                        logicalScreenWidth: screenWidth,
+                        devicePixelRatio: dpr,
+                        isAnimated: photo.isAnimatedImage,
+                      ),
+                      fit: BoxFit.cover,
+                      alignment: photo.smartAlignment,
+                      errorBuilder: (_, _, _) => const SizedBox.expand(),
+                      gaplessPlayback: true,
                     ),
-                    fit: BoxFit.cover,
-                    errorBuilder: (_, _, _) => const SizedBox.expand(),
-                    gaplessPlayback: true,
-                  ),
-                  Positioned(
-                    left: 8,
-                    right: 8,
-                    bottom: 8,
-                    child: Align(
-                      alignment: Alignment.bottomRight,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 4,
-                        ),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(999),
-                          color: const Color(0x99241F1B),
-                        ),
-                        child: Text(
-                          '${photo.location} · ${photo.weatherTag}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 9.5,
-                            color: Colors.white,
-                            letterSpacing: 0.4,
+                    if (locationWeatherMeta.isNotEmpty)
+                      Positioned(
+                        left: 8,
+                        right: 8,
+                        bottom: 8,
+                        child: Align(
+                          alignment: Alignment.bottomRight,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 4,
+                            ),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(999),
+                              color: const Color(0x99241F1B),
+                            ),
+                            child: Text(
+                              locationWeatherMeta,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 9.5,
+                                color: Colors.white,
+                                letterSpacing: 0.4,
+                              ),
+                            ),
                           ),
                         ),
                       ),
-                    ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
-          ),
           const SizedBox(height: 12),
           Text(
             photo.caption,
@@ -676,9 +743,7 @@ class _PolaroidPostcardCanvas extends StatelessWidget {
               const SizedBox(width: 5),
               Expanded(
                 child: Text(
-                  togetherDays != null
-                      ? '$coupleLabel · 相伴 $togetherDays 天'
-                      : '$coupleLabel · ${entry.album.title}',
+                  footerLeftMeta,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
@@ -698,6 +763,7 @@ class _PolaroidPostcardCanvas extends StatelessWidget {
             ],
           ),
         ],
+      ),
       ),
     );
   }
@@ -727,39 +793,41 @@ class _EditorialFilmPostcardCanvas extends StatelessWidget {
   Widget build(BuildContext context) {
     final photo = entry.photo;
     final firstWhisper = whispers.isNotEmpty ? whispers.first : null;
+    final String topFilmMeta = <String>[
+      'WITH YOU',
+      photo.dateLabel,
+    ].map((s) => s.trim()).where((s) => s.isNotEmpty).join(' · ');
+    final String bottomLeftMeta = <String>[
+      photo.location,
+      photo.timeLabel,
+    ].map((s) => s.trim()).where((s) => s.isNotEmpty).join(' · ');
+    final String bottomRightMeta = <String>[
+      coupleLabel,
+      if (togetherDays != null) '$togetherDays 天',
+    ].map((s) => s.trim()).where((s) => s.isNotEmpty).join(' · ');
 
-    return Container(
-      decoration: BoxDecoration(
-        color: const Color(0xFF161513),
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
-        boxShadow: const <BoxShadow>[
-          BoxShadow(
-            color: Color(0x4A000000),
-            blurRadius: 24,
-            offset: Offset(0, 12),
-          ),
-        ],
-      ),
-      padding: const EdgeInsets.fromLTRB(14, 14, 14, 14),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          Row(
-            children: <Widget>[
-              Flexible(
-                child: Text(
-                  'WITH YOU · ${photo.dateLabel}',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.monoMetaStyle(
-                    fontSize: 9.5,
-                    letterSpacing: 1.2,
-                    color: theme.accent,
-                    fontWeight: FontWeight.w500,
+    return ColoredBox(
+      color: const Color(0xFF161513),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 14, 14, 14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Row(
+              children: <Widget>[
+                Flexible(
+                  child: Text(
+                    topFilmMeta,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.monoMetaStyle(
+                      fontSize: 9.5,
+                      letterSpacing: 1.2,
+                      color: theme.accent,
+                      fontWeight: FontWeight.w500,
+                    ),
                   ),
                 ),
-              ),
               const SizedBox(width: 8),
               Flexible(
                 child: Text(
@@ -804,6 +872,7 @@ class _EditorialFilmPostcardCanvas extends StatelessWidget {
                           isAnimated: photo.isAnimatedImage,
                         ),
                         fit: BoxFit.cover,
+                        alignment: photo.smartAlignment,
                         errorBuilder: (_, _, _) => const SizedBox.expand(),
                         gaplessPlayback: true,
                       ),
@@ -853,7 +922,7 @@ class _EditorialFilmPostcardCanvas extends StatelessWidget {
             children: <Widget>[
               Expanded(
                 child: Text(
-                  '${photo.location} · ${photo.timeLabel}',
+                  bottomLeftMeta,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
@@ -865,9 +934,7 @@ class _EditorialFilmPostcardCanvas extends StatelessWidget {
               const SizedBox(width: 8),
               Flexible(
                 child: Text(
-                  togetherDays != null
-                      ? '$coupleLabel · $togetherDays 天'
-                      : coupleLabel,
+                  bottomRightMeta,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   textAlign: TextAlign.right,
@@ -877,6 +944,7 @@ class _EditorialFilmPostcardCanvas extends StatelessWidget {
             ],
           ),
         ],
+      ),
       ),
     );
   }

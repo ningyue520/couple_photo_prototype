@@ -407,6 +407,8 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
   Widget build(BuildContext context) {
     final media = MediaQuery.of(context);
     final theme = widget.theme;
+    final bool shortLandscape =
+        media.size.height < 520.0 && media.size.width > media.size.height;
     final bool compactViewport =
         media.size.height < 640 || media.size.width <= 340;
     final bool hasRecordedVoice = widget.voiceNote != null;
@@ -428,50 +430,58 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
     return MediaQuery.withClampedTextScaling(
       maxScaleFactor: compactViewport ? 1.15 : 1.25,
       child: SafeArea(
+        top: !widget.embeddedSpreadMode,
         left: !widget.embeddedSpreadMode,
         child: Center(
-          child: Padding(
-            padding: widget.embeddedSpreadMode
-                ? EdgeInsets.fromLTRB(
-                    12,
-                    12,
-                    14,
-                    math.max(10, media.viewInsets.bottom > 0 ? 8 : 14),
-                  )
-                : EdgeInsets.fromLTRB(
-                    compactViewport ? 14 : 20,
-                    compactViewport ? 54 : 58,
-                    compactViewport ? 14 : 20,
-                    math.max(
-                      compactViewport ? 10 : 14,
-                      media.viewInsets.bottom > 0
-                          ? 8
-                          : (compactViewport ? 14 : 24),
+          child: ConstrainedBox(
+            constraints: widget.embeddedSpreadMode
+                ? const BoxConstraints()
+                : const BoxConstraints(maxWidth: 560.0),
+            child: Padding(
+              padding: widget.embeddedSpreadMode
+                  ? EdgeInsets.only(
+                      bottom: media.viewInsets.bottom > 0 ? 6 : 0,
+                    )
+                  : EdgeInsets.fromLTRB(
+                      compactViewport ? 14 : 20,
+                      shortLandscape ? 46 : (compactViewport ? 54 : 58),
+                      compactViewport ? 14 : 20,
+                      math.max(
+                        shortLandscape ? 8 : (compactViewport ? 10 : 14),
+                        media.viewInsets.bottom > 0
+                            ? 6
+                            : (shortLandscape
+                                  ? 8
+                                  : (compactViewport ? 14 : 24)),
+                      ),
                     ),
-                  ),
-            child: Container(
+              child: Container(
               key: widget.cardContainerKey,
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(24),
-                color: theme.paperFrameBg,
-                border: Border.all(
-                  color: theme.cardBorderColor,
-                  width: theme.cardBorderWidth,
-                ),
-                boxShadow: <BoxShadow>[
-                  BoxShadow(
-                    color: theme.subtleShadowColor,
-                    blurRadius: 24,
-                    offset: const Offset(0, 10),
-                  ),
-                ],
-              ),
-              padding: EdgeInsets.fromLTRB(
-                compactViewport ? 16 : 22,
-                compactViewport ? 10 : 12,
-                compactViewport ? 16 : 22,
-                compactViewport ? 12 : 16,
-              ),
+              decoration: widget.embeddedSpreadMode
+                  ? BoxDecoration(color: theme.surfacePrimary)
+                  : BoxDecoration(
+                      borderRadius: BorderRadius.circular(24),
+                      color: theme.paperFrameBg,
+                      border: Border.all(
+                        color: theme.cardBorderColor,
+                        width: theme.cardBorderWidth,
+                      ),
+                      boxShadow: <BoxShadow>[
+                        BoxShadow(
+                          color: theme.subtleShadowColor,
+                          blurRadius: 24,
+                          offset: const Offset(0, 10),
+                        ),
+                      ],
+                    ),
+              padding: widget.embeddedSpreadMode
+                  ? const EdgeInsets.fromLTRB(18, 12, 18, 14)
+                  : EdgeInsets.fromLTRB(
+                      compactViewport ? 16 : 22,
+                      compactViewport ? 10 : 12,
+                      compactViewport ? 16 : 22,
+                      compactViewport ? 12 : 16,
+                    ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: <Widget>[
@@ -628,30 +638,42 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
                                           onTap: widget.onDarkroomInfoTap,
                                           borderRadius: 999,
                                           rippleColor: theme.accent,
-                                          child: Container(
-                                            padding: const EdgeInsets.all(7),
-                                            decoration: BoxDecoration(
-                                              shape: BoxShape.circle,
-                                              color: theme.accent.withValues(
-                                                alpha: theme.isLight ? 0.08 : 0.16,
-                                              ),
-                                              border: Border.all(
-                                                color: theme.accent.withValues(
-                                                  alpha: 0.24,
+                                          child: SizedBox(
+                                            width: 44,
+                                            height: 44,
+                                            child: Center(
+                                              child: Container(
+                                                width: 32,
+                                                height: 32,
+                                                alignment: Alignment.center,
+                                                decoration: BoxDecoration(
+                                                  shape: BoxShape.circle,
+                                                  color: theme.accent
+                                                      .withValues(
+                                                        alpha: theme.isLight
+                                                            ? 0.08
+                                                            : 0.16,
+                                                      ),
+                                                  border: Border.all(
+                                                    color: theme.accent
+                                                        .withValues(
+                                                          alpha: 0.24,
+                                                        ),
+                                                    width: 0.65,
+                                                  ),
                                                 ),
-                                                width: 0.65,
+                                                child: Icon(
+                                                  Icons.info_outline_rounded,
+                                                  size: 15.5,
+                                                  color: theme.textPrimary,
+                                                ),
                                               ),
-                                            ),
-                                            child: Icon(
-                                              Icons.info_outline_rounded,
-                                              size: 15.5,
-                                              color: theme.textPrimary,
                                             ),
                                           ),
                                         ),
                                       ),
                                     ),
-                                    const SizedBox(width: 6),
+                                    const SizedBox(width: 2),
                                   ],
                                   Semantics(
                                     button: true,
@@ -661,45 +683,60 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
                                       onTap: widget.onExportPostcard,
                                       borderRadius: 999,
                                       rippleColor: theme.accent,
-                                      child: Container(
-                                        padding: EdgeInsets.symmetric(
-                                          horizontal: compactViewport ? 9 : 11,
-                                          vertical: 7,
+                                      child: ConstrainedBox(
+                                        constraints: const BoxConstraints(
+                                          minWidth: 44,
+                                          minHeight: 44,
                                         ),
-                                        decoration: BoxDecoration(
-                                          borderRadius:
-                                              BorderRadius.circular(999),
-                                          color: theme.accent.withValues(
-                                            alpha: theme.isLight ? 0.10 : 0.18,
-                                          ),
-                                          border: Border.all(
-                                            color: theme.accent.withValues(
-                                              alpha: 0.28,
+                                        child: Center(
+                                          child: Container(
+                                            padding: EdgeInsets.symmetric(
+                                              horizontal: compactViewport
+                                                  ? 9
+                                                  : 11,
+                                              vertical: 7,
                                             ),
-                                            width: 0.7,
-                                          ),
-                                        ),
-                                        child: Row(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: <Widget>[
-                                            Icon(
-                                              Icons
-                                                  .auto_awesome_mosaic_outlined,
-                                              size: 15,
-                                              color: theme.accent,
-                                            ),
-                                            if (!compactViewport) ...<Widget>[
-                                              const SizedBox(width: 4),
-                                              Text(
-                                                '明信片',
-                                                style: ThemeTypography.metaStyle(
-                                                  color: theme.textPrimary,
-                                                  fontSize: 11,
-                                                  fontWeight: FontWeight.w500,
-                                                ),
+                                            decoration: BoxDecoration(
+                                              borderRadius:
+                                                  BorderRadius.circular(999),
+                                              color: theme.accent.withValues(
+                                                alpha: theme.isLight
+                                                    ? 0.10
+                                                    : 0.18,
                                               ),
-                                            ],
-                                          ],
+                                              border: Border.all(
+                                                color: theme.accent.withValues(
+                                                  alpha: 0.28,
+                                                ),
+                                                width: 0.7,
+                                              ),
+                                            ),
+                                            child: Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: <Widget>[
+                                                Icon(
+                                                  Icons
+                                                      .auto_awesome_mosaic_outlined,
+                                                  size: 15,
+                                                  color: theme.accent,
+                                                ),
+                                                if (!compactViewport) ...<Widget>[
+                                                  const SizedBox(width: 4),
+                                                  Text(
+                                                    '明信片',
+                                                    style: ThemeTypography
+                                                        .metaStyle(
+                                                          color:
+                                                              theme.textPrimary,
+                                                          fontSize: 11,
+                                                          fontWeight:
+                                                              FontWeight.w500,
+                                                        ),
+                                                  ),
+                                                ],
+                                              ],
+                                            ),
+                                          ),
                                         ),
                                       ),
                                     ),
@@ -794,7 +831,7 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
                                       Align(
                                         alignment: Alignment.centerRight,
                                         child: Text(
-                                          '— ${note.author} · ${note.timeLabel}',
+                                          '—— ${note.author} · ${note.timeLabel}',
                                           style: ThemeTypography.monoMetaStyle(
                                             color: theme.accent.withValues(
                                               alpha: 0.88,
@@ -851,13 +888,15 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
                       ),
                       SizedBox(height: compactViewport ? 6 : 10),
                       Container(
-                        padding: const EdgeInsets.only(bottom: 3),
+                        padding: const EdgeInsets.fromLTRB(6, 4, 6, 4),
                         decoration: BoxDecoration(
-                          border: Border(
-                            bottom: BorderSide(
-                              color: theme.accent.withValues(alpha: 0.55),
-                              width: 1.0,
-                            ),
+                          borderRadius: BorderRadius.circular(22),
+                          color: theme.surfaceSecondary.withValues(
+                            alpha: theme.isLight ? 0.65 : 0.72,
+                          ),
+                          border: Border.all(
+                            color: theme.cardBorderColor,
+                            width: theme.cardBorderWidth,
                           ),
                         ),
                         child: Row(
@@ -960,6 +999,7 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
                 ],
               ),
             ),
+            ),
           ),
         ),
       ),
@@ -968,9 +1008,7 @@ class _FloatingCrystalPostcardState extends State<FloatingCrystalPostcard>
 
   Widget _buildVoiceToggleButton(BuildContext context) {
     final theme = widget.theme;
-    final Color onDanger = theme.dangerColor.computeLuminance() > 0.36
-        ? const Color(0xFF181614)
-        : Colors.white;
+    final Color onDanger = theme.onDanger;
 
     return ValueListenableBuilder<VoiceRecordState>(
       valueListenable: _service.recordStateNotifier,

@@ -11,9 +11,19 @@
 # 本应用 Activity、原生通道控制器、桌面小组件、Worker 与广播接收器保活
 -keep class com.withyou.couple_photo_prototype.MainActivity { *; }
 -keep class com.withyou.couple_photo_prototype.VaultMediaDataSource { *; }
+-keep class com.withyou.couple_photo_prototype.VaultCryptoEngine { *; }
+-keep class com.withyou.couple_photo_prototype.VaultCryptoEngine$** { *; }
+-keep class com.withyou.couple_photo_prototype.VaultTransferJournalEngine { *; }
+-keep class com.withyou.couple_photo_prototype.VaultTransferJournalEngine$** { *; }
 -keep class com.withyou.couple_photo_prototype.VaultSecurityController { *; }
+-keep class com.withyou.couple_photo_prototype.Wye1CryptoStream { *; }
+-keep class com.withyou.couple_photo_prototype.Wye1CryptoStream$** { *; }
+-keep class com.withyou.couple_photo_prototype.BackupArchiveEngine { *; }
+-keep class com.withyou.couple_photo_prototype.BackupArchiveEngine$** { *; }
 -keep class com.withyou.couple_photo_prototype.BackupArchiveController { *; }
 -keep class com.withyou.couple_photo_prototype.MediaImportController { *; }
+-keep class com.withyou.couple_photo_prototype.MediaFingerprintAndThumbEngine { *; }
+-keep class com.withyou.couple_photo_prototype.MediaFingerprintAndThumbEngine$** { *; }
 -keep class com.withyou.couple_photo_prototype.AudioImportController { *; }
 -keep class com.withyou.couple_photo_prototype.PostcardExportController { *; }
 -keep class com.withyou.couple_photo_prototype.MotionVideoPlayerController { *; }
@@ -28,6 +38,8 @@
 -keep class com.withyou.couple_photo_prototype.OverlayCameraController { *; }
 -keep class com.withyou.couple_photo_prototype.OverlayCameraMath { *; }
 -keep class com.withyou.couple_photo_prototype.OverlayComposeEngine { *; }
+-keep class com.withyou.couple_photo_prototype.OverlayComposeMath { *; }
+-keep class com.withyou.couple_photo_prototype.OverlayComposeMath$** { *; }
 -keep class com.withyou.couple_photo_prototype.OfflineVisionIndexController { *; }
 -keep class com.withyou.couple_photo_prototype.LibrarySearchIndexDb { *; }
 -keep class com.withyou.couple_photo_prototype.VisionLabelMapper { *; }
@@ -52,28 +64,79 @@
 -keep class com.withyou.couple_photo_prototype.LunarCalendarEngine { *; }
 -keep class com.withyou.couple_photo_prototype.ErrorClassifier { *; }
 
-# ML Kit Bundled（离线端侧识图 image-labeling:17.0.9 + face-detection:16.1.7）与 TFLite / VKP / ComponentRegistrar 反射保活
--keep class com.google.mlkit.** { *; }
--keep class com.google.android.odml.** { *; }
--keep class com.google.android.gms.internal.mlkit_** { *; }
--keep class com.google.android.libraries.vision.** { *; }
--keep class com.google.android.libraries.barhopper.** { *; }
--keep class com.google.firebase.components.** { *; }
--keep class * implements com.google.firebase.components.ComponentRegistrar { *; }
--keep class org.tensorflow.lite.** { *; }
--keep class com.google.android.gms.tasks.** { *; }
+# V11.0 端到端加密、关系型 WAL 底座、缩略图金字塔与双通道原生传输引擎保活
+-keep class com.withyou.couple_photo_prototype.X25519Pure { *; }
+-keep class com.withyou.couple_photo_prototype.X25519Pure$** { *; }
+-keep class com.withyou.couple_photo_prototype.CoupleCryptoEngine { *; }
+-keep class com.withyou.couple_photo_prototype.CoupleCryptoEngine$** { *; }
+-keep class com.withyou.couple_photo_prototype.SyncSecurityGuard { *; }
+-keep class com.withyou.couple_photo_prototype.LibraryRelationalSpec { *; }
+-keep class com.withyou.couple_photo_prototype.LibraryRelationalSpec$** { *; }
+-keep class com.withyou.couple_photo_prototype.LibraryRelationalDb { *; }
+-keep class com.withyou.couple_photo_prototype.ThumbPyramidSpec { *; }
+-keep class com.withyou.couple_photo_prototype.ThumbPyramidSpec$** { *; }
+-keep class com.withyou.couple_photo_prototype.ThumbPyramidCache { *; }
+-keep class com.withyou.couple_photo_prototype.LanSyncProtocolSpec { *; }
+-keep class com.withyou.couple_photo_prototype.LanSyncProtocolSpec$** { *; }
+-keep class com.withyou.couple_photo_prototype.LanSyncServerController { *; }
+-keep class com.withyou.couple_photo_prototype.LanSyncServerController$** { *; }
+-keep class com.withyou.couple_photo_prototype.WebDavSyncSpec { *; }
+-keep class com.withyou.couple_photo_prototype.WebDavSyncSpec$** { *; }
+-keep class com.withyou.couple_photo_prototype.WebDavSyncController { *; }
+-keep class com.withyou.couple_photo_prototype.WebDavSyncController$** { *; }
+-keep class com.withyou.couple_photo_prototype.CoupleSyncChannelSpec { *; }
+-keep class com.withyou.couple_photo_prototype.CoupleSyncChannelController { *; }
+
+# V11.1 纯离线轻量 ZXing Core 扫码引擎保活（仅保留扫码解码核心与被引用的 qrcode 路径，allowshrinking 让 R8 彻底剔除未用的 Encoder/1D/PDF417/Aztec/DataMatrix）
+-keep class com.withyou.couple_photo_prototype.QrScannerController { *; }
+-keep class com.withyou.couple_photo_prototype.QrScannerController$** { *; }
+-keep class com.withyou.couple_photo_prototype.QrScannerSpec { *; }
+-keep class com.withyou.couple_photo_prototype.QrScannerSpec$** { *; }
+-keep class com.google.zxing.qrcode.QRCodeReader {
+    public <init>();
+    public com.google.zxing.Result decode(...);
+    public void reset();
+}
+-keep,allowshrinking class com.google.zxing.qrcode.** { *; }
+-keep,allowshrinking class com.google.zxing.BinaryBitmap { *; }
+-keep,allowshrinking class com.google.zxing.DecodeHintType { *; }
+-keep,allowshrinking class com.google.zxing.LuminanceSource { *; }
+-keep,allowshrinking class com.google.zxing.PlanarYUVLuminanceSource { *; }
+-keep,allowshrinking class com.google.zxing.RGBLuminanceSource { *; }
+-keep,allowshrinking class com.google.zxing.Result { *; }
+-keep,allowshrinking class com.google.zxing.common.HybridBinarizer { *; }
+-keep,allowshrinking class com.google.zxing.common.GlobalHistogramBinarizer { *; }
+
+# ML Kit Bundled（离线端侧识图 image-labeling:17.0.9 + face-detection:16.1.7）精准反射与 JNI 保活
+# 注：官方 consumer rules 已保活 UsedByNative/UsedByReflection/native/proto 字段，此处仅做 R8 Full Mode 最小精准加固，
+# 避免通配符 `com.google.android.gms.internal.mlkit_** { *; }` 强行保活 4500+ 未用内部类导致 DEX 膨胀。
+-keep class * implements com.google.firebase.components.ComponentRegistrar {
+    public <init>(...);
+    public java.util.List getComponents();
+}
+-keep @com.google.android.apps.common.proguard.UsedByNative class * { *; }
+-keep @com.google.android.apps.common.proguard.UsedByReflection class * { *; }
+-keepclassmembers class * {
+    @com.google.android.apps.common.proguard.UsedByNative *;
+    @com.google.android.apps.common.proguard.UsedByReflection *;
+}
+-keepclassmembers class * extends com.google.android.gms.internal.mlkit_vision_face_bundled.zzuw {
+    <fields>;
+}
+-keepclassmembers class * extends com.google.android.gms.internal.mlkit_vision_internal_vkp.zzbel {
+    <fields>;
+}
 -dontwarn com.google.mlkit.**
 -dontwarn com.google.android.gms.internal.mlkit_**
 -dontwarn com.google.android.libraries.vision.**
 -dontwarn org.tensorflow.lite.**
 -dontwarn com.google.firebase.components.**
 
-# AndroidX CameraX 1.4.2 反射入口与 Camera2 配置保活（严防 R8 Full Mode 裁删 DefaultProvider 构造器）
+# AndroidX CameraX 1.4.2 反射入口与 Camera2 配置精准保活（严防 R8 Full Mode 裁删 DefaultProvider 构造器与 Quirk）
 -keep class androidx.camera.core.CameraXConfig$Provider { *; }
 -keep class * implements androidx.camera.core.CameraXConfig$Provider { *; }
 -keep class androidx.camera.camera2.Camera2Config$DefaultProvider { *; }
--keep class androidx.camera.camera2.** { *; }
--keep class androidx.camera.lifecycle.** { *; }
+-keep,allowshrinking class ** extends androidx.camera.core.impl.Quirk { *; }
 
 # AndroidX Room / WorkManager / App Startup 保活（彻底防御 AGP 9.x R8 Full Mode 裁删/重命名抽象基类、反射构造器与 Worker/DAO 实现）
 -keep class androidx.room.RoomDatabase { *; }

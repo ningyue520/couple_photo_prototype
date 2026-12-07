@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../theme/app_motion.dart';
 import '../../theme/app_theme.dart';
+import '../../theme/app_window_spec.dart';
 import '../../theme/theme_typography.dart';
 import '../../widgets/spring_pressable.dart';
 
@@ -29,8 +30,21 @@ class ViewerDisplayController {
     'couple_photo_prototype/system_ux',
   );
 
-  static const List<DeviceOrientation> _portraitOnly = <DeviceOrientation>[
+  static const List<DeviceOrientation> portraitOnly = <DeviceOrientation>[
     DeviceOrientation.portraitUp,
+  ];
+
+  static const List<DeviceOrientation> _tabletPortraitLocked =
+      <DeviceOrientation>[
+        DeviceOrientation.portraitUp,
+        DeviceOrientation.portraitDown,
+      ];
+
+  static const List<DeviceOrientation> allOrientations = <DeviceOrientation>[
+    DeviceOrientation.portraitUp,
+    DeviceOrientation.portraitDown,
+    DeviceOrientation.landscapeLeft,
+    DeviceOrientation.landscapeRight,
   ];
 
   static const List<DeviceOrientation> _landscapeUnlocked = <DeviceOrientation>[
@@ -49,12 +63,102 @@ class ViewerDisplayController {
   static String _currentColorMode = 'default';
   static ViewerOrientationLockMode _lockMode =
       ViewerOrientationLockMode.unlocked;
+  static final ValueNotifier<ViewerOrientationLockMode>
+  orientationLockNotifier = ValueNotifier<ViewerOrientationLockMode>(
+    ViewerOrientationLockMode.unlocked,
+  );
+  static bool _isTabletDevice = false;
+
+  static void _setLockMode(ViewerOrientationLockMode mode) {
+    _lockMode = mode;
+    if (orientationLockNotifier.value != mode) {
+      orientationLockNotifier.value = mode;
+    }
+  }
+
+  static List<DeviceOrientation> get _portraitLockedForCurrentDevice =>
+      isTabletDevice ? _tabletPortraitLocked : portraitOnly;
+  static bool? _isTabletDeviceOverride;
+  static bool _hasAppliedDefaultOrientations = false;
+  static List<DeviceOrientation> _lastAppliedOrientations = portraitOnly;
 
   /// 当前激活的窗口色彩模式（便于单测与调试断言）。
   static String get currentColorMode => _currentColorMode;
 
   /// 当前方向锁状态。
   static ViewerOrientationLockMode get orientationLockMode => _lockMode;
+
+  /// 当前是否按平板设备（`shortestSide >= 600dp`）执行四向自由旋转策略。
+  static bool get isTabletDevice => _isTabletDeviceOverride ?? _isTabletDevice;
+
+  /// 最近一次下发给系统窗口的偏好方向列表（便于单测断言）。
+  static List<DeviceOrientation> get lastAppliedOrientations =>
+      List<DeviceOrientation>.unmodifiable(_lastAppliedOrientations);
+
+  /// 依据设备形态解析应用日常态默认方向：
+  /// - 平板（`shortestSide >= 600dp`）：全应用四向自由旋转；
+  /// - 手机：日常竖屏锁定（仅看图/剧场/对比页临时解锁横屏）。
+  static List<DeviceOrientation> preferredDefaultOrientations({
+    required bool isTablet,
+  }) {
+    return isTablet ? allOrientations : portraitOnly;
+  }
+
+  /// 依据逻辑尺寸判定是否平板设备。
+  static bool isTabletLogicalSize(Size logicalSize) {
+    return AppWindowSpec.isTabletLogicalSize(logicalSize);
+  }
+
+  /// 在冷启动或设备形态变化时下发应用日常态方向策略。
+  static Future<void> applyAppDefaultOrientations({
+    Size? logicalSize,
+    bool? isTabletOverride,
+  }) async {
+    final bool resolvedTablet = isTabletOverride ??
+        _isTabletDeviceOverride ??
+        (logicalSize != null
+            ? AppWindowSpec.isTabletLogicalSize(logicalSize)
+            : AppWindowSpec.detectTabletFromDispatcher());
+    _isTabletDevice = resolvedTablet;
+    _hasAppliedDefaultOrientations = true;
+    if (_landscapeRefCount == 0) {
+      _setLockMode(ViewerOrientationLockMode.unlocked);
+      await _applyOrientations(
+        preferredDefaultOrientations(isTablet: isTabletDevice),
+      );
+    } else if (_lockMode == ViewerOrientationLockMode.unlocked) {
+      await _applyOrientations(_unlockedViewerOrientations);
+    }
+  }
+
+  /// 响应窗口/折叠屏形态变化（如折叠屏外屏 <-> 内屏展开），仅在设备分级变更或首次未同步时更新方向。
+  static Future<void> syncDeviceLogicalSize(Size logicalSize) async {
+    if (logicalSize.width <= 0 || logicalSize.height <= 0) return;
+    final bool nextTablet = AppWindowSpec.isTabletLogicalSize(logicalSize);
+    final bool changed =
+        !_hasAppliedDefaultOrientations || (_isTabletDevice != nextTablet);
+    _isTabletDevice = nextTablet;
+    _hasAppliedDefaultOrientations = true;
+    if (!changed) return;
+    if (_landscapeRefCount == 0) {
+      _setLockMode(ViewerOrientationLockMode.unlocked);
+      await _applyOrientations(
+        preferredDefaultOrientations(isTablet: isTabletDevice),
+      );
+    } else if (_lockMode == ViewerOrientationLockMode.unlocked) {
+      await _applyOrientations(_unlockedViewerOrientations);
+    } else if (_lockMode == ViewerOrientationLockMode.lockedPortrait) {
+      await _applyOrientations(_portraitLockedForCurrentDevice);
+    }
+  }
+
+  /// 测试环境显式注入设备形态（`true` 平板 / `false` 手机 / `null` 自动探测）。
+  static void setTabletDeviceOverrideForTesting(bool? isTablet) {
+    _isTabletDeviceOverride = isTablet;
+    if (isTablet != null) {
+      _isTabletDevice = isTablet;
+    }
+  }
 
   /// 进入全屏摄影/剧场页面时请求启用广色域 / HDR 窗口模式。
   static Future<void> acquireHdrColorMode({String mode = 'hdr'}) async {
@@ -76,23 +180,30 @@ class ViewerDisplayController {
     }
   }
 
-  /// 进入看图/剧场/对比页时解锁重力横屏（portraitUp + landscapeLeft + landscapeRight）。
+  static List<DeviceOrientation> get _unlockedViewerOrientations =>
+      isTabletDevice ? allOrientations : _landscapeUnlocked;
+
+  /// 进入看图/剧场/对比页时解锁重力横屏（平板维持四向旋转，手机解锁 portraitUp + 左右横屏）。
   static Future<void> acquireLandscapeSupport() async {
     _landscapeRefCount += 1;
     if (_landscapeRefCount == 1) {
-      _lockMode = ViewerOrientationLockMode.unlocked;
-      await _applyOrientations(_landscapeUnlocked);
+      _setLockMode(ViewerOrientationLockMode.unlocked);
+      await _applyOrientations(_unlockedViewerOrientations);
     }
   }
 
-  /// 离开看图/剧场/对比页时归还横屏引用；仅当最后一个持有者离开时恢复竖屏锁定。
+  /// 离开看图/剧场/对比页时归还横屏引用：
+  /// - 平板设备（`shortestSide >= 600dp`）：保持四向自由旋转，绝不强掰回竖屏；
+  /// - 手机设备：恢复竖屏锁定。
   static Future<void> releaseLandscapeSupport() async {
     if (_landscapeRefCount > 0) {
       _landscapeRefCount -= 1;
     }
     if (_landscapeRefCount == 0) {
-      _lockMode = ViewerOrientationLockMode.unlocked;
-      await _applyOrientations(_portraitOnly);
+      _setLockMode(ViewerOrientationLockMode.unlocked);
+      await _applyOrientations(
+        preferredDefaultOrientations(isTablet: isTabletDevice),
+      );
     }
   }
 
@@ -103,16 +214,16 @@ class ViewerDisplayController {
     required Orientation currentOrientation,
   }) async {
     if (_lockMode.isLocked) {
-      _lockMode = ViewerOrientationLockMode.unlocked;
-      await _applyOrientations(_landscapeUnlocked);
+      _setLockMode(ViewerOrientationLockMode.unlocked);
+      await _applyOrientations(_unlockedViewerOrientations);
       return _lockMode;
     }
     if (currentOrientation == Orientation.landscape) {
-      _lockMode = ViewerOrientationLockMode.lockedLandscape;
+      _setLockMode(ViewerOrientationLockMode.lockedLandscape);
       await _applyOrientations(_landscapeLocked);
     } else {
-      _lockMode = ViewerOrientationLockMode.lockedPortrait;
-      await _applyOrientations(_portraitOnly);
+      _setLockMode(ViewerOrientationLockMode.lockedPortrait);
+      await _applyOrientations(_portraitLockedForCurrentDevice);
     }
     return _lockMode;
   }
@@ -121,23 +232,27 @@ class ViewerDisplayController {
   static Future<void> setOrientationLockMode(
     ViewerOrientationLockMode mode,
   ) async {
-    _lockMode = mode;
+    _setLockMode(mode);
     switch (mode) {
       case ViewerOrientationLockMode.unlocked:
-        await _applyOrientations(_landscapeUnlocked);
+        await _applyOrientations(_unlockedViewerOrientations);
       case ViewerOrientationLockMode.lockedPortrait:
-        await _applyOrientations(_portraitOnly);
+        await _applyOrientations(_portraitLockedForCurrentDevice);
       case ViewerOrientationLockMode.lockedLandscape:
         await _applyOrientations(_landscapeLocked);
     }
   }
 
-  /// 测试环境重置引用计数。
+  /// 测试环境重置引用计数与方向状态。
   static void resetForTesting() {
     _hdrRefCount = 0;
     _landscapeRefCount = 0;
     _currentColorMode = 'default';
-    _lockMode = ViewerOrientationLockMode.unlocked;
+    _setLockMode(ViewerOrientationLockMode.unlocked);
+    _isTabletDevice = false;
+    _isTabletDeviceOverride = null;
+    _hasAppliedDefaultOrientations = false;
+    _lastAppliedOrientations = portraitOnly;
   }
 
   static Future<void> _invokeColorMode(String mode) async {
@@ -156,6 +271,9 @@ class ViewerDisplayController {
   static Future<void> _applyOrientations(
     List<DeviceOrientation> orientations,
   ) async {
+    _lastAppliedOrientations = List<DeviceOrientation>.unmodifiable(
+      orientations,
+    );
     try {
       await SystemChrome.setPreferredOrientations(orientations);
     } catch (_) {

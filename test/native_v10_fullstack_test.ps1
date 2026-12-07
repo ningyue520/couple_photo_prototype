@@ -897,13 +897,18 @@ object V10FullstackNativeTest {
             val gitignoreText = File(repoRoot, ".gitignore").readText(StandardCharsets.UTF_8)
             val exampleProps = File(repoRoot, "android/key.properties.example")
             assertTrue(
-                "Manifest, shortcuts.xml, build.gradle.kts, key.properties.example & .gitignore meet all V10 specs",
+                "Manifest, shortcuts.xml, build.gradle.kts, key.properties.example & .gitignore meet V10/V11 specs",
                 manifestText.contains("""android:enableOnBackInvokedCallback="true"""") &&
                     manifestText.contains("""android:allowBackup="false"""") &&
+                    manifestText.contains("""android:usesCleartextTraffic="false"""") &&
                     manifestText.contains("""android.intent.action.SEND""") &&
                     manifestText.contains("""android.intent.action.SEND_MULTIPLE""") &&
                     manifestText.contains("""android.app.shortcuts""") &&
-                    manifestText.contains("""android:name="android.permission.INTERNET" tools:node="remove"""") &&
+                    manifestText.contains("""android:name="android.permission.FOREGROUND_SERVICE" tools:node="remove"""") &&
+                    manifestText.contains("""android:name="android.permission.INTERNET"""") &&
+                    manifestText.contains("""android:name="android.permission.ACCESS_NETWORK_STATE"""") &&
+                    manifestText.contains("""android:name="android.permission.ACCESS_WIFI_STATE"""") &&
+                    manifestText.contains("""android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"""") &&
                     shortcutsText.contains("""android:shortcutId="quick_import"""") &&
                     shortcutsText.contains("""android:shortcutId="time_frame_camera"""") &&
                     shortcutsText.contains("""android:shortcutId="private_vault"""") &&

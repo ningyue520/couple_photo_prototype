@@ -1,5 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
-    <!-- 离线隐私红线：debug 构建同样严禁 INTERNET 权限，满足合并 Manifest 零联网门禁 -->
-    <uses-permission android:name="android.permission.INTERNET" tools:node="remove" />
+    <!-- V11 零信任隐私红线：继承 main 的双人同步按需网络权限白名单，严禁前台服务权限 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" tools:node="remove" />
 </manifest>

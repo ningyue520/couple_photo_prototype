@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../theme/app_motion.dart';
 import '../../theme/app_theme.dart';
+import '../../theme/app_window_spec.dart';
 import '../../theme/theme_typography.dart';
 import '../../widgets/gallery_modal_sheet.dart';
 import '../../widgets/glass_toast.dart';
@@ -155,6 +156,7 @@ class _HomeFloatingDockState extends State<HomeFloatingDock>
         : const Duration(milliseconds: 240);
 
     final double screenWidth = MediaQuery.sizeOf(context).width;
+    final AppWindowSpec windowSpec = AppWindowSpec.of(context);
     final bool isNarrow = screenWidth <= 345.0;
     final double outerRadius = pack.dockRadius;
     final double innerRadius = (outerRadius - 6.0).clamp(16.0, 24.0);
@@ -166,92 +168,102 @@ class _HomeFloatingDockState extends State<HomeFloatingDock>
     final double tabGap = isNarrow ? 2.0 : 3.0;
     final double plusSize = isNarrow ? 36.0 : 38.0;
 
-    return MediaQuery.withClampedTextScaling(
-      maxScaleFactor: 1.15,
-      child: Center(
-        child: AnimatedOpacity(
-          duration: scrollFadeDuration,
-          opacity: widget.dimmed ? 0.34 : 1.0,
-          child: AnimatedScale(
-            duration: scrollScaleDuration,
-            curve: Curves.easeOutCubic,
-            scale: widget.dimmed ? 0.93 : 1.0,
-            child: FittedBox(
-              fit: BoxFit.scaleDown,
-              child: OpticalRimOverlay(
-                theme: theme,
-                borderRadius: outerRadius,
-                inset: pack.cardBorderWidth,
-                child: DecoratedBox(
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(outerRadius),
-                  color: theme.glassFillElevated,
-                  border: Border.all(
-                    color: theme.cardBorderColor,
-                    width: pack.cardBorderWidth,
-                  ),
-                  boxShadow: dockShadows,
+    final Widget dockBody = AnimatedOpacity(
+      duration: scrollFadeDuration,
+      opacity: widget.dimmed ? 0.34 : 1.0,
+      child: AnimatedScale(
+        duration: scrollScaleDuration,
+        curve: Curves.easeOutCubic,
+        scale: widget.dimmed ? 0.93 : 1.0,
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          child: OpticalRimOverlay(
+            theme: theme,
+            borderRadius: outerRadius,
+            inset: pack.cardBorderWidth,
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(outerRadius),
+                color: theme.glassFillElevated,
+                border: Border.all(
+                  color: theme.cardBorderColor,
+                  width: pack.cardBorderWidth,
                 ),
-                child: Padding(
-                  padding: EdgeInsets.symmetric(
-                    horizontal: isNarrow ? 4.5 : 6.0,
-                    vertical: isNarrow ? 4.5 : 5.0,
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      if (isNarrow)
-                        ..._buildNarrowTabs(
-                          theme: theme,
-                          innerRadius: innerRadius,
-                          tabGap: tabGap,
-                          switchDuration: switchDuration,
-                        )
-                      else
-                        _buildSlidingTabTrack(
-                          theme: theme,
-                          innerRadius: innerRadius,
-                          tabGap: tabGap,
-                        ),
-                      Container(
-                        width: 0.7,
-                        height: 20,
-                        margin: EdgeInsets.symmetric(
-                          horizontal: isNarrow ? 4.5 : 6.0,
-                        ),
-                        color: theme.dividerColor,
+                boxShadow: dockShadows,
+              ),
+              child: Padding(
+                padding: EdgeInsets.symmetric(
+                  horizontal: isNarrow ? 4.5 : 6.0,
+                  vertical: isNarrow ? 4.5 : 5.0,
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    if (isNarrow)
+                      ..._buildNarrowTabs(
+                        theme: theme,
+                        innerRadius: innerRadius,
+                        tabGap: tabGap,
+                        switchDuration: switchDuration,
+                      )
+                    else
+                      _buildSlidingTabTrack(
+                        theme: theme,
+                        innerRadius: innerRadius,
+                        tabGap: tabGap,
                       ),
-                      Semantics(
-                        button: true,
-                        label: '新建或导入',
-                        child: SpringPressable(
-                          key: const Key('dock_plus_btn'),
-                          onTap: widget.onPlusPressed,
-                          borderRadius: plusRadius,
-                          rippleColor: theme.accent,
-                          child: Container(
-                            width: plusSize,
-                            height: plusSize,
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(plusRadius),
-                              color: theme.controlActiveBg,
-                            ),
-                            child: Icon(
-                              Icons.add_rounded,
-                              size: 20,
-                              color: theme.controlActiveFg,
-                            ),
+                    Container(
+                      width: 0.7,
+                      height: 20,
+                      margin: EdgeInsets.symmetric(
+                        horizontal: isNarrow ? 4.5 : 6.0,
+                      ),
+                      color: theme.dividerColor,
+                    ),
+                    Semantics(
+                      button: true,
+                      label: '新建或导入',
+                      child: SpringPressable(
+                        key: const Key('dock_plus_btn'),
+                        onTap: widget.onPlusPressed,
+                        borderRadius: plusRadius,
+                        rippleColor: theme.accent,
+                        child: Container(
+                          width: plusSize,
+                          height: plusSize,
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(plusRadius),
+                            color: theme.controlActiveBg,
+                          ),
+                          child: Icon(
+                            Icons.add_rounded,
+                            size: 20,
+                            color: theme.controlActiveFg,
                           ),
                         ),
                       ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
               ),
             ),
           ),
         ),
       ),
+    );
+
+    return MediaQuery.withClampedTextScaling(
+      maxScaleFactor: 1.15,
+      child: Center(
+        child: windowSpec.isTabletDevice
+            ? ConstrainedBox(
+                key: const Key('home_floating_dock_tablet_bounds'),
+                constraints: const BoxConstraints(
+                  maxWidth: AppWindowSpec.tabletPortraitDockMaxWidth,
+                ),
+                child: dockBody,
+              )
+            : dockBody,
       ),
     );
   }
@@ -743,61 +755,60 @@ class HomeTimelineSelectionBar extends StatelessWidget {
     final Duration switchDuration = pack.effectiveSwitchDuration(context);
     final double barRadius = pack.dockRadius;
     final double btnRadius = pack.controlPillRadius;
+    final AppWindowSpec windowSpec = AppWindowSpec.of(context);
     final compact = MediaQuery.sizeOf(context).width <= 350;
     final buttonHPad = compact ? 9.5 : 12.0;
     final buttonFontSize = compact ? 11.8 : 12.5;
     final buttonGap = compact ? 5.0 : 7.0;
 
-    return MediaQuery.withClampedTextScaling(
-      maxScaleFactor: 1.15,
-      child: AnimatedContainer(
-        key: const Key('timeline_selection_bottom_bar'),
-        duration: switchDuration,
-        curve: pack.switchCurve,
-        padding: EdgeInsets.symmetric(
-          horizontal: compact ? 12 : 14,
-          vertical: 8,
+    final Widget bar = AnimatedContainer(
+      key: const Key('timeline_selection_bottom_bar'),
+      duration: switchDuration,
+      curve: pack.switchCurve,
+      padding: EdgeInsets.symmetric(
+        horizontal: compact ? 12 : 14,
+        vertical: 8,
+      ),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(barRadius),
+        color: theme.glassFillElevated,
+        border: Border.all(
+          color: theme.cardBorderColor,
+          width: pack.cardBorderWidth,
         ),
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(barRadius),
-          color: theme.glassFillElevated,
-          border: Border.all(
-            color: theme.cardBorderColor,
-            width: pack.cardBorderWidth,
-          ),
-          boxShadow: pack.shadowStrength <= 0.01
-              ? const <BoxShadow>[]
-              : <BoxShadow>[
-                  BoxShadow(
-                    color: theme.subtleShadowColor,
-                    blurRadius: 18,
-                    offset: const Offset(0, 6),
-                  ),
-                ],
-        ),
-        child: Material(
-          type: MaterialType.transparency,
-          child: Row(
-            children: <Widget>[
-              Text(
-                '已选 $selectedCount 帧',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: ThemeTypography.metaStyle(
-                  fontSize: compact ? 11.8 : 12.5,
-                  fontWeight: FontWeight.w500,
-                  color: theme.textPrimary,
-                ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
-              ),
-              SizedBox(width: compact ? 6 : 8),
-              Expanded(
-                child: Align(
+        boxShadow: pack.shadowStrength <= 0.01
+            ? const <BoxShadow>[]
+            : <BoxShadow>[
+                BoxShadow(
+                  color: theme.subtleShadowColor,
+                  blurRadius: 18,
+                  offset: const Offset(0, 6),
+                ),
+              ],
+      ),
+      child: Material(
+        type: MaterialType.transparency,
+        child: Row(
+          children: <Widget>[
+            Text(
+              '已选 $selectedCount 帧',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: ThemeTypography.metaStyle(
+                fontSize: compact ? 11.8 : 12.5,
+                fontWeight: FontWeight.w500,
+                color: theme.textPrimary,
+              ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+            ),
+            SizedBox(width: compact ? 6 : 8),
+            Expanded(
+              child: Align(
+                alignment: Alignment.centerRight,
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
                   alignment: Alignment.centerRight,
-                  child: FittedBox(
-                    fit: BoxFit.scaleDown,
-                    alignment: Alignment.centerRight,
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
                       children: <Widget>[
                         if (_canCollage) ...<Widget>[
                           Semantics(
@@ -971,7 +982,18 @@ class HomeTimelineSelectionBar extends StatelessWidget {
             ],
           ),
         ),
-      ),
+      );
+
+    return MediaQuery.withClampedTextScaling(
+      maxScaleFactor: 1.15,
+      child: windowSpec.isTabletDevice
+          ? Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 540.0),
+                child: bar,
+              ),
+            )
+          : bar,
     );
   }
 }

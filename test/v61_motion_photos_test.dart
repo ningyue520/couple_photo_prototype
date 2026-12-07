@@ -961,7 +961,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('album_motion_filter_toggle')), findsOneWidget);
-      expect(find.text('动态 (1)'), findsOneWidget);
+      expect(find.text('动态 1'), findsOneWidget);
       expect(find.text('静帧风景'), findsOneWidget);
 
       await tester.tap(find.byKey(const Key('album_filter_motion')));

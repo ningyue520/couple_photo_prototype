@@ -16,12 +16,15 @@ import '../services/vault_store.dart';
 import '../services/wax_envelope_service.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
+import '../theme/app_window_spec.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
+import '../widgets/gallery_back_button.dart';
 import '../widgets/gallery_page_route.dart';
 import '../widgets/glass_toast.dart';
 import '../widgets/optical_surface_card.dart';
 import '../widgets/spring_pressable.dart';
+import '../widgets/wax_envelope_reveal_dialog.dart';
 
 /// 打开「拆封火漆信封」页面（支持 `.withyou-album` 单册与 `.withyou-capsule` 时光胶囊信）。
 ///
@@ -255,7 +258,9 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
         theme: widget.theme,
         icon: Icons.mark_email_unread_rounded,
       );
-      Navigator.of(context).pop(true);
+      if (ModalRoute.of(context)?.isCurrent == true) {
+        Navigator.of(context).pop(true);
+      }
       return;
     }
 
@@ -278,7 +283,9 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
       theme: widget.theme,
       icon: Icons.check_circle_outline_rounded,
     );
-    Navigator.of(context).pop(true);
+    if (ModalRoute.of(context)?.isCurrent == true) {
+      Navigator.of(context).pop(true);
+    }
   }
 
   Future<bool> _finalizeTimeCapsuleImport(
@@ -495,7 +502,7 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
       'vault_locked' => '私密暗室未解锁，请先解锁暗室后再试',
       'disk_full' => '设备剩余存储空间不足，请清理后重试',
       'unsupported_version' => '信封版本较新，请升级应用后再拆封',
-      'unsupported' => '当前平台暂不支持原生拆封通道',
+      'unsupported' => '当前设备暂不支持火漆信封拆封',
       _ => fallback,
     };
   }
@@ -521,8 +528,68 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
       listenable: widget.libraryStore,
       builder: (context, _) {
         final pack = widget.libraryStore.activeThemePack;
+        final theme = _themeForPack(pack);
+        final spec = AppWindowSpec.of(context);
+        final bool isTablet = spec.isTabletDevice;
+        final bool useCenteredStage = isTablet || spec.isPhoneLandscape;
+        final bool compactHeight = spec.isCompactHeight;
         final inspect = _inspect;
         final iconBrightness = pack.isDark ? Brightness.light : Brightness.dark;
+
+        final Widget bodyContentColumn = Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            if (inspect == null || inspect.isFailure)
+              _buildPickerEmptyCard(
+                pack,
+                theme,
+                compactHeight: compactHeight,
+              ),
+            if (inspect != null && inspect.needsPassphrase)
+              _buildPassphraseCard(
+                pack,
+                theme,
+                inspect,
+                compactHeight: compactHeight,
+              ),
+            if (inspect != null && inspect.isReady)
+              inspect.packageType == WaxEnvelopePackageType.timeCapsule
+                  ? _buildCapsuleReadyCard(
+                      pack,
+                      theme,
+                      inspect,
+                      compactHeight: compactHeight,
+                    )
+                  : _buildAlbumReadyCard(
+                      pack,
+                      theme,
+                      inspect,
+                      compactHeight: compactHeight,
+                    ),
+            if (_errorText != null) ...<Widget>[
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: pack.dangerColor.withValues(alpha: 0.10),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: pack.dangerColor.withValues(alpha: 0.32),
+                    width: 0.6,
+                  ),
+                ),
+                child: Text(
+                  _errorText!,
+                  key: const Key('wax_unseal_error_text'),
+                  style: ThemeTypography.metaStyle(
+                    color: pack.dangerColor,
+                    fontSize: 12.5,
+                  ),
+                ),
+              ),
+            ],
+          ],
+        );
 
         return AnnotatedRegion<SystemUiOverlayStyle>(
           value: SystemUiOverlayStyle(
@@ -539,46 +606,52 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
             body: SafeArea(
               child: Column(
                 children: <Widget>[
-                  _buildTopBar(context, pack),
+                  _buildTopBar(context, pack, theme, spec: spec),
                   Expanded(
-                    child: SingleChildScrollView(
-                      padding: const EdgeInsets.fromLTRB(18, 12, 18, 28),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: <Widget>[
-                          if (inspect == null || inspect.isFailure)
-                            _buildPickerEmptyCard(pack),
-                          if (inspect != null && inspect.needsPassphrase)
-                            _buildPassphraseCard(pack, inspect),
-                          if (inspect != null && inspect.isReady)
-                            inspect.packageType ==
-                                    WaxEnvelopePackageType.timeCapsule
-                                ? _buildCapsuleReadyCard(pack, inspect)
-                                : _buildAlbumReadyCard(pack, inspect),
-                          if (_errorText != null) ...<Widget>[
-                            const SizedBox(height: 12),
-                            Container(
-                              padding: const EdgeInsets.all(12),
-                              decoration: BoxDecoration(
-                                color: pack.dangerColor.withValues(alpha: 0.10),
-                                borderRadius: BorderRadius.circular(12),
-                                border: Border.all(
-                                  color: pack.dangerColor.withValues(alpha: 0.32),
-                                  width: 0.6,
+                    child: LayoutBuilder(
+                      builder: (context, constraints) {
+                        final double vPad = compactHeight ? 12.0 : 48.0;
+                        final double minStageH = useCenteredStage
+                            ? math.max(0.0, constraints.maxHeight - vPad)
+                            : 0.0;
+                        return SingleChildScrollView(
+                          key: const PageStorageKey<String>(
+                            'wax_unseal_scroll',
+                          ),
+                          padding: EdgeInsets.fromLTRB(
+                            spec.horizontalPadding,
+                            compactHeight ? 6 : (useCenteredStage ? 16 : 12),
+                            spec.horizontalPadding,
+                            compactHeight ? 16 : (useCenteredStage ? 32 : 28),
+                          ),
+                          child: ConstrainedBox(
+                            constraints: BoxConstraints(
+                              minHeight: minStageH,
+                            ),
+                            child: Align(
+                              alignment: useCenteredStage
+                                  ? Alignment.center
+                                  : Alignment.topCenter,
+                              child: ConstrainedBox(
+                                constraints: BoxConstraints(
+                                  maxWidth: useCenteredStage
+                                      ? 560.0
+                                      : double.infinity,
                                 ),
-                              ),
-                              child: Text(
-                                _errorText!,
-                                key: const Key('wax_unseal_error_text'),
-                                style: ThemeTypography.metaStyle(
-                                  color: pack.dangerColor,
-                                  fontSize: 12.5,
+                                child: Stack(
+                                  children: <Widget>[
+                                    if (isTablet)
+                                      const SizedBox.shrink(
+                                        key: Key('wax_unseal_tablet_stage'),
+                                      ),
+                                    bodyContentColumn,
+                                  ],
                                 ),
                               ),
                             ),
-                          ],
-                        ],
-                      ),
+                          ),
+                        );
+                      },
                     ),
                   ),
                 ],
@@ -596,43 +669,35 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
         ambientTintEnabled: widget.libraryStore.ambientTintEnabled,
       );
 
-  Widget _buildTopBar(BuildContext context, GalleryThemePack pack) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
+  Widget _buildTopBar(
+    BuildContext context,
+    GalleryThemePack pack,
+    AdaptivePhotoTheme theme, {
+    required AppWindowSpec spec,
+  }) {
+    final bool isTablet = spec.isTabletDevice;
+    final bool compactHeight = spec.isCompactHeight;
+    final double leftPad = math.max(8.0, spec.horizontalPadding - 5.0);
+    final Widget bar = Padding(
+      padding: EdgeInsets.fromLTRB(
+        leftPad,
+        compactHeight ? 4 : 8,
+        spec.horizontalPadding,
+        compactHeight ? 2 : 6,
+      ),
       child: Row(
         children: <Widget>[
-          Semantics(
-            button: true,
-            label: '返回上一页',
-            child: SpringPressable(
-              key: const Key('wax_unseal_back_btn'),
-              onTap: () => Navigator.of(context).pop(false),
-              borderRadius: 999,
-              rippleColor: pack.accent,
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-                child: Center(
-                  widthFactor: 1.0,
-                  heightFactor: 1.0,
-                  child: Container(
-                    width: 38,
-                    height: 38,
-                    decoration: BoxDecoration(
-                      color: pack.cardSurface,
-                      shape: BoxShape.circle,
-                      border: Border.all(color: pack.cardBorder, width: 0.6),
-                    ),
-                    child: Icon(
-                      Icons.arrow_back_ios_new_rounded,
-                      size: 16,
-                      color: pack.textPrimary,
-                    ),
-                  ),
-                ),
-              ),
-            ),
+          GalleryBackButton(
+            key: const Key('wax_unseal_back_btn'),
+            theme: theme,
+            tooltip: '返回上一页',
+            onTap: () {
+              if (ModalRoute.of(context)?.isCurrent == true) {
+                Navigator.of(context).pop(false);
+              }
+            },
           ),
-          const SizedBox(width: 10),
+          const SizedBox(width: 6),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -648,7 +713,7 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
                   ),
                 ),
                 Text(
-                  '支持 .withyou-album 单册与 .withyou-capsule 时光胶囊',
+                  '支持单本相册与时光胶囊火漆信',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: ThemeTypography.metaStyle(
@@ -662,34 +727,53 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
         ],
       ),
     );
+    if (!isTablet || !spec.contentMaxWidth.isFinite) return bar;
+    return Center(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: spec.contentMaxWidth),
+        child: bar,
+      ),
+    );
   }
 
-  Widget _buildPickerEmptyCard(GalleryThemePack pack) {
+  Widget _buildPickerEmptyCard(
+    GalleryThemePack pack,
+    AdaptivePhotoTheme theme, {
+    required bool compactHeight,
+  }) {
+    final double sealSize = compactHeight ? 52.0 : 68.0;
+    final double haloSize = sealSize + 20.0;
     return OpticalSurfaceCard(
-      theme: _themeForPack(pack),
+      theme: theme,
       color: pack.cardSurface,
       borderRadius: 22,
       borderColor: pack.cardBorder,
       borderWidth: 0.6,
-      padding: const EdgeInsets.all(22),
+      padding: EdgeInsets.all(compactHeight ? 16 : 22),
       child: Column(
         children: <Widget>[
           Container(
-            width: 58,
-            height: 58,
+            width: haloSize,
+            height: haloSize,
+            alignment: Alignment.center,
             decoration: BoxDecoration(
-              color: pack.accent.withValues(alpha: 0.12),
               shape: BoxShape.circle,
+              gradient: RadialGradient(
+                colors: <Color>[
+                  pack.accent.withValues(alpha: theme.isLight ? 0.16 : 0.24),
+                  pack.accent.withValues(alpha: 0.0),
+                ],
+              ),
             ),
-            child: Icon(
-              Icons.mark_email_unread_outlined,
-              size: 28,
-              color: pack.accent,
+            child: WaxSealMedallionWidget(
+              style: WaxSealStyle.amberHearts,
+              size: sealSize,
             ),
           ),
-          const SizedBox(height: 14),
+          SizedBox(height: compactHeight ? 10 : 14),
           Text(
             '选择一封 TA 寄来的火漆信封',
+            textAlign: TextAlign.center,
             style: ThemeTypography.sectionHeadingStyle(
               color: pack.textPrimary,
               fontSize: 16,
@@ -698,7 +782,7 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
           ),
           const SizedBox(height: 6),
           Text(
-            '离线解析无损相册、实况原片、悄悄话或封装待启封的时光胶囊信',
+            '离线解析无损相册、实况照片、悄悄话或封存待启封的时光胶囊信',
             textAlign: TextAlign.center,
             style: ThemeTypography.bodyStyle(
               color: pack.textSecondary,
@@ -706,25 +790,27 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
               height: 1.45,
             ),
           ),
-          const SizedBox(height: 18),
+          SizedBox(height: compactHeight ? 14 : 18),
           SizedBox(
             width: double.infinity,
             child: SpringPressable(
               key: const Key('wax_unseal_pick_file_btn'),
               onTap: _busy ? null : () => _inspectEnvelope(),
-              borderRadius: 14,
+              borderRadius: 999,
               rippleColor: pack.accent,
               child: Container(
-                padding: const EdgeInsets.symmetric(vertical: 13),
+                padding: EdgeInsets.symmetric(
+                  vertical: compactHeight ? 11 : 13,
+                ),
                 decoration: BoxDecoration(
-                  color: pack.accent,
-                  borderRadius: BorderRadius.circular(14),
+                  color: theme.controlActiveBg,
+                  borderRadius: BorderRadius.circular(999),
                 ),
                 alignment: Alignment.center,
                 child: Text(
                   _busy ? '读取中…' : '从手机文件中选取火漆信封',
                   style: ThemeTypography.bodyStyle(
-                    color: pack.cardSurface,
+                    color: theme.controlActiveFg,
                     fontSize: 14,
                     fontWeight: FontWeight.w600,
                   ),
@@ -739,20 +825,22 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
 
   Widget _buildPassphraseCard(
     GalleryThemePack pack,
-    WaxEnvelopeInspectResult inspect,
-  ) {
+    AdaptivePhotoTheme theme,
+    WaxEnvelopeInspectResult inspect, {
+    required bool compactHeight,
+  }) {
     return OpticalSurfaceCard(
-      theme: _themeForPack(pack),
+      theme: theme,
       color: pack.cardSurface,
       borderRadius: 22,
       borderColor: pack.cardBorder,
       borderWidth: 0.6,
-      padding: const EdgeInsets.all(20),
+      padding: EdgeInsets.all(compactHeight ? 16 : 20),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
           _buildEnvelopeCoverBanner(pack, inspect),
-          const SizedBox(height: 16),
+          SizedBox(height: compactHeight ? 12 : 16),
           Text(
             '这封信以 6 位口令火漆封缄',
             style: ThemeTypography.sectionHeadingStyle(
@@ -792,19 +880,19 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
           SpringPressable(
             key: const Key('wax_unseal_unlock_btn'),
             onTap: _busy ? null : _unlockWithPassphrase,
-            borderRadius: 14,
+            borderRadius: 999,
             rippleColor: pack.accent,
             child: Container(
               padding: const EdgeInsets.symmetric(vertical: 13),
               decoration: BoxDecoration(
-                color: pack.accent,
-                borderRadius: BorderRadius.circular(14),
+                color: theme.controlActiveBg,
+                borderRadius: BorderRadius.circular(999),
               ),
               alignment: Alignment.center,
               child: Text(
                 _busy ? '校验口令中…' : '校验口令并拆封',
                 style: ThemeTypography.bodyStyle(
-                  color: pack.cardSurface,
+                  color: theme.controlActiveFg,
                   fontSize: 14,
                   fontWeight: FontWeight.w600,
                 ),
@@ -818,17 +906,19 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
 
   Widget _buildCapsuleReadyCard(
     GalleryThemePack pack,
-    WaxEnvelopeInspectResult inspect,
-  ) {
+    AdaptivePhotoTheme theme,
+    WaxEnvelopeInspectResult inspect, {
+    required bool compactHeight,
+  }) {
     final sealStyle = WaxSealStyle.fromStorage(inspect.resolvedSealStyle);
     return OpticalSurfaceCard(
       key: const Key('wax_unseal_capsule_card'),
-      theme: _themeForPack(pack),
+      theme: theme,
       color: pack.cardSurface,
       borderRadius: 22,
       borderColor: pack.cardBorder,
       borderWidth: 0.6,
-      padding: const EdgeInsets.all(20),
+      padding: EdgeInsets.all(compactHeight ? 16 : 20),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
@@ -894,19 +984,19 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
           SpringPressable(
             key: const Key('wax_unseal_commit_capsule_btn'),
             onTap: _busy ? null : _commitUnseal,
-            borderRadius: 14,
+            borderRadius: 999,
             rippleColor: pack.accent,
             child: Container(
               padding: const EdgeInsets.symmetric(vertical: 13),
               decoration: BoxDecoration(
-                color: pack.accent,
-                borderRadius: BorderRadius.circular(14),
+                color: theme.controlActiveBg,
+                borderRadius: BorderRadius.circular(999),
               ),
               alignment: Alignment.center,
               child: Text(
                 _busy ? '收入胶囊馆中…' : '收进我的时光胶囊馆',
                 style: ThemeTypography.bodyStyle(
-                  color: pack.cardSurface,
+                  color: theme.controlActiveFg,
                   fontSize: 14,
                   fontWeight: FontWeight.w600,
                 ),
@@ -920,17 +1010,19 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
 
   Widget _buildAlbumReadyCard(
     GalleryThemePack pack,
-    WaxEnvelopeInspectResult inspect,
-  ) {
+    AdaptivePhotoTheme theme,
+    WaxEnvelopeInspectResult inspect, {
+    required bool compactHeight,
+  }) {
     final albums = widget.libraryStore.albums;
     return OpticalSurfaceCard(
       key: const Key('wax_unseal_album_card'),
-      theme: _themeForPack(pack),
+      theme: theme,
       color: pack.cardSurface,
       borderRadius: 22,
       borderColor: pack.cardBorder,
       borderWidth: 0.6,
-      padding: const EdgeInsets.all(20),
+      padding: EdgeInsets.all(compactHeight ? 16 : 20),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
@@ -974,7 +1066,7 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
               key: const Key('wax_unseal_mode_merge'),
               pack: pack,
               title: '增量合并到已有相册',
-              subtitle: '按 sha256 自动跳过重复帧，悄悄话自动求并集',
+              subtitle: '智能跳过重复照片，完整保留双方悄悄话',
               selected: _targetMode == _AlbumImportTargetMode.mergeExisting,
               onTap: () => setState(
                 () => _targetMode = _AlbumImportTargetMode.mergeExisting,
@@ -998,10 +1090,12 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
                         vertical: 6,
                       ),
                       decoration: BoxDecoration(
-                        color: active ? pack.accent : pack.canvasBase,
+                        color: active ? theme.controlActiveBg : pack.canvasBase,
                         borderRadius: BorderRadius.circular(999),
                         border: Border.all(
-                          color: active ? pack.accent : pack.cardBorder,
+                          color: active
+                              ? theme.controlActiveBg
+                              : pack.cardBorder,
                           width: 0.6,
                         ),
                       ),
@@ -1010,7 +1104,9 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: ThemeTypography.metaStyle(
-                          color: active ? pack.cardSurface : pack.textPrimary,
+                          color: active
+                              ? theme.controlActiveFg
+                              : pack.textPrimary,
                           fontSize: 11.5,
                         ),
                       ),
@@ -1026,7 +1122,7 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
               key: const Key('wax_unseal_mode_vault'),
               pack: pack,
               title: '直接收入私密暗室',
-              subtitle: '流式落盘至加密暗室，不在公开相册中出现',
+              subtitle: '加密直存私密暗室，不在公开相册展示',
               selected: _targetMode == _AlbumImportTargetMode.privateVault,
               onTap: () => setState(
                 () => _targetMode = _AlbumImportTargetMode.privateVault,
@@ -1037,19 +1133,19 @@ class _WaxEnvelopeUnsealPageState extends State<WaxEnvelopeUnsealPage> {
           SpringPressable(
             key: const Key('wax_unseal_commit_album_btn'),
             onTap: _busy ? null : _commitUnseal,
-            borderRadius: 14,
+            borderRadius: 999,
             rippleColor: pack.accent,
             child: Container(
               padding: const EdgeInsets.symmetric(vertical: 13),
               decoration: BoxDecoration(
-                color: pack.accent,
-                borderRadius: BorderRadius.circular(14),
+                color: theme.controlActiveBg,
+                borderRadius: BorderRadius.circular(999),
               ),
               alignment: Alignment.center,
               child: Text(
                 _busy ? '破蜡收录中…' : '破蜡并收录进图库',
                 style: ThemeTypography.bodyStyle(
-                  color: pack.cardSurface,
+                  color: theme.controlActiveFg,
                   fontSize: 14,
                   fontWeight: FontWeight.w600,
                 ),

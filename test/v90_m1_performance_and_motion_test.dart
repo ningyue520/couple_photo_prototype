@@ -352,12 +352,8 @@ void main() {
       });
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 140));
-      // 过渡中段应为中间插值色，既不等于起点也不等于终点
-      expect(observedBg, isNot(equals(GalleryThemePack.warmPaper.canvasBase)));
-      expect(
-        observedBg,
-        isNot(equals(GalleryThemePack.eveningCinema.canvasBase)),
-      );
+      // V11.2 Snapshot Cross-Fade：底层 builder 一步直达目标新主题（零 34 帧全树重建），旧画面由纯合成淡出
+      expect(observedBg, equals(GalleryThemePack.eveningCinema.canvasBase));
 
       await tester.pumpAndSettle();
       expect(observedBg, GalleryThemePack.eveningCinema.canvasBase);
@@ -572,6 +568,11 @@ void main() {
         interactionStore.dispose();
         hidden.dispose();
       });
+
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
 
       var filter = TimelineFilter.all;
       var selecting = false;

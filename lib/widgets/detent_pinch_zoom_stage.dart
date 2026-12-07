@@ -2,7 +2,9 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/physics.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../services/haptics_service.dart';
@@ -156,7 +158,8 @@ class PinchZoomProgress<T> {
   final double morphOpacity;
   final double boundaryTension;
 
-  T get committedValue => detents[committedIndex].value;
+  T get committedValue =>
+      detents[committedIndex.clamp(0, detents.length - 1)].value;
 
   double get fractionalOffset => continuousIndex - committedIndex;
 
@@ -229,25 +232,29 @@ class DetentPinchMath {
     return limit * (1.0 - math.exp(-overshoot / limit));
   }
 
-  /// 将双指实时距离映射为连续刻度坐标 `z`（含像素位移加权与两端橡胶阻尼）。
+  /// 将双指实时距离映射为连续刻度坐标 `z`（含按屏幕尺度归一化的像素位移加权与两端橡胶阻尼）。
   static double computeContinuousIndex({
     required double anchorIndex,
     required double startDistance,
     required double currentDistance,
     required int maxIndex,
     double stepLog2 = defaultStepLog2,
+    double referenceSpanPx = 180.0,
   }) {
     final double safeStart = math.max(minAnchorDistance, startDistance);
     final double safeCurrent = math.max(12.0, currentDistance);
     final double ratio = safeCurrent / safeStart;
     final double log2Ratio = math.log(ratio) / math.ln2;
 
-    // 物理有效像素位移加权：指距变化太小时柔和抑制微颤，拉开行程后平滑过渡到满权跟手。
+    final double safeSpan = math.max(120.0, referenceSpanPx);
+    final double pixelNorm = safeSpan / 180.0;
+
+    // 物理有效像素位移加权：按屏幕尺度归一化，防止 1280dp 平板大屏指距变化过敏发飘。
     final double pixelDelta = (safeCurrent - safeStart).abs();
     final double pixelWeight =
-        0.32 + 0.68 * (pixelDelta / 42.0).clamp(0.0, 1.0);
-    // 适度线性像素辅助项：确保起始指距较大时，同样能舒适连续跨越全部 5 档。
-    final double linearAssist = ((safeStart - safeCurrent) / 180.0) * 0.24;
+        0.32 + 0.68 * (pixelDelta / (42.0 * pixelNorm)).clamp(0.0, 1.0);
+    // 适度线性像素辅助项：随屏幕跨度归一化，保证手机与平板都能舒适连跨 5 档不突跳。
+    final double linearAssist = ((safeStart - safeCurrent) / safeSpan) * 0.24;
 
     final double deltaDetents =
         (-log2Ratio / stepLog2) * pixelWeight + linearAssist;
@@ -373,6 +380,7 @@ class DetentPinchZoomController<T> {
 
   final ValueNotifier<bool> _scrollLockNotifier = ValueNotifier<bool>(false);
   final ValueNotifier<PinchZoomProgress<T>> _progressNotifier;
+  bool _disposed = false;
 
   /// 双指触屏立即置 `true` 的零 rebuild 滚动锁。
   ValueListenable<bool> get scrollLockListenable => _scrollLockNotifier;
@@ -386,16 +394,19 @@ class DetentPinchZoomController<T> {
   bool get isScrollLocked => _scrollLockNotifier.value;
 
   void _setScrollLocked(bool locked) {
+    if (_disposed) return;
     if (_scrollLockNotifier.value != locked) {
       _scrollLockNotifier.value = locked;
     }
   }
 
   void _setProgress(PinchZoomProgress<T> next) {
+    if (_disposed) return;
     _progressNotifier.value = next;
   }
 
   void dispose() {
+    _disposed = true;
     _scrollLockNotifier.dispose();
     _progressNotifier.dispose();
   }
@@ -430,6 +441,7 @@ class DetentPinchZoomStage<T> extends StatefulWidget {
     this.stepLog2 = DetentPinchMath.defaultStepLog2,
     this.snapHapticCooldownMs = 42,
     this.dialFadeDelay = const Duration(milliseconds: 550),
+    this.onDetentTransition,
     this.onHapticCue,
     this.onSoundEffect,
     this.clockMs,
@@ -449,6 +461,10 @@ class DetentPinchZoomStage<T> extends StatefulWidget {
   final int snapHapticCooldownMs;
   final Duration dialFadeDelay;
 
+  /// V11.1 跨档焦点过渡回调（提供旧档位、新档位与双指焦点对齐，供外部做平滑滚动锚点补偿）。
+  final void Function(T previous, T next, Alignment focalAlignment)?
+      onDetentTransition;
+
   /// 可选触感钩子（默认走 `HapticsService.instance.trigger`，便于单测精确断言触发顺序）。
   final ValueChanged<HapticCue>? onHapticCue;
 
@@ -464,7 +480,7 @@ class DetentPinchZoomStage<T> extends StatefulWidget {
 }
 
 class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
-    with TickerProviderStateMixin {
+    with TickerProviderStateMixin, WidgetsBindingObserver {
   static const SpringDescription _settleSpring = SpringDescription(
     mass: 1.0,
     stiffness: 420.0,
@@ -478,6 +494,9 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
   late final AnimationController _settleCtrl;
   late final AnimationController _dialVisibilityCtrl;
   late final AnimationController _morphPulseCtrl;
+  final ValueNotifier<double> _morphOpacityNotifier = ValueNotifier<double>(
+    0.0,
+  );
 
   final Map<int, Offset> _activePointers = <int, Offset>{};
   double _anchorContinuousIndex = 0.0;
@@ -495,14 +514,39 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
   bool _boundaryMaxArmed = true;
   int _lastSnapHapticMs = -10000;
 
-  // 结算弹簧快照
+  // 结算弹簧快照与版本令牌
+  int _settleToken = 0;
   int _settleTargetIndex = 0;
   Alignment _settleStartFocal = Alignment.center;
   Offset _settleStartTranslation = Offset.zero;
   double _settleStartContinuous = 0.0;
   Timer? _dialHideTimer;
+  Timer? _signalSettleTimer;
 
   int get _maxIndex => widget.detents.length - 1;
+
+  bool _detentsDiffer(
+    List<PinchZoomDetent<T>> a,
+    List<PinchZoomDetent<T>> b,
+  ) {
+    if (a.length != b.length) return true;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i].value != b[i].value ||
+          a[i].label != b[i].label ||
+          (a[i].visualColumns - b[i].visualColumns).abs() > 0.001) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  double _referenceSpanPxForViewport() {
+    final media = MediaQuery.maybeSizeOf(context);
+    if (media == null || media.shortestSide < 600.0) {
+      return 180.0;
+    }
+    return (media.shortestSide * 0.46).clamp(220.0, 360.0);
+  }
 
   int _resolveIndexForValue(T value) {
     for (var i = 0; i < widget.detents.length; i++) {
@@ -517,6 +561,7 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     final initialIdx = _resolveIndexForValue(widget.activeValue);
     if (widget.controller == null) {
       _ownedController = DetentPinchZoomController<T>(
@@ -524,10 +569,13 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
         initialIndex: initialIdx,
       );
     } else if (_controller.progress.committedIndex != initialIdx ||
-        _controller.progress.detents.length != widget.detents.length) {
+        _detentsDiffer(_controller.progress.detents, widget.detents)) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || _controller.progress.isInteracting) return;
-        _syncControllerToIndex(_resolveIndexForValue(widget.activeValue));
+        _syncControllerToIndex(
+          _resolveIndexForValue(widget.activeValue),
+          force: true,
+        );
       });
     }
 
@@ -549,9 +597,22 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) {
+      _cancelActivePinchImmediate();
+    }
+  }
+
+  @override
   void didUpdateWidget(covariant DetentPinchZoomStage<T> oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
+      final oldExternal = oldWidget.controller;
+      if (oldExternal != null && oldExternal.isScrollLocked) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          oldExternal._setScrollLocked(false);
+        });
+      }
       if (widget.controller != null) {
         _ownedController?.dispose();
         _ownedController = null;
@@ -567,27 +628,72 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
         (_activePointers.isNotEmpty ||
             _controller.isScrollLocked ||
             _controller.progress.isInteracting ||
-            _dialVisibilityCtrl.value > 0.0)) {
+            _dialVisibilityCtrl.value > 0.0 ||
+            _morphOpacityNotifier.value > 0.0 ||
+            _signalSettleTimer != null)) {
       _abortPinchFromDidUpdate();
+      return;
     }
 
     final targetIdx = _resolveIndexForValue(widget.activeValue);
     final current = _controller.progress;
-    if (!current.isPinching && !current.isSettling) {
-      if (current.committedIndex != targetIdx ||
-          current.detents.length != widget.detents.length) {
+    final bool detentsChanged = _detentsDiffer(current.detents, widget.detents);
+    if (oldWidget.activeValue != widget.activeValue &&
+        current.isSettling &&
+        targetIdx != _settleTargetIndex) {
+      // 结算期收到外部主动切档（例如点击顶栏胶囊）：立即中止旧弹簧并同步新档位，不吞顶栏点击。
+      _settleToken++;
+      _signalSettleTimer?.cancel();
+      _signalSettleTimer = null;
+      if (_settleCtrl.isAnimating) {
+        _settleCtrl.stop();
+      }
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _controller.progress.isPinching) return;
+        if (_activePointers.isEmpty) {
+          _controller._setScrollLocked(false);
+        }
+        _syncControllerToIndex(
+          _resolveIndexForValue(widget.activeValue),
+          force: true,
+        );
+      });
+    } else if (!current.isPinching && !current.isSettling) {
+      if (current.committedIndex != targetIdx || detentsChanged) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!mounted || _controller.progress.isInteracting) return;
-          _syncControllerToIndex(_resolveIndexForValue(widget.activeValue));
+          _syncControllerToIndex(
+            _resolveIndexForValue(widget.activeValue),
+            force: detentsChanged,
+          );
         });
       }
+    } else if (detentsChanged) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final live = _controller.progress;
+        final safeCommitted = live.committedIndex.clamp(0, _maxIndex);
+        _controller._setProgress(
+          live.copyWith(
+            detents: List<PinchZoomDetent<T>>.unmodifiable(widget.detents),
+            committedIndex: safeCommitted,
+          ),
+        );
+      });
     }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _settleToken++;
+    _activePointers.clear();
     _dialHideTimer?.cancel();
     _dialHideTimer = null;
+    _signalSettleTimer?.cancel();
+    _signalSettleTimer = null;
+    _controller._setScrollLocked(false);
+    _morphOpacityNotifier.dispose();
     _settleCtrl
       ..removeListener(_onSettleTick)
       ..dispose();
@@ -602,7 +708,9 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
   void _syncControllerToIndex(int index, {bool force = false}) {
     final safeIdx = index.clamp(0, _maxIndex);
     final prev = _controller.progress;
+    final bool detentsChanged = _detentsDiffer(prev.detents, widget.detents);
     if (!force &&
+        !detentsChanged &&
         prev.committedIndex == safeIdx &&
         (prev.continuousIndex - safeIdx).abs() < 0.0001 &&
         !prev.isInteracting) {
@@ -673,11 +781,14 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
 
   void _onMorphTick() {
     if (!mounted) return;
-    final p = _controller.progress;
     final double pulse = (1.0 - _morphPulseCtrl.value).clamp(0.0, 1.0);
     final double opacity = pulse * 0.26;
-    if ((p.morphOpacity - opacity).abs() > 0.002) {
-      _controller._setProgress(p.copyWith(morphOpacity: opacity));
+    if (opacity <= 0.001) {
+      if (_morphOpacityNotifier.value != 0.0) {
+        _morphOpacityNotifier.value = 0.0;
+      }
+    } else if ((_morphOpacityNotifier.value - opacity).abs() > 0.002) {
+      _morphOpacityNotifier.value = opacity;
     }
   }
 
@@ -694,16 +805,49 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
     return Alignment(ax, ay);
   }
 
+  void _cancelActivePinchImmediate() {
+    _activePointers.clear();
+    _settleToken++;
+    _signalSettleTimer?.cancel();
+    _signalSettleTimer = null;
+    if (_settleCtrl.isAnimating) {
+      _settleCtrl.stop();
+    }
+    if (_morphPulseCtrl.isAnimating) {
+      _morphPulseCtrl.stop();
+    }
+    if (_morphOpacityNotifier.value != 0.0) {
+      _morphOpacityNotifier.value = 0.0;
+    }
+    _dialHideTimer?.cancel();
+    _dialHideTimer = null;
+    if (_dialVisibilityCtrl.value > 0.0 || _dialVisibilityCtrl.isAnimating) {
+      _dialVisibilityCtrl.value = 0.0;
+    }
+    _controller._setScrollLocked(false);
+    if (_controller.progress.isInteracting) {
+      _syncControllerToIndex(
+        _controller.progress.committedIndex.clamp(0, _maxIndex),
+        force: true,
+      );
+    }
+  }
+
   void _abortPinchFromDidUpdate() {
     _activePointers.clear();
+    _settleToken++;
+    _signalSettleTimer?.cancel();
+    _signalSettleTimer = null;
     _settleCtrl.stop();
+    _morphPulseCtrl.stop();
     _dialHideTimer?.cancel();
     _dialHideTimer = null;
 
     final bool needsNotifierReset =
         _controller.isScrollLocked ||
         _controller.progress.isInteracting ||
-        _dialVisibilityCtrl.value > 0.0;
+        _dialVisibilityCtrl.value > 0.0 ||
+        _morphOpacityNotifier.value > 0.0;
     if (!needsNotifierReset) return;
 
     // 避免在 didUpdateWidget（build 期间）同步写 ValueNotifier / AnimationController 触发 markNeedsBuild 报错。
@@ -711,6 +855,9 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
       if (!mounted) return;
       _controller._setScrollLocked(false);
       _syncControllerToIndex(_resolveIndexForValue(widget.activeValue));
+      if (_morphOpacityNotifier.value != 0.0) {
+        _morphOpacityNotifier.value = 0.0;
+      }
       if (_dialVisibilityCtrl.value > 0.0) {
         _dialVisibilityCtrl.value = 0.0;
       }
@@ -727,7 +874,10 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
     }
 
     if (_activePointers.length == 2) {
-      // 若正在弹簧回位半途，立即打断平滑续接！
+      _signalSettleTimer?.cancel();
+      _signalSettleTimer = null;
+      // 若正在弹簧回位半途，立即递增令牌打断并无缝续接当前位移与进度！
+      _settleToken++;
       if (_settleCtrl.isAnimating) {
         _settleCtrl.stop();
       }
@@ -735,39 +885,204 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
       final dist = (pts[0] - pts[1]).distance;
       final center = (pts[0] + pts[1]) * 0.5;
       final prev = _controller.progress;
+      final bool resumingFromSettle = prev.isSettling;
+      final bool reduceMotion = AppMotion.reduceMotionOf(context);
+      final int safeCommitted = prev.committedIndex.clamp(0, _maxIndex);
 
       _pinchStartDistance = math.max(DetentPinchMath.minAnchorDistance, dist);
       _pinchStartCenter = center;
-      _pinchBaseTranslation = Offset.zero;
-      _anchorContinuousIndex = prev.isSettling
+      _pinchBaseTranslation = (resumingFromSettle && !reduceMotion)
+          ? prev.focalTranslation
+          : Offset.zero;
+      _anchorContinuousIndex = resumingFromSettle
           ? prev.continuousIndex
-          : prev.committedIndex.toDouble();
+          : safeCommitted.toDouble();
       _lastContinuousIndex = _anchorContinuousIndex;
       _lastMoveTimeUs = event.timeStamp.inMicroseconds;
       _velocityDetentsPerSec = 0.0;
       _preTensionPositiveArmed = true;
       _preTensionNegativeArmed = true;
-      _boundaryMinArmed = prev.continuousIndex > -DetentPinchMath.boundaryThudThreshold;
+      _boundaryMinArmed =
+          prev.continuousIndex > -DetentPinchMath.boundaryThudThreshold;
       _boundaryMaxArmed =
-          prev.continuousIndex < _maxIndex + DetentPinchMath.boundaryThudThreshold;
+          prev.continuousIndex <
+          _maxIndex + DetentPinchMath.boundaryThudThreshold;
 
       final focalAlign = _focalAlignmentFor(center);
+      final List<PinchZoomDetent<T>> activeDetents =
+          List<PinchZoomDetent<T>>.unmodifiable(widget.detents);
       _controller._setProgress(
         prev.copyWith(
+          detents: activeDetents,
+          committedIndex: safeCommitted,
           isPinching: true,
           isSettling: false,
           continuousIndex: _anchorContinuousIndex,
           focalAlignment: focalAlign,
-          focalTranslation: Offset.zero,
-          visualScale: DetentPinchMath.computeVisualScale(
-            detents: widget.detents,
-            committedIndex: prev.committedIndex,
-            continuousIndex: _anchorContinuousIndex,
-          ),
+          focalTranslation: _pinchBaseTranslation,
+          visualScale: reduceMotion
+              ? 1.0
+              : DetentPinchMath.computeVisualScale(
+                  detents: activeDetents,
+                  committedIndex: safeCommitted,
+                  continuousIndex: _anchorContinuousIndex,
+                ),
         ),
       );
       _showOpticalDial();
     }
+  }
+
+  /// V11.1 平板触控板/键鼠缩放信号支持（`PointerScaleEvent` 与按住 Ctrl/Meta 的 `PointerScrollEvent`）。
+  void _handlePointerSignal(PointerSignalEvent event) {
+    if (!widget.enabled || _activePointers.length >= 2) return;
+    double deltaDetents = 0.0;
+    if (event is PointerScaleEvent) {
+      if (event.scale <= 0.0 || (event.scale - 1.0).abs() < 0.002) return;
+      deltaDetents = -(math.log(event.scale) / math.ln2) / widget.stepLog2;
+    } else if (event is PointerScrollEvent) {
+      final keys = HardwareKeyboard.instance.logicalKeysPressed;
+      final bool zoomModifierPressed =
+          keys.contains(LogicalKeyboardKey.controlLeft) ||
+          keys.contains(LogicalKeyboardKey.controlRight) ||
+          keys.contains(LogicalKeyboardKey.metaLeft) ||
+          keys.contains(LogicalKeyboardKey.metaRight);
+      if (!zoomModifierPressed || event.scrollDelta.dy.abs() < 0.5) return;
+      deltaDetents = (event.scrollDelta.dy / 160.0).clamp(-0.85, 0.85);
+    } else {
+      return;
+    }
+
+    // 通过 PointerSignalResolver 注册消费该信号，阻止 Ctrl/Meta+滚轮穿透滚动底层列表。
+    GestureBinding.instance.pointerSignalResolver.register(event, (_) {
+      if (!mounted || !widget.enabled || _activePointers.length >= 2) return;
+      _applyPointerSignalZoom(
+        position: event.position,
+        deltaDetents: deltaDetents,
+      );
+    });
+  }
+
+  void _applyPointerSignalZoom({
+    required Offset position,
+    required double deltaDetents,
+  }) {
+    _signalSettleTimer?.cancel();
+    _settleToken++;
+    if (_settleCtrl.isAnimating) {
+      _settleCtrl.stop();
+    }
+
+    final current = _controller.progress;
+    final List<PinchZoomDetent<T>> activeDetents =
+        List<PinchZoomDetent<T>>.unmodifiable(widget.detents);
+    int committed = current.committedIndex.clamp(0, _maxIndex);
+    final double baseContinuous = current.isInteracting
+        ? current.continuousIndex
+        : committed.toDouble();
+    final double raw = baseContinuous + deltaDetents;
+    final double nextContinuous = raw < 0.0
+        ? -DetentPinchMath.rubberBand(-raw)
+        : (raw > _maxIndex
+              ? _maxIndex + DetentPinchMath.rubberBand(raw - _maxIndex)
+              : raw);
+    final Alignment focalAlign = _focalAlignmentFor(position);
+    final int resolvedCommitted = DetentPinchMath.resolveCommittedIndex(
+      currentCommitted: committed,
+      continuousIndex: nextContinuous,
+      maxIndex: _maxIndex,
+    ).clamp(0, _maxIndex);
+    if (resolvedCommitted != committed) {
+      final T prevValue = activeDetents[committed].value;
+      committed = resolvedCommitted;
+      _emitSnapHapticAndSound();
+      _triggerMorphPulse();
+      final T nextValue = activeDetents[committed].value;
+      widget.onDetentTransition?.call(prevValue, nextValue, focalAlign);
+      widget.onDetentChanged(nextValue);
+    }
+
+    final bool reduceMotion = AppMotion.reduceMotionOf(context);
+    final double scale = reduceMotion
+        ? 1.0
+        : DetentPinchMath.computeVisualScale(
+            detents: activeDetents,
+            committedIndex: committed,
+            continuousIndex: nextContinuous,
+          );
+    _controller._setProgress(
+      current.copyWith(
+        detents: activeDetents,
+        committedIndex: committed,
+        continuousIndex: nextContinuous,
+        isPinching: true,
+        isSettling: false,
+        visualScale: scale,
+        focalAlignment: focalAlign,
+        focalTranslation: Offset.zero,
+        boundaryTension: DetentPinchMath.computeBoundaryTension(
+          continuousIndex: nextContinuous,
+          maxIndex: _maxIndex,
+        ),
+      ),
+    );
+    _showOpticalDial();
+
+    _signalSettleTimer = Timer(const Duration(milliseconds: 140), () {
+      _signalSettleTimer = null;
+      if (!mounted || !widget.enabled || _activePointers.length >= 2) return;
+      final latest = _controller.progress;
+      final int safeCommitted = latest.committedIndex.clamp(0, _maxIndex);
+      final int targetIdx = latest.continuousIndex.round().clamp(0, _maxIndex);
+      if (targetIdx != safeCommitted) {
+        final T prevValue = widget.detents[safeCommitted].value;
+        final T nextValue = widget.detents[targetIdx].value;
+        _emitSnapHapticAndSound();
+        _triggerMorphPulse();
+        widget.onDetentTransition?.call(
+          prevValue,
+          nextValue,
+          latest.focalAlignment,
+        );
+        widget.onDetentChanged(nextValue);
+      }
+      if (AppMotion.reduceMotionOf(context)) {
+        _settleToken++;
+        _syncControllerToIndex(targetIdx, force: true);
+        _scheduleHideOpticalDial();
+        return;
+      }
+      _settleTargetIndex = targetIdx;
+      _settleStartContinuous = latest.continuousIndex;
+      _settleStartFocal = latest.focalAlignment;
+      _settleStartTranslation = Offset.zero;
+      _controller._setProgress(
+        latest.copyWith(
+          committedIndex: targetIdx,
+          isPinching: false,
+          isSettling: true,
+        ),
+      );
+      _settleCtrl.value = latest.continuousIndex;
+      _scheduleHideOpticalDial();
+      final simulation = SpringSimulation(
+        _settleSpring,
+        latest.continuousIndex,
+        targetIdx.toDouble(),
+        0.0,
+      );
+      final int token = ++_settleToken;
+      unawaited(
+        _settleCtrl.animateWith(simulation).whenComplete(() {
+          if (!mounted ||
+              token != _settleToken ||
+              _controller.progress.isPinching) {
+            return;
+          }
+          _syncControllerToIndex(_settleTargetIndex, force: true);
+        }),
+      );
+    });
   }
 
   void _handlePointerMove(PointerMoveEvent event) {
@@ -787,6 +1102,7 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
       currentDistance: dist,
       maxIndex: _maxIndex,
       stepLog2: widget.stepLog2,
+      referenceSpanPx: _referenceSpanPxForViewport(),
     );
 
     // 计算平滑残余速度矢量（档 / 秒）
@@ -800,7 +1116,7 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
     _lastContinuousIndex = nextContinuous;
     _lastMoveTimeUs = nowUs;
 
-    int committed = current.committedIndex;
+    int committed = current.committedIndex.clamp(0, _maxIndex);
 
     // 1) 四阶触感 · 第一阶：55% 跨档张力峰蓄力微阻
     final double localDelta = nextContinuous - committed;
@@ -832,15 +1148,19 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
       currentCommitted: committed,
       continuousIndex: nextContinuous,
       maxIndex: _maxIndex,
-    );
+    ).clamp(0, _maxIndex);
+    final Alignment focalAlign = _focalAlignmentFor(center);
     final bool didSwitchDetent = resolvedCommitted != committed;
     if (didSwitchDetent) {
+      final T prevValue = widget.detents[committed].value;
       committed = resolvedCommitted;
       _preTensionPositiveArmed = true;
       _preTensionNegativeArmed = true;
       _emitSnapHapticAndSound();
       _triggerMorphPulse();
-      widget.onDetentChanged(widget.detents[committed].value);
+      final T nextValue = widget.detents[committed].value;
+      widget.onDetentTransition?.call(prevValue, nextValue, focalAlign);
+      widget.onDetentChanged(nextValue);
     }
 
     // 3) 四阶触感 · 第四阶：两端非线性橡胶阻力峰柔撞
@@ -869,7 +1189,6 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
             committedIndex: committed,
             continuousIndex: nextContinuous,
           );
-    final Alignment focalAlign = _focalAlignmentFor(center);
     // 伴随双指中心偏移的克制跟手平移（锚定手下照片不漂移）
     final Offset rawDrift = center - _pinchStartCenter;
     final Offset focalTrans = reduceMotion
@@ -897,7 +1216,11 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
     );
   }
 
-  void _handlePointerUpOrCancel(int pointerId, {int? timeStampUs}) {
+  void _handlePointerUpOrCancel(
+    int pointerId, {
+    int? timeStampUs,
+    bool isCancel = false,
+  }) {
     _activePointers.remove(pointerId);
     if (_activePointers.length > 2) return;
     if (_activePointers.length == 2) {
@@ -936,25 +1259,40 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
       return;
     }
 
-    // 决策松手落槽档位并由临界阻尼弹簧承接残余速度矢量
-    final int targetIdx = DetentPinchMath.resolveReleaseTargetIndex(
-      committedIndex: current.committedIndex,
-      continuousIndex: current.continuousIndex,
-      velocityDetentsPerSec: _velocityDetentsPerSec,
-      maxIndex: _maxIndex,
-    );
+    final int safeCommitted = current.committedIndex.clamp(0, _maxIndex);
 
-    if (targetIdx != current.committedIndex) {
+    // PointerCancel 强制回正到当前已提交档位，绝不借残余速度误切档；正常松手由物理速度矢量决策落槽。
+    final int targetIdx = isCancel
+        ? safeCommitted
+        : DetentPinchMath.resolveReleaseTargetIndex(
+            committedIndex: safeCommitted,
+            continuousIndex: current.continuousIndex,
+            velocityDetentsPerSec: _velocityDetentsPerSec,
+            maxIndex: _maxIndex,
+          ).clamp(0, _maxIndex);
+
+    if (!isCancel && targetIdx != safeCommitted) {
+      final T prevValue = widget.detents[safeCommitted].value;
+      final T nextValue = widget.detents[targetIdx].value;
       _emitSnapHapticAndSound();
       _triggerMorphPulse();
-      widget.onDetentChanged(widget.detents[targetIdx].value);
+      widget.onDetentTransition?.call(
+        prevValue,
+        nextValue,
+        current.focalAlignment,
+      );
+      widget.onDetentChanged(nextValue);
     }
 
-    _controller._setScrollLocked(false);
+    // 仅当全部手指离开时立即解锁滚屏，否则保持锁定直至最后一指抬起或结算完成。
+    if (_activePointers.isEmpty) {
+      _controller._setScrollLocked(false);
+    }
 
     if (AppMotion.reduceMotionOf(context) ||
         (current.continuousIndex - targetIdx).abs() < 0.002 &&
             current.focalTranslation.distance < 0.5) {
+      _settleToken++;
       _syncControllerToIndex(targetIdx, force: true);
       _scheduleHideOpticalDial();
       return;
@@ -976,15 +1314,24 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
     _settleCtrl.value = current.continuousIndex;
     // 松手即按 550ms 倒计时淡出光学刻度浮标（若期间再次双指触屏则自动取消）
     _scheduleHideOpticalDial();
+    final double releaseVelocity = isCancel
+        ? 0.0
+        : _velocityDetentsPerSec.clamp(-6.0, 6.0);
     final simulation = SpringSimulation(
       _settleSpring,
       current.continuousIndex,
       targetIdx.toDouble(),
-      _velocityDetentsPerSec.clamp(-6.0, 6.0),
+      releaseVelocity,
     );
+    final int token = ++_settleToken;
     unawaited(
       _settleCtrl.animateWith(simulation).whenComplete(() {
-        if (!mounted || _controller.progress.isPinching) return;
+        if (!mounted ||
+            token != _settleToken ||
+            _controller.progress.isPinching) {
+          return;
+        }
+        _controller._setScrollLocked(false);
         _syncControllerToIndex(_settleTargetIndex, force: true);
       }),
     );
@@ -995,16 +1342,17 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
     final current = _controller.progress;
     if (!current.isSettling) return;
 
+    final int safeTarget = _settleTargetIndex.clamp(0, _maxIndex);
     final double z = _settleCtrl.value;
-    final double totalDist = (_settleStartContinuous - _settleTargetIndex).abs();
-    final double remaining = (z - _settleTargetIndex).abs();
+    final double totalDist = (_settleStartContinuous - safeTarget).abs();
+    final double remaining = (z - safeTarget).abs();
     final double t = totalDist < 0.001
         ? 1.0
         : (1.0 - (remaining / totalDist)).clamp(0.0, 1.0);
 
     final double scale = DetentPinchMath.computeVisualScale(
       detents: widget.detents,
-      committedIndex: _settleTargetIndex,
+      committedIndex: safeTarget,
       continuousIndex: z,
     );
     final Alignment focal = Alignment.lerp(
@@ -1024,7 +1372,7 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
 
     _controller._setProgress(
       current.copyWith(
-        committedIndex: _settleTargetIndex,
+        committedIndex: safeTarget,
         continuousIndex: z,
         visualScale: scale,
         focalAlignment: focal,
@@ -1063,35 +1411,34 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
       onPointerUp: (e) => _handlePointerUpOrCancel(
         e.pointer,
         timeStampUs: e.timeStamp.inMicroseconds,
+        isCancel: false,
       ),
       onPointerCancel: (e) => _handlePointerUpOrCancel(
         e.pointer,
         timeStampUs: e.timeStamp.inMicroseconds,
+        isCancel: true,
       ),
       child: Stack(
         fit: StackFit.expand,
         children: <Widget>[
-          // 常驻 GPU RepaintBoundary + Transform，严禁按阈值动态插拔 Transform 节点！
-          RepaintBoundary(
-            child: ValueListenableBuilder<PinchZoomProgress<T>>(
-              valueListenable: _controller.progressListenable,
-              builder: (context, progress, staticChild) {
-                return Transform(
-                  alignment: progress.focalAlignment,
-                  transform: _buildTransformMatrix(progress),
-                  child: staticChild,
-                );
-              },
-              child: stageContent,
-            ),
+          // RepaintBoundary 下沉至 Transform 内部：120Hz 缩放仅变更 TransformLayer 矩阵，内部网格零重录 DisplayList。
+          ValueListenableBuilder<PinchZoomProgress<T>>(
+            valueListenable: _controller.progressListenable,
+            builder: (context, progress, staticChild) {
+              return Transform(
+                alignment: progress.focalAlignment,
+                transform: _buildTransformMatrix(progress),
+                child: staticChild,
+              );
+            },
+            child: RepaintBoundary(child: stageContent),
           ),
-          // 跨档瞬间极轻光学交叉融合薄纱（常驻，零节点插拔）
+          // 跨档瞬间极轻光学交叉融合薄纱（独立 ValueNotifier 驱动，绝不惊动主 Transform 与顶栏）
           Positioned.fill(
             child: IgnorePointer(
-              child: ValueListenableBuilder<PinchZoomProgress<T>>(
-                valueListenable: _controller.progressListenable,
-                builder: (context, progress, _) {
-                  final alpha = progress.morphOpacity;
+              child: ValueListenableBuilder<double>(
+                valueListenable: _morphOpacityNotifier,
+                builder: (context, alpha, _) {
                   if (alpha <= 0.001) return const SizedBox.shrink();
                   return ColoredBox(
                     color: widget.theme.canvasBase.withValues(alpha: alpha),
@@ -1100,7 +1447,7 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
               ),
             ),
           ),
-          // 顶部极净纯色光学刻度浮标（双指显影，停止缩放 550ms 淡出）
+          // 顶部极净纯色光学刻度浮标（双指显影，停止缩放 550ms 淡出，FadeTransition 硬件合成复用子树）
           if (widget.showOpticalDial)
             Positioned(
               top: widget.dialTopInset,
@@ -1111,22 +1458,23 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
                   alignment: Alignment.topCenter,
                   child: AnimatedBuilder(
                     animation: _dialVisibilityCtrl,
-                    builder: (context, _) {
+                    child: _OpticalDetentDialPill<T>(
+                      key: const Key('detent_pinch_dial_overlay'),
+                      theme: widget.theme,
+                      progressListenable: _controller.progressListenable,
+                    ),
+                    builder: (context, dialChild) {
                       final double vis = _dialVisibilityCtrl.value;
                       final bool activeForward =
                           _dialVisibilityCtrl.status == AnimationStatus.forward;
                       if (vis <= 0.004 && !activeForward) {
                         return const SizedBox.shrink();
                       }
-                      return Opacity(
-                        opacity: vis.clamp(0.0, 1.0),
+                      return FadeTransition(
+                        opacity: _dialVisibilityCtrl,
                         child: Transform.translate(
                           offset: Offset(0, (1.0 - vis) * -6.0),
-                          child: _OpticalDetentDialPill<T>(
-                            key: const Key('detent_pinch_dial_overlay'),
-                            theme: widget.theme,
-                            progressListenable: _controller.progressListenable,
-                          ),
+                          child: dialChild,
                         ),
                       );
                     },
@@ -1134,6 +1482,14 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
                 ),
               ),
             ),
+          // 顶层透明 PointerSignal 监听：hitTest 返回 false 零遮挡透传点击，但抢在子 Scrollable
+          // 之前收到 Ctrl/Meta+滚轮与触控板缩放信号，经 PointerSignalResolver 消费阻止列表穿透滚动。
+          Positioned.fill(
+            child: Listener(
+              behavior: HitTestBehavior.translucent,
+              onPointerSignal: _handlePointerSignal,
+            ),
+          ),
         ],
       ),
     );
@@ -1154,84 +1510,110 @@ class _OpticalDetentDialPill<T> extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final TextScaler labelTextScaler = MediaQuery.textScalerOf(
+      context,
+    ).clamp(maxScaleFactor: 1.35);
+    // 将外层 OpticalSurfaceCard 固定于 ValueListenableBuilder 之外，避免 120Hz 重绘阴影与受光 Shader。
     return RepaintBoundary(
-      child: ValueListenableBuilder<PinchZoomProgress<T>>(
-        valueListenable: progressListenable,
-        builder: (context, progress, _) {
-          final detents = progress.detents;
-          final double continuous = progress.continuousIndex;
-          return OpticalSurfaceCard(
-            theme: theme,
-            borderRadius: 18,
-            compact: true,
-            elevation: 1.0,
-            color: theme.cardSurfaceBg.withValues(
-              alpha: theme.isLight ? 0.96 : 0.94,
-            ),
-            padding: const EdgeInsets.fromLTRB(12, 7, 12, 6),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    for (var i = 0; i < detents.length; i++) ...<Widget>[
-                      if (i > 0)
-                        Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 4),
-                          child: Text(
-                            '·',
-                            style: ThemeTypography.monoMetaStyle(
-                              color: theme.textSecondary.withValues(
-                                alpha: 0.45,
+      child: OpticalSurfaceCard(
+        theme: theme,
+        borderRadius: 18,
+        compact: true,
+        elevation: 1.0,
+        color: theme.cardSurfaceBg.withValues(
+          alpha: theme.isLight ? 0.96 : 0.94,
+        ),
+        padding: const EdgeInsets.fromLTRB(12, 7, 12, 6),
+        child: RepaintBoundary(
+          child: ValueListenableBuilder<PinchZoomProgress<T>>(
+            valueListenable: progressListenable,
+            builder: (context, progress, _) {
+              final detents = progress.detents;
+              final double continuous = progress.continuousIndex;
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        for (var i = 0; i < detents.length; i++) ...<Widget>[
+                          if (i > 0)
+                            Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 4,
                               ),
-                              fontSize: 10.5,
+                              child: Text(
+                                '·',
+                                maxLines: 1,
+                                softWrap: false,
+                                textScaler: labelTextScaler,
+                                style: ThemeTypography.monoMetaStyle(
+                                  color: theme.textSecondary.withValues(
+                                    alpha: 0.45,
+                                  ),
+                                  fontSize: 10.5,
+                                ),
+                              ),
                             ),
+                          _buildDetentLabel(
+                            detents[i].label,
+                            highlight: (1.0 - (continuous - i).abs()).clamp(
+                              0.0,
+                              1.0,
+                            ),
+                            textScaler: labelTextScaler,
                           ),
-                        ),
-                      _buildDetentLabel(
-                        detents[i].label,
-                        highlight: (1.0 - (continuous - i).abs()).clamp(
-                          0.0,
-                          1.0,
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-                const SizedBox(height: 5),
-                SizedBox(
-                  width: math.min(220.0, 38.0 * detents.length),
-                  height: 11,
-                  child: CustomPaint(
-                    painter: _OpticalVernierScalePainter(
-                      continuousIndex: continuous,
-                      maxIndex: math.max(1, detents.length - 1),
-                      tickColor: theme.textSecondary.withValues(alpha: 0.42),
-                      majorTickColor: theme.textPrimary.withValues(alpha: 0.72),
-                      needleColor: theme.accent,
+                        ],
+                      ],
                     ),
                   ),
-                ),
-              ],
-            ),
-          );
-        },
+                  const SizedBox(height: 5),
+                  SizedBox(
+                    width: math.min(220.0, 38.0 * detents.length),
+                    height: 11,
+                    child: CustomPaint(
+                      painter: _OpticalVernierScalePainter(
+                        continuousIndex: continuous,
+                        maxIndex: math.max(1, detents.length - 1),
+                        tickColor: theme.textSecondary.withValues(alpha: 0.42),
+                        majorTickColor: theme.textPrimary.withValues(
+                          alpha: 0.72,
+                        ),
+                        needleColor: theme.accent,
+                      ),
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
       ),
     );
   }
 
-  Widget _buildDetentLabel(String label, {required double highlight}) {
+  Widget _buildDetentLabel(
+    String label, {
+    required double highlight,
+    required TextScaler textScaler,
+  }) {
+    final double bgAlpha = Curves.easeInOutCubic.transform(highlight);
     final Color bg = Color.lerp(
       Colors.transparent,
       theme.controlActiveBg,
-      highlight,
+      bgAlpha,
     )!;
-    final Color fg = Color.lerp(
-      theme.textSecondary,
-      theme.controlActiveFg,
-      highlight,
-    )!;
+    // 非线性阈值切换前景色：避免在 highlight=0.5 处与半透明底色混出 1.33:1 中灰对比度盲区。
+    final bool isDominant = highlight >= 0.5;
+    final Color fg = isDominant
+        ? theme.controlActiveFg
+        : Color.lerp(
+            theme.textSecondary,
+            theme.textPrimary,
+            (highlight / 0.5).clamp(0.0, 1.0),
+          )!;
     return DecoratedBox(
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(999),
@@ -1239,15 +1621,18 @@ class _OpticalDetentDialPill<T> extends StatelessWidget {
       ),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 2.0),
-        child: Text(
-          label,
-          maxLines: 1,
-          softWrap: false,
-          textScaler: TextScaler.noScaling,
-          style: ThemeTypography.monoMetaStyle(
-            color: fg,
-            fontSize: 10.8,
-            fontWeight: highlight >= 0.5 ? FontWeight.w600 : FontWeight.w400,
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(
+            label,
+            maxLines: 1,
+            softWrap: false,
+            textScaler: textScaler,
+            style: ThemeTypography.monoMetaStyle(
+              color: fg,
+              fontSize: 10.8,
+              fontWeight: isDominant ? FontWeight.w600 : FontWeight.w400,
+            ),
           ),
         ),
       ),
@@ -1277,17 +1662,19 @@ class _OpticalVernierScalePainter extends CustomPainter {
     final double bottom = size.height;
     const double stepPx = 30.0;
     const int subDivs = 5;
-    final double subStep = stepPx / subDivs;
 
+    // 循环外仅分配 2 个 Paint 实例并全程复用，消除 120Hz 帧内 25+ 次堆分配。
     final minorPaint = Paint()
-      ..color = tickColor
+      ..style = PaintingStyle.stroke
       ..strokeWidth = 0.85
       ..strokeCap = StrokeCap.round;
     final majorPaint = Paint()
-      ..color = majorTickColor
+      ..style = PaintingStyle.stroke
       ..strokeWidth = 1.15
       ..strokeCap = StrokeCap.round;
 
+    final double minorBaseAlpha = tickColor.a;
+    final double majorBaseAlpha = majorTickColor.a;
     final int totalTicks = maxIndex * subDivs;
     for (var tick = 0; tick <= totalTicks; tick++) {
       final double detentPos = tick / subDivs;
@@ -1299,44 +1686,32 @@ class _OpticalVernierScalePainter extends CustomPainter {
         1.0,
       );
       final double h = isMajor ? 7.0 : 4.0;
-      final paint = isMajor
-          ? (Paint()
-              ..color = majorPaint.color.withValues(
-                alpha: majorPaint.color.a * edgeFade,
-              )
-              ..strokeWidth = majorPaint.strokeWidth
-              ..strokeCap = StrokeCap.round)
-          : (Paint()
-              ..color = minorPaint.color.withValues(
-                alpha: minorPaint.color.a * edgeFade,
-              )
-              ..strokeWidth = minorPaint.strokeWidth
-              ..strokeCap = StrokeCap.round);
+      final Paint paint = isMajor ? majorPaint : minorPaint;
+      paint.color = isMajor
+          ? majorTickColor.withValues(alpha: majorBaseAlpha * edgeFade)
+          : tickColor.withValues(alpha: minorBaseAlpha * edgeFade);
       canvas.drawLine(Offset(x, bottom - h), Offset(x, bottom - 0.5), paint);
     }
 
-    // 两侧超范围微量微移点，提示橡胶阻尼弹性余量
+    // 两侧超范围微量微移点，提示橡胶阻尼弹性余量（复用 minorPaint）
     if (continuousIndex < 0.0 || continuousIndex > maxIndex) {
       final double edgeX = continuousIndex < 0.0 ? 8.0 : size.width - 8.0;
-      canvas.drawCircle(
-        Offset(edgeX, bottom - 4.0),
-        1.5,
-        Paint()..color = needleColor.withValues(alpha: 0.72),
-      );
+      minorPaint
+        ..style = PaintingStyle.fill
+        ..color = needleColor.withValues(alpha: 0.72);
+      canvas.drawCircle(Offset(edgeX, bottom - 4.0), 1.5, minorPaint);
     }
 
-    // 中央固定光学指针（高精密主题色竖针）
-    final needlePaint = Paint()
+    // 中央固定光学指针（高精密主题色竖针，复用 majorPaint）
+    majorPaint
+      ..style = PaintingStyle.stroke
       ..color = needleColor
-      ..strokeWidth = 1.8
-      ..strokeCap = StrokeCap.round;
+      ..strokeWidth = 1.8;
     canvas.drawLine(
       Offset(cx, 0.5),
       Offset(cx, bottom - 0.5),
-      needlePaint,
+      majorPaint,
     );
-    // 确保 subStep 保持引用清晰
-    assert(subStep > 0);
   }
 
   @override

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -9,8 +10,10 @@ import '../services/memory_interaction_store.dart';
 import '../services/offline_vision_service.dart';
 import '../services/rituals_store.dart';
 import '../theme/app_theme.dart';
+import '../theme/app_window_spec.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
+import '../widgets/gallery_back_button.dart';
 import '../widgets/gallery_modal_sheet.dart';
 import '../widgets/gallery_page_route.dart';
 import '../widgets/glass_toast.dart';
@@ -59,7 +62,7 @@ class VisionClusterPage extends StatelessWidget {
     BuildContext context,
     List<LibraryPhotoEntry> entries,
     int index,
-    double screenWidth,
+    double cellLogicalWidth,
     double dpr,
   ) {
     final thumbProviders = <String, ImageProvider>{
@@ -67,7 +70,7 @@ class VisionClusterPage extends StatelessWidget {
         entry.photo.id: PhotoImageProviders.stillForTier(
           entry.photo.assetPath,
           tier: PhotoDecodeTier.microGrid,
-          logicalScreenWidth: screenWidth,
+          logicalScreenWidth: cellLogicalWidth,
           devicePixelRatio: dpr,
           isAnimated: entry.photo.isAnimatedImage,
           sha256: entry.photo.sha256,
@@ -187,9 +190,27 @@ class VisionClusterPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final screenWidth = MediaQuery.sizeOf(context).width;
+    final spec = AppWindowSpec.of(context);
+    final mediaPadding = MediaQuery.paddingOf(context);
+    final screenWidth = spec.width;
     final dpr = MediaQuery.devicePixelRatioOf(context);
-    final crossAxisCount = screenWidth >= 820 ? 5 : (screenWidth >= 540 ? 4 : 3);
+    final bool isTablet = spec.isTabletDevice;
+    final double gridHPad = isTablet ? spec.horizontalPadding : 6.0;
+    final double gridSpacing = isTablet ? 6.0 : 4.0;
+    final double availW = math.max(
+      120.0,
+      screenWidth - mediaPadding.horizontal - gridHPad * 2,
+    );
+    final int crossAxisCount = spec.gridColumnsForWidth(
+      availW,
+      targetTileWidth: 158.0,
+      minCols: 3,
+      maxCols: 6,
+    );
+    final double cellLogicalWidth = math.max(
+      56.0,
+      (availW - gridSpacing * (crossAxisCount - 1)) / crossAxisCount,
+    );
 
     return AnimatedBuilder(
       animation: libraryStore,
@@ -218,27 +239,21 @@ class VisionClusterPage extends StatelessWidget {
               child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
-                Container(
-                  padding: const EdgeInsets.fromLTRB(8, 6, 16, 10),
-                  decoration: BoxDecoration(
-                    color: pack.canvasBase,
-                    border: Border(
-                      bottom: BorderSide(color: pack.cardBorder, width: 0.6),
-                    ),
+                Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    isTablet ? math.max(4.0, spec.horizontalPadding - 5.0) : 6,
+                    spec.isCompactHeight ? 2 : 6,
+                    isTablet ? spec.horizontalPadding : 16,
+                    spec.isCompactHeight ? 4 : 8,
                   ),
                   child: Row(
                     children: <Widget>[
-                      IconButton(
+                      GalleryBackButton(
                         key: const Key('vision_cluster_back_btn'),
-                        tooltip: '返回',
-                        onPressed: () => Navigator.of(context).pop(),
-                        icon: Icon(
-                          Icons.arrow_back_ios_new_rounded,
-                          size: 19,
-                          color: pack.textPrimary,
-                        ),
+                        theme: liveTheme,
+                        onTap: () => Navigator.of(context).pop(),
                       ),
-                      const SizedBox(width: 2),
+                      const SizedBox(width: 4),
                       Expanded(
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
@@ -288,15 +303,29 @@ class VisionClusterPage extends StatelessWidget {
                           theme: liveTheme,
                           icon: category.icon,
                           title: '「${category.label}」暂无公开照片',
+                          padding: spec.isCompactHeight
+                              ? const EdgeInsets.symmetric(
+                                  horizontal: 24,
+                                  vertical: 12,
+                                )
+                              : const EdgeInsets.symmetric(
+                                  horizontal: 28,
+                                  vertical: 24,
+                                ),
                         )
                       : GridView.builder(
                           key: const Key('vision_cluster_grid'),
-                          padding: const EdgeInsets.fromLTRB(6, 8, 6, 20),
+                          padding: EdgeInsets.fromLTRB(
+                            gridHPad,
+                            isTablet ? 10 : 8,
+                            gridHPad,
+                            isTablet ? 24 : 20,
+                          ),
                           gridDelegate:
                               SliverGridDelegateWithFixedCrossAxisCount(
                                 crossAxisCount: crossAxisCount,
-                                mainAxisSpacing: 4,
-                                crossAxisSpacing: 4,
+                                mainAxisSpacing: gridSpacing,
+                                crossAxisSpacing: gridSpacing,
                               ),
                           itemCount: entries.length,
                           itemBuilder: (context, index) {
@@ -305,7 +334,7 @@ class VisionClusterPage extends StatelessWidget {
                             final provider = PhotoImageProviders.stillForTier(
                               photo.assetPath,
                               tier: PhotoDecodeTier.microGrid,
-                              logicalScreenWidth: screenWidth,
+                              logicalScreenWidth: cellLogicalWidth,
                               devicePixelRatio: dpr,
                               isAnimated: photo.isAnimatedImage,
                               sha256: photo.sha256,
@@ -324,7 +353,7 @@ class VisionClusterPage extends StatelessWidget {
                                   context,
                                   entries,
                                   index,
-                                  screenWidth,
+                                  cellLogicalWidth,
                                   dpr,
                                 ),
                                 onLongPress: () =>

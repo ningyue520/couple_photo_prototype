@@ -133,12 +133,7 @@ class _BucketPosterExportSheetBodyState
     }
     if (bytes == null || bytes.isEmpty) return null;
 
-    final dir = Directory(
-      '${Directory.systemTemp.path}${Platform.pathSeparator}shared_postcards',
-    );
-    if (!await dir.exists()) {
-      await dir.create(recursive: true);
-    }
+    final dir = await widget.mediaService.resolveExportCacheDirectory();
     final ts = DateTime.now().millisecondsSinceEpoch;
     final outFile = File(
       '${dir.path}${Platform.pathSeparator}withyou_bucket_poster_$ts.png',

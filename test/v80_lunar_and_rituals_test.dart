@@ -626,7 +626,7 @@ void main() {
       // 选中 m3 并一步导入
       await tester.tap(find.byKey(const ValueKey<String>('local_picker_tile_m3')));
       await _pumpFrames(tester, 150);
-      expect(find.text('导入(1)'), findsOneWidget);
+      expect(find.text('导入 1'), findsOneWidget);
 
       await tester.tap(find.byKey(const Key('local_picker_import_btn')));
       await _pumpFrames(tester, 400);

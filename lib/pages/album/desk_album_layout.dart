@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -6,6 +8,7 @@ import '../../services/album_library_store.dart';
 import '../../services/memory_interaction_store.dart';
 import '../../theme/app_motion.dart';
 import '../../theme/app_theme.dart';
+import '../../theme/app_window_spec.dart';
 import '../../theme/theme_typography.dart';
 import '../../utils/album_day_chapters.dart';
 import '../../utils/image_providers.dart';
@@ -219,10 +222,12 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
     required this.selectedPhotoIds,
     required this.keyForPhoto,
     required this.onPhotoTap,
+    this.onPhotoTapWithProvider,
     required this.onPhotoLongPress,
     this.dayChapters,
     this.keyForChapter,
     this.onEditChapterTitle,
+    this.isTabletLandscapeSplit = false,
   });
 
   final AlbumModel album;
@@ -235,10 +240,13 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
   final Set<String> selectedPhotoIds;
   final GlobalKey Function(String photoId) keyForPhoto;
   final void Function(int index) onPhotoTap;
+  final void Function(int index, ImageProvider provider)?
+  onPhotoTapWithProvider;
   final void Function(PhotoItem photo) onPhotoLongPress;
   final List<AlbumDayChapter>? dayChapters;
   final GlobalKey Function(String dateKey)? keyForChapter;
   final ValueChanged<AlbumDayChapter>? onEditChapterTitle;
+  final bool isTabletLandscapeSplit;
 
   static double _aspectRatioForHint(String hint) {
     final parsed = double.tryParse(hint);
@@ -261,7 +269,9 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
     final screenHeight = screenSize.height;
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final reduceMotion = AppMotion.reduceMotionOf(context);
-    final bool isTabletSpread = screenWidth >= 600.0 && screenHeight >= 640.0;
+    final AppWindowSpec windowSpec = AppWindowSpec.of(context);
+    // V11.2 仅平板设备（shortestSide >= 600）启用精装跨页排版，手机横屏 844×390 走限宽单栏防切半。
+    final bool isTabletSpread = windowSpec.isTabletDevice;
     final bool isWide = screenWidth >= 520;
     final double maxContentWidth = isWide ? 560.0 : double.infinity;
 
@@ -319,16 +329,34 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
         ));
       }
 
+      // 根据平板横竖屏真实右侧净宽与视口高度动态计算安全画幅比例，确保每张装裱卡在一屏内完整呼吸零裁切。
+      final bool isLandscapeSplit =
+          isTabletLandscapeSplit || windowSpec.useLeftNavRail;
+      final double estimatedStageW = (isLandscapeSplit
+              ? (screenWidth - 320.0)
+              : screenWidth)
+          .clamp(460.0, 960.0);
+      final double singleColCardW = math.max(
+        180.0,
+        (estimatedStageW - 56.0 - 20.0) * 0.5,
+      );
+      final double maxSafePhotoH = (screenHeight * 0.56).clamp(220.0, 460.0);
+      final double minSafeSpreadRatio = (singleColCardW / maxSafePhotoH).clamp(
+        0.74,
+        1.12,
+      );
+
       Widget buildSpreadCard(int i) {
         final photo = photos[i];
-        final ratio = _aspectRatioForHint(photo.aspectHint).clamp(0.75, 1.5);
+        final rawRatio = _aspectRatioForHint(photo.aspectHint).clamp(0.75, 1.5);
+        final ratio = math.max(rawRatio, minSafeSpreadRatio);
         final isCover = photo.id == album.coverPhotoId;
         final String frameIndexStr = (i + 1).toString().padLeft(2, '0');
         final pack = theme.pack;
         final provider = PhotoImageProviders.stillForTier(
           photo.assetPath,
           tier: PhotoDecodeTier.editorialCard,
-          logicalScreenWidth: (screenWidth.clamp(600.0, 960.0)) * 0.46,
+          logicalScreenWidth: singleColCardW,
           devicePixelRatio: dpr,
           isAnimated: photo.isAnimatedImage,
           sha256: photo.sha256,
@@ -371,18 +399,48 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
                         ),
                       ),
                     ),
+                    ValueListenableBuilder<int>(
+                      valueListenable:
+                          interactionStore.photoInteractionListenableFor(
+                            photo.id,
+                          ),
+                      builder: (context, _, _) {
+                        final hearts = interactionStore.heartCountFor(photo);
+                        if (hearts <= 0) return const SizedBox.shrink();
+                        return Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            const SizedBox(width: 6),
+                            Icon(
+                              Icons.favorite_rounded,
+                              size: 12,
+                              color: theme.accent,
+                            ),
+                            const SizedBox(width: 2),
+                            Text(
+                              '$hearts',
+                              style: ThemeTypography.monoMetaStyle(
+                                color: theme.accent,
+                                fontSize: 11.0,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ],
+                        );
+                      },
+                    ),
                   ],
                 ),
                 if (photo.caption.isNotEmpty) ...<Widget>[
                   const SizedBox(height: 6),
                   Text(
                     photo.caption,
-                    maxLines: 3,
+                    maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                     style: ThemeTypography.bodyStyle(
                       color: theme.textPrimary,
                       fontSize: 13.5,
-                      height: 1.48,
+                      height: 1.45,
                     ),
                   ),
                 ],
@@ -403,22 +461,226 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
             selectionMode: isSelecting,
             isSelected: selectedPhotoIds.contains(photo.id),
             badgeText: isCover ? '封面' : null,
-            onTap: () => onPhotoTap(i),
+            onTap: () {
+              if (onPhotoTapWithProvider != null) {
+                onPhotoTapWithProvider!(i, provider);
+              } else {
+                onPhotoTap(i);
+              }
+            },
             onLongPress: () => onPhotoLongPress(photo),
           ),
         );
       }
+
+      /// 单张或奇数末张升级为「左图右注横向精装跨页大卡」，彻底消除右半屏 50% 死白。
+      Widget buildFeaturedSingleSpreadCard(int i) {
+        final photo = photos[i];
+        final isCover = photo.id == album.coverPhotoId;
+        final String frameIndexStr = (i + 1).toString().padLeft(2, '0');
+        final pack = theme.pack;
+        final double featureMaxH = (screenHeight * 0.62).clamp(260.0, 440.0);
+        final provider = PhotoImageProviders.stillForTier(
+          photo.assetPath,
+          tier: PhotoDecodeTier.editorialCard,
+          logicalScreenWidth: estimatedStageW * 0.56,
+          devicePixelRatio: dpr,
+          isAnimated: photo.isAnimatedImage,
+          sha256: photo.sha256,
+        );
+        final String metaLine = photo.dateLabel.isNotEmpty
+            ? '${photo.dateLabel} · ${photo.timeLabel}${photo.location.isNotEmpty ? ' · ${photo.location}' : ''}'
+            : '${photo.timeLabel}${photo.location.isNotEmpty ? ' · ${photo.location}' : ''}';
+        return Container(
+          key: ValueKey<String>('album_featured_single_spread_${photo.id}'),
+          decoration: BoxDecoration(
+            color: theme.paperFrameBg,
+            borderRadius: BorderRadius.circular(pack.cardRadius),
+            border: Border.all(
+              color: theme.cardBorderColor,
+              width: theme.cardBorderWidth,
+            ),
+            boxShadow: theme.opticalCardShadows(compact: true),
+          ),
+          padding: const EdgeInsets.all(14),
+          child: MediaQuery.withClampedTextScaling(
+            maxScaleFactor: 1.25,
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: <Widget>[
+                Expanded(
+                  flex: 56,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(maxHeight: featureMaxH),
+                    child: GalleryPhotoCard(
+                      photo: photo,
+                      provider: provider,
+                      theme: theme,
+                      lightweight: true,
+                      suppressShadow: true,
+                      imageAlignment: photo.smartAlignment,
+                      sourceKey: keyForPhoto(photo.id),
+                      hiddenPhotoIdListenable: hiddenSourcePhotoId,
+                      borderRadius: pack.photoRadius,
+                      aspectRatio: _aspectRatioForHint(photo.aspectHint)
+                          .clamp(0.82, 1.48),
+                      selectionMode: isSelecting,
+                      isSelected: selectedPhotoIds.contains(photo.id),
+                      badgeText: isCover ? '封面' : null,
+                      onTap: () {
+                        if (onPhotoTapWithProvider != null) {
+                          onPhotoTapWithProvider!(i, provider);
+                        } else {
+                          onPhotoTap(i);
+                        }
+                      },
+                      onLongPress: () => onPhotoLongPress(photo),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 20),
+                Expanded(
+                  flex: 44,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Row(
+                          children: <Widget>[
+                            Text(
+                              'NO.$frameIndexStr',
+                              style: ThemeTypography.numeralStyle(
+                                color: theme.accent,
+                                fontSize: 14,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                metaLine,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ThemeTypography.monoMetaStyle(
+                                  color: theme.textSecondary,
+                                  fontSize: 11.5,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 12),
+                        Text(
+                          photo.caption.isNotEmpty
+                              ? photo.caption
+                              : album.title,
+                          maxLines: 3,
+                          overflow: TextOverflow.ellipsis,
+                          style: ThemeTypography.titleStyle(
+                            color: theme.textPrimary,
+                            fontSize: 18.5,
+                            height: 1.36,
+                          ),
+                        ),
+                        if (photo.weatherTag.trim().isNotEmpty) ...<Widget>[
+                          const SizedBox(height: 10),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 4,
+                            ),
+                            decoration: BoxDecoration(
+                              color: theme.surfaceSecondary,
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: Text(
+                              photo.weatherTag,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: ThemeTypography.metaStyle(
+                                color: theme.textSecondary,
+                                fontSize: 11.2,
+                              ),
+                            ),
+                          ),
+                        ],
+                        const SizedBox(height: 16),
+                        ValueListenableBuilder<int>(
+                          valueListenable:
+                              interactionStore.photoInteractionListenableFor(
+                                photo.id,
+                              ),
+                          builder: (context, _, _) {
+                            final hearts = interactionStore.heartCountFor(photo);
+                            final notes = interactionStore.whispersFor(photo);
+                            return Wrap(
+                              spacing: 12,
+                              runSpacing: 4,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: <Widget>[
+                                Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    Icon(
+                                      hearts > 0
+                                          ? Icons.favorite_rounded
+                                          : Icons.favorite_border_rounded,
+                                      size: 14,
+                                      color: theme.accent,
+                                    ),
+                                    const SizedBox(width: 5),
+                                    Text(
+                                      hearts > 0 ? '$hearts 次心动' : '轻点看图写手记',
+                                      style: ThemeTypography.metaStyle(
+                                        color: theme.textSecondary,
+                                        fontSize: 11.8,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                if (notes.isNotEmpty)
+                                  Text(
+                                    '${notes.length} 条悄悄话',
+                                    style: ThemeTypography.metaStyle(
+                                      color: theme.accent,
+                                      fontSize: 11.8,
+                                    ),
+                                  ),
+                              ],
+                            );
+                          },
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      }
+
+      final double leftEdgePad = isTabletLandscapeSplit ? 12.0 : 28.0;
+      final double rightEdgePad = isTabletLandscapeSplit ? 16.0 : 28.0;
 
       return SliverList.builder(
         itemCount: rows.length,
         itemBuilder: (context, rowIdx) {
           final row = rows[rowIdx];
           final int? legacyIdx = row.legacyHeaderIdx;
+          final bool isFirstRow = rowIdx == 0;
+          final bool alignSplitTop = isTabletLandscapeSplit && isFirstRow;
+          final String rowStableKey =
+              'album_wide_spread_row_${photos[row.leftIdx].id}_${row.rightIdx != null ? photos[row.rightIdx!].id : 'single'}';
           return Center(
-            key: ValueKey<String>('album_wide_spread_row_$rowIdx'),
+            key: ValueKey<String>(rowStableKey),
             child: ConstrainedBox(
+              key: Key('album_wide_spread_row_$rowIdx'),
               constraints: const BoxConstraints(maxWidth: 960.0),
               child: Column(
+                key: alignSplitTop ? const Key('split_right_pane_top') : null,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: <Widget>[
                   if (row.dayHeader != null)
@@ -427,16 +689,20 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
                       theme: theme,
                       anchorKey: keyForChapter?.call(row.dayHeader!.dateKey),
                       onEditTitle: onEditChapterTitle,
-                      horizontalPadding: 28,
-                      topPadding: rowIdx == 0 ? 18 : 26,
+                      horizontalPadding: isTabletLandscapeSplit ? 12 : 28,
+                      topPadding: isFirstRow
+                          ? (isTabletLandscapeSplit ? 2.0 : 18.0)
+                          : 26.0,
                       bottomPadding: 12,
                     )
                   else if (legacyIdx != null)
                     Padding(
                       padding: EdgeInsets.fromLTRB(
-                        28,
-                        rowIdx == 0 ? 18 : 28,
-                        28,
+                        leftEdgePad,
+                        isFirstRow
+                            ? (isTabletLandscapeSplit ? 2.0 : 18.0)
+                            : 28.0,
+                        rightEdgePad,
                         12,
                       ),
                       child: _DeskChapterHeading(
@@ -447,22 +713,25 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
                         theme: theme,
                       ),
                     )
-                  else if (rowIdx == 0)
+                  else if (isFirstRow && !isTabletLandscapeSplit)
                     const SizedBox(height: 18),
                   Padding(
-                    padding: const EdgeInsets.fromLTRB(28, 4, 28, 22),
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: <Widget>[
-                        Expanded(child: buildSpreadCard(row.leftIdx)),
-                        const SizedBox(width: 20),
-                        Expanded(
-                          child: row.rightIdx != null
-                              ? buildSpreadCard(row.rightIdx!)
-                              : const SizedBox.shrink(),
-                        ),
-                      ],
+                    padding: EdgeInsets.fromLTRB(
+                      leftEdgePad,
+                      (isFirstRow && isTabletLandscapeSplit) ? 0.0 : 4.0,
+                      rightEdgePad,
+                      22.0,
                     ),
+                    child: row.rightIdx != null
+                        ? Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: <Widget>[
+                              Expanded(child: buildSpreadCard(row.leftIdx)),
+                              const SizedBox(width: 20),
+                              Expanded(child: buildSpreadCard(row.rightIdx!)),
+                            ],
+                          )
+                        : buildFeaturedSingleSpreadCard(row.leftIdx),
                   ),
                 ],
               ),
@@ -593,7 +862,13 @@ class DeskAlbumSpreadSliver extends StatelessWidget {
             selectionMode: isSelecting,
             isSelected: selectedPhotoIds.contains(photo.id),
             badgeText: isCover ? '封面' : null,
-            onTap: () => onPhotoTap(i),
+            onTap: () {
+              if (onPhotoTapWithProvider != null) {
+                onPhotoTapWithProvider!(i, provider);
+              } else {
+                onPhotoTap(i);
+              }
+            },
             onLongPress: () => onPhotoLongPress(photo),
           ),
         );

@@ -11,10 +11,12 @@ import '../services/diagnostic_log_service.dart';
 import '../services/memory_interaction_store.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
+import '../theme/app_window_spec.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
 import '../widgets/framed_photo_shell.dart';
+import '../widgets/gallery_back_button.dart';
 import '../widgets/gallery_modal_sheet.dart';
 import '../widgets/gallery_page_route.dart';
 import '../widgets/glass_toast.dart';
@@ -981,8 +983,36 @@ class _QuickTriagePageState extends State<QuickTriagePage>
         final album = widget.libraryStore.albumById(widget.albumId);
         final theme = _resolveTheme();
         final media = MediaQuery.of(context);
-        final bool compact = media.size.width <= 350 || media.size.height <= 600;
+        final spec = AppWindowSpec.of(context);
+        final bool isTablet = spec.isTabletDevice;
+        final bool isTabletLandscape = spec.useLeftNavRail;
+        final bool useSplit = spec.useCompactSplit || isTabletLandscape;
+        final bool isCompactSplit = useSplit && !isTabletLandscape;
+        final bool isCompactHeight = spec.isCompactHeight;
+        final bool compact =
+            !isTabletLandscape &&
+            (isCompactHeight ||
+                media.size.width <= 350 ||
+                media.size.height <= 600);
         final bool isFinished = _currentIndex >= _photos.length;
+        final Widget mainStage = _photos.isEmpty
+            ? _buildEmptyState(theme, compact: compact)
+            : isFinished
+            ? _buildFinishedState(theme, compact: compact)
+            : _buildCardDeckStage(
+                theme: theme,
+                compact: compact,
+                logicalScreenWidth: media.size.width,
+                devicePixelRatio: media.devicePixelRatio,
+                maxCardWidth: isTablet ? 520.0 : 460.0,
+              );
+        final double splitHPad = isTabletLandscape
+            ? spec.horizontalPadding
+            : 12.0;
+        final double compactRailWidth = math.min(
+          280.0,
+          math.max(240.0, media.size.width * 0.34),
+        );
 
         return PopScope(
           canPop: _allowSystemPop,
@@ -1002,40 +1032,110 @@ class _QuickTriagePageState extends State<QuickTriagePage>
                     child: _resolveTextureLayer(theme),
                   ),
                   SafeArea(
-                    child: Column(
-                      children: <Widget>[
-                        _buildTopBar(
-                          albumTitle: album?.title ?? '闪电筛图',
-                          theme: theme,
-                          compact: compact,
-                        ),
-                        Expanded(
-                          child: _photos.isEmpty
-                              ? _buildEmptyState(theme, compact: compact)
-                              : isFinished
-                              ? _buildFinishedState(theme, compact: compact)
-                              : _buildCardDeckStage(
-                                  theme: theme,
-                                  compact: compact,
-                                  logicalScreenWidth: media.size.width,
-                                  devicePixelRatio: media.devicePixelRatio,
+                    child: useSplit
+                        ? Center(
+                            child: ConstrainedBox(
+                              constraints: BoxConstraints(
+                                maxWidth:
+                                    isTabletLandscape &&
+                                        spec.contentMaxWidth.isFinite
+                                    ? spec.contentMaxWidth
+                                    : media.size.width,
+                              ),
+                              child: Column(
+                                children: <Widget>[
+                                  _buildTopBar(
+                                    albumTitle: album?.title ?? '闪电筛图',
+                                    theme: theme,
+                                    compact: isCompactSplit || isCompactHeight,
+                                    horizontalPadding: splitHPad,
+                                  ),
+                                  Expanded(
+                                    child: Padding(
+                                      padding: EdgeInsets.fromLTRB(
+                                        splitHPad,
+                                        isCompactHeight ? 2 : 6,
+                                        splitHPad,
+                                        isCompactHeight ? 8 : 16,
+                                      ),
+                                      child: Row(
+                                        key: const Key(
+                                          'triage_tablet_landscape_split',
+                                        ),
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.stretch,
+                                        children: <Widget>[
+                                          Expanded(
+                                            flex: isCompactSplit ? 1 : 62,
+                                            child: mainStage,
+                                          ),
+                                          SizedBox(
+                                            width: isCompactSplit ? 12 : 20,
+                                          ),
+                                          if (isCompactSplit)
+                                            SizedBox(
+                                              width: compactRailWidth,
+                                              child: _buildTabletSideConsole(
+                                                theme: theme,
+                                                isFinished: isFinished,
+                                                compact: true,
+                                              ),
+                                            )
+                                          else
+                                            Expanded(
+                                              flex: 38,
+                                              child: _buildTabletSideConsole(
+                                                theme: theme,
+                                                isFinished: isFinished,
+                                                compact: false,
+                                              ),
+                                            ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          )
+                        : Column(
+                            children: <Widget>[
+                              _buildTopBar(
+                                albumTitle: album?.title ?? '闪电筛图',
+                                theme: theme,
+                                compact: compact,
+                                horizontalPadding: isTablet
+                                    ? spec.horizontalPadding
+                                    : null,
+                              ),
+                              Expanded(child: mainStage),
+                              if (_photos.isNotEmpty && !isFinished)
+                                SizedBox(
+                                  height: compact ? 36 : 42,
+                                  child: _similarCandidate != null
+                                      ? _buildCompareCapsule(
+                                          theme,
+                                          compact: compact,
+                                        )
+                                      : null,
                                 ),
-                        ),
-                        if (_photos.isNotEmpty && !isFinished)
-                          SizedBox(
-                            height: compact ? 36 : 42,
-                            child: _similarCandidate != null
-                                ? _buildCompareCapsule(theme, compact: compact)
-                                : null,
+                              if (_photos.isNotEmpty)
+                                Center(
+                                  child: ConstrainedBox(
+                                    constraints: BoxConstraints(
+                                      maxWidth: isTablet
+                                          ? 540.0
+                                          : double.infinity,
+                                    ),
+                                    child: _buildActionDock(
+                                      theme: theme,
+                                      compact: compact,
+                                      isFinished: isFinished,
+                                    ),
+                                  ),
+                                ),
+                            ],
                           ),
-                        if (_photos.isNotEmpty)
-                          _buildActionDock(
-                            theme: theme,
-                            compact: compact,
-                            isFinished: isFinished,
-                          ),
-                      ],
-                    ),
                   ),
                 ],
               ),
@@ -1046,10 +1146,243 @@ class _QuickTriagePageState extends State<QuickTriagePage>
     );
   }
 
+  Widget _buildTabletSideConsole({
+    required AdaptivePhotoTheme theme,
+    required bool isFinished,
+    bool compact = false,
+  }) {
+    final int total = _effectiveTotal;
+    final int reviewed = _reviewedCount;
+    final double progress = total > 0 ? (reviewed / total).clamp(0.0, 1.0) : 0.0;
+    final int pendingCount = _pendingDeleteIds.length;
+    final bool canUndo = _undoStack.isNotEmpty;
+    final bool hasPhotos = _photos.isNotEmpty;
+
+    Widget statTile({
+      required String label,
+      required int count,
+      required Color accentColor,
+      VoidCallback? onTap,
+    }) {
+      final Widget tile = Container(
+        padding: EdgeInsets.symmetric(
+          horizontal: compact ? 8 : 10,
+          vertical: compact ? 7 : 11,
+        ),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(14),
+          color: theme.surfaceSecondary,
+          border: Border.all(
+            color: theme.cardBorderColor,
+            width: theme.cardBorderWidth,
+          ),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Text(
+              '$count',
+              style: ThemeTypography.displayNumeralStyle(
+                color: accentColor,
+                fontSize: compact ? 18 : 22,
+              ),
+            ),
+            const SizedBox(height: 2),
+            Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: ThemeTypography.metaStyle(
+                color: theme.textSecondary,
+                fontSize: compact ? 10.5 : 11.2,
+              ),
+            ),
+          ],
+        ),
+      );
+      if (onTap == null) return tile;
+      return SpringPressable(
+        onTap: onTap,
+        borderRadius: 14,
+        rippleColor: accentColor,
+        child: tile,
+      );
+    }
+
+    return Center(
+      child: SingleChildScrollView(
+        physics: const BouncingScrollPhysics(
+          parent: AlwaysScrollableScrollPhysics(),
+        ),
+        child: OpticalSurfaceCard(
+          key: const Key('triage_tablet_side_console'),
+          theme: theme,
+          color: theme.cardSurfaceBg,
+          borderRadius: compact ? 18 : 22,
+          elevation: 0.85,
+          padding: EdgeInsets.all(compact ? 12 : 20),
+          child: MediaQuery.withClampedTextScaling(
+            maxScaleFactor: 1.15,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: Text(
+                        '筛选进度',
+                        style: ThemeTypography.sectionHeadingStyle(
+                          color: theme.textPrimary,
+                          fontSize: compact ? 13.5 : 15,
+                        ),
+                      ),
+                    ),
+                    Text(
+                      '$reviewed / $total',
+                      style: ThemeTypography.monoMetaStyle(
+                        color: theme.accent,
+                        fontSize: compact ? 11.5 : 12.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+                SizedBox(height: compact ? 6 : 10),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(999),
+                  child: Container(
+                    height: 6,
+                    color: theme.surfaceSecondary,
+                    alignment: Alignment.centerLeft,
+                    child: FractionallySizedBox(
+                      widthFactor: progress,
+                      child: Container(color: theme.accent),
+                    ),
+                  ),
+                ),
+                SizedBox(height: compact ? 10 : 16),
+                Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: statTile(
+                        label: '已保留',
+                        count: _keptCount,
+                        accentColor: theme.accent,
+                      ),
+                    ),
+                    SizedBox(width: compact ? 6 : 8),
+                    Expanded(
+                      child: statTile(
+                        label: '心动',
+                        count: _heartedCount,
+                        accentColor: theme.accent,
+                      ),
+                    ),
+                    SizedBox(width: compact ? 6 : 8),
+                    Expanded(
+                      child: statTile(
+                        label: '待删',
+                        count: pendingCount,
+                        accentColor: pendingCount > 0
+                            ? theme.dangerColor
+                            : theme.textSecondary,
+                        onTap: pendingCount > 0
+                            ? () => unawaited(_showExitConfirmSheet())
+                            : null,
+                      ),
+                    ),
+                  ],
+                ),
+                if (hasPhotos && !isFinished && _similarCandidate != null) ...<Widget>[
+                  SizedBox(height: compact ? 8 : 14),
+                  _buildCompareCapsule(theme, compact: compact),
+                ],
+                if (hasPhotos) ...<Widget>[
+                  SizedBox(height: compact ? 10 : 16),
+                  Row(
+                    children: <Widget>[
+                      Expanded(
+                        child: _buildDockButton(
+                          key: const Key('triage_delete_btn'),
+                          icon: Icons.delete_outline_rounded,
+                          label: '待删',
+                          color: theme.dangerColor,
+                          enabled: !isFinished,
+                          theme: theme,
+                          compact: compact,
+                          onTap: () => _triggerAction(_TriageAction.delete),
+                        ),
+                      ),
+                      SizedBox(width: compact ? 6 : 10),
+                      Expanded(
+                        child: _buildDockButton(
+                          key: const Key('triage_keep_btn'),
+                          icon: Icons.check_rounded,
+                          label: '保留',
+                          color: theme.accent,
+                          enabled: !isFinished,
+                          theme: theme,
+                          compact: compact,
+                          onTap: () => _triggerAction(_TriageAction.keep),
+                        ),
+                      ),
+                    ],
+                  ),
+                  SizedBox(height: compact ? 6 : 10),
+                  Row(
+                    children: <Widget>[
+                      Expanded(
+                        child: _buildDockButton(
+                          key: const Key('triage_undo_btn'),
+                          icon: Icons.undo_rounded,
+                          label: '撤回',
+                          color: theme.textPrimary,
+                          enabled: canUndo,
+                          theme: theme,
+                          compact: compact,
+                          onTap: _handleUndo,
+                        ),
+                      ),
+                      SizedBox(width: compact ? 6 : 10),
+                      Expanded(
+                        child: _buildDockButton(
+                          key: const Key('triage_heart_btn'),
+                          icon: Icons.favorite_rounded,
+                          label: '心动',
+                          color: theme.accent,
+                          enabled: !isFinished,
+                          theme: theme,
+                          compact: compact,
+                          onTap: () => _triggerAction(_TriageAction.heart),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+                SizedBox(height: compact ? 8 : 14),
+                Text(
+                  '右滑保留 · 左滑待删 · 上滑点亮心动',
+                  textAlign: TextAlign.center,
+                  style: ThemeTypography.metaStyle(
+                    color: theme.textSecondary,
+                    fontSize: compact ? 10.5 : 11.4,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildTopBar({
     required String albumTitle,
     required AdaptivePhotoTheme theme,
     required bool compact,
+    double? horizontalPadding,
   }) {
     final int total = _effectiveTotal;
     final int currentDisplay = total == 0
@@ -1062,36 +1395,11 @@ class _QuickTriagePageState extends State<QuickTriagePage>
         _cachedCloseCompact == compact) {
       closeBtn = _cachedCloseButton!;
     } else {
-      closeBtn = Semantics(
-        button: true,
-        label: '退出闪电筛图',
-        child: SpringPressable(
-          key: const Key('triage_close_btn'),
-          onTap: () => unawaited(_handleAttemptExit()),
-          borderRadius: 999,
-          rippleColor: theme.accent,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(
-              minWidth: 48,
-              minHeight: 48,
-            ),
-            child: Center(
-              widthFactor: 1.0,
-              heightFactor: 1.0,
-              child: _buildPureSurface(
-                theme: theme,
-                borderRadius: 999,
-                fillColor: theme.glassFillElevated,
-                padding: EdgeInsets.all(compact ? 7 : 8.5),
-                child: Icon(
-                  Icons.close_rounded,
-                  size: compact ? 17 : 19,
-                  color: theme.textPrimary,
-                ),
-              ),
-            ),
-          ),
-        ),
+      closeBtn = GalleryBackButton(
+        key: const Key('triage_close_btn'),
+        theme: theme,
+        tooltip: '退出闪电筛图',
+        onTap: () => unawaited(_handleAttemptExit()),
       );
       _cachedCloseTheme = theme;
       _cachedCloseCompact = compact;
@@ -1120,13 +1428,14 @@ class _QuickTriagePageState extends State<QuickTriagePage>
       _cachedTitleWidget = titleWidget;
     }
 
+    final double resolvedHPad = horizontalPadding ?? (compact ? 10 : 16);
     return MediaQuery.withClampedTextScaling(
       maxScaleFactor: 1.15,
       child: Padding(
         padding: EdgeInsets.fromLTRB(
-          compact ? 10 : 16,
+          resolvedHPad,
           compact ? 4 : 8,
-          compact ? 10 : 16,
+          resolvedHPad,
           compact ? 4 : 6,
         ),
         child: Row(
@@ -1219,6 +1528,7 @@ class _QuickTriagePageState extends State<QuickTriagePage>
     required bool compact,
     required double logicalScreenWidth,
     required double devicePixelRatio,
+    double maxCardWidth = 460.0,
   }) {
     // 收集最多 3 张可见卡片（顶层 + 后方 2 张有效照片，统一复用 _nextActiveIndex）
     final visibleIndices = <int>[];
@@ -1232,25 +1542,29 @@ class _QuickTriagePageState extends State<QuickTriagePage>
     }
 
     return Padding(
+      key: const Key('triage_photo_stage'),
       padding: EdgeInsets.fromLTRB(
-        compact ? 14 : 20,
-        compact ? 4 : 8,
-        compact ? 14 : 20,
-        compact ? 4 : 8,
+        compact ? 8 : 20,
+        compact ? 2 : 8,
+        compact ? 8 : 20,
+        compact ? 2 : 8,
       ),
       child: LayoutBuilder(
         builder: (context, constraints) {
           final double maxW = constraints.maxWidth.isFinite
               ? constraints.maxWidth
-              : logicalScreenWidth - (compact ? 28 : 40);
+              : logicalScreenWidth - (compact ? 16 : 40);
           final double maxH = constraints.maxHeight.isFinite
               ? constraints.maxHeight
               : 420.0;
-          final double cardWidth = math.min(maxW, 460.0);
-          final double footerReserve = compact ? 64.0 : 78.0;
-          final double stackReserve = compact ? 16.0 : 24.0;
-          final double photoHeight = (maxH - footerReserve - stackReserve)
-              .clamp(110.0, 560.0);
+          final double cardWidth = math.min(maxW, maxCardWidth);
+          final double cardMetaH = compact ? 72.0 : 90.0;
+          final double stackReserve = compact ? 12.0 : 24.0;
+          final double availPhotoH = math.max(
+            80.0,
+            maxH - cardMetaH - stackReserve,
+          );
+          final double photoHeight = math.min(560.0, availPhotoH);
 
           return Stack(
             alignment: Alignment.center,
@@ -1264,7 +1578,7 @@ class _QuickTriagePageState extends State<QuickTriagePage>
                     photoHeight: photoHeight,
                     theme: theme,
                     compact: compact,
-                    logicalScreenWidth: logicalScreenWidth,
+                    logicalScreenWidth: cardWidth,
                     devicePixelRatio: devicePixelRatio,
                   )
                 else
@@ -1275,7 +1589,7 @@ class _QuickTriagePageState extends State<QuickTriagePage>
                     photoHeight: photoHeight,
                     theme: theme,
                     compact: compact,
-                    logicalScreenWidth: logicalScreenWidth,
+                    logicalScreenWidth: cardWidth,
                     devicePixelRatio: devicePixelRatio,
                   ),
             ],
@@ -1296,7 +1610,7 @@ class _QuickTriagePageState extends State<QuickTriagePage>
     required double devicePixelRatio,
   }) {
     final double scale = 1.0 - depth * 0.045;
-    final double dy = depth * (compact ? 8.0 : 12.0);
+    final double dy = depth * (compact ? 6.0 : 12.0);
     final String cacheKey =
         '${photo.id}|${cardWidth.round()}|${photoHeight.round()}|$compact|${theme.pack.id.name}';
     Widget? cachedSurface = _bgCardCache[cacheKey];
@@ -1888,7 +2202,7 @@ class _QuickTriagePageState extends State<QuickTriagePage>
       label: label,
       child: SpringPressable(
         key: key,
-        onTap: enabled ? onTap : () {},
+        onTap: enabled ? onTap : null,
         borderRadius: 999,
         rippleColor: color,
         child: ConstrainedBox(
@@ -1932,56 +2246,67 @@ class _QuickTriagePageState extends State<QuickTriagePage>
 
   Widget _buildEmptyState(AdaptivePhotoTheme theme, {required bool compact}) {
     return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: _buildPureSurface(
-          theme: theme,
-          borderRadius: 24,
-          fillColor: theme.paperFrameBg,
-          padding: const EdgeInsets.all(24),
-          useOpticalCard: true,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              Icon(
-                Icons.photo_library_outlined,
-                size: 36,
-                color: theme.accent,
-              ),
-              const SizedBox(height: 12),
-              Text(
-                '这本相册还没有可筛选的照片',
-                textAlign: TextAlign.center,
-                style: ThemeTypography.sectionHeadingStyle(
-                  color: theme.textPrimary,
-                  fontSize: compact ? 15 : 16,
-                ),
-              ),
-              const SizedBox(height: 16),
-              SpringPressable(
-                onTap: _exitSilently,
-                borderRadius: 999,
-                rippleColor: theme.accent,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 20,
-                    vertical: 10,
-                  ),
+      child: SingleChildScrollView(
+        padding: EdgeInsets.all(compact ? 16 : 24),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 400),
+          child: _buildPureSurface(
+            theme: theme,
+            borderRadius: 24,
+            fillColor: theme.paperFrameBg,
+            padding: EdgeInsets.all(compact ? 18 : 24),
+            useOpticalCard: true,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Container(
+                  width: 52,
+                  height: 52,
                   decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(999),
-                    color: theme.pack.controlActiveBg,
+                    shape: BoxShape.circle,
+                    color: theme.accent.withValues(alpha: 0.14),
                   ),
-                  child: Text(
-                    '返回相册',
-                    style: ThemeTypography.metaStyle(
-                      fontSize: 13,
-                      color: theme.pack.controlActiveFg,
-                      fontWeight: FontWeight.w600,
+                  child: Icon(
+                    Icons.photo_library_outlined,
+                    size: 26,
+                    color: theme.accent,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  '这本相册还没有可筛选的照片',
+                  textAlign: TextAlign.center,
+                  style: ThemeTypography.sectionHeadingStyle(
+                    color: theme.textPrimary,
+                    fontSize: compact ? 15 : 16,
+                  ),
+                ),
+                const SizedBox(height: 16),
+                SpringPressable(
+                  onTap: _exitSilently,
+                  borderRadius: 999,
+                  rippleColor: theme.accent,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 20,
+                      vertical: 10,
+                    ),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(999),
+                      color: theme.pack.controlActiveBg,
+                    ),
+                    child: Text(
+                      '返回相册',
+                      style: ThemeTypography.metaStyle(
+                        fontSize: 13,
+                        color: theme.pack.controlActiveFg,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -2060,7 +2385,7 @@ class _QuickTriagePageState extends State<QuickTriagePage>
                     style: ThemeTypography.metaStyle(
                       fontSize: 13,
                       color: pendingCount > 0
-                          ? theme.pack.onAccent
+                          ? theme.onDanger
                           : theme.pack.controlActiveFg,
                       fontWeight: FontWeight.w600,
                     ),

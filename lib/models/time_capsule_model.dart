@@ -121,6 +121,7 @@ class TimeCapsuleEntry {
     this.isFromPartner = false,
     this.linkedAnniversaryTitle,
     this.voiceNote,
+    this.sealedCiphertextB64,
   });
 
   final String id;
@@ -137,10 +138,15 @@ class TimeCapsuleEntry {
   final String? linkedAnniversaryTitle;
   final VoiceNoteAttachment? voiceNote;
 
+  /// V11.2 未启封远程伴侣胶囊的密文封装（启封前绝不将明文 `body` 落盘，启封瞬间才解密还原）。
+  final String? sealedCiphertextB64;
+
   bool get isSealed => status == TimeCapsuleStatus.sealed;
   bool get isOpened => status != TimeCapsuleStatus.sealed;
   bool get isOpenedEarly => status == TimeCapsuleStatus.openedEarly;
   bool get hasVoiceNote => voiceNote != null;
+  bool get hasSealedCiphertext =>
+      sealedCiphertextB64 != null && sealedCiphertextB64!.trim().isNotEmpty;
 
   DateTime get createdAt => DateTime.fromMillisecondsSinceEpoch(createdAtMs);
   DateTime get unlockAt => DateTime.fromMillisecondsSinceEpoch(unlockAtMs);
@@ -258,10 +264,15 @@ class TimeCapsuleEntry {
     bool clearLinkedAnniversary = false,
     VoiceNoteAttachment? voiceNote,
     bool clearVoiceNote = false,
+    String? sealedCiphertextB64,
+    bool clearSealedCiphertext = false,
   }) {
     final nextLinked = clearLinkedAnniversary
         ? null
         : (linkedAnniversaryTitle ?? this.linkedAnniversaryTitle);
+    final nextSealed = clearSealedCiphertext
+        ? null
+        : (sealedCiphertextB64 ?? this.sealedCiphertextB64);
     return TimeCapsuleEntry(
       id: id ?? this.id,
       title: title ?? this.title,
@@ -280,6 +291,9 @@ class TimeCapsuleEntry {
           ? null
           : nextLinked?.trim(),
       voiceNote: clearVoiceNote ? null : (voiceNote ?? this.voiceNote),
+      sealedCiphertextB64: nextSealed?.trim().isEmpty == true
+          ? null
+          : nextSealed?.trim(),
     );
   }
 
@@ -299,6 +313,8 @@ class TimeCapsuleEntry {
         linkedAnniversaryTitle!.trim().isNotEmpty)
       'linkedAnniversaryTitle': linkedAnniversaryTitle!.trim(),
     if (voiceNote != null) 'voiceNote': voiceNote!.toJson(),
+    if (sealedCiphertextB64 != null && sealedCiphertextB64!.trim().isNotEmpty)
+      'sealedCiphertextB64': sealedCiphertextB64!.trim(),
   };
 
   static TimeCapsuleEntry? fromJson(Object? raw) {
@@ -353,6 +369,10 @@ class TimeCapsuleEntry {
           ? linked
           : null,
       voiceNote: VoiceNoteAttachment.fromJson(raw['voiceNote']),
+      sealedCiphertextB64: () {
+        final s = raw['sealedCiphertextB64']?.toString().trim();
+        return (s != null && s.isNotEmpty) ? s : null;
+      }(),
     );
   }
 
@@ -361,7 +381,10 @@ class TimeCapsuleEntry {
     return lower.contains('/private_vault/') ||
         lower.contains('/vault_media/') ||
         lower.contains('/vault_thumbs/') ||
-        lower.endsWith('.wyv');
+        lower.contains('/vault_staging/') ||
+        lower.contains('/restore_tx/') ||
+        lower.endsWith('.wyv') ||
+        lower.endsWith('.wyvm');
   }
 
   @override
@@ -380,7 +403,8 @@ class TimeCapsuleEntry {
             other.openedAtMs == openedAtMs &&
             other.isFromPartner == isFromPartner &&
             other.linkedAnniversaryTitle == linkedAnniversaryTitle &&
-            other.voiceNote == voiceNote;
+            other.voiceNote == voiceNote &&
+            other.sealedCiphertextB64 == sealedCiphertextB64;
   }
 
   @override
@@ -398,5 +422,6 @@ class TimeCapsuleEntry {
     isFromPartner,
     linkedAnniversaryTitle,
     voiceNote,
+    sealedCiphertextB64,
   );
 }

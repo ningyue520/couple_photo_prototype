@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -11,10 +12,12 @@ import '../services/media_import_service.dart';
 import '../services/offline_vision_service.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
+import '../theme/app_window_spec.dart';
 import '../theme/theme_typography.dart';
 import '../widgets/album_action_sheets.dart';
 import '../widgets/create_album_sheet.dart';
 import '../widgets/detent_pinch_zoom_stage.dart';
+import '../widgets/gallery_back_button.dart';
 import '../widgets/gallery_modal_sheet.dart';
 import '../widgets/gallery_page_route.dart';
 import '../widgets/glass_toast.dart';
@@ -502,28 +505,39 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
     V3HapticsBridge.trigger('light_tap');
     final albums = widget.libraryStore.albums;
     final pack = widget.theme.pack;
+    bool popped = false;
     final chosenId = await showGalleryModalSheet<String>(
       context: context,
       theme: widget.theme,
       sheetKey: const Key('today_scan_target_album_sheet'),
       title: '选择收录目标相册',
-      trailing: SpringPressable(
-        key: const Key('today_scan_create_album_btn'),
-        onTap: () => Navigator.of(context).pop('__create__'),
-        borderRadius: 999,
-        rippleColor: pack.accent,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-          decoration: BoxDecoration(
-            color: pack.surfaceSecondary,
-            borderRadius: BorderRadius.circular(999),
-          ),
-          child: Text(
-            '+ 新建相册',
-            style: ThemeTypography.metaStyle(
-              color: pack.accent,
-              fontSize: 12.5,
-              fontWeight: FontWeight.w600,
+      trailing: Builder(
+        builder: (modalCtx) => SpringPressable(
+          key: const Key('today_scan_create_album_btn'),
+          onTap: () {
+            if (popped) return;
+            if (ModalRoute.of(modalCtx)?.isCurrent == true) {
+              popped = true;
+              Navigator.of(modalCtx).pop('__create__');
+            }
+          },
+          borderRadius: 999,
+          rippleColor: pack.accent,
+          child: Container(
+            constraints: const BoxConstraints(minHeight: 36),
+            alignment: Alignment.center,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            decoration: BoxDecoration(
+              color: pack.surfaceSecondary,
+              borderRadius: BorderRadius.circular(999),
+            ),
+            child: Text(
+              '+ 新建相册',
+              style: ThemeTypography.metaStyle(
+                color: pack.accent,
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+              ),
             ),
           ),
         ),
@@ -554,7 +568,13 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
                     final selected =
                         album.albumId == _resolvedTargetAlbum?.albumId;
                     return InkWell(
-                      onTap: () => Navigator.of(sheetCtx).pop(album.albumId),
+                      onTap: () {
+                        if (popped) return;
+                        if (ModalRoute.of(sheetCtx)?.isCurrent == true) {
+                          popped = true;
+                          Navigator.of(sheetCtx).pop(album.albumId);
+                        }
+                      },
                       borderRadius: BorderRadius.circular(12),
                       child: Padding(
                         padding: const EdgeInsets.symmetric(vertical: 12),
@@ -734,8 +754,10 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
   @override
   Widget build(BuildContext context) {
     final pack = widget.theme.pack;
+    final spec = AppWindowSpec.of(context);
     final canRead = _permissionStatus?.canReadMedia == true;
     final isLimited = _permissionStatus == LocalGalleryPermissionStatus.limited;
+    final bool compactScrollChrome = spec.isCompactHeight;
 
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: SystemUiOverlayStyle(
@@ -755,17 +777,29 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
               Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: <Widget>[
-                  _buildHeader(),
-                  if (isLimited) _buildLimitedBanner(),
-                  if (canRead) _buildRangeControls(),
-                  if (canRead && _scanningVision) _buildVisionProgressBar(),
-                  if (canRead && _assets.isNotEmpty) _buildCategoryBar(),
-                  if (canRead && _visibleAssets.isNotEmpty)
-                    _buildBatchSelectRow(),
-                  Expanded(
-                    child: _buildBody(canRead: canRead),
-                  ),
-                  if (canRead) _buildBottomBar(),
+                  _buildHeader(spec, compactBar: compactScrollChrome),
+                  if (!compactScrollChrome) ...<Widget>[
+                    if (isLimited) _buildLimitedBanner(spec),
+                    if (canRead) _buildRangeControls(spec),
+                    if (canRead && _scanningVision)
+                      _buildVisionProgressBar(spec),
+                    if (canRead && _assets.isNotEmpty) _buildCategoryBar(spec),
+                    if (canRead && _visibleAssets.isNotEmpty)
+                      _buildBatchSelectRow(spec),
+                    Expanded(
+                      child: _buildBody(spec, canRead: canRead),
+                    ),
+                  ] else
+                    // 矮横屏仅吸顶极简顶栏（约 48dp）与底部确认条，其余控制条并入 CustomScrollView 随网格滚走
+                    Expanded(
+                      child: _buildCompactScrollBody(
+                        spec,
+                        canRead: canRead,
+                        isLimited: isLimited,
+                      ),
+                    ),
+                  if (canRead)
+                    _buildBottomBar(spec, compactBar: compactScrollChrome),
                 ],
               ),
               if (_importing) _buildImportingOverlay(),
@@ -776,9 +810,15 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
     );
   }
 
-  Widget _buildHeader() {
+  Widget _buildHeader(AppWindowSpec spec, {bool compactBar = false}) {
+    final bool isTablet = spec.isTabletDevice;
     return Container(
-      padding: const EdgeInsets.fromLTRB(8, 6, 12, 8),
+      padding: EdgeInsets.fromLTRB(
+        isTablet ? spec.horizontalPadding - 5 : 8,
+        compactBar ? 0 : 6,
+        isTablet ? spec.horizontalPadding : 12,
+        compactBar ? 0 : 8,
+      ),
       decoration: BoxDecoration(
         color: widget.theme.canvasBase,
         border: Border(
@@ -787,42 +827,53 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
       ),
       child: Row(
         children: <Widget>[
-          IconButton(
+          GalleryBackButton(
             key: const Key('today_scan_close_btn'),
-            tooltip: '关闭',
-            onPressed: _importing ? null : () => Navigator.of(context).pop(),
-            icon: Icon(
-              Icons.close_rounded,
-              color: widget.theme.textPrimary,
-              size: 22,
-            ),
+            theme: widget.theme,
+            tooltip: '返回',
+            onTap: () {
+              if (_importing) return;
+              Navigator.of(context).pop();
+            },
           ),
+          const SizedBox(width: 4),
           Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                Text(
-                  '扫描今日拍摄',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.sectionHeadingStyle(
-                    color: widget.theme.textPrimary,
-                    fontSize: 16.5,
-                    fontWeight: FontWeight.w600,
+            child: compactBar
+                ? Text(
+                    '扫描今日拍摄',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.sectionHeadingStyle(
+                      color: widget.theme.textPrimary,
+                      fontSize: 15.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  )
+                : Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Text(
+                        '扫描今日拍摄',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: ThemeTypography.sectionHeadingStyle(
+                          color: widget.theme.textPrimary,
+                          fontSize: 16.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      Text(
+                        '100% 本机端侧离线智能分类 · 照片绝不上传',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: ThemeTypography.metaStyle(
+                          color: widget.theme.textSecondary,
+                          fontSize: 11,
+                        ),
+                      ),
+                    ],
                   ),
-                ),
-                Text(
-                  '100% 本机端侧离线智能分类 · 照片绝不上传',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.metaStyle(
-                    color: widget.theme.textSecondary,
-                    fontSize: 11,
-                  ),
-                ),
-              ],
-            ),
           ),
           TextButton(
             key: const Key('today_scan_system_fallback_btn'),
@@ -846,10 +897,11 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
     );
   }
 
-  Widget _buildLimitedBanner() {
+  Widget _buildLimitedBanner(AppWindowSpec spec) {
+    final double hPad = spec.isTabletDevice ? spec.horizontalPadding : 12.0;
     return Container(
       key: const Key('today_scan_limited_banner'),
-      margin: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+      margin: EdgeInsets.fromLTRB(hPad, 8, hPad, 0),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       decoration: BoxDecoration(
         color: widget.theme.surfaceSecondary,
@@ -892,9 +944,10 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
     );
   }
 
-  Widget _buildRangeControls() {
+  Widget _buildRangeControls(AppWindowSpec spec) {
+    final double hPad = spec.isTabletDevice ? spec.horizontalPadding : 12.0;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
+      padding: EdgeInsets.fromLTRB(hPad, 10, hPad, 6),
       child: SingleChildScrollView(
         scrollDirection: Axis.horizontal,
         child: Row(
@@ -939,11 +992,12 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
     );
   }
 
-  Widget _buildVisionProgressBar() {
+  Widget _buildVisionProgressBar(AppWindowSpec spec) {
     final total = _assets.length;
+    final double hPad = spec.isTabletDevice ? spec.horizontalPadding : 12.0;
     return Container(
       key: const Key('today_scan_vision_progress'),
-      margin: const EdgeInsets.fromLTRB(12, 4, 12, 4),
+      margin: EdgeInsets.fromLTRB(hPad, 4, hPad, 4),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       decoration: BoxDecoration(
         color: widget.theme.paperFrameBg,
@@ -994,10 +1048,11 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
     );
   }
 
-  Widget _buildCategoryBar() {
+  Widget _buildCategoryBar(AppWindowSpec spec) {
     final tabs = _buildCategoryTabs();
+    final double hPad = spec.isTabletDevice ? spec.horizontalPadding : 12.0;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 4, 12, 6),
+      padding: EdgeInsets.fromLTRB(hPad, 4, hPad, 6),
       child: SingleChildScrollView(
         scrollDirection: Axis.horizontal,
         child: Row(
@@ -1006,7 +1061,7 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
               if (i > 0) const SizedBox(width: 8),
               _pillChip(
                 chipKey: ValueKey<String>('today_scan_cat_${tabs[i].key}'),
-                label: '${tabs[i].label} (${tabs[i].count})',
+                label: '${tabs[i].label} ${tabs[i].count}',
                 selected: _activeCategoryKey == tabs[i].key,
                 onTap: () {
                   V3HapticsBridge.trigger('light_tap');
@@ -1020,13 +1075,19 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
     );
   }
 
-  Widget _buildBatchSelectRow() {
+  Widget _buildBatchSelectRow(AppWindowSpec spec) {
     final visible = _visibleAssets;
     final allSelected =
         visible.isNotEmpty &&
         visible.every((asset) => _selectedAssetsById.containsKey(asset.id));
+    final double hPad = spec.isTabletDevice ? spec.horizontalPadding : 14.0;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 2, 12, 6),
+      padding: EdgeInsets.fromLTRB(
+        hPad,
+        2,
+        spec.isTabletDevice ? hPad : 12.0,
+        6,
+      ),
       child: Row(
         children: <Widget>[
           Expanded(
@@ -1065,7 +1126,396 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
     );
   }
 
-  Widget _buildBody({required bool canRead}) {
+  Widget _buildCompactScrollBody(
+    AppWindowSpec spec, {
+    required bool canRead,
+    required bool isLimited,
+  }) {
+    final List<Widget> headerSlivers = <Widget>[
+      if (isLimited) SliverToBoxAdapter(child: _buildLimitedBanner(spec)),
+      if (canRead) SliverToBoxAdapter(child: _buildRangeControls(spec)),
+      if (canRead && _scanningVision)
+        SliverToBoxAdapter(child: _buildVisionProgressBar(spec)),
+      if (canRead && _assets.isNotEmpty)
+        SliverToBoxAdapter(child: _buildCategoryBar(spec)),
+      if (canRead && _visibleAssets.isNotEmpty)
+        SliverToBoxAdapter(child: _buildBatchSelectRow(spec)),
+    ];
+
+    if (_checkingPermission || _loadingRange) {
+      return CustomScrollView(
+        physics: const BouncingScrollPhysics(
+          parent: AlwaysScrollableScrollPhysics(),
+        ),
+        slivers: <Widget>[
+          ...headerSlivers,
+          SliverFillRemaining(
+            hasScrollBody: false,
+            child: Center(
+              child: SizedBox(
+                width: 24,
+                height: 24,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: widget.theme.accent,
+                ),
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+
+    if (!canRead) {
+      return CustomScrollView(
+        physics: const BouncingScrollPhysics(
+          parent: AlwaysScrollableScrollPhysics(),
+        ),
+        slivers: <Widget>[
+          ...headerSlivers,
+          SliverFillRemaining(
+            hasScrollBody: false,
+            child: _buildPermissionGuide(),
+          ),
+        ],
+      );
+    }
+
+    final visible = _visibleAssets;
+    if (visible.isEmpty) {
+      return CustomScrollView(
+        physics: const BouncingScrollPhysics(
+          parent: AlwaysScrollableScrollPhysics(),
+        ),
+        slivers: <Widget>[
+          ...headerSlivers,
+          SliverFillRemaining(
+            hasScrollBody: false,
+            child: _buildEmptyStateWidget(),
+          ),
+        ],
+      );
+    }
+
+    final bool isTablet = spec.isTabletDevice;
+    final double gridHPad = isTablet ? spec.horizontalPadding : 6.0;
+    final double gridSpacing = isTablet ? 6.0 : 4.0;
+    final orderedVisibleIds = visible.map((e) => e.id).toList(growable: false);
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final double availW = math.max(
+          160.0,
+          constraints.maxWidth - gridHPad * 2,
+        );
+        final int crossAxisCount = spec.gridColumnsForWidth(
+          availW,
+          targetTileWidth: isTablet ? 156.0 : 144.0,
+          minCols: 3,
+          maxCols: isTablet ? 7 : 6,
+        );
+        return GridDragSelectRegion(
+          controller: _dragSelectController,
+          enabled: !_importing,
+          orderedItemKeys: orderedVisibleIds,
+          isSelected: (id) => _selectedAssetsById.containsKey(id),
+          onApplySelection: _applyDragSelection,
+          scrollController: _gridScrollController,
+          child: CustomScrollView(
+            key: const Key('today_scan_media_grid'),
+            controller: _gridScrollController,
+            physics: LockableBouncingScrollPhysics(
+              lockedListenable: _dragSelectController.isDraggingListenable,
+            ),
+            slivers: <Widget>[
+              ...headerSlivers,
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(
+                  gridHPad,
+                  isTablet ? 4 : 2,
+                  gridHPad,
+                  16,
+                ),
+                sliver: SliverGrid(
+                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: crossAxisCount,
+                    mainAxisSpacing: gridSpacing,
+                    crossAxisSpacing: gridSpacing,
+                  ),
+                  delegate: SliverChildBuilderDelegate(
+                    (context, index) => _buildAssetGridTile(
+                      visible[index],
+                      index: index,
+                    ),
+                    childCount: visible.length,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildPermissionGuide() {
+    final isPerm =
+        _permissionStatus == LocalGalleryPermissionStatus.permanentlyDenied;
+    return Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(20),
+        child: Container(
+          key: const Key('today_scan_permission_guide'),
+          constraints: const BoxConstraints(maxWidth: 360),
+          padding: const EdgeInsets.all(22),
+          decoration: BoxDecoration(
+            color: widget.theme.paperFrameBg,
+            borderRadius: BorderRadius.circular(22),
+            border: Border.all(
+              color: widget.theme.cardBorderColor,
+              width: 0.6,
+            ),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(
+                Icons.auto_awesome_outlined,
+                size: 36,
+                color: widget.theme.accent,
+              ),
+              const SizedBox(height: 12),
+              Text(
+                '需要相册读取权限以扫描今日拍摄',
+                textAlign: TextAlign.center,
+                style: ThemeTypography.sectionHeadingStyle(
+                  color: widget.theme.textPrimary,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                '授权后将 100% 在手机本地离线归类今天拍的照片，绝不联网上传；也可直接改用系统照片选择器。',
+                textAlign: TextAlign.center,
+                style: ThemeTypography.bodyStyle(
+                  color: widget.theme.textSecondary,
+                  fontSize: 13,
+                  height: 1.5,
+                ),
+              ),
+              const SizedBox(height: 16),
+              SizedBox(
+                width: double.infinity,
+                child: SpringPressable(
+                  key: const Key('today_scan_grant_btn'),
+                  onTap: _requestPermissionOrSettings,
+                  borderRadius: 999,
+                  rippleColor: widget.theme.accent,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(vertical: 11),
+                    decoration: BoxDecoration(
+                      color: widget.theme.controlActiveBg,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    alignment: Alignment.center,
+                    child: Text(
+                      isPerm ? '前往系统设置开启' : '授予相册权限',
+                      style: ThemeTypography.bodyStyle(
+                        color: widget.theme.controlActiveFg,
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              SizedBox(
+                width: double.infinity,
+                child: SpringPressable(
+                  onTap: _fallbackToSystemPicker,
+                  borderRadius: 999,
+                  rippleColor: widget.theme.accent,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(vertical: 11),
+                    decoration: BoxDecoration(
+                      color: widget.theme.surfaceSecondary,
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: widget.theme.cardBorderColor,
+                        width: 0.6,
+                      ),
+                    ),
+                    alignment: Alignment.center,
+                    child: Text(
+                      '改用系统照片选择器（兜底）',
+                      style: ThemeTypography.bodyStyle(
+                        color: widget.theme.textPrimary,
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildEmptyStateWidget() {
+    return GalleryEmptyState(
+      theme: widget.theme,
+      illustration: GalleryEmptyIllustration.timelineSpark,
+      title: _rangeMode == _ScanRangeMode.today
+          ? '今天还没有新拍的照片'
+          : '近 3 天暂未找到匹配照片',
+      actionLabel: _rangeMode == _ScanRangeMode.today ? '试试扫描近 3 天拍摄' : null,
+      actionKey: const Key('today_scan_empty_switch_3days'),
+      onAction: _rangeMode == _ScanRangeMode.today
+          ? () {
+              setState(() => _rangeMode = _ScanRangeMode.recent3Days);
+              unawaited(_scanCurrentRange());
+            }
+          : null,
+    );
+  }
+
+  Widget _buildAssetGridTile(LocalMediaAsset asset, {required int index}) {
+    final selectedIdx = _selectedIds.indexOf(asset.id);
+    final isSelected = selectedIdx >= 0;
+    final kind = _effectiveKindFor(asset);
+    final badge = LocalMediaAsset.badgeLabelForKind(kind);
+    final imported = _isAlreadyImported(asset);
+
+    return GridDragSelectItem(
+      controller: _dragSelectController,
+      itemKey: asset.id,
+      index: index,
+      child: Semantics(
+        button: true,
+        selected: isSelected,
+        label:
+            '${asset.displayName.isNotEmpty ? asset.displayName : '今日照片'}${imported ? '，已收录' : ''}',
+        child: GestureDetector(
+          key: ValueKey<String>('today_scan_tile_${asset.id}'),
+          onTap: () => _toggleSelect(asset),
+          child: Container(
+            decoration: BoxDecoration(
+              color: widget.theme.surfaceSecondary,
+              borderRadius: BorderRadius.circular(6),
+              border: isSelected
+                  ? Border.all(color: widget.theme.accent, width: 2)
+                  : null,
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: Stack(
+              fit: StackFit.expand,
+              children: <Widget>[
+                _TodayThumbImage(
+                  assetId: asset.id,
+                  galleryService: _gallery,
+                  theme: widget.theme,
+                ),
+                if (isSelected)
+                  ColoredBox(
+                    color: widget.theme.accent.withValues(alpha: 0.14),
+                  ),
+                if (imported)
+                  Positioned(
+                    left: 5,
+                    top: 5,
+                    child: Container(
+                      key: ValueKey<String>(
+                        'today_scan_imported_${asset.id}',
+                      ),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 5.5,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xB3171615),
+                        borderRadius: BorderRadius.circular(5),
+                      ),
+                      child: Text(
+                        '已收录',
+                        style: ThemeTypography.metaStyle(
+                          color: const Color(0xFFFAF8F5),
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                  ),
+                Positioned(
+                  top: 6,
+                  right: 6,
+                  child: Container(
+                    width: 22,
+                    height: 22,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: isSelected
+                          ? widget.theme.accent
+                          : const Color(0x52171615),
+                      border: Border.all(
+                        color: isSelected
+                            ? widget.theme.onAccent
+                            : const Color(0xD8FFFFFF),
+                        width: 1.2,
+                      ),
+                    ),
+                    child: isSelected
+                        ? Text(
+                            '${selectedIdx + 1}',
+                            style: ThemeTypography.numeralStyle(
+                              color: widget.theme.onAccent,
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          )
+                        : null,
+                  ),
+                ),
+                if (badge != null)
+                  Positioned(
+                    right: 5,
+                    bottom: 5,
+                    child: Container(
+                      key: ValueKey<String>(
+                        'today_scan_badge_${asset.id}',
+                      ),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 5.5,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xB8171615),
+                        borderRadius: BorderRadius.circular(5),
+                      ),
+                      child: Text(
+                        badge,
+                        style: ThemeTypography.numeralStyle(
+                          color: const Color(0xFFFAF8F5),
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBody(AppWindowSpec spec, {required bool canRead}) {
     if (_checkingPermission || _loadingRange) {
       return Center(
         child: SizedBox(
@@ -1080,298 +1530,79 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
     }
 
     if (!canRead) {
-      final isPerm =
-          _permissionStatus == LocalGalleryPermissionStatus.permanentlyDenied;
-      return Center(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(24),
-          child: Container(
-            key: const Key('today_scan_permission_guide'),
-            constraints: const BoxConstraints(maxWidth: 360),
-            padding: const EdgeInsets.all(22),
-            decoration: BoxDecoration(
-              color: widget.theme.paperFrameBg,
-              borderRadius: BorderRadius.circular(22),
-              border: Border.all(
-                color: widget.theme.cardBorderColor,
-                width: 0.6,
-              ),
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                Icon(
-                  Icons.auto_awesome_outlined,
-                  size: 36,
-                  color: widget.theme.accent,
-                ),
-                const SizedBox(height: 12),
-                Text(
-                  '需要相册读取权限以扫描今日拍摄',
-                  textAlign: TextAlign.center,
-                  style: ThemeTypography.sectionHeadingStyle(
-                    color: widget.theme.textPrimary,
-                    fontSize: 16,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  '授权后将 100% 在手机本地离线归类今天拍的照片，绝不联网上传；也可直接改用系统照片选择器。',
-                  textAlign: TextAlign.center,
-                  style: ThemeTypography.bodyStyle(
-                    color: widget.theme.textSecondary,
-                    fontSize: 13,
-                    height: 1.5,
-                  ),
-                ),
-                const SizedBox(height: 16),
-                SizedBox(
-                  width: double.infinity,
-                  child: SpringPressable(
-                    key: const Key('today_scan_grant_btn'),
-                    onTap: _requestPermissionOrSettings,
-                    borderRadius: 999,
-                    rippleColor: widget.theme.accent,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(vertical: 11),
-                      decoration: BoxDecoration(
-                        color: widget.theme.controlActiveBg,
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                      alignment: Alignment.center,
-                      child: Text(
-                        isPerm ? '前往系统设置开启' : '授予相册权限',
-                        style: ThemeTypography.bodyStyle(
-                          color: widget.theme.controlActiveFg,
-                          fontSize: 14,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 10),
-                SizedBox(
-                  width: double.infinity,
-                  child: SpringPressable(
-                    onTap: _fallbackToSystemPicker,
-                    borderRadius: 999,
-                    rippleColor: widget.theme.accent,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(vertical: 11),
-                      decoration: BoxDecoration(
-                        color: widget.theme.surfaceSecondary,
-                        borderRadius: BorderRadius.circular(999),
-                        border: Border.all(
-                          color: widget.theme.cardBorderColor,
-                          width: 0.6,
-                        ),
-                      ),
-                      alignment: Alignment.center,
-                      child: Text(
-                        '改用系统照片选择器（兜底）',
-                        style: ThemeTypography.bodyStyle(
-                          color: widget.theme.textPrimary,
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      );
+      return _buildPermissionGuide();
     }
 
     final visible = _visibleAssets;
     if (visible.isEmpty) {
-      return GalleryEmptyState(
-        theme: widget.theme,
-        illustration: GalleryEmptyIllustration.timelineSpark,
-        title: _rangeMode == _ScanRangeMode.today
-            ? '今天还没有新拍的照片'
-            : '近 3 天暂未找到匹配照片',
-        actionLabel: _rangeMode == _ScanRangeMode.today ? '试试扫描近 3 天拍摄' : null,
-        actionKey: const Key('today_scan_empty_switch_3days'),
-        onAction: _rangeMode == _ScanRangeMode.today
-            ? () {
-                setState(() => _rangeMode = _ScanRangeMode.recent3Days);
-                unawaited(_scanCurrentRange());
-              }
-            : null,
-      );
+      return _buildEmptyStateWidget();
     }
 
-    final width = MediaQuery.sizeOf(context).width;
-    final crossAxisCount = width >= 820 ? 5 : (width >= 540 ? 4 : 3);
+    final bool isTablet = spec.isTabletDevice;
+    final double gridHPad = isTablet ? spec.horizontalPadding : 6.0;
+    final double gridSpacing = isTablet ? 6.0 : 4.0;
     final orderedVisibleIds = visible.map((e) => e.id).toList(growable: false);
 
-    return GridDragSelectRegion(
-      controller: _dragSelectController,
-      enabled: !_importing,
-      orderedItemKeys: orderedVisibleIds,
-      isSelected: (id) => _selectedAssetsById.containsKey(id),
-      onApplySelection: _applyDragSelection,
-      scrollController: _gridScrollController,
-      child: GridView.builder(
-        key: const Key('today_scan_media_grid'),
-        controller: _gridScrollController,
-        physics: LockableBouncingScrollPhysics(
-          lockedListenable: _dragSelectController.isDraggingListenable,
-        ),
-        padding: const EdgeInsets.fromLTRB(6, 2, 6, 16),
-        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-          crossAxisCount: crossAxisCount,
-          mainAxisSpacing: 4,
-          crossAxisSpacing: 4,
-        ),
-        itemCount: visible.length,
-        itemBuilder: (context, index) {
-          final asset = visible[index];
-          final selectedIdx = _selectedIds.indexOf(asset.id);
-          final isSelected = selectedIdx >= 0;
-          final kind = _effectiveKindFor(asset);
-          final badge = LocalMediaAsset.badgeLabelForKind(kind);
-          final imported = _isAlreadyImported(asset);
-
-          return GridDragSelectItem(
-            controller: _dragSelectController,
-            itemKey: asset.id,
-            index: index,
-            child: Semantics(
-              button: true,
-              selected: isSelected,
-              label:
-                  '${asset.displayName.isNotEmpty ? asset.displayName : '今日照片'}${imported ? '，已收录' : ''}',
-              child: GestureDetector(
-                key: ValueKey<String>('today_scan_tile_${asset.id}'),
-                onTap: () => _toggleSelect(asset),
-                child: Container(
-                  decoration: BoxDecoration(
-                    color: widget.theme.surfaceSecondary,
-                    borderRadius: BorderRadius.circular(6),
-                    border: isSelected
-                        ? Border.all(color: widget.theme.accent, width: 2)
-                        : null,
-                  ),
-                  clipBehavior: Clip.antiAlias,
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: <Widget>[
-                      _TodayThumbImage(
-                        assetId: asset.id,
-                        galleryService: _gallery,
-                        theme: widget.theme,
-                      ),
-                      if (isSelected)
-                        ColoredBox(
-                          color: widget.theme.accent.withValues(alpha: 0.14),
-                        ),
-                      if (imported)
-                        Positioned(
-                          left: 5,
-                          top: 5,
-                          child: Container(
-                            key: ValueKey<String>(
-                              'today_scan_imported_${asset.id}',
-                            ),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 5.5,
-                              vertical: 2,
-                            ),
-                            decoration: BoxDecoration(
-                              color: const Color(0xB3171615),
-                              borderRadius: BorderRadius.circular(5),
-                            ),
-                            child: Text(
-                              '已收录',
-                              style: ThemeTypography.metaStyle(
-                                color: const Color(0xFFFAF8F5),
-                                fontSize: 9.5,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                          ),
-                        ),
-                      Positioned(
-                        top: 6,
-                        right: 6,
-                        child: Container(
-                          width: 22,
-                          height: 22,
-                          alignment: Alignment.center,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: isSelected
-                                ? widget.theme.accent
-                                : const Color(0x52171615),
-                            border: Border.all(
-                              color: isSelected
-                                  ? widget.theme.onAccent
-                                  : const Color(0xD8FFFFFF),
-                              width: 1.2,
-                            ),
-                          ),
-                          child: isSelected
-                              ? Text(
-                                  '${selectedIdx + 1}',
-                                  style: ThemeTypography.numeralStyle(
-                                    color: widget.theme.onAccent,
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                                )
-                              : null,
-                        ),
-                      ),
-                      if (badge != null)
-                        Positioned(
-                          right: 5,
-                          bottom: 5,
-                          child: Container(
-                            key: ValueKey<String>(
-                              'today_scan_badge_${asset.id}',
-                            ),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 5.5,
-                              vertical: 2,
-                            ),
-                            decoration: BoxDecoration(
-                              color: const Color(0xB8171615),
-                              borderRadius: BorderRadius.circular(5),
-                            ),
-                            child: Text(
-                              badge,
-                              style: ThemeTypography.numeralStyle(
-                                color: const Color(0xFFFAF8F5),
-                                fontSize: 9.5,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-              ),
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final double availW = math.max(
+          160.0,
+          constraints.maxWidth - gridHPad * 2,
+        );
+        final int crossAxisCount = spec.gridColumnsForWidth(
+          availW,
+          targetTileWidth: isTablet ? 156.0 : 144.0,
+          minCols: 3,
+          maxCols: isTablet ? 7 : 6,
+        );
+        return GridDragSelectRegion(
+          controller: _dragSelectController,
+          enabled: !_importing,
+          orderedItemKeys: orderedVisibleIds,
+          isSelected: (id) => _selectedAssetsById.containsKey(id),
+          onApplySelection: _applyDragSelection,
+          scrollController: _gridScrollController,
+          child: GridView.builder(
+            key: const Key('today_scan_media_grid'),
+            controller: _gridScrollController,
+            physics: LockableBouncingScrollPhysics(
+              lockedListenable: _dragSelectController.isDraggingListenable,
             ),
-          );
-        },
-      ),
+            padding: EdgeInsets.fromLTRB(
+              gridHPad,
+              isTablet ? 4 : 2,
+              gridHPad,
+              16,
+            ),
+            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: crossAxisCount,
+              mainAxisSpacing: gridSpacing,
+              crossAxisSpacing: gridSpacing,
+            ),
+            itemCount: visible.length,
+            itemBuilder: (context, index) => _buildAssetGridTile(
+              visible[index],
+              index: index,
+            ),
+          ),
+        );
+      },
     );
   }
 
-  Widget _buildBottomBar() {
+  Widget _buildBottomBar(AppWindowSpec spec, {bool compactBar = false}) {
     final targetAlbum = _resolvedTargetAlbum;
     final selectedCount = _selectedIds.length;
     final canImport = selectedCount > 0 && !_importing;
+    final double hPad = spec.isTabletDevice ? spec.horizontalPadding : 14.0;
 
     return Container(
-      padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
+      padding: EdgeInsets.fromLTRB(
+        hPad,
+        compactBar ? 6 : 10,
+        hPad,
+        compactBar ? 6 : 12,
+      ),
       decoration: BoxDecoration(
         color: widget.theme.paperFrameBg,
         border: Border(
@@ -1387,9 +1618,9 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
               borderRadius: 999,
               rippleColor: widget.theme.accent,
               child: Container(
-                padding: const EdgeInsets.symmetric(
+                padding: EdgeInsets.symmetric(
                   horizontal: 12,
-                  vertical: 9,
+                  vertical: compactBar ? 6.5 : 9,
                 ),
                 decoration: BoxDecoration(
                   color: widget.theme.surfaceSecondary,
@@ -1440,7 +1671,10 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
             borderRadius: 999,
             rippleColor: widget.theme.accent,
             child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+              padding: EdgeInsets.symmetric(
+                horizontal: 18,
+                vertical: compactBar ? 7.5 : 10,
+              ),
               decoration: BoxDecoration(
                 color: canImport
                     ? widget.theme.accent
@@ -1448,7 +1682,7 @@ class _TodayCaptureScanPageState extends State<TodayCaptureScanPage>
                 borderRadius: BorderRadius.circular(999),
               ),
               child: Text(
-                '导入($selectedCount)',
+                '导入 $selectedCount',
                 maxLines: 1,
                 softWrap: false,
                 style: ThemeTypography.numeralStyle(

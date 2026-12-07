@@ -403,18 +403,20 @@ void main() {
       expect(find.text('记录重要纪念日'), findsOneWidget);
       expect(find.text('添加专属日子 ›'), findsOneWidget);
 
-      // 2) 点击顶栏 ♥ 我 & 你 -> 打开瘦身版 B 面板并默认落「双人档案」2.0 Tab（无 + 添加按钮）
-      await tester.tap(find.text('我 & 你'));
+      // 2) V11.1 单人未配对态顶栏展示「我的画册」（零硬编码「我 & 你」），点击打开单人档案 Tab（无 + 添加按钮）
+      expect(find.text('我 & 你'), findsNothing);
+      await tester.tap(find.text('我的画册'));
       await _pumpFrames(tester, 350);
       expect(find.byKey(const Key('couple_anniversary_sheet')), findsOneWidget);
       expect(
         find.byKey(const Key('couple_profile_bookplate_preview')),
         findsOneWidget,
       );
+      expect(find.byKey(const Key('couple_solo_monogram_seal')), findsOneWidget);
       expect(find.byKey(const Key('couple_self_name_field')), findsOneWidget);
-      expect(find.byKey(const Key('couple_partner_name_field')), findsOneWidget);
-      expect(find.byKey(const Key('couple_connector_badge')), findsOneWidget);
-      expect(find.byKey(const Key('couple_swap_names_btn')), findsOneWidget);
+      expect(find.byKey(const Key('couple_partner_name_field')), findsNothing);
+      expect(find.byKey(const Key('couple_connector_badge')), findsNothing);
+      expect(find.byKey(const Key('couple_swap_names_btn')), findsNothing);
       expect(find.textContaining('使用 & 连接两位名字'), findsNothing);
       expect(find.byKey(const Key('anniversary_add_btn')), findsNothing);
       Navigator.of(
@@ -873,6 +875,7 @@ void main() {
                     libraryStore: store,
                     theme: theme,
                     initialTab: CoupleHubTab.profile,
+                    isPaired: true,
                   ),
                   child: const Text('Open'),
                 ),

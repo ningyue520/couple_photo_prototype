@@ -1,0 +1,134 @@
+name = "withyou-couple-sync"
+main = "src/index.ts"
+compatibility_date = "2026-01-15"
+# 生产环境强制关闭 workers.dev，防止绕过自定义域名上的 Cloudflare WAF / Rate Limiting 策略；
+# 本地/开发联调请使用 `npm run dev` 或 `npm run deploy:dev`（[env.dev] 开启 workers_dev = true）。
+workers_dev = false
+
+# ============================================================================
+# 《与你同框》V11.1 零知识加密同步后端 — Cloudflare Workers 生产部署配置
+# 架构：Cloudflare Workers + Durable Objects (SQLite + WebSocket Hibernation) + R2
+# 核心特征：0 出口流量费 · 端到端零知识加密（仅存密文）· 单人未配对 0 外联
+# 注：本实现 100% 基于纯 Web Crypto 与 Web Streams API，无需启用 nodejs_compat。
+# ============================================================================
+
+# 生产自定义域名路由（上线前请取消注释并替换为你的实际域名，确保所有公网流量经过 Cloudflare WAF）：
+# routes = [
+#   { pattern = "sync.yourdomain.com", custom_domain = true }
+# ]
+
+[limits]
+# 显式约束单请求 CPU 时间上限（毫秒），防止异常负载耗尽 Worker 配额
+cpu_ms = 50
+
+[vars]
+API_VERSION = "1"
+PROTOCOL_VERSION = "1"
+ENVIRONMENT = "production"
+# 默认每对情侣空间密文存储配额（5 GiB，可按订阅档位动态调整）
+DEFAULT_SPACE_QUOTA_BYTES = "5368709120"
+# 单个密文块最大体积（50 MiB，覆盖原图/实况/语音密文分片）
+MAX_BLOB_BYTES = "52428800"
+# 预签名直传/下载 URL 有效期（秒，服务端强制夹紧在 30..900 秒之间）
+PRESIGN_TTL_SECONDS = "300"
+# Access Token 有效期（秒，15 分钟）
+ACCESS_TOKEN_TTL_SECONDS = "900"
+# Refresh Token 有效期（秒，30 天）
+REFRESH_TOKEN_TTL_SECONDS = "2592000"
+# 火漆配对房间有效期（秒，10 分钟）
+PAIRING_ROOM_TTL_SECONDS = "600"
+# 解绑后墓碑宽限期（秒，默认 7 天；到期由 CoupleRoomDO Alarm 自动清理 R2 密文对象与 ops 表）
+UNBIND_CLEANUP_GRACE_SECONDS = "604800"
+# 单设备每分钟 OpLog REST / WS 推送上限（按 deviceId 隔离固定时间窗口）
+RATE_LIMIT_OPS_PER_MINUTE = "60"
+# 单设备每分钟预签名 / 转正请求上限（按 deviceId 隔离固定时间窗口）
+RATE_LIMIT_PRESIGN_PER_MINUTE = "120"
+# 单设备 WebSocket 每秒帧数上限（按 deviceId 跨连接聚合限流）
+RATE_LIMIT_WS_FRAMES_PER_SECOND = "30"
+# ⚠️ 同步警告：修改 R2_BUCKET_NAME 时必须同步修改下方 [[r2_buckets]].bucket_name，
+# 否则 BLOB_BUCKET.head() 与原生 SigV4 预签名 URL 将指向不同的存储桶！
+R2_BUCKET_NAME = "withyou-encrypted-blobs"
+R2_REGION = "auto"
+
+# Durable Objects：
+# - CoupleRoomDO：单空间强一致 OpLog 单调游标、按设备限流、Refresh Token 吊销表、R2 预留配额 Alarm 对账与 WebSocket 实时房间
+# - PairingRoomDO：一次性火漆配对房间（10 分钟强一致 TTL、防并发双花核销、补偿回滚、加盐哈希 IP 限流自动销毁）
+[[durable_objects.bindings]]
+name = "COUPLE_ROOMS"
+class_name = "CoupleRoomDO"
+
+[[durable_objects.bindings]]
+name = "PAIRING_ROOMS"
+class_name = "PairingRoomDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["CoupleRoomDO", "PairingRoomDO"]
+
+# R2 零出口流量费对象存储（严禁存明文，Key 强制为 spaces/<spaceId>/blobs/<sha256>.enc）
+# ⚠️ 同步警告：bucket_name 必须与上方 [vars].R2_BUCKET_NAME 保持完全一致！
+[[r2_buckets]]
+binding = "BLOB_BUCKET"
+bucket_name = "withyou-encrypted-blobs"
+preview_bucket_name = "withyou-encrypted-blobs-preview"
+
+# ============================================================================
+# 必需机密（通过 `npx wrangler secret put <NAME>` 注入，严禁写入版本库）：
+#   1. TOKEN_SIGNING_SECRET      — 至少 32 字节随机十六进制/Base64 主密钥（内部通过 HKDF-SHA256 派生 JWT / Blob URL / IP 盐子密钥）
+# 商业上线强烈推荐机密（开启原生 R2 SigV4 零代理直传，强制校验 x-amz-checksum-sha256 与 If-None-Match: *）：
+#   2. R2_ACCOUNT_ID             — Cloudflare Account ID
+#   3. R2_S3_ACCESS_KEY_ID       — R2 API Token Access Key ID（仅授予当前桶 Object Read & Write）
+#   4. R2_S3_SECRET_ACCESS_KEY   — R2 API Token Secret Access Key
+# ============================================================================
+
+# 生产默认关闭请求级 Observability 采样，避免未启用原生 R2 SigV4 时
+# worker_signed_relay 兜底路由的 URL Query 凭证（`sig`）被采样落盘至日志。
+# 如需在生产开启可观测性，请先启用原生 R2 SigV4 直传，并在日志管道过滤 `sig`/`X-Amz-Signature` 等查询参数。
+[observability]
+enabled = false
+
+# ============================================================================
+# 开发验证环境（`npm run dev` / `npm run deploy:dev`）
+# 注意：Wrangler 不会自动将顶层 vars / bindings 继承到命名环境，以下显式完整声明。
+# ============================================================================
+[env.dev]
+name = "withyou-couple-sync-dev"
+workers_dev = true
+
+[env.dev.limits]
+cpu_ms = 50
+
+[env.dev.vars]
+API_VERSION = "1"
+PROTOCOL_VERSION = "1"
+ENVIRONMENT = "development"
+DEFAULT_SPACE_QUOTA_BYTES = "5368709120"
+MAX_BLOB_BYTES = "52428800"
+PRESIGN_TTL_SECONDS = "300"
+ACCESS_TOKEN_TTL_SECONDS = "900"
+REFRESH_TOKEN_TTL_SECONDS = "2592000"
+PAIRING_ROOM_TTL_SECONDS = "600"
+UNBIND_CLEANUP_GRACE_SECONDS = "604800"
+RATE_LIMIT_OPS_PER_MINUTE = "60"
+RATE_LIMIT_PRESIGN_PER_MINUTE = "120"
+RATE_LIMIT_WS_FRAMES_PER_SECOND = "30"
+# ⚠️ 同步警告：修改时同步更新 [[env.dev.r2_buckets]].bucket_name
+R2_BUCKET_NAME = "withyou-encrypted-blobs-preview"
+R2_REGION = "auto"
+
+[[env.dev.durable_objects.bindings]]
+name = "COUPLE_ROOMS"
+class_name = "CoupleRoomDO"
+
+[[env.dev.durable_objects.bindings]]
+name = "PAIRING_ROOMS"
+class_name = "PairingRoomDO"
+
+[[env.dev.r2_buckets]]
+binding = "BLOB_BUCKET"
+bucket_name = "withyou-encrypted-blobs-preview"
+preview_bucket_name = "withyou-encrypted-blobs-preview"
+
+[env.dev.observability]
+enabled = true
+head_sampling_rate = 1

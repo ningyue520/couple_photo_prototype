@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -7,10 +9,12 @@ import '../services/album_library_store.dart';
 import '../services/diagnostic_log_service.dart';
 import '../services/memory_interaction_store.dart';
 import '../theme/app_theme.dart';
+import '../theme/app_window_spec.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
 import '../widgets/framed_photo_shell.dart';
+import '../widgets/gallery_back_button.dart';
 import '../widgets/gallery_modal_sheet.dart';
 import '../widgets/glass_toast.dart';
 import '../widgets/spring_pressable.dart';
@@ -614,8 +618,11 @@ class _TrashBinPageState extends State<TrashBinPage> {
           _isSelecting = false;
         }
 
-        final safeBottom = MediaQuery.paddingOf(context).bottom;
-        final screenWidth = MediaQuery.sizeOf(context).width;
+        final spec = AppWindowSpec.of(context);
+        final bool isTablet = spec.isTabletDevice;
+        final mediaPadding = MediaQuery.paddingOf(context);
+        final safeBottom = mediaPadding.bottom;
+        final screenWidth = spec.width;
         final dpr = MediaQuery.devicePixelRatioOf(context);
         final sizeLabel = _formatBytes(store.trashEstimatedBytes);
 
@@ -641,30 +648,46 @@ class _TrashBinPageState extends State<TrashBinPage> {
                   children: <Widget>[
                     _buildHeaderBar(
                       theme: theme,
+                      spec: spec,
                       items: items,
                       totalPhotos: store.trashCount,
                       sizeLabel: sizeLabel,
                     ),
                     Expanded(
                       child: items.isEmpty
-                          ? _buildEmptyState(theme, safeBottom)
+                          ? _buildEmptyState(
+                              theme,
+                              spec,
+                              safeBottom,
+                              isTablet: isTablet,
+                            )
                           : _buildTrashGrid(
                               theme: theme,
+                              spec: spec,
                               items: items,
                               screenWidth: screenWidth,
                               dpr: dpr,
-                              safeBottom: safeBottom,
+                              safePadding: mediaPadding,
                             ),
                     ),
                   ],
                 ),
                 if (_isSelecting && items.isNotEmpty)
                   Positioned(
-                    left: 16,
-                    right: 16,
+                    left: mediaPadding.left + 16,
+                    right: mediaPadding.right + 16,
                     bottom: safeBottom + 14,
-                    child: RepaintBoundary(
-                      child: _buildSelectionBar(theme: theme, items: items),
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxWidth: (isTablet || spec.isPhoneLandscape)
+                              ? 560.0
+                              : double.infinity,
+                        ),
+                        child: RepaintBoundary(
+                          child: _buildSelectionBar(theme: theme, items: items),
+                        ),
+                      ),
                     ),
                   ),
               ],
@@ -677,6 +700,7 @@ class _TrashBinPageState extends State<TrashBinPage> {
 
   Widget _buildHeaderBar({
     required AdaptivePhotoTheme theme,
+    required AppWindowSpec spec,
     required List<TrashItemModel> items,
     required int totalPhotos,
     required String sizeLabel,
@@ -686,40 +710,24 @@ class _TrashBinPageState extends State<TrashBinPage> {
       '共 ${items.length} 项（$totalPhotos 张）',
       if (sizeLabel.isNotEmpty) '约 $sizeLabel',
     ];
+    final double hPad = spec.isTabletDevice ? spec.horizontalPadding : 16.0;
 
     return SafeArea(
       bottom: false,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
+        padding: EdgeInsets.fromLTRB(
+          math.max(4.0, hPad - 5.0),
+          spec.isCompactHeight ? 4 : 8,
+          hPad,
+          spec.isCompactHeight ? 4 : 8,
+        ),
         child: Row(
           children: <Widget>[
-            Semantics(
-              button: true,
-              label: '返回',
-              child: SpringPressable(
-                onTap: () => Navigator.of(context).pop(),
-                borderRadius: 999,
-                rippleColor: theme.accent,
-                child: Container(
-                  width: 38,
-                  height: 38,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: theme.glassFill,
-                    border: Border.all(
-                      color: theme.cardBorderColor,
-                      width: 0.7,
-                    ),
-                  ),
-                  child: Icon(
-                    Icons.arrow_back_ios_new_rounded,
-                    size: 17,
-                    color: theme.textPrimary,
-                  ),
-                ),
-              ),
+            GalleryBackButton(
+              theme: theme,
+              onTap: () => Navigator.of(context).pop(),
             ),
-            const SizedBox(width: 12),
+            const SizedBox(width: 6),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -753,75 +761,86 @@ class _TrashBinPageState extends State<TrashBinPage> {
             ),
             if (items.isNotEmpty) ...<Widget>[
               const SizedBox(width: 8),
-              MediaQuery.withClampedTextScaling(
-                maxScaleFactor: 1.15,
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    SpringPressable(
-                      key: const Key('trash_select_toggle_btn'),
-                      onTap: _busy ? () {} : _toggleSelectMode,
-                      borderRadius: 999,
-                      rippleColor: theme.accent,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 11,
-                          vertical: 7,
-                        ),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(999),
-                          color: _isSelecting
-                              ? theme.accent.withValues(alpha: 0.18)
-                              : theme.glassFill,
-                          border: Border.all(
-                            color: _isSelecting
-                                ? theme.accent.withValues(alpha: 0.45)
-                                : theme.cardBorderColor,
-                            width: 0.7,
+              Flexible(
+                flex: 0,
+                child: MediaQuery.withClampedTextScaling(
+                  maxScaleFactor: 1.15,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      SpringPressable(
+                        key: const Key('trash_select_toggle_btn'),
+                        onTap: _busy ? () {} : _toggleSelectMode,
+                        borderRadius: 999,
+                        rippleColor: theme.accent,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 11,
+                            vertical: 7,
                           ),
-                        ),
-                        child: Text(
-                          _isSelecting ? '完成' : '选择',
-                          style: AppTheme.bodyStyle.copyWith(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w500,
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
                             color: _isSelecting
-                                ? theme.accent
-                                : theme.textPrimary,
+                                ? theme.accent.withValues(alpha: 0.18)
+                                : theme.glassFill,
+                            border: Border.all(
+                              color: _isSelecting
+                                  ? theme.accent.withValues(alpha: 0.45)
+                                  : theme.cardBorderColor,
+                              width: 0.7,
+                            ),
+                          ),
+                          child: Text(
+                            _isSelecting ? '完成' : '选择',
+                            maxLines: 1,
+                            softWrap: false,
+                            overflow: TextOverflow.ellipsis,
+                            style: AppTheme.bodyStyle.copyWith(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w500,
+                              color: _isSelecting
+                                  ? theme.accent
+                                  : theme.textPrimary,
+                            ),
                           ),
                         ),
                       ),
-                    ),
-                    const SizedBox(width: 6),
-                    SpringPressable(
-                      key: const Key('trash_empty_btn'),
-                      onTap: _busy ? () {} : () => _confirmAndEmptyTrash(theme),
-                      borderRadius: 999,
-                      rippleColor: theme.dangerColor,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 11,
-                          vertical: 7,
-                        ),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(999),
-                          color: theme.dangerColor.withValues(alpha: 0.12),
-                          border: Border.all(
-                            color: theme.dangerColor.withValues(alpha: 0.35),
-                            width: 0.7,
+                      const SizedBox(width: 6),
+                      SpringPressable(
+                        key: const Key('trash_empty_btn'),
+                        onTap: _busy
+                            ? () {}
+                            : () => _confirmAndEmptyTrash(theme),
+                        borderRadius: 999,
+                        rippleColor: theme.dangerColor,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 11,
+                            vertical: 7,
                           ),
-                        ),
-                        child: Text(
-                          '清空',
-                          style: AppTheme.bodyStyle.copyWith(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w500,
-                            color: theme.dangerColor,
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
+                            color: theme.dangerColor.withValues(alpha: 0.12),
+                            border: Border.all(
+                              color: theme.dangerColor.withValues(alpha: 0.35),
+                              width: 0.7,
+                            ),
+                          ),
+                          child: Text(
+                            '清空',
+                            maxLines: 1,
+                            softWrap: false,
+                            overflow: TextOverflow.ellipsis,
+                            style: AppTheme.bodyStyle.copyWith(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w500,
+                              color: theme.dangerColor,
+                            ),
                           ),
                         ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ],
@@ -831,67 +850,94 @@ class _TrashBinPageState extends State<TrashBinPage> {
     );
   }
 
-  Widget _buildEmptyState(AdaptivePhotoTheme theme, double safeBottom) {
-    return Center(
-      child: SingleChildScrollView(
-        padding: EdgeInsets.fromLTRB(28, 20, 28, safeBottom + 40),
-        child: Container(
-          padding: const EdgeInsets.fromLTRB(24, 28, 24, 28),
-          decoration: BoxDecoration(
-            color: theme.cardSurfaceBg,
-            borderRadius: BorderRadius.circular(24),
-            border: Border.all(
-              color: theme.cardBorderColor,
-              width: theme.cardBorderWidth,
-            ),
-            boxShadow: <BoxShadow>[
-              BoxShadow(
-                color: theme.subtleShadowColor,
-                blurRadius: 20,
-                offset: const Offset(0, 6),
-              ),
-            ],
+  Widget _buildEmptyState(
+    AdaptivePhotoTheme theme,
+    AppWindowSpec spec,
+    double safeBottom, {
+    required bool isTablet,
+  }) {
+    final bool compactH = spec.isCompactHeight;
+    return SafeArea(
+      top: false,
+      child: Center(
+        child: SingleChildScrollView(
+          physics: const BouncingScrollPhysics(),
+          padding: EdgeInsets.fromLTRB(
+            28,
+            compactH ? 10 : 20,
+            28,
+            compactH ? 16 : (safeBottom + 40),
           ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              Container(
-                width: 56,
-                height: 56,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: theme.accent.withValues(
-                    alpha: theme.isLight ? 0.12 : 0.20,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxWidth: (isTablet || spec.isPhoneLandscape)
+                  ? 520.0
+                  : double.infinity,
+            ),
+            child: Container(
+              padding: EdgeInsets.fromLTRB(
+                24,
+                compactH ? 18 : 28,
+                24,
+                compactH ? 18 : 28,
+              ),
+              decoration: BoxDecoration(
+                color: theme.cardSurfaceBg,
+                borderRadius: BorderRadius.circular(24),
+                border: Border.all(
+                  color: theme.cardBorderColor,
+                  width: theme.cardBorderWidth,
+                ),
+                boxShadow: <BoxShadow>[
+                  BoxShadow(
+                    color: theme.subtleShadowColor,
+                    blurRadius: 20,
+                    offset: const Offset(0, 6),
                   ),
-                ),
-                child: Icon(
-                  Icons.auto_delete_outlined,
-                  size: 26,
-                  color: theme.accent,
-                ),
+                ],
               ),
-              const SizedBox(height: 16),
-              Text(
-                '最近删除空空如也',
-                textAlign: TextAlign.center,
-                style: ThemeTypography.titleStyle(
-                  color: theme.textPrimary,
-                  fontSize: 17,
-                  letterSpacing: theme.pack.titleLetterSpacing * 0.6,
-                  fontWeight: FontWeight.w500,
-                ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Container(
+                    width: compactH ? 46 : 56,
+                    height: compactH ? 46 : 56,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: theme.accent.withValues(
+                        alpha: theme.isLight ? 0.12 : 0.20,
+                      ),
+                    ),
+                    child: Icon(
+                      Icons.auto_delete_outlined,
+                      size: compactH ? 22 : 26,
+                      color: theme.accent,
+                    ),
+                  ),
+                  SizedBox(height: compactH ? 10 : 16),
+                  Text(
+                    '最近删除空空如也',
+                    textAlign: TextAlign.center,
+                    style: ThemeTypography.titleStyle(
+                      color: theme.textPrimary,
+                      fontSize: 17,
+                      letterSpacing: theme.pack.titleLetterSpacing * 0.6,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                  SizedBox(height: compactH ? 6 : 8),
+                  Text(
+                    '删除的照片和相册会在这里保留 30 天，随时可以一键恢复回原相册；到期后将自动彻底释放空间。',
+                    textAlign: TextAlign.center,
+                    style: ThemeTypography.bodyStyle(
+                      color: theme.textSecondary,
+                      fontSize: 13,
+                      height: 1.55,
+                    ),
+                  ),
+                ],
               ),
-              const SizedBox(height: 8),
-              Text(
-                '删除的照片和相册会在这里保留 30 天，随时可以一键恢复回原相册；到期后将自动彻底释放空间。',
-                textAlign: TextAlign.center,
-                style: ThemeTypography.bodyStyle(
-                  color: theme.textSecondary,
-                  fontSize: 13,
-                  height: 1.55,
-                ),
-              ),
-            ],
+            ),
           ),
         ),
       ),
@@ -900,17 +946,29 @@ class _TrashBinPageState extends State<TrashBinPage> {
 
   Widget _buildTrashGrid({
     required AdaptivePhotoTheme theme,
+    required AppWindowSpec spec,
     required List<TrashItemModel> items,
     required double screenWidth,
     required double dpr,
-    required double safeBottom,
+    required EdgeInsets safePadding,
   }) {
-    final crossAxisCount = screenWidth >= 600 ? 3 : 2;
-    const horizontalPadding = 16.0;
-    const spacing = 12.0;
+    final double horizontalPadding = spec.isTabletDevice
+        ? spec.horizontalPadding
+        : 16.0;
+    final double spacing = spec.isTabletDevice ? 14.0 : 12.0;
+    final double availW = math.max(
+      120.0,
+      screenWidth - safePadding.horizontal - horizontalPadding * 2,
+    );
+    final int crossAxisCount = spec.gridColumnsForWidth(
+      availW,
+      targetTileWidth: 158.0,
+      minCols: 2,
+      maxCols: 6,
+    );
     final cellWidth =
-        (screenWidth - horizontalPadding * 2 - spacing * (crossAxisCount - 1)) /
-        crossAxisCount;
+        (availW - spacing * (crossAxisCount - 1)) / crossAxisCount;
+    final double safeBottom = safePadding.bottom;
 
     return CustomScrollView(
       physics: const BouncingScrollPhysics(
@@ -919,7 +977,12 @@ class _TrashBinPageState extends State<TrashBinPage> {
       slivers: <Widget>[
         SliverToBoxAdapter(
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 2, 16, 12),
+            padding: EdgeInsets.fromLTRB(
+              safePadding.left + horizontalPadding,
+              2,
+              safePadding.right + horizontalPadding,
+              12,
+            ),
             child: Container(
               padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
               decoration: BoxDecoration(
@@ -950,7 +1013,12 @@ class _TrashBinPageState extends State<TrashBinPage> {
           ),
         ),
         SliverPadding(
-          padding: const EdgeInsets.symmetric(horizontal: horizontalPadding),
+          padding: EdgeInsets.fromLTRB(
+            safePadding.left + horizontalPadding,
+            0,
+            safePadding.right + horizontalPadding,
+            0,
+          ),
           sliver: SliverGrid(
             gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
               crossAxisCount: crossAxisCount,
@@ -1154,7 +1222,7 @@ class _TrashBinPageState extends State<TrashBinPage> {
                         child: Text(
                           '剩余 $remainingDays 天',
                           style: ThemeTypography.metaStyle(
-                            color: urgent ? theme.pack.onAccent : Colors.white,
+                            color: urgent ? theme.onDanger : Colors.white,
                             fontSize: 9.5,
                             fontWeight: FontWeight.w600,
                           ).copyWith(
@@ -1280,7 +1348,7 @@ class _TrashBinPageState extends State<TrashBinPage> {
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
                 child: Text(
-                  allSelected ? '全不选' : '全选($selectedCount)',
+                  allSelected ? '全不选' : '全选 $selectedCount',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: AppTheme.bodyStyle.copyWith(

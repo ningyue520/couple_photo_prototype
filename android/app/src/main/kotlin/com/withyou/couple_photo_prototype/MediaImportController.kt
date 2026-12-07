@@ -1,6 +1,7 @@
 package com.withyou.couple_photo_prototype
 
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -47,6 +48,7 @@ class MediaImportController(
         const val MAX_IMPORT_PHOTOS = 100
         private const val CHECKPOINT_BATCH_STRIDE = 5
         private const val COPY_BUFFER_SIZE = 32 * 1024
+        private const val MAX_SINGLE_PHOTO_BYTES = 128L * 1024L * 1024L
         private const val SPACE_SAFETY_MARGIN_BYTES = 32L * 1024L * 1024L
         private const val SPACE_SAVER_TRIGGER_EDGE = 4096
         private const val SPACE_SAVER_TARGET_EDGE = 3840
@@ -62,6 +64,7 @@ class MediaImportController(
             ExifInterface.TAG_DATETIME_DIGITIZED,
             ExifInterface.TAG_DATETIME,
             ExifInterface.TAG_OFFSET_TIME_ORIGINAL,
+            ExifInterface.TAG_OFFSET_TIME_DIGITIZED,
             ExifInterface.TAG_OFFSET_TIME,
             ExifInterface.TAG_SUBSEC_TIME_ORIGINAL,
             ExifInterface.TAG_SUBSEC_TIME,
@@ -91,7 +94,37 @@ class MediaImportController(
         private val main = Handler(Looper.getMainLooper())
         private val callbacks = mutableMapOf<String, Triple<MethodChannel.Result, Boolean, Boolean>>()
         private val running = mutableSetOf<String>()
-        private val lock = Any()
+        private val stateLock = Any()
+        private val journalLock = Any()
+
+        private val widgetThumbEvictMethod: java.lang.reflect.Method? by lazy {
+            try {
+                Class.forName("com.withyou.couple_photo_prototype.WithYouWidgetRenderer")
+                    .getMethod("evictThumbForSourcePath", Context::class.java, String::class.java)
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        private val widgetRendererInstance: Any? by lazy {
+            try {
+                Class.forName("com.withyou.couple_photo_prototype.WithYouWidgetRenderer")
+                    .getField("INSTANCE")
+                    .get(null)
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        private fun evictWidgetThumbBestEffort(context: Context, sourcePath: String?) {
+            val trimmed = sourcePath?.trim()?.takeIf { it.isNotEmpty() } ?: return
+            try {
+                val method = widgetThumbEvictMethod ?: return
+                val instance = widgetRendererInstance ?: return
+                method.invoke(instance, context, trimmed)
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     private class CodedMediaException(
@@ -118,6 +151,7 @@ class MediaImportController(
     private val voiceDir = File(filesDir, VoiceNoteSupport.USER_VOICE_DIR_NAME)
     private val journalDir = File(filesDir, "media_imports").apply { mkdirs() }
     private val cameraCacheDir = File(activity.cacheDir, "camera_cache").apply { mkdirs() }
+    private val importTmpDir = File(activity.cacheDir, "media_import_tmp").apply { mkdirs() }
     private val instanceOperationIds = Collections.synchronizedSet(mutableSetOf<String>())
 
     @Volatile
@@ -196,7 +230,7 @@ class MediaImportController(
             instanceOperationIds.clear()
             copy
         }
-        synchronized(lock) {
+        synchronized(stateLock) {
             for (opId in ownedIds) {
                 if (opId != current) {
                     callbacks.remove(opId)
@@ -278,7 +312,7 @@ class MediaImportController(
         }
         val effectiveMaxCount = maxCount.coerceIn(1, MAX_IMPORT_PHOTOS)
         val id = UUID.randomUUID().toString()
-        val journal = JSONObject()
+        val initialJournal = JSONObject()
             .put("operationId", id)
             .put("state", "awaiting")
             .put("capture", false)
@@ -287,11 +321,9 @@ class MediaImportController(
             .put("createdAtMs", System.currentTimeMillis())
             .put("items", JSONArray())
         try {
-            storageGate.withSharedAccess {
-                writeJournal(id, journal)
-            }
             instanceOperationIds.add(id)
-            synchronized(lock) { callbacks[id] = Triple(result, detailed, false) }
+            synchronized(stateLock) { callbacks[id] = Triple(result, detailed, false) }
+            // 将 journal 初始写盘移至后台工作线程执行，彻底消除主线程同步持锁阻塞
             enqueueImportWorker(
                 id = id,
                 capture = false,
@@ -299,13 +331,14 @@ class MediaImportController(
                 uris = parsedUris,
                 spaceSaver = spaceSaver,
                 maxImportCount = effectiveMaxCount,
+                initialJournalToPersist = initialJournal,
             )
         } catch (error: Exception) {
             val code = ErrorClassifier.classify(error, ErrorClassifier.CODE_IO_ERROR)
             ErrorClassifier.DiagnosticRing.record("media_import", "import_uris_init", code)
             journalFile(id).delete()
             instanceOperationIds.remove(id)
-            synchronized(lock) { callbacks.remove(id) }
+            synchronized(stateLock) { callbacks.remove(id) }
             if (detailed) {
                 result.success(envelope(null, "failure", listOf(itemError(0, code))))
             } else {
@@ -331,7 +364,7 @@ class MediaImportController(
         }
         val staleId = activeId
         if (staleId != null) {
-            val hasRunning = synchronized(lock) { running.isNotEmpty() }
+            val hasRunning = synchronized(stateLock) { running.isNotEmpty() }
             if (!hasRunning && activity.hasWindowFocus()) {
                 onHostPaused()
                 activeId = null
@@ -356,11 +389,13 @@ class MediaImportController(
             .put("items", JSONArray())
         try {
             storageGate.withSharedAccess {
-                writeJournal(id, journal)
+                synchronized(journalLock) {
+                    writeJournal(id, journal)
+                }
             }
             activeId = id
             instanceOperationIds.add(id)
-            synchronized(lock) { callbacks[id] = Triple(result, detailed, capture) }
+            synchronized(stateLock) { callbacks[id] = Triple(result, detailed, capture) }
             val intent = if (capture) {
                 val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", captureTempFile)
                 Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
@@ -371,7 +406,10 @@ class MediaImportController(
                 val pickLimit = minOf(effectiveMaxCount, MediaStore.getPickImagesMaxLimit().coerceAtLeast(1))
                 Intent(MediaStore.ACTION_PICK_IMAGES).apply {
                     type = "image/*"
-                    putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, pickLimit)
+                    // Android 13-15 Photo Picker 规定 EXTRA_PICK_IMAGES_MAX 仅在多选 (>1) 时传入，传 1 会直接取消
+                    if (pickLimit > 1) {
+                        putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, pickLimit)
+                    }
                 }
             } else documentIntent()
             @Suppress("DEPRECATION")
@@ -393,7 +431,7 @@ class MediaImportController(
             journalFile(id).delete()
             activeId = null
             instanceOperationIds.remove(id)
-            synchronized(lock) { callbacks.remove(id) }
+            synchronized(stateLock) { callbacks.remove(id) }
             if (detailed) {
                 val reported = if (code == ErrorClassifier.CODE_RESTORE_IN_PROGRESS) code else "unavailable"
                 result.success(envelope(null, "failure", listOf(itemError(0, reported))))
@@ -449,34 +487,42 @@ class MediaImportController(
         uris: List<Uri>,
         spaceSaver: Boolean,
         maxImportCount: Int,
+        initialJournalToPersist: JSONObject? = null,
     ) {
         val total = if (capture) 1 else uris.size
         try {
-            synchronized(lock) { running.add(id) }
-            storageGate.withSharedAccess {
-                checkpoint(id, emptyList(), total)
-            }
+            synchronized(stateLock) { running.add(id) }
             worker.execute {
                 val items = mutableListOf<Map<String, Any>>()
                 var processed = 0
                 var succeeded = 0
                 var failed = 0
-                if (total > 0) {
-                    emitProgress(id, 0, total, 0, 0)
-                }
                 try {
+                    storageGate.withSharedAccess {
+                        if (initialJournalToPersist != null) {
+                            synchronized(journalLock) {
+                                writeJournal(id, initialJournalToPersist)
+                            }
+                        }
+                        checkpoint(id, emptyList(), total)
+                    }
+                    if (total > 0) {
+                        emitProgress(id, 0, total, 0, 0)
+                    }
                     if (capture) {
                         val item = try {
-                            storageGate.withSharedAccess {
-                                importFile(id, 0, captureFile, null, spaceSaver = false)
-                            }
-                        } catch (error: Exception) {
+                            importFile(id, 0, captureFile, null, spaceSaver = false)
+                        } catch (error: Throwable) {
+                            if (error is InterruptedException) Thread.currentThread().interrupt()
                             itemError(0, ErrorClassifier.classify(error, "copy_failed"))
                         }
                         items.add(item)
                         processed = 1
                         if (item.containsKey("record")) succeeded++ else failed++
-                        storageGate.withSharedAccess { checkpoint(id, items) }
+                        try {
+                            storageGate.withSharedAccess { checkpoint(id, items) }
+                        } catch (_: StorageFrozenException) {
+                        }
                         emitProgress(id, processed, total, succeeded, failed)
                     } else if (uris.isEmpty()) {
                         items.add(itemError(0, "missing_data"))
@@ -484,10 +530,9 @@ class MediaImportController(
                         uris.forEachIndexed { index, uri ->
                             val item = if (index < maxImportCount) {
                                 try {
-                                    storageGate.withSharedAccess {
-                                        importFile(id, index, null, uri, spaceSaver = spaceSaver)
-                                    }
-                                } catch (error: Exception) {
+                                    importFile(id, index, null, uri, spaceSaver = spaceSaver)
+                                } catch (error: Throwable) {
+                                    if (error is InterruptedException) Thread.currentThread().interrupt()
                                     itemError(index, ErrorClassifier.classify(error, "copy_failed"))
                                 }
                             } else {
@@ -514,38 +559,45 @@ class MediaImportController(
                     }
                     finish(id, status, items)
                 } catch (t: Throwable) {
+                    if (t is InterruptedException) Thread.currentThread().interrupt()
                     val code = ErrorClassifier.classify(t, ErrorClassifier.CODE_IO_ERROR)
                     ErrorClassifier.DiagnosticRing.record("media_import", "worker", code)
                     captureFile?.delete()
                     deleteTempFilesForOperation(id)
-                    main.post {
-                        instanceOperationIds.remove(id)
-                        val callback = synchronized(lock) { callbacks.remove(id) } ?: return@post
-                        if (callback.second) {
-                            callback.first.success(envelope(id, "failure", listOf(itemError(0, code))))
-                        } else {
-                            callback.first.error("journal_failed", "Could not save import result", null)
+                    // 顶层异常时保留已成功的导入项，避免作废前序已落盘照片
+                    if (items.any { it.containsKey("record") }) {
+                        items.add(itemError(items.size, code))
+                        finish(id, "partial", items)
+                    } else {
+                        main.post {
+                            instanceOperationIds.remove(id)
+                            val callback = synchronized(stateLock) { callbacks.remove(id) } ?: return@post
+                            if (callback.second) {
+                                callback.first.success(envelope(id, "failure", listOf(itemError(0, code))))
+                            } else {
+                                callback.first.error("journal_failed", "Could not save import result", null)
+                            }
                         }
                     }
                 } finally {
-                    synchronized(lock) { running.remove(id) }
+                    synchronized(stateLock) { running.remove(id) }
                 }
             }
         } catch (_: RejectedExecutionException) {
-            synchronized(lock) { running.remove(id) }
+            synchronized(stateLock) { running.remove(id) }
             captureFile?.delete()
             finish(id, "failure", listOf(itemError(0, ErrorClassifier.CODE_BUSY)))
         } catch (error: StorageFrozenException) {
-            synchronized(lock) { running.remove(id) }
+            synchronized(stateLock) { running.remove(id) }
             captureFile?.delete()
             finish(id, "failure", listOf(itemError(0, error.errorCode)))
         } catch (t: Throwable) {
-            synchronized(lock) { running.remove(id) }
+            synchronized(stateLock) { running.remove(id) }
             captureFile?.delete()
             instanceOperationIds.remove(id)
             val code = ErrorClassifier.classify(t, ErrorClassifier.CODE_IO_ERROR)
             ErrorClassifier.DiagnosticRing.record("media_import", "worker_submit", code)
-            val callback = synchronized(lock) { callbacks.remove(id) }
+            val callback = synchronized(stateLock) { callbacks.remove(id) }
             if (callback != null) {
                 if (callback.second) {
                     callback.first.success(envelope(id, "failure", listOf(itemError(0, code))))
@@ -557,12 +609,14 @@ class MediaImportController(
     }
 
     private fun copyStreamSyncedAndHash(source: InputStream, destFile: File): String {
-        photosDir.mkdirs()
-        val usable = photosDir.usableSpace
-        if (usable > 0L && usable < SPACE_SAFETY_MARGIN_BYTES) {
+        val parentDir = destFile.parentFile ?: importTmpDir
+        parentDir.mkdirs()
+        val usable = parentDir.usableSpace
+        if (usable < SPACE_SAFETY_MARGIN_BYTES) {
             throw CodedMediaException(ErrorClassifier.CODE_DISK_FULL, "Insufficient storage space before photo import")
         }
-        val budget = if (usable > 0L) (usable - SPACE_SAFETY_MARGIN_BYTES).coerceAtLeast(0L) else Long.MAX_VALUE
+        val spaceBudget = (usable - SPACE_SAFETY_MARGIN_BYTES).coerceAtLeast(0L)
+        val hardBudget = minOf(MAX_SINGLE_PHOTO_BYTES, spaceBudget)
         val digest = MessageDigest.getInstance("SHA-256")
         val buffer = ByteArray(COPY_BUFFER_SIZE)
         var written = 0L
@@ -571,7 +625,10 @@ class MediaImportController(
                 val read = source.read(buffer)
                 if (read <= 0) break
                 written += read.toLong()
-                if (written > budget) {
+                if (written > MAX_SINGLE_PHOTO_BYTES) {
+                    throw CodedMediaException(ErrorClassifier.CODE_IO_ERROR, "Single photo stream exceeded 128MB limit")
+                }
+                if (written > hardBudget) {
                     throw CodedMediaException(ErrorClassifier.CODE_DISK_FULL, "Photo import exceeded available space margin")
                 }
                 out.write(buffer, 0, read)
@@ -589,6 +646,104 @@ class MediaImportController(
         return MediaFingerprintMath.toHex(digest.digest())
     }
 
+    private fun isSafeLocalSharedUri(uri: Uri): Boolean {
+        if (!LaunchIntentRules.isSafeSharedImageUri(uri.toString())) return false
+        val ownAuthority = "${activity.packageName}.fileprovider"
+        if (uri.authority.equals(ownAuthority, ignoreCase = true)) {
+            return false
+        }
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            val rawPath = uri.path ?: return false
+            val targetFile = try {
+                File(rawPath).canonicalFile
+            } catch (_: Exception) {
+                return false
+            }
+            // 严禁非普通文件（如字符设备 /dev/zero、命名管道、目录），彻底阻止无限流写爆磁盘
+            if (!targetFile.isFile || !targetFile.canRead()) {
+                return false
+            }
+            val canonicalTarget = targetFile.path.replace('\\', '/')
+            if (canonicalTarget == "/dev" || canonicalTarget.startsWith("/dev/") ||
+                canonicalTarget == "/proc" || canonicalTarget.startsWith("/proc/") ||
+                canonicalTarget == "/sys" || canonicalTarget.startsWith("/sys/")
+            ) {
+                return false
+            }
+            // Fail-Closed：内部私有沙箱根无法解析时必须直接拒绝
+            val internalSandboxRoot = try {
+                activity.filesDir.parentFile?.canonicalPath?.replace('\\', '/')
+            } catch (_: Exception) {
+                null
+            } ?: return false
+            if (canonicalTarget == internalSandboxRoot || canonicalTarget.startsWith("$internalSandboxRoot/")) {
+                return false
+            }
+            val externalRoots = buildList {
+                try {
+                    activity.getExternalFilesDir(null)?.canonicalFile?.let { extFiles ->
+                        add(extFiles.path.replace('\\', '/'))
+                        extFiles.parentFile?.canonicalPath?.replace('\\', '/')?.let(::add)
+                    }
+                } catch (_: Exception) {
+                }
+                try {
+                    activity.externalCacheDir?.canonicalFile?.let { extCache ->
+                        add(extCache.path.replace('\\', '/'))
+                        extCache.parentFile?.canonicalPath?.replace('\\', '/')?.let(::add)
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            for (root in externalRoots) {
+                if (root.isNotEmpty() && (canonicalTarget == root || canonicalTarget.startsWith("$root/"))) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    private fun commitStagedFileIntoPhotosDir(staged: File, target: File) {
+        photosDir.mkdirs()
+        try {
+            Os.rename(staged.absolutePath, target.absolutePath)
+            return
+        } catch (_: Throwable) {
+        }
+        // 跨分区 EXDEV 回退：在目标目录同级写入 .commit.part + fd.sync 后原子 Os.rename
+        val commitPart = File(photosDir, "${target.name}.commit.part")
+        var moved = false
+        try {
+            val usable = photosDir.usableSpace
+            if (usable < staged.length() + SPACE_SAFETY_MARGIN_BYTES) {
+                throw CodedMediaException(ErrorClassifier.CODE_DISK_FULL, "Insufficient space for atomic photo commit")
+            }
+            BufferedInputStream(FileInputStream(staged), COPY_BUFFER_SIZE).use { input ->
+                FileOutputStream(commitPart).use { out ->
+                    val buf = ByteArray(COPY_BUFFER_SIZE)
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        out.write(buf, 0, read)
+                    }
+                    out.flush()
+                    try {
+                        out.fd.sync()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+            Os.rename(commitPart.absolutePath, target.absolutePath)
+            moved = true
+            staged.delete()
+        } finally {
+            if (!moved) {
+                commitPart.delete()
+            }
+        }
+    }
+
     private fun importFile(
         id: String,
         index: Int,
@@ -597,16 +752,22 @@ class MediaImportController(
         spaceSaver: Boolean = false,
     ): Map<String, Any> {
         val isCapture = capture != null
-        val temporary = File(photosDir, "$id.$index.part")
+        importTmpDir.mkdirs()
+        val temporary = File(importTmpDir, "$id.$index.part")
         var candidateToCommit = temporary
+        val stagingMotionVideo = File(importTmpDir, "$id.$index.motion.mp4")
+        val stagingMotionTemp = File(importTmpDir, "$id.$index.motion.part")
         val finalFile = File(photosDir, "$id.$index.photo")
-        var committed = false
+        val finalMotionVideo = MotionPhotoParser.companionVideoFile(finalFile)
+        var committedPhoto = false
+        var committedMotion = false
         var error = "copy_failed"
         var mediaStoreTakenMs: Long? = null
         var computedSha256: String? = null
         var precomputedCandidates: List<MotionPhotoParser.EmbeddedVideoRange>? = null
         var transcodedStill = false
         try {
+            // 阶段 1（锁外执行）：SAF 流拷入、48MP 重编码、动图提取与缩略图构建全部在 cacheDir/media_import_tmp/ 完成
             if (capture != null) {
                 if (!capture.isFile || capture.length() <= 0L) {
                     return itemError(index, "invalid_image")
@@ -617,26 +778,8 @@ class MediaImportController(
                 }
             } else if (uri != null) {
                 error = "open_failed"
-                if (!LaunchIntentRules.isSafeSharedImageUri(uri.toString())) {
+                if (!isSafeLocalSharedUri(uri)) {
                     return itemError(index, error)
-                }
-                if (uri.scheme.equals("file", ignoreCase = true)) {
-                    val rawPath = uri.path ?: return itemError(index, error)
-                    val canonicalTarget = try {
-                        File(rawPath).canonicalPath.replace('\\', '/')
-                    } catch (_: Exception) {
-                        return itemError(index, error)
-                    }
-                    val appSandboxRoot = try {
-                        activity.filesDir.parentFile?.canonicalPath?.replace('\\', '/')
-                    } catch (_: Exception) {
-                        null
-                    }
-                    if (appSandboxRoot != null &&
-                        (canonicalTarget == appSandboxRoot || canonicalTarget.startsWith("$appSandboxRoot/"))
-                    ) {
-                        return itemError(index, error)
-                    }
                 }
                 mediaStoreTakenMs = queryMediaStoreDateTaken(uri)
                 val input = activity.contentResolver.openInputStream(uri) ?: return itemError(index, error)
@@ -669,6 +812,7 @@ class MediaImportController(
                             sourceFile = temporary,
                             rawWidth = options.outWidth,
                             rawHeight = options.outHeight,
+                            stagingDir = importTmpDir,
                         )
                         if (reencoded != null) {
                             candidateToCommit = reencoded
@@ -679,41 +823,123 @@ class MediaImportController(
                 }
             }
 
+            // 在锁外完成实况探测/伴生视频提取与 WebP 缩略图构建
+            val stagedMotionMeta = if (!isCapture && !transcodedStill) {
+                MotionPhotoParser.inspectAndExtract(
+                    photoFile = candidateToCommit,
+                    targetVideoFile = stagingMotionVideo,
+                    tempVideoFile = stagingMotionTemp,
+                    precomputedCandidates = precomputedCandidates,
+                )
+            } else {
+                MotionPhotoParser.MotionMediaMetadata(MotionPhotoParser.MEDIA_TYPE_STILL)
+            }
+            val stagedThumb = try {
+                MediaFingerprintAndThumbEngine.getOrBuildThumbnail(
+                    context = activity,
+                    sourceFile = candidateToCommit,
+                    knownSha256 = computedSha256.takeIf { it.isNotEmpty() },
+                )
+            } catch (_: Throwable) {
+                null
+            }
+            if (computedSha256.isEmpty() && stagedThumb != null && !stagedThumb.sha256.isNullOrEmpty()) {
+                computedSha256 = stagedThumb.sha256
+            }
+
+            // 阶段 2（毫秒级短持 storageGate 共享锁）：原子提交主图与伴生视频到 user_photos/
             error = "commit_failed"
-            Os.rename(candidateToCommit.absolutePath, finalFile.absolutePath)
-            committed = true
+            storageGate.withSharedAccess {
+                commitStagedFileIntoPhotosDir(candidateToCommit, finalFile)
+                committedPhoto = true
+                if (stagedMotionMeta.mediaType == MotionPhotoParser.MEDIA_TYPE_MOTION_PHOTO &&
+                    stagingMotionVideo.isFile &&
+                    stagingMotionVideo.length() > 0L
+                ) {
+                    try {
+                        commitStagedFileIntoPhotosDir(stagingMotionVideo, finalMotionVideo)
+                        committedMotion = true
+                    } catch (_: Throwable) {
+                        stagingMotionVideo.delete()
+                        finalMotionVideo.delete()
+                        committedMotion = false
+                    }
+                }
+            }
             if (candidateToCommit !== temporary) {
                 temporary.delete()
             }
             if (capture != null) {
                 capture.delete()
             }
-            val record = recordForFile(
-                file = finalFile,
-                mediaStoreTakenMs = mediaStoreTakenMs,
-                allowMotionDetection = !isCapture && !transcodedStill,
-                precomputedSha256 = computedSha256,
-                precomputedCandidates = precomputedCandidates,
-            ) ?: run {
-                finalFile.delete()
-                MotionPhotoParser.companionTempFile(finalFile).delete()
-                MotionPhotoParser.companionVideoFile(finalFile).delete()
+
+            val resolvedMotionMeta = if (committedMotion && finalMotionVideo.isFile) {
+                stagedMotionMeta.copy(motionVideoPath = finalMotionVideo.absolutePath)
+            } else if (stagedMotionMeta.mediaType == MotionPhotoParser.MEDIA_TYPE_MOTION_PHOTO) {
+                MotionPhotoParser.MotionMediaMetadata(MotionPhotoParser.MEDIA_TYPE_STILL)
+            } else {
+                stagedMotionMeta
+            }
+
+            val record = try {
+                recordForFile(
+                    file = finalFile,
+                    mediaStoreTakenMs = mediaStoreTakenMs,
+                    allowMotionDetection = false,
+                    precomputedSha256 = computedSha256,
+                    precomputedCandidates = null,
+                    precomputedMotionMeta = resolvedMotionMeta,
+                    precomputedThumbResult = stagedThumb,
+                )
+            } catch (t: Throwable) {
+                if (t is InterruptedException) Thread.currentThread().interrupt()
+                cleanupCommittedImportOnRecordFailure(finalFile, finalMotionVideo, computedSha256)
+                throw t
+            } ?: run {
+                cleanupCommittedImportOnRecordFailure(finalFile, finalMotionVideo, computedSha256)
                 return itemError(index, "invalid_image")
             }
             return mapOf("index" to index, "record" to record)
-        } catch (exception: Exception) {
+        } catch (exception: Throwable) {
+            if (exception is InterruptedException) Thread.currentThread().interrupt()
+            if (committedPhoto) {
+                cleanupCommittedImportOnRecordFailure(finalFile, finalMotionVideo, computedSha256)
+            }
             val classified = ErrorClassifier.classify(exception, error)
             ErrorClassifier.DiagnosticRing.record("media_import", "import_file", classified)
             return itemError(index, classified)
         } finally {
-            if (!committed) {
+            if (!committedPhoto) {
                 if (candidateToCommit !== temporary) candidateToCommit.delete()
                 temporary.delete()
             }
+            if (!committedMotion) {
+                stagingMotionVideo.delete()
+            }
+            stagingMotionTemp.delete()
             if (capture != null && capture.exists()) {
                 capture.delete()
             }
         }
+    }
+
+    private fun cleanupCommittedImportOnRecordFailure(
+        finalFile: File,
+        finalMotionVideo: File,
+        sha256: String?,
+    ) {
+        try {
+            if (!sha256.isNullOrBlank()) {
+                MediaFingerprintAndThumbEngine.evictThumbnailForSha256(activity, sha256)
+            } else if (finalFile.isFile) {
+                MediaFingerprintAndThumbEngine.evictThumbnailForFile(activity, finalFile)
+            }
+        } catch (_: Throwable) {
+        }
+        evictWidgetThumbBestEffort(activity, finalFile.absolutePath)
+        finalFile.delete()
+        MotionPhotoParser.companionTempFile(finalFile).delete()
+        finalMotionVideo.delete()
     }
 
     /**
@@ -727,8 +953,10 @@ class MediaImportController(
         sourceFile: File,
         rawWidth: Int,
         rawHeight: Int,
+        stagingDir: File = importTmpDir,
     ): File? {
-        val reencoded = File(photosDir, "$id.$index.reencode.part")
+        stagingDir.mkdirs()
+        val reencoded = File(stagingDir, "$id.$index.reencode.part")
         var decoded: Bitmap? = null
         var outputBitmap: Bitmap? = null
         return try {
@@ -752,9 +980,25 @@ class MediaImportController(
                 }
             }
 
+            // 按设备内存分档动态限制总像素解码峰值，防止 48MP/108MP 原图以 inSampleSize=1 解码触发 OOM
+            val memTier = try {
+                MediaFingerprintAndThumbEngine.getDeviceMemoryTier(activity).tier
+            } catch (_: Exception) {
+                "mid"
+            }
+            val maxDecodePixels = when (memTier) {
+                "low" -> 12_000_000L
+                "high" -> 24_000_000L
+                else -> 16_000_000L
+            }
             var sampleSize = 1
             val rawLongEdge = maxOf(rawWidth, rawHeight)
             while (rawLongEdge / (sampleSize * 2) >= SPACE_SAVER_TARGET_EDGE) {
+                sampleSize *= 2
+            }
+            while ((rawWidth.toLong() / sampleSize) * (rawHeight.toLong() / sampleSize) > maxDecodePixels &&
+                sampleSize < 16
+            ) {
                 sampleSize *= 2
             }
             val decodeOpts = BitmapFactory.Options().apply {
@@ -875,6 +1119,8 @@ class MediaImportController(
         allowMotionDetection: Boolean = true,
         precomputedSha256: String? = null,
         precomputedCandidates: List<MotionPhotoParser.EmbeddedVideoRange>? = null,
+        precomputedMotionMeta: MotionPhotoParser.MotionMediaMetadata? = null,
+        precomputedThumbResult: MediaFingerprintAndThumbEngine.ThumbAndHashResult? = null,
     ): Map<String, Any>? {
         val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, options)
@@ -906,7 +1152,7 @@ class MediaImportController(
         val createdAtMs = file.lastModified().takeIf { it > 0 } ?: System.currentTimeMillis()
         val taken = resolveTakenTime(exif, mediaStoreTakenMs, createdAtMs)
         val exifSummary = buildExifSummary(exif)
-        val motionMeta = if (allowMotionDetection) {
+        val motionMeta = precomputedMotionMeta ?: if (allowMotionDetection) {
             MotionPhotoParser.inspectAndExtract(
                 photoFile = file,
                 precomputedCandidates = precomputedCandidates,
@@ -928,7 +1174,7 @@ class MediaImportController(
         } catch (_: Exception) {
             ""
         }
-        val thumbResult = try {
+        val thumbResult = precomputedThumbResult ?: try {
             MediaFingerprintAndThumbEngine.getOrBuildThumbnail(
                 context = activity,
                 sourceFile = file,
@@ -1020,6 +1266,7 @@ class MediaImportController(
                     ) {
                         val rawOffset = exif.getAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL)?.trim()
                             ?.takeIf { it.isNotEmpty() }
+                            ?: exif.getAttribute(ExifInterface.TAG_OFFSET_TIME_DIGITIZED)?.trim()?.takeIf { it.isNotEmpty() }
                             ?: exif.getAttribute(ExifInterface.TAG_OFFSET_TIME)?.trim()?.takeIf { it.isNotEmpty() }
                         val zone = parseExifTimeZone(rawOffset) ?: TimeZone.getDefault()
                         val parser = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).apply {
@@ -1065,11 +1312,14 @@ class MediaImportController(
     private fun parseExifTimeZone(rawOffset: String?): TimeZone? {
         val trimmed = rawOffset?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         if (!EXIF_OFFSET_REGEX.matches(trimmed)) return null
-        val tzId = when {
-            trimmed == "Z" -> "GMT"
-            trimmed.length == 5 -> "GMT${trimmed.substring(0, 3)}:${trimmed.substring(3, 5)}"
-            else -> "GMT$trimmed"
-        }
+        if (trimmed == "Z") return TimeZone.getTimeZone("GMT")
+        val sign = trimmed[0]
+        val digits = trimmed.substring(1).replace(":", "")
+        if (digits.length != 4) return null
+        val hours = digits.substring(0, 2).toIntOrNull() ?: return null
+        val minutes = digits.substring(2, 4).toIntOrNull() ?: return null
+        if (hours !in 0..14 || minutes !in 0..59 || (hours == 14 && minutes > 0)) return null
+        val tzId = String.format(Locale.US, "GMT%c%02d:%02d", sign, hours, minutes)
         return TimeZone.getTimeZone(tzId)
     }
 
@@ -1113,18 +1363,26 @@ class MediaImportController(
                 ) {
                     continue
                 }
-                val file = try {
-                    File(rawPath).canonicalFile
-                } catch (_: Exception) {
-                    continue
-                }
-                val canon = file.absolutePath.replace('\\', '/')
-                if (allowedPhotosCanon.isEmpty() || !canon.startsWith("$allowedPhotosCanon/")) {
-                    continue
-                }
-                if (!file.isFile || !file.canRead() || file.length() <= 0L) continue
                 val coords = try {
-                    extractValidGpsLatLong(ExifInterface(file.absolutePath))
+                    storageGate.withSharedAccess {
+                        val file = try {
+                            File(rawPath).canonicalFile
+                        } catch (_: Exception) {
+                            return@withSharedAccess null
+                        }
+                        val canon = file.absolutePath.replace('\\', '/')
+                        if (allowedPhotosCanon.isEmpty() || !canon.startsWith("$allowedPhotosCanon/")) {
+                            return@withSharedAccess null
+                        }
+                        if (!file.isFile || !file.canRead() || file.length() <= 0L) return@withSharedAccess null
+                        try {
+                            extractValidGpsLatLong(ExifInterface(file.absolutePath))
+                        } catch (_: Exception) {
+                            null
+                        }
+                    }
+                } catch (_: StorageFrozenException) {
+                    break
                 } catch (_: Exception) {
                     null
                 }
@@ -1193,7 +1451,7 @@ class MediaImportController(
     }
 
     private fun checkpoint(id: String, items: List<Map<String, Any>>, total: Int? = null) {
-        synchronized(lock) {
+        synchronized(journalLock) {
             val journal = readJournal(id) ?: throw IllegalStateException("Import journal is unavailable")
             journal.put("state", "working").put("items", JSONArray(items))
             if (total != null) journal.put("total", total)
@@ -1203,10 +1461,10 @@ class MediaImportController(
 
     private fun finish(id: String, status: String, items: List<Map<String, Any>>) {
         val value = envelope(id, status, items)
-        // 统一全局锁序：先拿 storageGate.withSharedAccess，再拿 synchronized(lock)，与 pending()/acknowledge() 严格一致
+        // 统一全局锁序：先拿 storageGate.withSharedAccess，再拿 synchronized(journalLock)
         try {
             storageGate.withSharedAccess {
-                synchronized(lock) {
+                synchronized(journalLock) {
                     if (status == "success" || status == "partial") {
                         writeJournal(id, JSONObject(value).put("state", "ready"))
                     } else {
@@ -1220,7 +1478,7 @@ class MediaImportController(
         }
         main.post {
             instanceOperationIds.remove(id)
-            val callback = synchronized(lock) { callbacks.remove(id) } ?: return@post
+            val callback = synchronized(stateLock) { callbacks.remove(id) } ?: return@post
             if (callback.second) callback.first.success(value)
             else {
                 val records = items.mapNotNull { it["record"] }
@@ -1237,101 +1495,133 @@ class MediaImportController(
 
     fun pending(result: MethodChannel.Result) {
         submit(result) {
-            storageGate.withSharedAccess {
-                synchronized(lock) {
-                    val nowMs = System.currentTimeMillis()
-                    val currentActiveId = activeId
-                    val liveIds = mutableSetOf<String>().apply {
-                        currentActiveId?.let(::add)
-                        addAll(running)
-                    }
+            // 严禁在 stateLock / journalLock 内执行任何重 IO（SHA-256、动图提取、缩略图解码），彻底消灭 ANR
+            val nowMs = System.currentTimeMillis()
+            val currentActiveId = activeId
+            val liveIds = synchronized(stateLock) {
+                mutableSetOf<String>().apply {
+                    currentActiveId?.let(::add)
+                    addAll(running)
+                }
+            }
+            val journalFilesSnapshot = storageGate.withSharedAccess {
+                synchronized(journalLock) {
                     journalDir.listFiles()?.filter { it.extension == "tmp" }?.forEach { tmpFile ->
                         val prefix = tmpFile.nameWithoutExtension
                         if (prefix !in liveIds) {
                             tmpFile.delete()
                         }
                     }
-                    val recoveredList = journalDir.listFiles()?.filter { it.extension == "json" }?.mapNotNull { file ->
-                        val id = file.nameWithoutExtension
-                        val json = readJournal(id) ?: run {
-                            file.delete()
-                            return@mapNotNull null
-                        }
-                        val state = json.optString("state")
-                        if (state == "awaiting" && id != currentActiveId && !running.contains(id)) {
-                            val createdAt = json.optLong("createdAtMs", 0L).takeIf { it > 0L } ?: file.lastModified()
-                            if (createdAt > 0L && nowMs - createdAt >= AWAITING_EXPIRE_MS) {
-                                deleteTempFilesForOperation(id)
-                                file.delete()
-                                return@mapNotNull null
-                            }
-                            liveIds.add(id)
-                            return@mapNotNull null
-                        }
-                        if (state == "working" && !running.contains(id)) {
-                            val saved = json.optJSONArray("items") ?: JSONArray()
-                            val known = (0 until saved.length()).mapNotNull { saved.optJSONObject(it)?.optInt("index") }.toMutableSet()
-                            val isCapture = json.optBoolean("capture")
-                            val prefix = "$id."
-                            photosDir.listFiles()?.filter { it.name.startsWith(prefix) && it.name.endsWith(".photo") }?.forEach { photo ->
-                                val index = photo.name.removePrefix(prefix).removeSuffix(".photo").toIntOrNull()
-                                if (index != null && index !in known) {
-                                    val record = recordForFile(photo, allowMotionDetection = !isCapture)
-                                    if (record != null) {
-                                        saved.put(JSONObject(mapOf("index" to index, "record" to record)))
-                                        known.add(index)
-                                    }
-                                }
-                            }
-                            val capture = File(cameraCacheDir, "$id.capture.part.jpg").takeIf { it.isFile }
-                                ?: File(photosDir, "$id.capture.part.jpg")
-                            if (isCapture && 0 !in known && capture.isFile) {
-                                val item = importFile(id, 0, capture, null)
-                                saved.put(JSONObject(item))
-                                known.add(0)
-                            }
-                            deleteTempFilesForOperation(id)
-                            val total = json.optInt("total", -1).takeIf { it >= 0 }
-                            if ((0 until saved.length()).any { saved.optJSONObject(it)?.has("record") == true }) {
-                                for (index in interruptedImportIndices(total, known, isCapture)) {
-                                    saved.put(JSONObject().put("index", index).put("errorCode", "interrupted"))
-                                }
-                                val successes = (0 until saved.length()).count { saved.optJSONObject(it)?.has("record") == true }
-                                val status = if (successes == saved.length()) "success" else "partial"
-                                json.put("status", status)
-                                    .put("state", "ready").put("items", saved)
-                                writeJournal(id, json)
-                            } else {
-                                file.delete()
-                                return@mapNotNull null
-                            }
-                        }
-                        if (json.optString("state") != "ready") {
-                            if (file.exists()) liveIds.add(id)
-                            return@mapNotNull null
-                        }
-                        val recovered = recoverableEnvelope(json)
-                        if (recovered == null) {
-                            deleteTempFilesForOperation(id)
-                            file.delete()
-                            return@mapNotNull null
-                        }
-                        liveIds.add(id)
-                        recovered
-                    } ?: emptyList()
-
-                    // 仅清理非活跃操作遗留的 .part / .part.jpg / .motion.part 孤儿临时文件，绝不触碰已提交正式文件。
-                    cleanupTempFilesInDir(photosDir, liveIds, nowMs)
-                    cleanupTempFilesInDir(cameraCacheDir, liveIds, nowMs)
-                    cleanupOrphanAudioParts(
-                        audioDir = audioDir,
-                        activeTempNames = AudioImportController.activeTempFileNames,
-                        nowMs = nowMs,
-                        expireMs = AUDIO_PART_EXPIRE_MS,
-                    )
-                    recoveredList
+                    journalDir.listFiles()?.filter { it.extension == "json" }?.toList() ?: emptyList()
                 }
             }
+
+            val recoveredList = journalFilesSnapshot.mapNotNull { file ->
+                val id = file.nameWithoutExtension
+                val isCurrentlyRunning = synchronized(stateLock) { running.contains(id) }
+                val json = storageGate.withSharedAccess {
+                    synchronized(journalLock) { readJournal(id) }
+                } ?: run {
+                    storageGate.withSharedAccess {
+                        synchronized(journalLock) { file.delete() }
+                    }
+                    return@mapNotNull null
+                }
+                val state = json.optString("state")
+                if (state == "awaiting" && id != currentActiveId && !isCurrentlyRunning) {
+                    val createdAt = json.optLong("createdAtMs", 0L).takeIf { it > 0L } ?: file.lastModified()
+                    if (createdAt > 0L && nowMs - createdAt >= AWAITING_EXPIRE_MS) {
+                        storageGate.withSharedAccess {
+                            deleteTempFilesForOperation(id)
+                            synchronized(journalLock) { file.delete() }
+                        }
+                        return@mapNotNull null
+                    }
+                    liveIds.add(id)
+                    return@mapNotNull null
+                }
+                if (state == "working" && !isCurrentlyRunning) {
+                    val saved = json.optJSONArray("items") ?: JSONArray()
+                    val known = (0 until saved.length()).mapNotNull { saved.optJSONObject(it)?.optInt("index") }.toMutableSet()
+                    val isCapture = json.optBoolean("capture")
+                    val prefix = "$id."
+                    val candidatePhotos = storageGate.withSharedAccess {
+                        photosDir.listFiles()?.filter { it.name.startsWith(prefix) && it.name.endsWith(".photo") }?.toList()
+                            ?: emptyList()
+                    }
+                    // 重 IO（recordForFile / importFile）全部在 stateLock & journalLock 之外执行
+                    for (photo in candidatePhotos) {
+                        val index = photo.name.removePrefix(prefix).removeSuffix(".photo").toIntOrNull()
+                        if (index != null && index !in known) {
+                            val record = try {
+                                recordForFile(photo, allowMotionDetection = !isCapture)
+                            } catch (_: Throwable) {
+                                null
+                            }
+                            if (record != null) {
+                                saved.put(JSONObject(mapOf("index" to index, "record" to record)))
+                                known.add(index)
+                            }
+                        }
+                    }
+                    val capture = File(cameraCacheDir, "$id.capture.part.jpg").takeIf { it.isFile }
+                        ?: File(photosDir, "$id.capture.part.jpg")
+                    if (isCapture && 0 !in known && capture.isFile) {
+                        val item = importFile(id, 0, capture, null)
+                        saved.put(JSONObject(item))
+                        known.add(0)
+                    }
+                    storageGate.withSharedAccess {
+                        deleteTempFilesForOperation(id)
+                        val total = json.optInt("total", -1).takeIf { it >= 0 }
+                        if ((0 until saved.length()).any { saved.optJSONObject(it)?.has("record") == true }) {
+                            for (index in interruptedImportIndices(total, known, isCapture)) {
+                                saved.put(JSONObject().put("index", index).put("errorCode", "interrupted"))
+                            }
+                            val successes = (0 until saved.length()).count { saved.optJSONObject(it)?.has("record") == true }
+                            val status = if (successes == saved.length()) "success" else "partial"
+                            json.put("status", status)
+                                .put("state", "ready").put("items", saved)
+                            synchronized(journalLock) {
+                                writeJournal(id, json)
+                            }
+                        } else {
+                            synchronized(journalLock) {
+                                file.delete()
+                            }
+                        }
+                    }
+                    if (!file.exists()) return@mapNotNull null
+                }
+                if (json.optString("state") != "ready") {
+                    if (file.exists()) liveIds.add(id)
+                    return@mapNotNull null
+                }
+                val recovered = recoverableEnvelope(json)
+                if (recovered == null) {
+                    storageGate.withSharedAccess {
+                        deleteTempFilesForOperation(id)
+                        synchronized(journalLock) { file.delete() }
+                    }
+                    return@mapNotNull null
+                }
+                liveIds.add(id)
+                recovered
+            }
+
+            // 仅清理非活跃操作遗留的 .part / .part.jpg / .motion.part 孤儿临时文件，绝不触碰已提交正式文件。
+            storageGate.withSharedAccess {
+                cleanupTempFilesInDir(photosDir, liveIds, nowMs)
+                cleanupTempFilesInDir(cameraCacheDir, liveIds, nowMs)
+                cleanupTempFilesInDir(importTmpDir, liveIds, nowMs)
+                cleanupOrphanAudioParts(
+                    audioDir = audioDir,
+                    activeTempNames = AudioImportController.activeTempFileNames,
+                    nowMs = nowMs,
+                    expireMs = AUDIO_PART_EXPIRE_MS,
+                )
+            }
+            recoveredList
         }
     }
 
@@ -1361,6 +1651,9 @@ class MediaImportController(
         }?.forEach { it.delete() }
         cameraCacheDir.listFiles()?.filter {
             it.name.startsWith(prefix) && isTempMediaFile(it.name)
+        }?.forEach { it.delete() }
+        importTmpDir.listFiles()?.filter {
+            it.name.startsWith(prefix) && (isTempMediaFile(it.name) || it.name.endsWith(".motion.mp4"))
         }?.forEach { it.delete() }
     }
 
@@ -1413,7 +1706,7 @@ class MediaImportController(
         submit(result) {
             storageGate.withSharedAccess {
                 if (id == null || !validId(id)) false
-                else synchronized(lock) {
+                else synchronized(journalLock) {
                     val file = journalFile(id)
                     !file.exists() || (readJournal(id)?.optString("state") == "ready" && file.delete())
                 }
@@ -1431,8 +1724,10 @@ class MediaImportController(
                         return@withSharedAccess false
                     }
                     val file = File(trimmed).canonicalFile
-                    if (file.isFile && file.name.endsWith(".photo")) {
+                    val isPhotoDirFile = file.parentFile == photosDir.canonicalFile
+                    if (file.isFile && isPhotoDirFile && !file.name.endsWith(".motion.mp4")) {
                         MediaFingerprintAndThumbEngine.evictThumbnailForFile(activity, file)
+                        evictWidgetThumbBestEffort(activity, file.absolutePath)
                     }
                     !file.exists() || (file.isFile && file.delete())
                 } catch (error: Exception) {
@@ -1490,6 +1785,11 @@ class MediaImportController(
                 cameraCacheDir.listFiles()?.filter { it.isFile && isTempMediaFile(it.name) }?.forEach {
                     pending.add(it.absolutePath)
                 }
+                importTmpDir.listFiles()?.filter {
+                    it.isFile && (isTempMediaFile(it.name) || it.name.endsWith(".motion.mp4"))
+                }?.forEach {
+                    pending.add(it.absolutePath)
+                }
                 audioDir.listFiles()?.filter { it.isFile && it.name.endsWith(".audio.part") }?.forEach {
                     pending.add(it.absolutePath)
                 }
@@ -1502,24 +1802,30 @@ class MediaImportController(
     fun clearPendingImportFiles(result: MethodChannel.Result) {
         submit(result) {
             storageGate.withSharedAccess {
-                synchronized(lock) {
-                    val liveIds = mutableSetOf<String>().apply {
+                val liveIds = synchronized(stateLock) {
+                    mutableSetOf<String>().apply {
                         activeId?.let(::add)
                         addAll(running)
                     }
-                    photosDir.listFiles()?.filter { it.isFile && isTempMediaFile(it.name) }?.forEach { file ->
-                        val prefixId = file.name.substringBefore('.', "")
-                        if (prefixId !in liveIds) file.delete()
-                    }
-                    cameraCacheDir.listFiles()?.filter { it.isFile && isTempMediaFile(it.name) }?.forEach { file ->
-                        val prefixId = file.name.substringBefore('.', "")
-                        if (prefixId !in liveIds) file.delete()
-                    }
-                    audioDir.listFiles()?.filter { it.isFile && it.name.endsWith(".audio.part") }?.forEach { file ->
-                        if (!AudioImportController.isActiveTempFile(file.name)) file.delete()
-                    }
-                    true
                 }
+                photosDir.listFiles()?.filter { it.isFile && isTempMediaFile(it.name) }?.forEach { file ->
+                    val prefixId = file.name.substringBefore('.', "")
+                    if (prefixId !in liveIds) file.delete()
+                }
+                cameraCacheDir.listFiles()?.filter { it.isFile && isTempMediaFile(it.name) }?.forEach { file ->
+                    val prefixId = file.name.substringBefore('.', "")
+                    if (prefixId !in liveIds) file.delete()
+                }
+                importTmpDir.listFiles()?.filter {
+                    it.isFile && (isTempMediaFile(it.name) || it.name.endsWith(".motion.mp4"))
+                }?.forEach { file ->
+                    val prefixId = file.name.substringBefore('.', "")
+                    if (prefixId !in liveIds) file.delete()
+                }
+                audioDir.listFiles()?.filter { it.isFile && it.name.endsWith(".audio.part") }?.forEach { file ->
+                    if (!AudioImportController.isActiveTempFile(file.name)) file.delete()
+                }
+                true
             }
         }
     }
@@ -1583,13 +1889,15 @@ class MediaImportController(
 
         photosDir.listFiles()?.forEach { file ->
             if (!file.isFile) return@forEach
+            val name = file.name
+            if (isTempMediaFile(name) || name.endsWith(".tmp") || name.startsWith(".")) return@forEach
             when {
-                file.name.endsWith(".photo") -> {
+                name.endsWith(".motion.mp4") -> {
+                    motionBytes += file.length().coerceAtLeast(0L)
+                }
+                else -> {
                     photoCount++
                     photoBytes += file.length().coerceAtLeast(0L)
-                }
-                file.name.endsWith(".motion.mp4") -> {
-                    motionBytes += file.length().coerceAtLeast(0L)
                 }
             }
         }
@@ -1608,6 +1916,8 @@ class MediaImportController(
         }
 
         val thumbCacheBytes = MediaFingerprintAndThumbEngine.currentThumbCacheBytes(activity)
+        val thumbPyramidBytes = MediaFingerprintAndThumbEngine.currentThumbPyramidBytes(activity)
+        val syncBlobsBytes = computeDirectoryBytes(File(filesDir, "sync_blobs"))
         val vaultBytes = computeVaultStorageBytes()
 
         return mapOf(
@@ -1622,8 +1932,19 @@ class MediaImportController(
             "voiceNoteCount" to voiceNoteCount,
             "voiceNoteBytes" to voiceNoteBytes,
             "thumbCacheBytes" to thumbCacheBytes,
+            "thumbPyramidBytes" to thumbPyramidBytes,
+            "syncBlobsBytes" to syncBlobsBytes,
             "vaultBytes" to vaultBytes,
         )
+    }
+
+    private fun computeDirectoryBytes(dir: File): Long {
+        if (!dir.isDirectory) return 0L
+        var total = 0L
+        dir.walkTopDown().forEach { f ->
+            if (f.isFile) total += f.length().coerceAtLeast(0L)
+        }
+        return total
     }
 
     private fun scanOrPurgeOrphanMedia(
@@ -1641,18 +1962,24 @@ class MediaImportController(
             val normalized = raw.trim().replace('\\', '/')
             val name = normalized.substringAfterLast('/')
             if (name.isEmpty()) return@forEach
-            if (name.endsWith(".photo") || name.endsWith(".motion.mp4")) {
+            if (normalized.contains("/user_audio/")) {
+                protectedAudioNames.add(name)
+            } else if (normalized.contains("/user_photos/") || name.endsWith(".photo") || name.endsWith(".motion.mp4")) {
                 protectedPhotoNames.add(name)
             } else {
                 protectedAudioNames.add(name)
+                protectedPhotoNames.add(name)
             }
         }
 
         // 保护所有尚未被确认的导入 journal 引用的媒体及当前活跃操作前缀
-        val protectedOpPrefixes = mutableSetOf<String>()
-        synchronized(lock) {
-            activeId?.let(protectedOpPrefixes::add)
-            protectedOpPrefixes.addAll(running)
+        val protectedOpPrefixes = synchronized(stateLock) {
+            mutableSetOf<String>().apply {
+                activeId?.let(::add)
+                addAll(running)
+            }
+        }
+        synchronized(journalLock) {
             journalDir.listFiles()?.filter { it.isFile && it.extension == "json" }?.forEach { jFile ->
                 val opId = jFile.nameWithoutExtension
                 protectedOpPrefixes.add(opId)
@@ -1680,7 +2007,7 @@ class MediaImportController(
             photosDir.listFiles()?.forEach { file ->
                 if (!file.isFile) return@forEach
                 val name = file.name
-                if (!name.endsWith(".photo") && !name.endsWith(".motion.mp4")) return@forEach
+                if (isTempMediaFile(name) || name.endsWith(".tmp") || name.startsWith(".")) return@forEach
                 if (name in protectedPhotoNames) return@forEach
                 val opPrefix = name.substringBefore('.', "")
                 if (opPrefix in protectedOpPrefixes) return@forEach
@@ -1690,8 +2017,9 @@ class MediaImportController(
                 orphanCount++
                 orphanBytes += size
                 if (!dryRun) {
-                    if (name.endsWith(".photo")) {
+                    if (!name.endsWith(".motion.mp4")) {
                         MediaFingerprintAndThumbEngine.evictThumbnailForFile(activity, file)
+                        evictWidgetThumbBestEffort(activity, file.absolutePath)
                     }
                     if (file.delete()) {
                         deletedCount++

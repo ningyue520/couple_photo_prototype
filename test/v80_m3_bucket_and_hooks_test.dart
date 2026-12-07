@@ -266,6 +266,7 @@ void main() {
 
   tearDown(() {
     GlassToast.dismiss();
+    PhotoImageProviders.clearProviderCache(clearImageCache: true);
     messenger.setMockStreamHandler(_motionPlayerEventChannel, null);
     for (final ch in <MethodChannel>[
       _storageChannel,
@@ -824,7 +825,7 @@ void main() {
           isTrue,
         );
 
-        // 6. #111 回归：双人档案切换「· / 与 / ♡」等连接符时，翻面悄悄话自动识别双署名并默认左侧「我」落款
+        // 6. V11.1 单人未配对态回归：档案切换「· / 与 / ♡」等连接符时，翻面悄悄话自动提取并固定左侧「我」落款（绝不露出未配对伴侣称呼）
         viewInsetsNotifier.value = EdgeInsets.zero;
         await _pumpFrames(tester, 160);
         for (final sample in const <(String, String, String)>[
@@ -835,13 +836,7 @@ void main() {
           stores.lib.updateCoupleProfile(coupleLabel: sample.$1);
           await _pumpFrames(tester, 160);
           expect(find.text(sample.$2), findsOneWidget);
-          // 轻点署名胶囊可切到另一位称呼，再点回左侧「我」
-          await tester.tap(find.text(sample.$2));
-          await _pumpFrames(tester, 120);
-          expect(find.text(sample.$3), findsOneWidget);
-          await tester.tap(find.text(sample.$3));
-          await _pumpFrames(tester, 120);
-          expect(find.text(sample.$2), findsOneWidget);
+          expect(find.text(sample.$3), findsNothing);
         }
         await tester.enterText(inputFinder, '落款自动跟随左侧');
         await _pumpFrames(tester, 120);

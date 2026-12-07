@@ -21,7 +21,6 @@ import 'package:couple_photo_prototype/widgets/card_swap_stack.dart';
 import 'package:couple_photo_prototype/widgets/create_album_sheet.dart';
 import 'package:couple_photo_prototype/widgets/gallery_photo_card.dart';
 import 'package:couple_photo_prototype/widgets/gallery_settings_sheet.dart';
-import 'package:couple_photo_prototype/widgets/liquid_glass.dart';
 import 'package:couple_photo_prototype/widgets/postcard_export_sheet.dart';
 import 'package:extended_image/extended_image.dart';
 import 'package:flutter/foundation.dart';
@@ -1550,24 +1549,47 @@ void main() {
 
             expect(find.text('已挑 1 张（可继续追加）'), findsOneWidget);
 
-            // 检查弹窗主容器极性绝不翻转
-            final sheetGlass = tester.widget<LiquidGlassContainer>(
-              find.byType(LiquidGlassContainer).first,
+            // 检查弹窗主容器极性绝不翻转（create_album_sheet 改由 AnimatedContainer 承载色面，由宿主 GalleryModalSheet 承载外层壳体）
+            final sheetContainer = tester.widget<AnimatedContainer>(
+              find
+                  .ancestor(
+                    of: find.text('已挑 1 张（可继续追加）'),
+                    matching: find.byType(AnimatedContainer),
+                  )
+                  .first,
             );
-            expect(sheetGlass.theme, isNotNull);
+            final BoxDecoration? sheetDeco =
+                sheetContainer.decoration as BoxDecoration?;
+            final Color? surfaceColor = sheetDeco?.color;
+            expect(surfaceColor, isNotNull);
+            final bool renderedSurfaceIsLight =
+                surfaceColor!.computeLuminance() > 0.5;
             expect(
-              sheetGlass.theme!.isLight,
+              renderedSurfaceIsLight,
               polarityCase.expectedIsLight,
-              reason: '${polarityCase.name}: _liveTheme 极性发生翻车!',
+              reason: '${polarityCase.name}: _liveTheme 极性发生翻车! color=$surfaceColor',
             );
 
-            // 验证主按钮对比度 >= 4.5 (WCAG AA)
-            final liveTheme = sheetGlass.theme!;
+            // 验证主按钮实际渲染背景与文字对比度 >= 4.5 (WCAG AA)
+            final submitTextFinder = find.text('创建相册');
+            expect(submitTextFinder, findsOneWidget);
+            final submitText = tester.widget<Text>(submitTextFinder);
+            final submitBtnContainer = tester.widget<Container>(
+              find
+                  .ancestor(
+                    of: submitTextFinder,
+                    matching: find.byType(Container),
+                  )
+                  .first,
+            );
+            final BoxDecoration? btnDeco =
+                submitBtnContainer.decoration as BoxDecoration?;
+            final Color? btnBg = btnDeco?.color;
+            final Color? btnFg = submitText.style?.color;
+            expect(btnBg, isNotNull);
+            expect(btnFg, isNotNull);
             expect(
-              _contrastRatio(
-                liveTheme.controlActiveBg,
-                liveTheme.controlActiveFg,
-              ),
+              _contrastRatio(btnBg!, btnFg!),
               greaterThanOrEqualTo(4.5),
               reason: '${polarityCase.name}: 主按钮文字对比度不足 4.5',
             );

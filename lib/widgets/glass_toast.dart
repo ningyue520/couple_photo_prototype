@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../services/haptics_service.dart';
@@ -16,9 +17,17 @@ class GlassToast {
 
   static OverlayEntry? _activeEntry;
 
+  /// 对外暴露当前是否有顶部轻提示正在显示，供 `FloatingImportProgressPill` 错位避让。
+  static final ValueNotifier<bool> isVisibleNotifier = ValueNotifier<bool>(
+    false,
+  );
+
   static void dismiss() {
     final entry = _activeEntry;
     _activeEntry = null;
+    if (isVisibleNotifier.value) {
+      isVisibleNotifier.value = false;
+    }
     if (entry != null) {
       try {
         entry.remove();
@@ -75,9 +84,29 @@ class GlassToast {
         onAction: hasAction ? onAction : null,
         showProgressBar: effectiveProgressBar,
         interactive: effectiveInteractive,
+        onDisposed: () {
+          if (identical(_activeEntry, entry)) {
+            _activeEntry = null;
+            if (isVisibleNotifier.value) {
+              if (SchedulerBinding.instance.schedulerPhase ==
+                  SchedulerPhase.idle) {
+                isVisibleNotifier.value = false;
+              } else {
+                scheduleMicrotask(() {
+                  if (_activeEntry == null && isVisibleNotifier.value) {
+                    isVisibleNotifier.value = false;
+                  }
+                });
+              }
+            }
+          }
+        },
         onFinished: () {
           if (identical(_activeEntry, entry)) {
             _activeEntry = null;
+            if (isVisibleNotifier.value) {
+              isVisibleNotifier.value = false;
+            }
           }
           try {
             entry.remove();
@@ -89,6 +118,7 @@ class GlassToast {
       ),
     );
     _activeEntry = entry;
+    isVisibleNotifier.value = true;
     overlay.insert(entry);
   }
 }
@@ -99,6 +129,7 @@ class _GlassToastOverlayItem extends StatefulWidget {
     required this.theme,
     required this.duration,
     required this.onFinished,
+    required this.onDisposed,
     required this.showProgressBar,
     required this.interactive,
     this.icon,
@@ -113,6 +144,7 @@ class _GlassToastOverlayItem extends StatefulWidget {
   final IconData? icon;
   final Duration duration;
   final VoidCallback onFinished;
+  final VoidCallback onDisposed;
   final bool showProgressBar;
   final bool interactive;
   final String? actionLabel;
@@ -128,9 +160,14 @@ class _GlassToastOverlayItemState extends State<_GlassToastOverlayItem>
     with TickerProviderStateMixin {
   late final AnimationController _enterCtrl;
   late final Animation<double> _fadeAnim;
+  late final AnimationController _snapBackCtrl;
+  final ValueNotifier<double> _dragOffsetNotifier = ValueNotifier<double>(0.0);
+  late final Listenable _transformListenable;
   AnimationController? _progressCtrl;
   Timer? _hideTimer;
-  double _dragOffsetY = 0.0;
+  double _snapStartY = 0.0;
+  bool _started = false;
+  bool _reduceMotion = false;
   bool _dismissing = false;
   bool _actionTriggered = false;
 
@@ -140,27 +177,62 @@ class _GlassToastOverlayItemState extends State<_GlassToastOverlayItem>
     _enterCtrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 220),
-    )..forward();
+    );
     _fadeAnim = Tween<double>(begin: 0.0, end: 1.0)
         .chain(CurveTween(curve: Curves.easeOutCubic))
         .animate(_enterCtrl);
+    _snapBackCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 180),
+    )..addListener(() {
+        final double t = Curves.easeOutCubic.transform(_snapBackCtrl.value);
+        _dragOffsetNotifier.value = _snapStartY * (1.0 - t);
+      });
+    _transformListenable = Listenable.merge(<Listenable>[
+      _fadeAnim,
+      _dragOffsetNotifier,
+    ]);
+  }
 
-    if (widget.showProgressBar && widget.duration > Duration.zero) {
-      _progressCtrl = AnimationController(
-        vsync: this,
-        duration: widget.duration,
-        value: 1.0,
-      )..reverse();
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final bool reduce = AppMotion.reduceMotionOf(context);
+    _reduceMotion = reduce;
+    _enterCtrl.duration =
+        reduce ? AppMotion.reducedMotionFade : const Duration(milliseconds: 220);
+
+    if (!_started) {
+      _started = true;
+      if (reduce) {
+        _enterCtrl.value = 1.0;
+      } else {
+        _enterCtrl.forward();
+      }
+      if (!reduce && widget.showProgressBar && widget.duration > Duration.zero) {
+        _progressCtrl = AnimationController(
+          vsync: this,
+          duration: widget.duration,
+          value: 1.0,
+        )..reverse();
+      }
+      _hideTimer = Timer(widget.duration, _beginDismiss);
+    } else if (reduce) {
+      if (_enterCtrl.status == AnimationStatus.forward) {
+        _enterCtrl.value = 1.0;
+      }
+      _progressCtrl?.stop();
     }
-
-    _hideTimer = Timer(widget.duration, _beginDismiss);
   }
 
   @override
   void dispose() {
+    widget.onDisposed();
     _hideTimer?.cancel();
     _hideTimer = null;
     _progressCtrl?.dispose();
+    _snapBackCtrl.dispose();
+    _dragOffsetNotifier.dispose();
     _enterCtrl.dispose();
     super.dispose();
   }
@@ -170,7 +242,12 @@ class _GlassToastOverlayItemState extends State<_GlassToastOverlayItem>
     _dismissing = true;
     _hideTimer?.cancel();
     _hideTimer = null;
+    _snapBackCtrl.stop();
     _progressCtrl?.stop();
+    if (_reduceMotion) {
+      widget.onFinished();
+      return;
+    }
     _enterCtrl.reverse().whenComplete(() {
       if (mounted) widget.onFinished();
     });
@@ -186,27 +263,35 @@ class _GlassToastOverlayItemState extends State<_GlassToastOverlayItem>
 
   void _handleVerticalDragUpdate(DragUpdateDetails details) {
     if (_dismissing) return;
-    setState(() {
-      _dragOffsetY = (_dragOffsetY + details.delta.dy).clamp(-56.0, 12.0);
-    });
+    if (_snapBackCtrl.isAnimating) {
+      _snapBackCtrl.stop();
+    }
+    _dragOffsetNotifier.value =
+        (_dragOffsetNotifier.value + details.delta.dy).clamp(-56.0, 12.0);
   }
 
   void _handleVerticalDragEnd(DragEndDetails details) {
     if (_dismissing) return;
     final velocity = details.primaryVelocity ?? 0.0;
-    if (_dragOffsetY <= -18.0 || velocity <= -240.0) {
+    final double curY = _dragOffsetNotifier.value;
+    if (curY <= -18.0 || velocity <= -240.0) {
       _beginDismiss();
+    } else if (_reduceMotion || curY.abs() < 0.5) {
+      _dragOffsetNotifier.value = 0.0;
     } else {
-      setState(() => _dragOffsetY = 0.0);
+      _snapStartY = curY;
+      _snapBackCtrl.forward(from: 0.0);
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final media = MediaQuery.of(context);
-    final bool reduceMotion = AppMotion.reduceMotionOf(context);
-    final double topOffset = media.padding.top + 8.0;
-    final double maxWidth = mathMaxWidth(media.size.width);
+    final double topInset = MediaQuery.paddingOf(context).top;
+    final double screenWidth = MediaQuery.sizeOf(context).width;
+    final double textScale = MediaQuery.textScalerOf(context).scale(1.0);
+    final bool reduceMotion = _reduceMotion;
+    final double topOffset = topInset + 8.0;
+    final double maxWidth = mathMaxWidth(screenWidth);
     final bool isLight = widget.theme.isLight;
     final Color pillBg = isLight
         ? widget.theme.controlActiveBg
@@ -224,6 +309,98 @@ class _GlassToastOverlayItemState extends State<_GlassToastOverlayItem>
         ? pillFg.withValues(alpha: 0.14)
         : widget.theme.accent.withValues(alpha: 0.18);
     final Color actionFg = isLight ? pillFg : widget.theme.accent;
+    final bool stackActionBelow =
+        widget.actionLabel != null && (textScale >= 1.45 || screenWidth <= 325);
+
+    Widget? actionButton;
+    if (widget.actionLabel != null) {
+      actionButton = Semantics(
+        button: true,
+        excludeSemantics: true,
+        label: widget.actionLabel,
+        child: GestureDetector(
+          key: widget.actionKey ?? const Key('glass_toast_action_btn'),
+          behavior: HitTestBehavior.opaque,
+          onTap: _handleActionTap,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              minWidth: 44,
+              minHeight: 44,
+              maxWidth: maxWidth * (stackActionBelow ? 0.85 : 0.42),
+            ),
+            child: Center(
+              widthFactor: 1.0,
+              heightFactor: 1.0,
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 7,
+                ),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(999),
+                  color: actionBg,
+                ),
+                child: Text(
+                  widget.actionLabel!,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.metaStyle(
+                    fontSize: 12.2,
+                    fontWeight: FontWeight.w600,
+                    color: actionFg,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    final Widget messageRow = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        if (widget.icon != null) ...<Widget>[
+          Icon(
+            widget.icon,
+            size: 15,
+            color: pillIcon,
+          ),
+          const SizedBox(width: 7),
+        ],
+        Flexible(
+          child: Text(
+            widget.message,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: ThemeTypography.metaStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w500,
+              color: pillFg,
+            ),
+          ),
+        ),
+        if (!stackActionBelow && actionButton != null) ...<Widget>[
+          const SizedBox(width: 8),
+          actionButton,
+        ],
+      ],
+    );
+
+    final Widget bodyLayout = stackActionBelow && actionButton != null
+        ? Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              messageRow,
+              const SizedBox(height: 4),
+              Align(
+                alignment: Alignment.centerRight,
+                child: actionButton,
+              ),
+            ],
+          )
+        : messageRow;
 
     final Widget pillContent = Container(
       key: widget.toastKey,
@@ -248,88 +425,41 @@ class _GlassToastOverlayItemState extends State<_GlassToastOverlayItem>
             Padding(
               padding: EdgeInsets.fromLTRB(
                 16,
-                10,
-                widget.actionLabel != null ? 10 : 16,
-                widget.showProgressBar ? 10.5 : 10,
+                widget.actionLabel != null && !stackActionBelow ? 4 : 10,
+                widget.actionLabel != null ? 8 : 16,
+                widget.showProgressBar
+                    ? (widget.actionLabel != null && !stackActionBelow
+                        ? 5.5
+                        : 10.5)
+                    : (widget.actionLabel != null && !stackActionBelow
+                        ? 4
+                        : 10),
               ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  if (widget.icon != null) ...<Widget>[
-                    Icon(
-                      widget.icon,
-                      size: 15,
-                      color: pillIcon,
-                    ),
-                    const SizedBox(width: 7),
-                  ],
-                  Flexible(
-                    child: Text(
-                      widget.message,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: ThemeTypography.metaStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w500,
-                        color: pillFg,
-                      ),
-                    ),
-                  ),
-                  if (widget.actionLabel != null) ...<Widget>[
-                    const SizedBox(width: 10),
-                    Semantics(
-                      button: true,
-                      label: widget.actionLabel,
-                      child: GestureDetector(
-                        key: widget.actionKey ??
-                            const Key('glass_toast_action_btn'),
-                        behavior: HitTestBehavior.opaque,
-                        onTap: _handleActionTap,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 11,
-                            vertical: 5,
-                          ),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(999),
-                            color: actionBg,
-                          ),
-                          child: Text(
-                            widget.actionLabel!,
-                            maxLines: 1,
-                            softWrap: false,
-                            style: ThemeTypography.metaStyle(
-                              fontSize: 12.2,
-                              fontWeight: FontWeight.w600,
-                              color: actionFg,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ],
-              ),
+              child: bodyLayout,
             ),
-            if (widget.showProgressBar && _progressCtrl != null)
+            if (widget.showProgressBar && !reduceMotion && _progressCtrl != null)
               Positioned(
-                left: 0,
-                right: 0,
+                left: 16,
+                right: 16,
                 bottom: 0,
                 height: 1.5,
                 child: IgnorePointer(
-                  child: AnimatedBuilder(
-                    animation: _progressCtrl!,
-                    builder: (context, _) {
-                      return Align(
-                        alignment: Alignment.centerLeft,
-                        child: FractionallySizedBox(
-                          widthFactor: _progressCtrl!.value.clamp(0.0, 1.0),
-                          heightFactor: 1.0,
-                          child: ColoredBox(color: pillIcon),
-                        ),
-                      );
-                    },
+                  child: RepaintBoundary(
+                    child: AnimatedBuilder(
+                      animation: _progressCtrl!,
+                      builder: (context, child) {
+                        return Transform.scale(
+                          alignment: Alignment.centerLeft,
+                          scaleX: _progressCtrl!.value.clamp(0.0, 1.0),
+                          scaleY: 1.0,
+                          child: child,
+                        );
+                      },
+                      child: ColoredBox(
+                        color: pillIcon,
+                        child: const SizedBox.expand(),
+                      ),
+                    ),
                   ),
                 ),
               ),
@@ -365,13 +495,13 @@ class _GlassToastOverlayItemState extends State<_GlassToastOverlayItem>
               child: FadeTransition(
                 opacity: _fadeAnim,
                 child: AnimatedBuilder(
-                  animation: _fadeAnim,
+                  animation: _transformListenable,
                   builder: (context, child) {
                     final double enterDy = reduceMotion
                         ? 0.0
                         : (1.0 - _fadeAnim.value) * -10.0;
                     return Transform.translate(
-                      offset: Offset(0, enterDy + _dragOffsetY),
+                      offset: Offset(0, enterDy + _dragOffsetNotifier.value),
                       child: child,
                     );
                   },

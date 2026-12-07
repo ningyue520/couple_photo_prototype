@@ -31,7 +31,13 @@ Future<WaxEnvelopeExportResult?> showWaxEnvelopeExportSheet(
     theme: theme,
     showDragHandle: false,
     contentPadding: EdgeInsets.zero,
-    maxHeightFactor: 0.94,
+    maxHeightFactor: 0.90,
+    presentation: GallerySheetPresentation.dialog,
+    themeListenable: libraryStore,
+    themeResolver: () => AdaptivePhotoTheme.fromGalleryTheme(
+      themeId: libraryStore.effectiveGalleryTheme(),
+      ambientTintEnabled: libraryStore.ambientTintEnabled,
+    ),
     builder: (_) => WaxEnvelopeExportSheet(
       theme: theme,
       album: album,
@@ -179,16 +185,25 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
           deliveryMode == WaxEnvelopeDeliveryMode.share
               ? '火漆信封已封缄，正在调起系统分享'
               : '火漆信封已保存至所选目录',
-          theme: widget.theme,
+          theme: GalleryModalSheetScope.themeOf(context) ?? widget.theme,
           icon: Icons.mark_email_read_rounded,
         );
-        Navigator.of(context).pop(result);
+        if (ModalRoute.of(context)?.isCurrent == true) {
+          Navigator.of(context).pop(result);
+        }
       } else if (result.isCancelled) {
         setState(() => _submitting = false);
       } else {
         setState(() {
           _submitting = false;
           _errorText = '封缄失败（${result.errorCode ?? '请检查存储空间后重试'}）';
+        });
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _submitting = false;
+          _errorText = '封缄过程出现异常，请检查存储空间后重试';
         });
       }
     } finally {
@@ -206,86 +221,127 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
 
   @override
   Widget build(BuildContext context) {
+    final activeTheme = GalleryModalSheetScope.themeOf(context) ?? widget.theme;
     final pack = widget.libraryStore.activeThemePack;
-    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+    final bool isDesktopModal = GalleryModalSheetScope.isDesktopModalOf(
+      context,
+    );
+    final double bottomInset = isDesktopModal
+        ? 0.0
+        : MediaQuery.viewInsetsOf(context).bottom;
 
-    return Padding(
-      padding: EdgeInsets.only(bottom: bottomInset),
-      child: Container(
-        key: const Key('wax_envelope_export_sheet'),
-        constraints: BoxConstraints(
-          maxHeight: MediaQuery.sizeOf(context).height * 0.86,
-        ),
-        decoration: BoxDecoration(
-          color: pack.cardSurface,
-          borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
-          border: Border.all(color: pack.cardBorder, width: 0.6),
-        ),
-        child: SafeArea(
-          top: false,
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(18, 10, 18, 18),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                Center(
-                  child: Container(
-                    width: 36,
-                    height: 4,
-                    decoration: BoxDecoration(
-                      color: pack.cardBorder,
-                      borderRadius: BorderRadius.circular(999),
-                    ),
-                  ),
+    final Widget scrollContent = SingleChildScrollView(
+      padding: isDesktopModal
+          ? const EdgeInsets.fromLTRB(22, 16, 16, 20)
+          : const EdgeInsets.fromLTRB(18, 10, 18, 18),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          if (!isDesktopModal) ...<Widget>[
+            Center(
+              child: Container(
+                width: 36,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: pack.cardBorder,
+                  borderRadius: BorderRadius.circular(999),
                 ),
-                const SizedBox(height: 14),
-                Row(
+              ),
+            ),
+            const SizedBox(height: 14),
+          ],
+          Row(
+            children: <Widget>[
+              Container(
+                width: 38,
+                height: 38,
+                decoration: BoxDecoration(
+                  color: pack.accent.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Icon(
+                  Icons.mail_lock_outlined,
+                  size: 20,
+                  color: pack.accent,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
-                    Container(
-                      width: 38,
-                      height: 38,
-                      decoration: BoxDecoration(
-                        color: pack.accent.withValues(alpha: 0.12),
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: Icon(
-                        Icons.mail_lock_outlined,
-                        size: 20,
-                        color: pack.accent,
+                    Text(
+                      '封缄火漆信封寄给 TA',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.sectionHeadingStyle(
+                        color: pack.textPrimary,
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
                       ),
                     ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: <Widget>[
-                          Text(
-                            '封缄火漆信封寄给 TA',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: ThemeTypography.sectionHeadingStyle(
-                              color: pack.textPrimary,
-                              fontSize: 16,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          Text(
-                            '《${widget.album.title}》· ${widget.album.photos.length} 帧'
-                            '${_motionCount > 0 ? ' · $_motionCount 实况/动图' : ''}'
-                            ' · 约 ${_formatMb(_estimatedTotalBytes)}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: ThemeTypography.metaStyle(
-                              color: pack.textSecondary,
-                              fontSize: 11.5,
-                            ),
-                          ),
-                        ],
+                    Text(
+                      '《${widget.album.title}》· ${widget.album.photos.length} 帧'
+                      '${_motionCount > 0 ? ' · $_motionCount 实况/动图' : ''}'
+                      ' · 约 ${_formatMb(_estimatedTotalBytes)}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.metaStyle(
+                        color: pack.textSecondary,
+                        fontSize: 11.5,
                       ),
                     ),
                   ],
                 ),
+              ),
+              if (isDesktopModal) ...<Widget>[
+                const SizedBox(width: 4),
+                Semantics(
+                  button: true,
+                  enabled: !_submitting,
+                  excludeSemantics: true,
+                  label: '关闭火漆信封面板',
+                  child: SpringPressable(
+                    key: const Key('wax_export_close_btn'),
+                    onTap: _submitting
+                        ? null
+                        : () {
+                            if (ModalRoute.of(context)?.isCurrent != true) {
+                              return;
+                            }
+                            Navigator.of(context).pop();
+                          },
+                    borderRadius: 999,
+                    rippleColor: pack.accent,
+                    child: SizedBox(
+                      width: 44,
+                      height: 44,
+                      child: Center(
+                        child: Container(
+                          width: 32,
+                          height: 32,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: pack.canvasBase,
+                            border: Border.all(
+                              color: pack.cardBorder,
+                              width: 0.6,
+                            ),
+                          ),
+                          child: Icon(
+                            Icons.close_rounded,
+                            size: 16,
+                            color: pack.textSecondary,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
                 const SizedBox(height: 14),
                 _buildFieldCard(
                   pack: pack,
@@ -509,7 +565,7 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
                   Text(
                     _errorText!,
                     style: ThemeTypography.metaStyle(
-                      color: const Color(0xFFB33A3A),
+                      color: activeTheme.dangerColor,
                       fontSize: 12,
                     ),
                   ),
@@ -570,7 +626,7 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: ThemeTypography.bodyStyle(
-                              color: pack.cardSurface,
+                              color: activeTheme.onAccent,
                               fontSize: 13.5,
                               fontWeight: FontWeight.w600,
                             ),
@@ -582,8 +638,24 @@ class _WaxEnvelopeExportSheetState extends State<WaxEnvelopeExportSheet> {
                 ),
               ],
             ),
-          ),
+          );
+
+    // 宿主 GalleryModalSheet（手机端与平板弹窗）已提供顶圆角、描边、阴影与 SafeArea，严禁手机端再套第二层容器。
+    if (isDesktopModal) {
+      return Container(
+        key: const Key('wax_envelope_export_sheet'),
+        child: scrollContent,
+      );
+    }
+
+    return Padding(
+      padding: EdgeInsets.only(bottom: bottomInset),
+      child: ConstrainedBox(
+        key: const Key('wax_envelope_export_sheet'),
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.sizeOf(context).height * 0.86,
         ),
+        child: scrollContent,
       ),
     );
   }

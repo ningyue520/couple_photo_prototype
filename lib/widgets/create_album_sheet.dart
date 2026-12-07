@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
@@ -7,13 +8,13 @@ import '../services/album_library_store.dart';
 import '../services/diagnostic_log_service.dart';
 import '../services/media_import_service.dart';
 import '../services/photo_palette_extractor.dart';
+import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
 import 'album_action_sheets.dart';
 import 'gallery_modal_sheet.dart';
 import 'glass_toast.dart';
-import 'liquid_glass.dart';
 import 'spring_pressable.dart';
 
 /// 新建或编辑相册弹窗：
@@ -31,7 +32,13 @@ Future<AlbumModel?> showCreateOrEditAlbumSheet(
     theme: theme,
     showDragHandle: false,
     contentPadding: EdgeInsets.zero,
-    maxHeightFactor: 0.94,
+    maxHeightFactor: 0.90,
+    presentation: GallerySheetPresentation.dialog,
+    themeListenable: libraryStore,
+    themeResolver: () => AdaptivePhotoTheme.fromGalleryTheme(
+      themeId: libraryStore.effectiveGalleryTheme(),
+      ambientTintEnabled: libraryStore.ambientTintEnabled,
+    ),
     builder: (sheetCtx) {
       return _CreateAlbumSheetContent(
         libraryStore: libraryStore,
@@ -447,74 +454,75 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
   @override
   Widget build(BuildContext context) {
     final screenHeight = MediaQuery.sizeOf(context).height;
-    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+    final double dpr = MediaQuery.devicePixelRatioOf(context);
+    final bool reduceMotion = AppMotion.reduceMotionOf(context);
+    final bool isDesktopModal = GalleryModalSheetScope.isDesktopModalOf(
+      context,
+    );
+    final double bottomInset = isDesktopModal
+        ? 0.0
+        : MediaQuery.viewInsetsOf(context).bottom;
     final cats = widget.libraryStore.categories;
     final isEdit = widget.existingAlbum != null;
-    final double ceilingHeight =
-        (screenHeight * 0.84) > 220.0 ? (screenHeight * 0.84) : 220.0;
-    final maxSheetHeight = (screenHeight - bottomInset - 36).clamp(
-      220.0,
-      ceilingHeight,
+    final double availHeight = math.max(120.0, screenHeight - bottomInset - 24.0);
+    final double maxSheetHeight = math.min(
+      availHeight,
+      math.max(160.0, screenHeight * 0.88),
     );
+    final Duration chipDuration = reduceMotion
+        ? Duration.zero
+        : const Duration(milliseconds: 220);
+    final Duration surfaceDuration = reduceMotion
+        ? Duration.zero
+        : const Duration(milliseconds: 280);
 
-    return PopScope(
-      canPop: _canDismissSheet,
-      child: Padding(
-      padding: EdgeInsets.fromLTRB(12, 0, 12, bottomInset + 12),
-      child: ConstrainedBox(
-        constraints: BoxConstraints(maxHeight: maxSheetHeight),
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 280),
-          curve: Curves.easeOutCubic,
-          child: LiquidGlassContainer(
-            theme: _liveTheme,
-            fillColor: _liveTheme.glassFillElevated,
-            borderRadius: _liveTheme.cardRadius,
-            blurSigma: 12,
-            padding: const EdgeInsets.fromLTRB(22, 16, 22, 18),
+    final Widget formBody = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        if (!isDesktopModal) ...<Widget>[
+          Center(
+            child: Container(
+              width: 36,
+              height: 3.5,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(99),
+                color: _liveTheme.textSecondary.withValues(alpha: 0.35),
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
+        Row(
+          children: <Widget>[
+            Expanded(
+              child: Text(
+                isEdit ? '编辑相册信息' : '新建专属相册',
+                style: AppTheme.albumTitleStyle.copyWith(
+                  fontSize: 21,
+                  color: _liveTheme.textPrimary,
+                ),
+              ),
+            ),
+            IconButton(
+              tooltip: '关闭',
+              constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+              onPressed: _canDismissSheet ? () => _popSafely() : null,
+              icon: Icon(
+                Icons.close_rounded,
+                color: !_canDismissSheet
+                    ? _liveTheme.textSecondary.withValues(alpha: 0.35)
+                    : _liveTheme.textSecondary,
+              ),
+            ),
+          ],
+        ),
+        Flexible(
+          child: SingleChildScrollView(
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
-                Center(
-                  child: Container(
-                    width: 36,
-                    height: 3.5,
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(99),
-                      color: _liveTheme.textSecondary.withValues(alpha: 0.35),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                Row(
-                  children: <Widget>[
-                    Expanded(
-                      child: Text(
-                        isEdit ? '编辑相册信息' : '新建专属相册',
-                        style: AppTheme.albumTitleStyle.copyWith(
-                          fontSize: 21,
-                          color: _liveTheme.textPrimary,
-                        ),
-                      ),
-                    ),
-                    IconButton(
-                      onPressed: _canDismissSheet ? () => _popSafely() : null,
-                      icon: Icon(
-                        Icons.close_rounded,
-                        color: !_canDismissSheet
-                            ? _liveTheme.textSecondary.withValues(alpha: 0.35)
-                            : _liveTheme.textSecondary,
-                      ),
-                    ),
-                  ],
-                ),
-                Flexible(
-                  child: SingleChildScrollView(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: <Widget>[
                 const SizedBox(height: 8),
                 TextField(
                   controller: _titleCtrl,
@@ -620,7 +628,7 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
                         setState(() => _selectedCategory = '');
                       },
                       child: AnimatedContainer(
-                        duration: const Duration(milliseconds: 220),
+                        duration: chipDuration,
                         curve: Curves.easeOutCubic,
                         padding: const EdgeInsets.symmetric(
                           horizontal: 14,
@@ -661,7 +669,7 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
                           setState(() => _selectedCategory = cat);
                         },
                         child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 220),
+                          duration: chipDuration,
                           curve: Curves.easeOutCubic,
                           padding: const EdgeInsets.symmetric(
                             horizontal: 14,
@@ -807,10 +815,11 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
                                 p.assetPath,
                                 tier: PhotoDecodeTier.microGrid,
                                 logicalScreenWidth: 360,
-                                devicePixelRatio: 2,
+                                devicePixelRatio: dpr,
                                 isAnimated: p.isAnimatedImage,
                               ),
                               fit: BoxFit.cover,
+                              alignment: p.smartAlignment,
                             ),
                           ),
                         );
@@ -861,10 +870,39 @@ class _CreateAlbumSheetContentState extends State<_CreateAlbumSheetContent> {
                   ),
                 ),
               ],
-            ),
-          ),
-        ),
+            );
+
+    // 宿主 GalleryModalSheet（手机端与平板弹窗）已提供圆角、描边、受光边与 SafeArea，严禁手机端再套一层 LiquidGlassContainer 圆角卡片。
+    final Widget themedSurface = AnimatedContainer(
+      duration: surfaceDuration,
+      curve: Curves.easeOutCubic,
+      color: _pickedPhotos.isNotEmpty
+          ? _liveTheme.glassFillElevated
+          : Colors.transparent,
+      padding: isDesktopModal
+          ? const EdgeInsets.fromLTRB(22, 18, 22, 20)
+          : const EdgeInsets.fromLTRB(20, 10, 20, 18),
+      child: Material(
+        type: MaterialType.transparency,
+        child: formBody,
       ),
+    );
+
+    if (isDesktopModal) {
+      return PopScope(
+        canPop: _canDismissSheet,
+        child: themedSurface,
+      );
+    }
+
+    return PopScope(
+      canPop: _canDismissSheet,
+      child: Padding(
+        padding: EdgeInsets.only(bottom: bottomInset),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: maxSheetHeight),
+          child: themedSurface,
+        ),
       ),
     );
   }

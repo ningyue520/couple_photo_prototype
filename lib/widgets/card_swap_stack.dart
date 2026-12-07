@@ -1,9 +1,12 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui';
 
 import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
+import '../services/haptics_service.dart';
+import '../services/sound_service.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
@@ -24,7 +27,16 @@ class CardSwapStack extends StatefulWidget {
     this.onSingleCardTap,
     this.width = 124.0,
     this.height = 130.0,
+    this.soundEnabled = true,
+    this.onHapticCue,
+    this.onSoundEffect,
   });
+
+  /// 拖拽越过切换门槛触发蓄力微震（`preDetentTension`）的距离阈值（22dp）。
+  static const double swapDragThreshold = 22.0;
+
+  /// 迟滞回退重武装阈值（14dp），防止边界抖动反复触发蓄力震动。
+  static const double preDetentRearmThreshold = 14.0;
 
   final List<PhotoItem> photos;
   final AdaptivePhotoTheme theme;
@@ -34,6 +46,9 @@ class CardSwapStack extends StatefulWidget {
   final VoidCallback? onSingleCardTap;
   final double width;
   final double height;
+  final bool soundEnabled;
+  final ValueChanged<HapticCue>? onHapticCue;
+  final ValueChanged<AppSoundEffect>? onSoundEffect;
 
   @override
   State<CardSwapStack> createState() => _CardSwapStackState();
@@ -68,10 +83,31 @@ class _CardSwapStackState extends State<CardSwapStack>
   Map<int, Offset> _fromExtraOffsets = <int, Offset>{};
   Map<int, double> _fromExtraRots = <int, double>{};
   int? _exitingPhotoIdx;
-  Offset _dragOffset = Offset.zero;
+  final ValueNotifier<Offset> _dragOffsetNotifier = ValueNotifier<Offset>(
+    Offset.zero,
+  );
   Offset _snapStartOffset = Offset.zero;
+  double _rawDragDy = 0.0;
   double _dragVelocityY = 0.0;
   bool _isDragging = false;
+  bool _preDetentArmed = true;
+
+  void _emitHaptic(HapticCue cue) {
+    if (widget.onHapticCue != null) {
+      widget.onHapticCue!(cue);
+    } else {
+      unawaited(HapticsService.instance.trigger(cue));
+    }
+  }
+
+  void _emitPaperFlipSound() {
+    if (!widget.soundEnabled) return;
+    if (widget.onSoundEffect != null) {
+      widget.onSoundEffect!(AppSoundEffect.paperFlip);
+    } else {
+      unawaited(SoundService.instance.playSfx(AppSoundEffect.paperFlip));
+    }
+  }
 
   @override
   void initState() {
@@ -99,10 +135,14 @@ class _CardSwapStackState extends State<CardSwapStack>
       duration: AppMotion.quickSwitch,
     )..addStatusListener((status) {
         if (status == AnimationStatus.completed && mounted) {
-          _dragOffset = Offset.zero;
+          _dragOffsetNotifier.value = Offset.zero;
         }
       });
-    _animListenable = Listenable.merge(<Listenable>[_swapCurve, _snapCtrl]);
+    _animListenable = Listenable.merge(<Listenable>[
+      _swapCurve,
+      _snapCtrl,
+      _dragOffsetNotifier,
+    ]);
     _syncPhotos(notifyReset: false);
   }
 
@@ -192,7 +232,9 @@ class _CardSwapStackState extends State<CardSwapStack>
     for (int i = 0; i < lenA; i++) {
       if (a[i].id != b[i].id ||
           a[i].assetPath != b[i].assetPath ||
-          a[i].mediaType != b[i].mediaType) {
+          a[i].mediaType != b[i].mediaType ||
+          a[i].focusX != b[i].focusX ||
+          a[i].focusY != b[i].focusY) {
         return false;
       }
     }
@@ -210,9 +252,11 @@ class _CardSwapStackState extends State<CardSwapStack>
     _fromExtraOffsets = <int, Offset>{};
     _fromExtraRots = <int, double>{};
     _exitingPhotoIdx = null;
-    _dragOffset = Offset.zero;
+    _dragOffsetNotifier.value = Offset.zero;
     _snapStartOffset = Offset.zero;
+    _rawDragDy = 0.0;
     _isDragging = false;
+    _preDetentArmed = true;
     _swapCtrl.value = 1.0;
     if (notifyReset && count > 0) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -223,6 +267,7 @@ class _CardSwapStackState extends State<CardSwapStack>
 
   @override
   void dispose() {
+    _dragOffsetNotifier.dispose();
     _swapCurve.dispose();
     _swapCtrl.dispose();
     _snapCtrl.dispose();
@@ -243,7 +288,7 @@ class _CardSwapStackState extends State<CardSwapStack>
           Offset.zero,
           Curves.easeOutCubic.transform(_snapCtrl.value),
         )!
-      : _dragOffset;
+      : _dragOffsetNotifier.value;
 
   ({Offset offset, double rot}) _extraTransformForCard(
     int photoIdx,
@@ -300,7 +345,8 @@ class _CardSwapStackState extends State<CardSwapStack>
     }
 
     _snapCtrl.stop();
-    V3HapticsBridge.trigger('glass_switch');
+    _emitHaptic(HapticCue.polaroidDrop);
+    _emitPaperFlipSound();
     final int outgoing = _order.first;
     if (releaseOffset != Offset.zero) {
       nextFromExtraOffsets[outgoing] = releaseOffset;
@@ -312,10 +358,12 @@ class _CardSwapStackState extends State<CardSwapStack>
       _fromExtraRots = nextFromExtraRots;
       _exitingPhotoIdx = outgoing;
       _order = <int>[..._order.sublist(1), outgoing];
-      _dragOffset = Offset.zero;
       _snapStartOffset = Offset.zero;
+      _rawDragDy = 0.0;
       _isDragging = false;
+      _preDetentArmed = true;
     });
+    _dragOffsetNotifier.value = Offset.zero;
     widget.onFrontPhotoChanged?.call(_order.first);
 
     if (AppMotion.reduceMotionOf(context)) {
@@ -337,42 +385,48 @@ class _CardSwapStackState extends State<CardSwapStack>
       return;
     }
     _snapCtrl.stop();
-    setState(() {
-      _isDragging = true;
-      _dragOffset = Offset.zero;
-      _dragVelocityY = 0.0;
-    });
+    _isDragging = true;
+    _rawDragDy = 0.0;
+    _dragVelocityY = 0.0;
+    _preDetentArmed = true;
+    _dragOffsetNotifier.value = Offset.zero;
   }
 
   void _handleVerticalDragUpdate(DragUpdateDetails details) {
     if (!_isDragging || _visiblePhotos.length < 2) return;
-    final nextDy = _dragOffset.dy + details.delta.dy;
-    setState(() {
-      _dragOffset = Offset(0, _rubberBand(nextDy));
-      _dragVelocityY = details.primaryDelta ?? details.delta.dy;
-    });
+    _rawDragDy += details.delta.dy;
+    final double absDist = _rawDragDy.abs();
+    if (_preDetentArmed && absDist >= CardSwapStack.swapDragThreshold) {
+      _preDetentArmed = false;
+      _emitHaptic(HapticCue.preDetentTension);
+    } else if (!_preDetentArmed &&
+        absDist <= CardSwapStack.preDetentRearmThreshold) {
+      _preDetentArmed = true;
+    }
+    _dragVelocityY = details.primaryDelta ?? details.delta.dy;
+    _dragOffsetNotifier.value = Offset(0, _rubberBand(_rawDragDy));
   }
 
   void _snapBackDrag() {
     _isDragging = false;
+    _rawDragDy = 0.0;
+    _preDetentArmed = true;
     if (AppMotion.reduceMotionOf(context)) {
       _snapCtrl.stop();
-      setState(() {
-        _dragOffset = Offset.zero;
-        _snapStartOffset = Offset.zero;
-      });
+      _snapStartOffset = Offset.zero;
+      _dragOffsetNotifier.value = Offset.zero;
       return;
     }
-    _snapStartOffset = _dragOffset;
+    _snapStartOffset = _dragOffsetNotifier.value;
     _snapCtrl.forward(from: 0.0);
   }
 
   void _handleVerticalDragEnd(DragEndDetails details) {
     if (!_isDragging) return;
     final double vy = details.primaryVelocity ?? (_dragVelocityY * 45.0);
-    final double dist = _dragOffset.dy.abs();
-    if (dist >= 30.0 || vy.abs() >= 320.0) {
-      _swap(releaseOffset: _dragOffset);
+    final double dist = _rawDragDy.abs();
+    if (dist >= CardSwapStack.swapDragThreshold || vy.abs() >= 320.0) {
+      _swap(releaseOffset: _dragOffsetNotifier.value);
       return;
     }
     _snapBackDrag();
@@ -418,6 +472,7 @@ class _CardSwapStackState extends State<CardSwapStack>
     if (_visiblePhotos.isEmpty) {
       return Semantics(
         button: true,
+        excludeSemantics: true,
         label: '查看相册',
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
@@ -510,6 +565,7 @@ class _CardSwapStackState extends State<CardSwapStack>
     return RepaintBoundary(
       child: Semantics(
         button: true,
+        excludeSemantics: true,
         label: canSwap ? '切换预览照片' : '查看相册',
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,

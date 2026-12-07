@@ -116,6 +116,11 @@ object VaultCryptoPrimitives {
             val c2 = if (ch2 == '=' && isLastQuad && ch3 == '=') 0 else decodeBase64CharOrNeg(ch2)
             val c3 = if (ch3 == '=' && isLastQuad) 0 else decodeBase64CharOrNeg(ch3)
             if (c2 < 0 || c3 < 0) return null
+            // 严校验规范 RFC 4648 末尾填充低位必须为 0，消除非规范延展性
+            if (isLastQuad) {
+                if (ch2 == '=' && ch3 == '=' && (c1 and 0x0F) != 0) return null
+                if (ch2 != '=' && ch3 == '=' && (c2 and 0x03) != 0) return null
+            }
             val triple = (c0 shl 18) or (c1 shl 12) or (c2 shl 6) or c3
             if (outIdx < outLen) out[outIdx++] = ((triple ushr 16) and 0xFF).toByte()
             if (outIdx < outLen) out[outIdx++] = ((triple ushr 8) and 0xFF).toByte()
@@ -211,7 +216,21 @@ object VaultCryptoPrimitives {
             ((bytes[1].toInt() and 0xFF) shl 16) or
             ((bytes[2].toInt() and 0xFF) shl 8) or
             (bytes[3].toInt() and 0xFF)
-        if (boxSize != 0 && (boxSize < 12 || boxSize > 4096)) return false
+        if (boxSize == 1) {
+            // 64-bit extended size box: header 16B + major(4) + minor(4)
+            if (bytes.size < 20) return false
+            val extLen = ((bytes[8].toLong() and 0xFF) shl 56) or
+                ((bytes[9].toLong() and 0xFF) shl 48) or
+                ((bytes[10].toLong() and 0xFF) shl 40) or
+                ((bytes[11].toLong() and 0xFF) shl 32) or
+                ((bytes[12].toLong() and 0xFF) shl 24) or
+                ((bytes[13].toLong() and 0xFF) shl 16) or
+                ((bytes[14].toLong() and 0xFF) shl 8) or
+                (bytes[15].toLong() and 0xFF)
+            if (extLen < 20L || extLen > 4096L) return false
+        } else if (boxSize != 0 && (boxSize < 12 || boxSize > 4096)) {
+            return false
+        }
         fun fourCc(off: Int): String? {
             if (off < 0 || off + 4 > bytes.size) return null
             val cs = CharArray(4)
@@ -222,10 +241,11 @@ object VaultCryptoPrimitives {
             }
             return String(cs)
         }
-        val major = fourCc(8) ?: return false
+        val majorOffset = if (boxSize == 1) 16 else 8
+        val major = fourCc(majorOffset) ?: return false
         if (major in ALLOWED_VOICE_M4A_BRANDS) return true
-        val scanEnd = minOf(bytes.size, if (boxSize > 0) boxSize else bytes.size)
-        var offset = 16
+        val scanEnd = minOf(bytes.size, if (boxSize > 1) boxSize else bytes.size)
+        var offset = majorOffset + 8
         while (offset + 4 <= scanEnd) {
             val brand = fourCc(offset)
             if (brand != null && brand in ALLOWED_VOICE_M4A_BRANDS) return true
@@ -265,6 +285,28 @@ object VaultCryptoPrimitives {
             return (lockoutUntilMs - lastAttemptAtMs).coerceAtLeast(0L)
         }
         return (lockoutUntilMs - nowMs).coerceAtLeast(0L)
+    }
+
+    /**
+     * 结合墙上时钟与单调时钟 + 设备重启计数（`bootCount`）计算有效剩余冷却时间：
+     * - 同一次开机周期（`savedBootCount >= 0 && currentBootCount == savedBootCount`）内，取墙钟与单调时钟剩余值的较大者，
+     *   彻底阻断手动前拨/回拨系统时间绕过防爆破冷却；
+     * - 跨重启或无单调锚点时平滑回落至墙钟剩余值。
+     */
+    fun computeEffectiveRemainingLockoutMs(
+        lockoutUntilMs: Long,
+        lastAttemptAtMs: Long,
+        nowMs: Long,
+        savedMonoDeadlineMs: Long,
+        nowMonoMs: Long,
+        savedBootCount: Int,
+        currentBootCount: Int,
+    ): Long {
+        val wallRemaining = computeRemainingLockoutMs(lockoutUntilMs, lastAttemptAtMs, nowMs)
+        if (savedMonoDeadlineMs <= 0L) return wallRemaining
+        if (savedBootCount < 0 || currentBootCount != savedBootCount) return wallRemaining
+        val monoRemaining = (savedMonoDeadlineMs - nowMonoMs).coerceAtLeast(0L)
+        return maxOf(wallRemaining, monoRemaining)
     }
 
     fun buildCooldownDetails(failedAttempts: Int, remainingMs: Long): Map<String, Any> {

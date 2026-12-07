@@ -46,8 +46,14 @@ class GridDragSelectController extends ChangeNotifier {
       <String, _RegisteredGridTile>{};
 
   bool _isDragging = false;
+  bool _disposed = false;
   int? _anchorIndex;
   int? _currentIndex;
+  int? _prevLo;
+  int? _prevHi;
+  List<String>? _lastKeysRef;
+  int _lastKeysLength = 0;
+  String? _anchorKey;
   bool _targetSelected = true;
   int _lastHapticMs = 0;
   int _suppressTapUntilMs = 0;
@@ -121,12 +127,20 @@ class GridDragSelectController extends ChangeNotifier {
     required List<String> orderedKeys,
     required bool Function(String key) isSelected,
     required void Function(String key, bool selected) onApplySelection,
+    void Function(Map<String, bool> changes)? onApplyBatchSelection,
   }) {
-    if (anchorIndex < 0 || anchorIndex >= orderedKeys.length) return;
+    if (_disposed || anchorIndex < 0 || anchorIndex >= orderedKeys.length) {
+      return;
+    }
     _baselineBeforeDrag.clear();
+    _prevLo = null;
+    _prevHi = null;
+    _lastKeysRef = orderedKeys;
+    _lastKeysLength = orderedKeys.length;
     _anchorIndex = anchorIndex;
     _currentIndex = anchorIndex;
     final anchorKey = orderedKeys[anchorIndex];
+    _anchorKey = anchorKey;
     _targetSelected = !isSelected(anchorKey);
     _isDragging = true;
     _isDraggingNotifier.value = true;
@@ -134,6 +148,7 @@ class GridDragSelectController extends ChangeNotifier {
       orderedKeys: orderedKeys,
       isSelected: isSelected,
       onApplySelection: onApplySelection,
+      onApplyBatchSelection: onApplyBatchSelection,
     );
     _triggerStepHaptic();
     notifyListeners();
@@ -144,8 +159,9 @@ class GridDragSelectController extends ChangeNotifier {
     required List<String> orderedKeys,
     required bool Function(String key) isSelected,
     required void Function(String key, bool selected) onApplySelection,
+    void Function(Map<String, bool> changes)? onApplyBatchSelection,
   }) {
-    if (!_isDragging || _anchorIndex == null) return;
+    if (_disposed || !_isDragging || _anchorIndex == null) return;
     final int clamped = nextIndex
         .clamp(0, math.max(0, orderedKeys.length - 1))
         .toInt();
@@ -155,6 +171,7 @@ class GridDragSelectController extends ChangeNotifier {
       orderedKeys: orderedKeys,
       isSelected: isSelected,
       onApplySelection: onApplySelection,
+      onApplyBatchSelection: onApplyBatchSelection,
     );
     _triggerStepHaptic();
   }
@@ -163,35 +180,108 @@ class GridDragSelectController extends ChangeNotifier {
     required List<String> orderedKeys,
     required bool Function(String key) isSelected,
     required void Function(String key, bool selected) onApplySelection,
+    void Function(Map<String, bool> changes)? onApplyBatchSelection,
   }) {
     final anchor = _anchorIndex;
     final current = _currentIndex;
     if (anchor == null || current == null || orderedKeys.isEmpty) return;
-    final int lo = math.min(anchor, current).clamp(0, orderedKeys.length - 1);
-    final int hi = math.max(anchor, current).clamp(0, orderedKeys.length - 1);
+    final int maxIdx = orderedKeys.length - 1;
+    final int safeAnchor = anchor.clamp(0, maxIdx);
+    final int safeCurrent = current.clamp(0, maxIdx);
+    final int lo = math.min(safeAnchor, safeCurrent);
+    final int hi = math.max(safeAnchor, safeCurrent);
 
-    final activeKeys = <String>{};
-    for (var i = lo; i <= hi; i++) {
-      final key = orderedKeys[i];
-      activeKeys.add(key);
-      _baselineBeforeDrag.putIfAbsent(key, () => isSelected(key));
-      if (isSelected(key) != _targetSelected) {
-        onApplySelection(key, _targetSelected);
-      }
-    }
+    final changes = <String, bool>{};
+    final int? prevLo = _prevLo;
+    final int? prevHi = _prevHi;
+    final bool canUseDelta =
+        prevLo != null &&
+        prevHi != null &&
+        prevLo >= 0 &&
+        prevHi <= maxIdx &&
+        orderedKeys.length == _lastKeysLength &&
+        (identical(orderedKeys, _lastKeysRef) ||
+            orderedKeys[safeAnchor] == _anchorKey);
 
-    // 往回拖出区间的项精确还原为本次拖拽前的选中状态。
-    final toRestore = <String>[];
-    for (final entry in _baselineBeforeDrag.entries) {
-      if (!activeKeys.contains(entry.key)) {
-        if (isSelected(entry.key) != entry.value) {
-          onApplySelection(entry.key, entry.value);
+    if (canUseDelta) {
+      // O(Δ) 差分区间更新：仅处理新进入 [lo, hi] 与退出 [prevLo, prevHi] 的两端切片。
+      if (lo < prevLo) {
+        final int addEnd = math.min(hi, prevLo - 1);
+        for (var i = lo; i <= addEnd; i++) {
+          final key = orderedKeys[i];
+          _baselineBeforeDrag.putIfAbsent(key, () => isSelected(key));
+          if (isSelected(key) != _targetSelected) {
+            changes[key] = _targetSelected;
+          }
         }
-        toRestore.add(entry.key);
+      }
+      if (hi > prevHi) {
+        final int addStart = math.max(lo, prevHi + 1);
+        for (var i = addStart; i <= hi; i++) {
+          final key = orderedKeys[i];
+          _baselineBeforeDrag.putIfAbsent(key, () => isSelected(key));
+          if (isSelected(key) != _targetSelected) {
+            changes[key] = _targetSelected;
+          }
+        }
+      }
+      if (lo > prevLo) {
+        final int removeEnd = math.min(prevHi, lo - 1);
+        for (var i = prevLo; i <= removeEnd; i++) {
+          final key = orderedKeys[i];
+          final baseline = _baselineBeforeDrag.remove(key);
+          if (baseline != null && isSelected(key) != baseline) {
+            changes[key] = baseline;
+          }
+        }
+      }
+      if (hi < prevHi) {
+        final int removeStart = math.max(prevLo, hi + 1);
+        for (var i = removeStart; i <= prevHi; i++) {
+          final key = orderedKeys[i];
+          final baseline = _baselineBeforeDrag.remove(key);
+          if (baseline != null && isSelected(key) != baseline) {
+            changes[key] = baseline;
+          }
+        }
+      }
+    } else {
+      // 首次初始化或外部列表结构发生变化时的全量安全对账路径。
+      final activeKeys = <String>{};
+      for (var i = lo; i <= hi; i++) {
+        final key = orderedKeys[i];
+        activeKeys.add(key);
+        _baselineBeforeDrag.putIfAbsent(key, () => isSelected(key));
+        if (isSelected(key) != _targetSelected) {
+          changes[key] = _targetSelected;
+        }
+      }
+      final toRestore = <String>[];
+      for (final entry in _baselineBeforeDrag.entries) {
+        if (!activeKeys.contains(entry.key)) {
+          if (isSelected(entry.key) != entry.value) {
+            changes[entry.key] = entry.value;
+          }
+          toRestore.add(entry.key);
+        }
+      }
+      for (final key in toRestore) {
+        _baselineBeforeDrag.remove(key);
       }
     }
-    for (final key in toRestore) {
-      _baselineBeforeDrag.remove(key);
+
+    _prevLo = lo;
+    _prevHi = hi;
+    _lastKeysRef = orderedKeys;
+    _lastKeysLength = orderedKeys.length;
+    _anchorKey = orderedKeys[safeAnchor];
+
+    if (changes.isNotEmpty) {
+      if (onApplyBatchSelection != null) {
+        onApplyBatchSelection(changes);
+      } else {
+        changes.forEach(onApplySelection);
+      }
     }
   }
 
@@ -200,8 +290,26 @@ class GridDragSelectController extends ChangeNotifier {
     _isDragging = false;
     _anchorIndex = null;
     _currentIndex = null;
+    _prevLo = null;
+    _prevHi = null;
+    _lastKeysRef = null;
+    _lastKeysLength = 0;
+    _anchorKey = null;
     _baselineBeforeDrag.clear();
     _suppressTapUntilMs = DateTime.now().millisecondsSinceEpoch + 60;
+    if (_disposed) return;
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      // 避免在 didUpdateWidget / dispose（build 阶段）同步通知外部监听者触发 markNeedsBuild 异常。
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_disposed || _isDragging) return;
+        if (_isDraggingNotifier.value) {
+          _isDraggingNotifier.value = false;
+        }
+        notifyListeners();
+      });
+      return;
+    }
     _isDraggingNotifier.value = false;
     notifyListeners();
   }
@@ -225,12 +333,14 @@ class GridDragSelectController extends ChangeNotifier {
     required List<String> orderedKeys,
     required bool Function(String key) isSelected,
     required void Function(String key, bool selected) onApplySelection,
+    void Function(Map<String, bool> changes)? onApplyBatchSelection,
   }) {
     _beginDrag(
       anchorIndex: fromIndex,
       orderedKeys: orderedKeys,
       isSelected: isSelected,
       onApplySelection: onApplySelection,
+      onApplyBatchSelection: onApplyBatchSelection,
     );
     for (final idx in pathIndices) {
       _updateDragIndex(
@@ -238,6 +348,7 @@ class GridDragSelectController extends ChangeNotifier {
         orderedKeys: orderedKeys,
         isSelected: isSelected,
         onApplySelection: onApplySelection,
+        onApplyBatchSelection: onApplyBatchSelection,
       );
     }
     _endDrag();
@@ -245,6 +356,15 @@ class GridDragSelectController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
+    _isDragging = false;
+    _anchorIndex = null;
+    _currentIndex = null;
+    _prevLo = null;
+    _prevHi = null;
+    _lastKeysRef = null;
+    _lastKeysLength = 0;
+    _anchorKey = null;
     _tiles.clear();
     _baselineBeforeDrag.clear();
     _isDraggingNotifier.dispose();
@@ -285,7 +405,11 @@ class _GridDragSelectItemState extends State<GridDragSelectItem> {
         oldWidget.itemKey != widget.itemKey) {
       oldWidget.controller?.unregisterTile(oldWidget.itemKey, context);
     }
-    _register();
+    if (oldWidget.controller != widget.controller ||
+        oldWidget.itemKey != widget.itemKey ||
+        oldWidget.index != widget.index) {
+      _register();
+    }
   }
 
   @override
@@ -304,7 +428,6 @@ class _GridDragSelectItemState extends State<GridDragSelectItem> {
 
   @override
   Widget build(BuildContext context) {
-    _register();
     return widget.child;
   }
 }
@@ -322,6 +445,7 @@ class GridDragSelectRegion extends StatefulWidget {
     required this.isSelected,
     required this.onApplySelection,
     required this.child,
+    this.onApplyBatchSelection,
     this.scrollController,
   });
 
@@ -330,6 +454,7 @@ class GridDragSelectRegion extends StatefulWidget {
   final List<String> orderedItemKeys;
   final bool Function(String itemKey) isSelected;
   final void Function(String itemKey, bool targetSelected) onApplySelection;
+  final void Function(Map<String, bool> changes)? onApplyBatchSelection;
   final ScrollController? scrollController;
   final Widget child;
 
@@ -351,29 +476,52 @@ class _GridDragSelectRegionState extends State<GridDragSelectRegion>
   @override
   void didUpdateWidget(covariant GridDragSelectRegion oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!widget.enabled && widget.controller.isDragging) {
-      _cancelSession();
+    final bool controllerChanged = oldWidget.controller != widget.controller;
+    if (!widget.enabled || controllerChanged) {
+      final bool hasActiveSession =
+          _activePointerId != null ||
+          oldWidget.controller.isDragging ||
+          widget.controller.isDragging ||
+          (_autoScrollTicker?.isActive ?? false);
+      if (hasActiveSession) {
+        _cancelSession(controllerOverride: oldWidget.controller);
+        if (controllerChanged && widget.controller.isDragging) {
+          widget.controller._endDrag();
+        }
+      }
     }
   }
 
   @override
   void dispose() {
     _stopAutoScroll();
+    _autoScrollTicker?.dispose();
+    _autoScrollTicker = null;
+    if (widget.controller.isDragging || _activePointerId != null) {
+      _activePointerId = null;
+      _pointerDownGlobal = null;
+      _lastPointerGlobal = null;
+      _pendingAnchorIndex = null;
+      _rejectedAsVerticalScroll = false;
+      widget.controller._endDrag();
+    }
     super.dispose();
   }
 
   void _stopAutoScroll() {
     _autoScrollVelocity = 0.0;
     _lastTickElapsed = null;
-    _autoScrollTicker?.stop();
-    _autoScrollTicker?.dispose();
-    _autoScrollTicker = null;
+    if (_autoScrollTicker != null && _autoScrollTicker!.isActive) {
+      _autoScrollTicker!.stop();
+    }
   }
 
   void _ensureAutoScrollTicker() {
-    if (_autoScrollTicker != null) return;
-    _lastTickElapsed = null;
-    _autoScrollTicker = createTicker(_onAutoScrollTick)..start();
+    _autoScrollTicker ??= createTicker(_onAutoScrollTick);
+    if (!_autoScrollTicker!.isActive) {
+      _lastTickElapsed = null;
+      _autoScrollTicker!.start();
+    }
   }
 
   void _onAutoScrollTick(Duration elapsed) {
@@ -403,26 +551,31 @@ class _GridDragSelectRegionState extends State<GridDragSelectRegion>
       pos.minScrollExtent,
       pos.maxScrollExtent,
     );
-    if ((target - pos.pixels).abs() > 0.1) {
-      scrollCtrl.jumpTo(target);
-      final pointer = _lastPointerGlobal;
-      if (pointer != null) {
-        final hit = widget.controller.hitTestIndexAtGlobalPosition(pointer);
-        if (hit != null) {
-          widget.controller._updateDragIndex(
-            nextIndex: hit,
-            orderedKeys: widget.orderedItemKeys,
-            isSelected: widget.isSelected,
-            onApplySelection: widget.onApplySelection,
-          );
-        }
+    if ((target - pos.pixels).abs() <= 0.1) {
+      _stopAutoScroll();
+      return;
+    }
+    scrollCtrl.jumpTo(target);
+    final pointer = _lastPointerGlobal;
+    if (pointer != null) {
+      final hit = widget.controller.hitTestIndexAtGlobalPosition(pointer);
+      if (hit != null) {
+        widget.controller._updateDragIndex(
+          nextIndex: hit,
+          orderedKeys: widget.orderedItemKeys,
+          isSelected: widget.isSelected,
+          onApplySelection: widget.onApplySelection,
+          onApplyBatchSelection: widget.onApplyBatchSelection,
+        );
       }
     }
   }
 
   void _updateEdgeAutoScroll(Offset globalPosition) {
     final scrollCtrl = widget.scrollController;
-    if (scrollCtrl == null || !scrollCtrl.hasClients) {
+    if (scrollCtrl == null ||
+        !scrollCtrl.hasClients ||
+        scrollCtrl.positions.length != 1) {
       _stopAutoScroll();
       return;
     }
@@ -432,11 +585,40 @@ class _GridDragSelectRegionState extends State<GridDragSelectRegion>
       return;
     }
     final local = renderObj.globalToLocal(globalPosition);
-    final height = renderObj.size.height;
-    final zone = widget.controller.edgeScrollZone;
+    final double height = renderObj.size.height;
+    final double zone = widget.controller.edgeScrollZone;
+    if (zone <= 0.0 || height <= 1.0) {
+      _stopAutoScroll();
+      return;
+    }
 
-    if (local.dy < zone && height > zone * 1.5) {
-      final depth = ((zone - local.dy) / zone).clamp(0.0, 1.0);
+    final EdgeInsets mediaPadding = MediaQuery.paddingOf(context);
+    final double screenHeight = MediaQuery.sizeOf(context).height;
+    final double regionTop = renderObj.localToGlobal(Offset.zero).dy;
+    final double regionBottom = regionTop + height;
+    // 仅叠加实际覆盖到当前容器的上下安全区，并做比例上限裁剪以兼顾小容器单测可用性。
+    final double topInset = math
+        .max(0.0, mediaPadding.top - regionTop)
+        .clamp(0.0, height * 0.25);
+    final double bottomInset = math
+        .max(0.0, regionBottom - (screenHeight - mediaPadding.bottom))
+        .clamp(0.0, height * 0.25);
+    final double usableHeight = height - topInset - bottomInset;
+    if (usableHeight <= 1.0) {
+      _stopAutoScroll();
+      return;
+    }
+    final double effectiveZone = math.min(zone, usableHeight * 0.38);
+    final double topEdge = topInset + effectiveZone;
+    final double bottomEdge = height - bottomInset - effectiveZone;
+    final ScrollPosition pos = scrollCtrl.position;
+
+    if (local.dy < topEdge && usableHeight > effectiveZone * 1.5) {
+      if (pos.pixels <= pos.minScrollExtent + 0.1) {
+        _stopAutoScroll();
+        return;
+      }
+      final depth = ((topEdge - local.dy) / effectiveZone).clamp(0.0, 1.0);
       final speed =
           widget.controller.minEdgeScrollSpeed +
           (widget.controller.maxEdgeScrollSpeed -
@@ -444,8 +626,12 @@ class _GridDragSelectRegionState extends State<GridDragSelectRegion>
               math.pow(depth, 1.45);
       _autoScrollVelocity = -speed;
       _ensureAutoScrollTicker();
-    } else if (local.dy > height - zone && height > zone * 1.5) {
-      final depth = ((local.dy - (height - zone)) / zone).clamp(0.0, 1.0);
+    } else if (local.dy > bottomEdge && usableHeight > effectiveZone * 1.5) {
+      if (pos.pixels >= pos.maxScrollExtent - 0.1) {
+        _stopAutoScroll();
+        return;
+      }
+      final depth = ((local.dy - bottomEdge) / effectiveZone).clamp(0.0, 1.0);
       final speed =
           widget.controller.minEdgeScrollSpeed +
           (widget.controller.maxEdgeScrollSpeed -
@@ -501,6 +687,7 @@ class _GridDragSelectRegionState extends State<GridDragSelectRegion>
             orderedKeys: widget.orderedItemKeys,
             isSelected: widget.isSelected,
             onApplySelection: widget.onApplySelection,
+            onApplyBatchSelection: widget.onApplyBatchSelection,
           );
           final nowHit = widget.controller.hitTestIndexAtGlobalPosition(
             event.position,
@@ -511,6 +698,7 @@ class _GridDragSelectRegionState extends State<GridDragSelectRegion>
               orderedKeys: widget.orderedItemKeys,
               isSelected: widget.isSelected,
               onApplySelection: widget.onApplySelection,
+              onApplyBatchSelection: widget.onApplyBatchSelection,
             );
           }
           _updateEdgeAutoScroll(event.position);
@@ -526,6 +714,7 @@ class _GridDragSelectRegionState extends State<GridDragSelectRegion>
         orderedKeys: widget.orderedItemKeys,
         isSelected: widget.isSelected,
         onApplySelection: widget.onApplySelection,
+        onApplyBatchSelection: widget.onApplyBatchSelection,
       );
     }
     _updateEdgeAutoScroll(event.position);
@@ -536,14 +725,14 @@ class _GridDragSelectRegionState extends State<GridDragSelectRegion>
     _cancelSession();
   }
 
-  void _cancelSession() {
+  void _cancelSession({GridDragSelectController? controllerOverride}) {
     _stopAutoScroll();
     _activePointerId = null;
     _pointerDownGlobal = null;
     _lastPointerGlobal = null;
     _pendingAnchorIndex = null;
     _rejectedAsVerticalScroll = false;
-    widget.controller._endDrag();
+    (controllerOverride ?? widget.controller)._endDrag();
   }
 
   @override

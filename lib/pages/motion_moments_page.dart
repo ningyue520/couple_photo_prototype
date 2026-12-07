@@ -8,14 +8,15 @@ import '../services/album_library_store.dart';
 import '../services/memory_interaction_store.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
+import '../theme/app_window_spec.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
 import '../widgets/album_action_sheets.dart';
+import '../widgets/gallery_back_button.dart';
 import '../widgets/gallery_page_route.dart';
 import '../widgets/gallery_photo_card.dart';
 import '../widgets/glass_toast.dart';
 import '../widgets/liquid_glass.dart';
-import '../widgets/optical_surface_card.dart';
 import '../widgets/photo_zoom_route.dart';
 import '../widgets/silk_shader_canvas.dart';
 import '../widgets/spring_pressable.dart';
@@ -59,9 +60,44 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
   final Map<String, GlobalKey> _itemKeys = <String, GlobalKey>{};
 
   MotionMomentsFilter _filter = MotionMomentsFilter.all;
-  int _gridColumns = 3;
+  int _columnTierIndex = 1;
   bool _isSelecting = false;
   final Set<String> _selectedCompositeKeys = <String>{};
+
+  List<int> _columnOptionsForSpec(AppWindowSpec spec, double availW) {
+    if (spec.isPhoneLayout && spec.isPortrait) {
+      return const <int>[2, 3];
+    }
+    if (spec.useLeftNavRail) {
+      final int mid = spec.gridColumnsForWidth(
+        availW,
+        targetTileWidth: 172.0,
+        minCols: 4,
+        maxCols: 6,
+      );
+      return <int>{
+        math.max(3, mid - 2),
+        mid,
+        math.min(8, mid + 2),
+      }.toList(growable: false)..sort();
+    }
+    final int base = spec.gridColumnsForWidth(
+      availW,
+      targetTileWidth: 164.0,
+      minCols: 2,
+      maxCols: 6,
+    );
+    return <int>{
+      math.max(2, base - 1),
+      base,
+      math.min(6, base + 1),
+    }.toList(growable: false)..sort();
+  }
+
+  int _effectiveColumnsForSpec(AppWindowSpec spec, double availW) {
+    final options = _columnOptionsForSpec(spec, availW);
+    return options[_columnTierIndex.clamp(0, options.length - 1)];
+  }
 
   @override
   void dispose() {
@@ -142,9 +178,21 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
     int index,
   ) async {
     if (entries.isEmpty || index < 0 || index >= entries.length) return;
-    final screenWidth = MediaQuery.sizeOf(context).width;
+    final spec = AppWindowSpec.of(context);
+    final mediaPadding = MediaQuery.paddingOf(context);
+    final screenWidth = spec.width;
     final dpr = MediaQuery.devicePixelRatioOf(context);
-    final tier = _gridColumns <= 2
+    final double hPad = spec.isTabletDevice ? spec.horizontalPadding : 16.0;
+    final double availW = math.max(
+      120.0,
+      screenWidth - mediaPadding.horizontal - hPad * 2,
+    );
+    final int effectiveColumns = _effectiveColumnsForSpec(spec, availW);
+    final double cellWidth = math.max(
+      48.0,
+      (availW - 8.0 * (effectiveColumns - 1)) / effectiveColumns,
+    );
+    final tier = effectiveColumns <= 2
         ? PhotoDecodeTier.editorialCard
         : PhotoDecodeTier.microGrid;
 
@@ -153,7 +201,7 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
       thumbProviders[entry.photo.id] = PhotoImageProviders.stillForTier(
         entry.photo.assetPath,
         tier: tier,
-        logicalScreenWidth: screenWidth / _gridColumns,
+        logicalScreenWidth: cellWidth,
         devicePixelRatio: dpr,
         isAnimated: entry.photo.isAnimatedImage,
       );
@@ -436,14 +484,27 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
         final filteredEntries = _filterEntries(allMotion);
         final groups = _groupByDate(filteredEntries);
         final theme = _resolveTheme(filteredEntries, allMotion);
-        final safeBottom = MediaQuery.paddingOf(context).bottom;
-        final screenWidth = MediaQuery.sizeOf(context).width;
+        final spec = AppWindowSpec.of(context);
+        final mediaPadding = MediaQuery.paddingOf(context);
+        final safeBottom = mediaPadding.bottom;
+        final safeLeft = mediaPadding.left;
+        final safeRight = mediaPadding.right;
+        final screenWidth = spec.width;
         final dpr = MediaQuery.devicePixelRatioOf(context);
-        final bool isWideScreen = screenWidth >= 600.0;
-        final int effectiveColumns = isWideScreen
-            ? math.max(_gridColumns + 1, 4)
-            : _gridColumns;
-        final double horizontalPadding = isWideScreen ? 28.0 : 16.0;
+        final bool isTablet = spec.isTabletDevice;
+        final double horizontalPadding = isTablet
+            ? spec.horizontalPadding
+            : 16.0;
+        final double availW = math.max(
+          120.0,
+          screenWidth - safeLeft - safeRight - horizontalPadding * 2,
+        );
+        final List<int> columnOptions = _columnOptionsForSpec(spec, availW);
+        final int effectiveColumns = _effectiveColumnsForSpec(spec, availW);
+        final double cellWidth = math.max(
+          48.0,
+          (availW - 8.0 * (effectiveColumns - 1)) / effectiveColumns,
+        );
         final decodeTier = effectiveColumns <= 2
             ? PhotoDecodeTier.editorialCard
             : PhotoDecodeTier.microGrid;
@@ -514,46 +575,25 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                       child: SafeArea(
                         bottom: false,
                         child: Padding(
-                          padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
+                          padding: EdgeInsets.fromLTRB(
+                            horizontalPadding,
+                            spec.useLeftNavRail ? 6 : 10,
+                            horizontalPadding,
+                            spec.useLeftNavRail ? 6 : 8,
+                          ),
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: <Widget>[
                               Row(
                                 crossAxisAlignment: CrossAxisAlignment.center,
                                 children: <Widget>[
-                                  Semantics(
-                                    button: true,
-                                    label: '返回上一页',
-                                    child: SpringPressable(
-                                      onTap: () {
-                                        V3HapticsBridge.trigger('light_tap');
-                                        Navigator.of(context).pop();
-                                      },
-                                      borderRadius: 999,
-                                      rippleColor: theme.accent,
-                                      child: ConstrainedBox(
-                                        constraints: const BoxConstraints(
-                                          minWidth: 48,
-                                          minHeight: 48,
-                                        ),
-                                        child: Center(
-                                          widthFactor: 1.0,
-                                          heightFactor: 1.0,
-                                          child: OpticalSurfaceCard(
-                                            theme: theme,
-                                            borderRadius: 999,
-                                            compact: true,
-                                            color: theme.glassFillElevated,
-                                            padding: const EdgeInsets.all(8),
-                                            child: Icon(
-                                              Icons.arrow_back_ios_new_rounded,
-                                              size: 17,
-                                              color: theme.textPrimary,
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                    ),
+                                  GalleryBackButton(
+                                    theme: theme,
+                                    tooltip: '返回上一页',
+                                    onTap: () {
+                                      V3HapticsBridge.trigger('light_tap');
+                                      Navigator.of(context).pop();
+                                    },
                                   ),
                                   const SizedBox(width: 6),
                                   Expanded(
@@ -624,16 +664,18 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                                                   color: theme.controlActiveFg,
                                                 ),
                                                 const SizedBox(width: 3),
-                                                Text(
-                                                  '播放动态剧场',
-                                                  maxLines: 1,
-                                                  overflow:
-                                                      TextOverflow.ellipsis,
-                                                  style: TextStyle(
-                                                    fontSize: 12,
-                                                    fontWeight: FontWeight.w600,
-                                                    color:
-                                                        theme.controlActiveFg,
+                                                Flexible(
+                                                  child: Text(
+                                                    '播放动态剧场',
+                                                    maxLines: 1,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                    style: TextStyle(
+                                                      fontSize: 12,
+                                                      fontWeight: FontWeight.w600,
+                                                      color:
+                                                          theme.controlActiveFg,
+                                                    ),
                                                   ),
                                                 ),
                                               ],
@@ -737,49 +779,60 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                                     padding: const EdgeInsets.all(3),
                                     child: Row(
                                       mainAxisSize: MainAxisSize.min,
-                                      children: <int>[2, 3].map((cols) {
-                                        final active = _gridColumns == cols;
-                                        return GestureDetector(
-                                          key: Key('motion_grid_$cols'),
-                                          onTap: () {
-                                            if (_gridColumns != cols) {
-                                              V3HapticsBridge.trigger(
-                                                'light_tap',
-                                              );
-                                              setState(
-                                                () => _gridColumns = cols,
-                                              );
-                                            }
-                                          },
-                                          child: AnimatedContainer(
-                                            duration: AppMotion.quickSwitch,
-                                            curve: AppMotion.switchCurve,
-                                            padding: const EdgeInsets.symmetric(
-                                              horizontal: 8,
-                                              vertical: 4.5,
-                                            ),
-                                            decoration: BoxDecoration(
-                                              borderRadius:
-                                                  BorderRadius.circular(999),
-                                              color: active
-                                                  ? theme.controlActiveBg
-                                                  : Colors.transparent,
-                                            ),
-                                            child: Text(
-                                              '$cols列',
-                                              style: TextStyle(
-                                                fontSize: 11.2,
-                                                fontWeight: active
-                                                    ? FontWeight.w600
-                                                    : FontWeight.w400,
-                                                color: active
-                                                    ? theme.controlActiveFg
-                                                    : theme.textSecondary,
+                                      children: <Widget>[
+                                        for (var idx = 0;
+                                            idx < columnOptions.length;
+                                            idx++)
+                                          () {
+                                            final int cols = columnOptions[idx];
+                                            final bool active =
+                                                effectiveColumns == cols;
+                                            return GestureDetector(
+                                              key: Key('motion_grid_$cols'),
+                                              onTap: () {
+                                                if (effectiveColumns != cols) {
+                                                  V3HapticsBridge.trigger(
+                                                    'light_tap',
+                                                  );
+                                                  setState(
+                                                    () =>
+                                                        _columnTierIndex = idx,
+                                                  );
+                                                }
+                                              },
+                                              child: AnimatedContainer(
+                                                duration: AppMotion.quickSwitch,
+                                                curve: AppMotion.switchCurve,
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                  horizontal: 8,
+                                                  vertical: 4.5,
+                                                ),
+                                                decoration: BoxDecoration(
+                                                  borderRadius:
+                                                      BorderRadius.circular(
+                                                    999,
+                                                  ),
+                                                  color: active
+                                                      ? theme.controlActiveBg
+                                                      : Colors.transparent,
+                                                ),
+                                                child: Text(
+                                                  '$cols列',
+                                                  style: TextStyle(
+                                                    fontSize: 11.2,
+                                                    fontWeight: active
+                                                        ? FontWeight.w600
+                                                        : FontWeight.w400,
+                                                    color: active
+                                                        ? theme.controlActiveFg
+                                                        : theme.textSecondary,
+                                                  ),
+                                                ),
                                               ),
-                                            ),
-                                          ),
-                                        );
-                                      }).toList(growable: false),
+                                            );
+                                          }(),
+                                      ],
                                     ),
                                   ),
                                   const SizedBox(width: 6),
@@ -843,6 +896,7 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                           context,
                           allMotionEmpty: allMotion.isEmpty,
                           theme: theme,
+                          spec: spec,
                           safeBottom: safeBottom,
                         ),
                       )
@@ -851,9 +905,9 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                         SliverToBoxAdapter(
                           child: Padding(
                             padding: EdgeInsets.fromLTRB(
-                              horizontalPadding + 4,
+                              safeLeft + horizontalPadding + 4,
                               14,
-                              horizontalPadding + 4,
+                              safeRight + horizontalPadding + 4,
                               8,
                             ),
                             child: Row(
@@ -878,8 +932,11 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                           ),
                         ),
                         SliverPadding(
-                          padding: EdgeInsets.symmetric(
-                            horizontal: horizontalPadding,
+                          padding: EdgeInsets.fromLTRB(
+                            safeLeft + horizontalPadding,
+                            0,
+                            safeRight + horizontalPadding,
+                            0,
                           ),
                           sliver: SliverGrid(
                             delegate: SliverChildBuilderDelegate(
@@ -892,8 +949,7 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                                     PhotoImageProviders.stillForTier(
                                   entry.photo.assetPath,
                                   tier: decodeTier,
-                                  logicalScreenWidth:
-                                      screenWidth / effectiveColumns,
+                                  logicalScreenWidth: cellWidth,
                                   devicePixelRatio: dpr,
                                   isAnimated: entry.photo.isAnimatedImage,
                                 );
@@ -1011,24 +1067,33 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                     left: 18,
                     right: 18,
                     bottom: safeBottom + 14,
-                    child: RepaintBoundary(
-                      child: HomeTimelineSelectionBar(
-                        theme: theme,
-                        selectedCount: validSelectedKeys.length,
-                        onBatchEditPressed: () => _batchEditSelected(
-                          filteredEntries,
-                          validSelectedKeys,
-                          theme,
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxWidth: (isTablet || spec.isPhoneLandscape)
+                              ? 560.0
+                              : double.infinity,
                         ),
-                        onMovePressed: () => _moveSelected(
-                          filteredEntries,
-                          validSelectedKeys,
-                          theme,
-                        ),
-                        onDeletePressed: () => _deleteSelected(
-                          filteredEntries,
-                          validSelectedKeys,
-                          theme,
+                        child: RepaintBoundary(
+                          child: HomeTimelineSelectionBar(
+                            theme: theme,
+                            selectedCount: validSelectedKeys.length,
+                            onBatchEditPressed: () => _batchEditSelected(
+                              filteredEntries,
+                              validSelectedKeys,
+                              theme,
+                            ),
+                            onMovePressed: () => _moveSelected(
+                              filteredEntries,
+                              validSelectedKeys,
+                              theme,
+                            ),
+                            onDeletePressed: () => _deleteSelected(
+                              filteredEntries,
+                              validSelectedKeys,
+                              theme,
+                            ),
+                          ),
                         ),
                       ),
                     ),
@@ -1046,71 +1111,89 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
     BuildContext context, {
     required bool allMotionEmpty,
     required AdaptivePhotoTheme theme,
+    required AppWindowSpec spec,
     required double safeBottom,
   }) {
-    return Padding(
-      padding: EdgeInsets.fromLTRB(32, 0, 32, safeBottom + 64),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: <Widget>[
-          Icon(
-            _filter == MotionMomentsFilter.animated
-                ? Icons.gif_box_outlined
-                : Icons.motion_photos_on_rounded,
-            size: 44,
-            color: theme.textSecondary.withValues(alpha: 0.6),
-          ),
-          const SizedBox(height: 12),
-          Text(
-            allMotionEmpty ? '暂无动态瞬间' : '暂无符合「${_filter.label}」的照片',
-            textAlign: TextAlign.center,
-            style: ThemeTypography.sectionHeadingStyle(
-              color: theme.textPrimary,
-            ),
-          ),
-          const SizedBox(height: 6),
-          Text(
-            allMotionEmpty
-                ? '导入实况照片或动图后，会动的回忆会自动汇聚到这里'
-                : '可以切换其他动态类型，查看画廊中收录的动态瞬间',
-            textAlign: TextAlign.center,
-            style: ThemeTypography.editorialCaptionStyle(
-              fontSize: 12.5,
-              color: theme.textSecondary,
-            ),
-          ),
-          const SizedBox(height: 18),
-          SpringPressable(
-            onTap: () {
-              V3HapticsBridge.trigger('light_tap');
-              if (allMotionEmpty) {
-                Navigator.of(context).pop();
-              } else {
-                setState(() {
-                  _filter = MotionMomentsFilter.all;
-                  _selectedCompositeKeys.clear();
-                });
-              }
-            },
-            borderRadius: 999,
-            rippleColor: theme.accent,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(999),
-                color: theme.controlActiveBg,
+    final bool compactH = spec.isCompactHeight;
+    final double bottomPad = compactH ? 16.0 : (safeBottom + 48.0);
+    return Center(
+      child: SingleChildScrollView(
+        physics: const BouncingScrollPhysics(),
+        padding: EdgeInsets.fromLTRB(
+          32,
+          compactH ? 8 : 16,
+          32,
+          bottomPad,
+        ),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 400),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(
+                _filter == MotionMomentsFilter.animated
+                    ? Icons.gif_box_outlined
+                    : Icons.motion_photos_on_rounded,
+                size: compactH ? 34 : 44,
+                color: theme.textSecondary.withValues(alpha: 0.6),
               ),
-              child: Text(
-                allMotionEmpty ? '返回私人画廊' : '查看全部动态',
-                style: TextStyle(
-                  color: theme.controlActiveFg,
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w500,
+              SizedBox(height: compactH ? 8 : 12),
+              Text(
+                allMotionEmpty ? '暂无动态瞬间' : '暂无符合「${_filter.label}」的照片',
+                textAlign: TextAlign.center,
+                style: ThemeTypography.sectionHeadingStyle(
+                  color: theme.textPrimary,
                 ),
               ),
-            ),
+              SizedBox(height: compactH ? 4 : 6),
+              Text(
+                allMotionEmpty
+                    ? '导入实况照片或动图后，会动的回忆会自动汇聚到这里'
+                    : '可以切换其他动态类型，查看画廊中收录的动态瞬间',
+                textAlign: TextAlign.center,
+                style: ThemeTypography.editorialCaptionStyle(
+                  fontSize: 12.5,
+                  color: theme.textSecondary,
+                ),
+              ),
+              SizedBox(height: compactH ? 12 : 18),
+              SpringPressable(
+                onTap: () {
+                  V3HapticsBridge.trigger('light_tap');
+                  if (allMotionEmpty) {
+                    Navigator.of(context).pop();
+                  } else {
+                    setState(() {
+                      _filter = MotionMomentsFilter.all;
+                      _selectedCompositeKeys.clear();
+                    });
+                  }
+                },
+                borderRadius: 999,
+                rippleColor: theme.accent,
+                child: Container(
+                  padding: EdgeInsets.symmetric(
+                    horizontal: 20,
+                    vertical: compactH ? 8 : 10,
+                  ),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(999),
+                    color: theme.controlActiveBg,
+                  ),
+                  child: Text(
+                    allMotionEmpty ? '返回私人画廊' : '查看全部动态',
+                    style: TextStyle(
+                      color: theme.controlActiveFg,
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+              ),
+            ],
           ),
-        ],
+        ),
       ),
     );
   }

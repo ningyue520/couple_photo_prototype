@@ -1,7 +1,11 @@
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 
 import '../services/album_library_store.dart';
+import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
+import '../theme/app_window_spec.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
 import 'gallery_modal_sheet.dart';
@@ -9,10 +13,10 @@ import 'optical_surface_card.dart';
 import 'pure_switch.dart';
 import 'spring_pressable.dart';
 
-/// V9.0-M2 首页快捷「纯色主题与昼夜随光」实景微缩浮卡抽屉：
-/// 6 张样卡分别以极净纯色画布、顶部柔和色温柔光与纯白/暖炭/哑灰微缩浮卡呈现，
-/// 内嵌「昼夜随光（手动 / 跟随系统 / 定时昼夜）」与「封面微光呼应」控制，
-/// 支持单点平滑切换主题并在 320×568 @1.5x 极端小屏零溢出。
+/// V11.2 首页快捷「纯色主题与昼夜随光」实景微缩浮卡抽屉：
+/// - 平板端呈现贴底宽幅轻悬浮岛（`maxWidth: 780dp`，极通透遮罩露出上方 65%+ 真实画廊桌面，
+///   6 张主题卡一屏全展零横滑，外框/圆角/边框全随 `AnimatedBuilder(animation: libraryStore)` 实时变色）；
+/// - 手机端呈现紧凑底部浮卡，在 320×568 @1.5x 极端小屏与 844×390 横屏下均零溢出。
 Future<void> showThemePaletteSheet(
   BuildContext context, {
   required AlbumLibraryStore libraryStore,
@@ -20,24 +24,128 @@ Future<void> showThemePaletteSheet(
   ValueChanged<GalleryThemeId>? onThemeSelected,
 }) {
   V3HapticsBridge.trigger('light_tap');
+  final AppWindowSpec spec = AppWindowSpec.of(context);
+  if (spec.isTabletDevice && !spec.isPhoneLayout) {
+    final bool reduceMotion = AppMotion.reduceMotionOf(context);
+    return showGeneralDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      barrierLabel: '画廊纯色主题',
+      // 极通透微罩：露出上方 65%+ 真实画廊桌面，实现所见即所得实时预览
+      barrierColor: Colors.black.withValues(alpha: 0.12),
+      transitionDuration: reduceMotion
+          ? Duration.zero
+          : const Duration(milliseconds: 220),
+      pageBuilder: (dialogCtx, _, _) {
+        return GalleryModalSheetScope(
+          presentation: GallerySheetPresentation.dialog,
+          child: _TabletBottomThemeIslandHost(
+            libraryStore: libraryStore,
+            fallbackTheme: theme,
+            onThemeSelected: onThemeSelected,
+          ),
+        );
+      },
+      transitionBuilder: (ctx, animation, _, child) {
+        if (reduceMotion) return child;
+        return _ThemeIslandBottomTransition(
+          animation: animation,
+          child: child,
+        );
+      },
+    );
+  }
   return showGalleryModalSheet<void>(
     context: context,
     theme: theme,
     showDragHandle: false,
     contentPadding: EdgeInsets.zero,
-    maxHeightFactor: 0.94,
+    maxHeightFactor: 0.90,
+    presentation: GallerySheetPresentation.bottomSheet,
+    themeListenable: libraryStore,
+    themeResolver: () => AdaptivePhotoTheme.fromGalleryTheme(
+      themeId: libraryStore.effectiveGalleryTheme(),
+      ambientTintEnabled: false,
+    ),
     builder: (sheetCtx) {
       return _ThemePaletteSheetBody(
         libraryStore: libraryStore,
         fallbackTheme: theme,
         onThemeSelected: onThemeSelected,
+        isTabletIsland: false,
       );
     },
   );
 }
 
-class _ThemePaletteSheetBody extends StatelessWidget {
-  const _ThemePaletteSheetBody({
+class _ThemeIslandBottomTransition extends StatefulWidget {
+  const _ThemeIslandBottomTransition({
+    required this.animation,
+    required this.child,
+  });
+
+  final Animation<double> animation;
+  final Widget child;
+
+  @override
+  State<_ThemeIslandBottomTransition> createState() =>
+      _ThemeIslandBottomTransitionState();
+}
+
+class _ThemeIslandBottomTransitionState
+    extends State<_ThemeIslandBottomTransition> {
+  static final Animatable<Offset> _slideTween = Tween<Offset>(
+    begin: const Offset(0.0, 0.14),
+    end: Offset.zero,
+  );
+
+  late CurvedAnimation _curved;
+  late Animation<Offset> _offset;
+
+  void _init(Animation<double> parent) {
+    _curved = CurvedAnimation(
+      parent: parent,
+      curve: Curves.easeOutCubic,
+      reverseCurve: Curves.easeInCubic,
+    );
+    _offset = _slideTween.animate(_curved);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _init(widget.animation);
+  }
+
+  @override
+  void didUpdateWidget(covariant _ThemeIslandBottomTransition oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.animation != widget.animation) {
+      _curved.dispose();
+      _init(widget.animation);
+    }
+  }
+
+  @override
+  void dispose() {
+    _curved.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FadeTransition(
+      opacity: _curved,
+      child: SlideTransition(
+        position: _offset,
+        child: widget.child,
+      ),
+    );
+  }
+}
+
+class _TabletBottomThemeIslandHost extends StatelessWidget {
+  const _TabletBottomThemeIslandHost({
     required this.libraryStore,
     required this.fallbackTheme,
     this.onThemeSelected,
@@ -46,6 +154,57 @@ class _ThemePaletteSheetBody extends StatelessWidget {
   final AlbumLibraryStore libraryStore;
   final AdaptivePhotoTheme fallbackTheme;
   final ValueChanged<GalleryThemeId>? onThemeSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final Size screenSize = MediaQuery.sizeOf(context);
+    final double maxH = math.max(
+      200.0,
+      math.min(screenSize.height * 0.68, screenSize.height - 48.0),
+    );
+    final double maxW = math.min(
+      780.0,
+      math.max(320.0, screenSize.width - 36.0),
+    );
+    return Semantics(
+      scopesRoute: true,
+      namesRoute: true,
+      explicitChildNodes: true,
+      label: '画廊纯色主题',
+      child: Align(
+        alignment: Alignment.bottomCenter,
+        child: SafeArea(
+          top: false,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(18, 12, 18, 18),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: maxW, maxHeight: maxH),
+              child: _ThemePaletteSheetBody(
+                libraryStore: libraryStore,
+                fallbackTheme: fallbackTheme,
+                onThemeSelected: onThemeSelected,
+                isTabletIsland: true,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ThemePaletteSheetBody extends StatelessWidget {
+  const _ThemePaletteSheetBody({
+    required this.libraryStore,
+    required this.fallbackTheme,
+    this.onThemeSelected,
+    required this.isTabletIsland,
+  });
+
+  final AlbumLibraryStore libraryStore;
+  final AdaptivePhotoTheme fallbackTheme;
+  final ValueChanged<GalleryThemeId>? onThemeSelected;
+  final bool isTabletIsland;
 
   static int _stepHour(int minutes, int deltaHours) {
     return ((minutes + deltaHours * 60) % 1440 + 1440) % 1440;
@@ -72,93 +231,212 @@ class _ThemePaletteSheetBody extends StatelessWidget {
         const double sheetRadius = 26.0;
         final double controlRadius = pack.controlPillRadius;
         final double tileRadius = (pack.cardRadius * 0.85).clamp(12.0, 18.0);
-        final media = MediaQuery.of(context);
-        final maxH = (media.size.height * 0.82).clamp(240.0, 620.0);
+        final Size screenSize = MediaQuery.sizeOf(context);
+        final double maxH = math.min(
+          620.0,
+          math.max(180.0, screenSize.height * 0.82),
+        );
+        final bool isDesktopModal =
+            isTabletIsland || GalleryModalSheetScope.isDesktopModalOf(context);
 
-        return SafeArea(
-          top: false,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxHeight: maxH),
-              child: OpticalRimOverlay(
-                theme: currentTheme,
-                borderRadius: sheetRadius,
-                inset: currentTheme.cardBorderWidth,
-                child: AnimatedContainer(
-                  key: const Key('theme_palette_sheet'),
-                  duration: pack.effectiveSwitchDuration(context),
-                  curve: pack.switchCurve,
-                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(sheetRadius),
-                    color: currentTheme.glassFillElevated,
-                    border: Border.all(
-                      color: currentTheme.cardBorderColor,
-                      width: pack.cardBorderWidth,
+        Widget buildSwatchCard(GalleryThemePack itemPack, {bool fillWidth = false}) {
+          final bool isDayMatch =
+              !itemPack.isDark && itemPack.id == dayThemeId;
+          final bool isNightMatch =
+              itemPack.isDark && itemPack.id == nightThemeId;
+          final bool cardSelected = isAutoMode
+              ? (isDayMatch || isNightMatch)
+              : itemPack.id == activeId;
+          final String? roleBadge = isAutoMode
+              ? (isDayMatch ? '日' : (isNightMatch ? '夜' : null))
+              : null;
+          return _ThemeSwatchCard(
+            pack: itemPack,
+            selected: cardSelected,
+            roleBadge: roleBadge,
+            fillWidth: fillWidth,
+            compactHeight: isTabletIsland,
+            onTap: () {
+              V3HapticsBridge.trigger('glass_switch');
+              if (isAutoMode) {
+                if (itemPack.isDark) {
+                  libraryStore.setNightThemeId(itemPack.id);
+                } else {
+                  libraryStore.setDayThemeId(itemPack.id);
+                }
+                onThemeSelected?.call(libraryStore.effectiveGalleryTheme());
+              } else {
+                libraryStore.setGalleryTheme(itemPack.id);
+                onThemeSelected?.call(itemPack.id);
+              }
+            },
+          );
+        }
+
+        final Widget scheduleControlCard = _ThemeScheduleControlCard(
+          theme: currentTheme,
+          tileRadius: tileRadius,
+          scheduleMode: scheduleMode,
+          dayThemeId: dayThemeId,
+          nightThemeId: nightThemeId,
+          dayStartMinutes: dayStartMinutes,
+          nightStartMinutes: nightStartMinutes,
+          onModeChanged: (mode) {
+            V3HapticsBridge.trigger('light_tap');
+            libraryStore.setThemeScheduleMode(mode);
+            onThemeSelected?.call(libraryStore.effectiveGalleryTheme());
+          },
+          onStepDayHour: (delta) {
+            V3HapticsBridge.trigger('light_tap');
+            libraryStore.setThemeScheduleMinutes(
+              dayStartMinutes: _stepHour(dayStartMinutes, delta),
+            );
+          },
+          onStepNightHour: (delta) {
+            V3HapticsBridge.trigger('light_tap');
+            libraryStore.setThemeScheduleMinutes(
+              nightStartMinutes: _stepHour(nightStartMinutes, delta),
+            );
+          },
+        );
+
+        final Widget ambientTintCard = Container(
+          padding: const EdgeInsets.fromLTRB(13, 9, 8, 9),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(tileRadius),
+            color: currentTheme.paperFrameBg,
+            border: Border.all(
+              color: currentTheme.cardBorderColor,
+              width: pack.cardBorderWidth,
+            ),
+          ),
+          child: Row(
+            children: <Widget>[
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Text(
+                      '封面微光呼应',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.bodyStyle(
+                        color: currentTheme.textPrimary,
+                        fontSize: 13.2,
+                        fontWeight: FontWeight.w500,
+                      ),
                     ),
-                    boxShadow: currentTheme.opticalCardShadows(),
-                  ),
-                  child: Material(
-                    type: MaterialType.transparency,
-                    child: SingleChildScrollView(
-                      physics: const BouncingScrollPhysics(),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: <Widget>[
-                          Center(
-                            child: Container(
-                              width: 36,
-                              height: 3.5,
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(99),
-                                color: currentTheme.textSecondary.withValues(
-                                  alpha: 0.38,
-                                ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '开启后画布轻柔呼应相册色调，关闭则保持纯净纸面',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.metaStyle(
+                        color: currentTheme.textSecondary,
+                        fontSize: 11.0,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              PureSwitch(
+                switchKey: const Key('theme_ambient_tint_switch'),
+                value: ambientEnabled,
+                theme: currentTheme,
+                onChanged: (val) {
+                  V3HapticsBridge.trigger('light_tap');
+                  libraryStore.setAmbientTintEnabled(val);
+                },
+              ),
+            ],
+          ),
+        );
+
+        final Widget sheetInner = Padding(
+          key: const Key('theme_palette_sheet'),
+          padding: isDesktopModal
+              ? const EdgeInsets.fromLTRB(20, 14, 20, 16)
+              : const EdgeInsets.fromLTRB(16, 12, 16, 16),
+          child: Material(
+            type: MaterialType.transparency,
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final bool expandSixCards =
+                    isTabletIsland && constraints.maxWidth >= 640.0;
+                final bool sideBySideControls =
+                    isTabletIsland && constraints.maxWidth >= 600.0;
+                return SingleChildScrollView(
+                  physics: const BouncingScrollPhysics(),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      if (!isDesktopModal) ...<Widget>[
+                        Center(
+                          child: Container(
+                            width: 36,
+                            height: 3.5,
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(99),
+                              color: currentTheme.textSecondary.withValues(
+                                alpha: 0.38,
                               ),
                             ),
                           ),
-                          const SizedBox(height: 12),
-                          Row(
-                            children: <Widget>[
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: <Widget>[
-                                    Text(
-                                      '画廊纯色主题',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: ThemeTypography.sectionHeadingStyle(
-                                        color: currentTheme.textPrimary,
-                                        fontSize: 17.5,
-                                        fontWeight: FontWeight.w600,
-                                      ),
-                                    ),
-                                    const SizedBox(height: 2),
-                                    Text(
-                                      '纯色画布与柔光浮卡即时切换',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: ThemeTypography.metaStyle(
-                                        color: currentTheme.textSecondary,
-                                        fontSize: 11.2,
-                                      ),
-                                    ),
-                                  ],
+                        ),
+                        const SizedBox(height: 12),
+                      ],
+                      Row(
+                        children: <Widget>[
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                Text(
+                                  '画廊纯色主题',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.sectionHeadingStyle(
+                                    color: currentTheme.textPrimary,
+                                    fontSize: isTabletIsland ? 16.5 : 17.5,
+                                    fontWeight: FontWeight.w600,
+                                  ),
                                 ),
-                              ),
-                              const SizedBox(width: 8),
-                              Semantics(
-                                button: true,
-                                label: '关闭主题画板',
-                                child: SpringPressable(
-                                  key: const Key('theme_palette_close_btn'),
-                                  onTap: () => Navigator.of(context).pop(),
-                                  borderRadius: controlRadius,
-                                  rippleColor: currentTheme.accent,
+                                const SizedBox(height: 2),
+                                Text(
+                                  '纯色画布与柔光浮卡即时切换',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.metaStyle(
+                                    color: currentTheme.textSecondary,
+                                    fontSize: 11.2,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Semantics(
+                            button: true,
+                            excludeSemantics: true,
+                            label: '关闭主题画板',
+                            child: SpringPressable(
+                              key: const Key('theme_palette_close_btn'),
+                              onTap: () {
+                                if (ModalRoute.of(context)?.isCurrent != true) {
+                                  return;
+                                }
+                                Navigator.of(context).pop();
+                              },
+                              borderRadius: controlRadius,
+                              rippleColor: currentTheme.accent,
+                              child: SizedBox(
+                                width: 44,
+                                height: 44,
+                                child: Center(
                                   child: Container(
                                     width: 32,
                                     height: 32,
@@ -179,166 +457,91 @@ class _ThemePaletteSheetBody extends StatelessWidget {
                                   ),
                                 ),
                               ),
-                            ],
-                          ),
-                          const SizedBox(height: 14),
-                          SingleChildScrollView(
-                            scrollDirection: Axis.horizontal,
-                            physics: const BouncingScrollPhysics(),
-                            child: Row(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: <Widget>[
-                                for (int i = 0; i < GalleryThemePack.all.length; i++) ...<Widget>[
-                                  if (i > 0) const SizedBox(width: 10),
-                                  Builder(
-                                    builder: (context) {
-                                      final itemPack = GalleryThemePack.all[i];
-                                      final bool isDayMatch =
-                                          !itemPack.isDark &&
-                                          itemPack.id == dayThemeId;
-                                      final bool isNightMatch =
-                                          itemPack.isDark &&
-                                          itemPack.id == nightThemeId;
-                                      final bool cardSelected = isAutoMode
-                                          ? (isDayMatch || isNightMatch)
-                                          : itemPack.id == activeId;
-                                      final String? roleBadge = isAutoMode
-                                          ? (isDayMatch
-                                                ? '日'
-                                                : (isNightMatch ? '夜' : null))
-                                          : null;
-                                      return _ThemeSwatchCard(
-                                        pack: itemPack,
-                                        selected: cardSelected,
-                                        roleBadge: roleBadge,
-                                        onTap: () {
-                                          V3HapticsBridge.trigger('glass_switch');
-                                          if (isAutoMode) {
-                                            if (itemPack.isDark) {
-                                              libraryStore.setNightThemeId(
-                                                itemPack.id,
-                                              );
-                                            } else {
-                                              libraryStore.setDayThemeId(
-                                                itemPack.id,
-                                              );
-                                            }
-                                            onThemeSelected?.call(
-                                              libraryStore.effectiveGalleryTheme(),
-                                            );
-                                          } else {
-                                            libraryStore.setGalleryTheme(
-                                              itemPack.id,
-                                            );
-                                            onThemeSelected?.call(itemPack.id);
-                                          }
-                                        },
-                                      );
-                                    },
-                                  ),
-                                ],
-                              ],
-                            ),
-                          ),
-                          const SizedBox(height: 12),
-                          _ThemeScheduleControlCard(
-                            theme: currentTheme,
-                            tileRadius: tileRadius,
-                            scheduleMode: scheduleMode,
-                            dayThemeId: dayThemeId,
-                            nightThemeId: nightThemeId,
-                            dayStartMinutes: dayStartMinutes,
-                            nightStartMinutes: nightStartMinutes,
-                            onModeChanged: (mode) {
-                              V3HapticsBridge.trigger('light_tap');
-                              libraryStore.setThemeScheduleMode(mode);
-                              onThemeSelected?.call(
-                                libraryStore.effectiveGalleryTheme(),
-                              );
-                            },
-                            onStepDayHour: (delta) {
-                              V3HapticsBridge.trigger('light_tap');
-                              libraryStore.setThemeScheduleMinutes(
-                                dayStartMinutes: _stepHour(
-                                  dayStartMinutes,
-                                  delta,
-                                ),
-                              );
-                            },
-                            onStepNightHour: (delta) {
-                              V3HapticsBridge.trigger('light_tap');
-                              libraryStore.setThemeScheduleMinutes(
-                                nightStartMinutes: _stepHour(
-                                  nightStartMinutes,
-                                  delta,
-                                ),
-                              );
-                            },
-                          ),
-                          const SizedBox(height: 10),
-                          Container(
-                            padding: const EdgeInsets.fromLTRB(13, 9, 8, 9),
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(tileRadius),
-                              color: currentTheme.paperFrameBg,
-                              border: Border.all(
-                                color: currentTheme.cardBorderColor,
-                                width: pack.cardBorderWidth,
-                              ),
-                            ),
-                            child: Row(
-                              children: <Widget>[
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: <Widget>[
-                                      Text(
-                                        '封面微光呼应',
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: ThemeTypography.bodyStyle(
-                                          color: currentTheme.textPrimary,
-                                          fontSize: 13.2,
-                                          fontWeight: FontWeight.w500,
-                                        ),
-                                      ),
-                                      const SizedBox(height: 2),
-                                      Text(
-                                        '开启后画布轻柔呼应相册色调，关闭则保持纯净纸面',
-                                        maxLines: 2,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: ThemeTypography.metaStyle(
-                                          color: currentTheme.textSecondary,
-                                          fontSize: 11.0,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                const SizedBox(width: 8),
-                                PureSwitch(
-                                  switchKey: const Key(
-                                    'theme_ambient_tint_switch',
-                                  ),
-                                  value: ambientEnabled,
-                                  theme: currentTheme,
-                                  onChanged: (val) {
-                                    V3HapticsBridge.trigger('light_tap');
-                                    libraryStore.setAmbientTintEnabled(val);
-                                  },
-                                ),
-                              ],
                             ),
                           ),
                         ],
                       ),
-                    ),
+                      SizedBox(height: isTabletIsland ? 12 : 14),
+                      if (expandSixCards)
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            for (int i = 0; i < GalleryThemePack.all.length; i++) ...<Widget>[
+                              if (i > 0) const SizedBox(width: 9),
+                              Expanded(
+                                child: buildSwatchCard(
+                                  GalleryThemePack.all[i],
+                                  fillWidth: true,
+                                ),
+                              ),
+                            ],
+                          ],
+                        )
+                      else
+                        SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          physics: const BouncingScrollPhysics(),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: <Widget>[
+                              for (int i = 0; i < GalleryThemePack.all.length; i++) ...<Widget>[
+                                if (i > 0) const SizedBox(width: 10),
+                                buildSwatchCard(GalleryThemePack.all[i]),
+                              ],
+                            ],
+                          ),
+                        ),
+                      SizedBox(height: isTabletIsland ? 10 : 12),
+                      if (sideBySideControls)
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            Expanded(flex: 3, child: scheduleControlCard),
+                            const SizedBox(width: 10),
+                            Expanded(flex: 2, child: ambientTintCard),
+                          ],
+                        )
+                      else ...<Widget>[
+                        scheduleControlCard,
+                        const SizedBox(height: 10),
+                        ambientTintCard,
+                      ],
+                    ],
                   ),
-                ),
-              ),
+                );
+              },
             ),
           ),
+        );
+
+        if (isTabletIsland) {
+          return Container(
+            key: const Key('gallery_modal_dialog_surface'),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(sheetRadius),
+              color: currentTheme.glassFillElevated,
+              border: Border.all(
+                color: currentTheme.cardBorderColor,
+                width: pack.cardBorderWidth,
+              ),
+              boxShadow: currentTheme.opticalCardShadows(elevation: 1.25),
+            ),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(sheetRadius),
+              child: OpticalRimOverlay(
+                theme: currentTheme,
+                borderRadius: sheetRadius,
+                inset: pack.cardBorderWidth,
+                child: sheetInner,
+              ),
+            ),
+          );
+        }
+
+        // 手机端宿主 GalleryModalSheet 已提供 24dp 顶圆角、边框、阴影、OpticalRimOverlay 与 SafeArea，去除双层套娃。
+        return ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: maxH),
+          child: sheetInner,
         );
       },
     );
@@ -696,7 +899,7 @@ class _ScheduleStepIconButton extends StatelessWidget {
         behavior: HitTestBehavior.opaque,
         onTap: onTap,
         child: ConstrainedBox(
-          constraints: const BoxConstraints(minWidth: 40, minHeight: 40),
+          constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
           child: Center(
             child: Container(
               width: 28,
@@ -725,12 +928,16 @@ class _ThemeSwatchCard extends StatelessWidget {
     required this.selected,
     required this.onTap,
     this.roleBadge,
+    this.fillWidth = false,
+    this.compactHeight = false,
   });
 
   final GalleryThemePack pack;
   final bool selected;
   final VoidCallback onTap;
   final String? roleBadge;
+  final bool fillWidth;
+  final bool compactHeight;
 
   double get _outerRadius => (pack.cardRadius * 0.72).clamp(12.0, 18.0);
 
@@ -738,6 +945,7 @@ class _ThemeSwatchCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final textScale = MediaQuery.textScalerOf(context).scale(1.0);
     final double cardWidth = textScale > 1.25 ? 124.0 : 114.0;
+    final double previewHeight = compactHeight ? 66.0 : 84.0;
     final double outerRadius = _outerRadius;
     final Color shadowInk = pack.opticalShadowInk;
 
@@ -755,8 +963,8 @@ class _ThemeSwatchCard extends StatelessWidget {
         child: AnimatedContainer(
           duration: pack.effectiveSwitchDuration(context),
           curve: Curves.easeOutCubic,
-          width: cardWidth,
-          padding: const EdgeInsets.all(8.5),
+          width: fillWidth ? null : cardWidth,
+          padding: EdgeInsets.all(compactHeight ? 7.5 : 8.5),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(outerRadius),
             color: pack.canvasBase,
@@ -780,7 +988,7 @@ class _ThemeSwatchCard extends StatelessWidget {
             children: <Widget>[
               // 实景微缩画廊预览舞台：直接呈现画布材质 + 实体装裱相框轮廓与核心符号
               SizedBox(
-                height: 84,
+                height: previewHeight,
                 width: double.infinity,
                 child: Stack(
                   children: <Widget>[

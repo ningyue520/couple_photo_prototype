@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -10,10 +11,12 @@ import '../services/local_media_gallery_service.dart';
 import '../services/media_import_service.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
+import '../theme/app_window_spec.dart';
 import '../theme/theme_typography.dart';
 import '../widgets/album_action_sheets.dart';
 import '../widgets/create_album_sheet.dart';
 import '../widgets/detent_pinch_zoom_stage.dart';
+import '../widgets/gallery_back_button.dart';
 import '../widgets/gallery_modal_sheet.dart';
 import '../widgets/gallery_page_route.dart';
 import '../widgets/glass_toast.dart';
@@ -701,131 +704,146 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
         final isSelected = selectedIndex >= 0;
         final theme = widget.theme;
         return SafeArea(
-          child: Center(
-            child: Padding(
-              padding: const EdgeInsets.all(24),
-              child: Material(
-                color: Colors.transparent,
-                child: Container(
-                  key: const Key('local_picker_quick_preview'),
-                  constraints: const BoxConstraints(maxWidth: 360),
-                  decoration: BoxDecoration(
-                    color: theme.paperFrameBg,
-                    borderRadius: BorderRadius.circular(22),
-                    border: Border.all(
-                      color: theme.cardBorderColor,
-                      width: 0.6,
-                    ),
-                  ),
-                  clipBehavior: Clip.antiAlias,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: <Widget>[
-                      AspectRatio(
-                        aspectRatio: 1.0,
-                        child: Container(
-                          color: theme.surfaceSecondary,
-                          child: Stack(
-                            fit: StackFit.expand,
-                            children: <Widget>[
-                              _GalleryThumbImage(
-                                assetId: asset.id,
-                                galleryService: _gallery,
-                                width: 640,
-                                height: 640,
-                                theme: theme,
-                                fit: BoxFit.contain,
-                              ),
-                              if (badge != null)
-                                Positioned(
-                                  right: 12,
-                                  bottom: 12,
-                                  child: _MediaKindBadge(
-                                    label: badge,
-                                    theme: theme,
-                                  ),
-                                ),
-                            ],
-                          ),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final double maxW = math.max(180.0, constraints.maxWidth);
+              final double maxH = math.max(180.0, constraints.maxHeight);
+              final double side = math
+                  .min(360.0, math.min(maxW - 48.0, maxH - 136.0))
+                  .clamp(140.0, 360.0);
+              final double cardMaxW = math.min(
+                360.0,
+                math.max(260.0, math.min(maxW - 32.0, side + 40.0)),
+              );
+              final double outerPad = maxH < 460.0 ? 12.0 : 24.0;
+              return Center(
+                child: SingleChildScrollView(
+                  padding: EdgeInsets.all(outerPad),
+                  child: Material(
+                    color: Colors.transparent,
+                    child: Container(
+                      key: const Key('local_picker_quick_preview'),
+                      constraints: BoxConstraints(maxWidth: cardMaxW),
+                      decoration: BoxDecoration(
+                        color: theme.paperFrameBg,
+                        borderRadius: BorderRadius.circular(22),
+                        border: Border.all(
+                          color: theme.cardBorderColor,
+                          width: 0.6,
                         ),
                       ),
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
-                        child: Row(
-                          children: <Widget>[
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                mainAxisSize: MainAxisSize.min,
+                      clipBehavior: Clip.antiAlias,
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: <Widget>[
+                          SizedBox(
+                            height: side,
+                            child: Container(
+                              color: theme.surfaceSecondary,
+                              child: Stack(
+                                fit: StackFit.expand,
                                 children: <Widget>[
-                                  Text(
-                                    asset.displayName.isNotEmpty
-                                        ? asset.displayName
-                                        : '本地照片',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: ThemeTypography.bodyStyle(
-                                      color: theme.textPrimary,
-                                      fontSize: 14,
-                                      fontWeight: FontWeight.w600,
-                                    ),
+                                  _GalleryThumbImage(
+                                    assetId: asset.id,
+                                    galleryService: _gallery,
+                                    width: 640,
+                                    height: 640,
+                                    theme: theme,
+                                    fit: BoxFit.contain,
                                   ),
-                                  const SizedBox(height: 2),
-                                  Text(
-                                    asset.width > 0 && asset.height > 0
-                                        ? '${asset.width} × ${asset.height}'
-                                              '${badge != null ? ' · $badge' : ''}'
-                                        : (badge ?? asset.mimeType),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: ThemeTypography.metaStyle(
-                                      color: theme.textSecondary,
-                                      fontSize: 12,
+                                  if (badge != null)
+                                    Positioned(
+                                      right: 12,
+                                      bottom: 12,
+                                      child: _MediaKindBadge(
+                                        label: badge,
+                                        theme: theme,
+                                      ),
                                     ),
-                                  ),
                                 ],
                               ),
                             ),
-                            const SizedBox(width: 10),
-                            SpringPressable(
-                              onTap: () {
-                                _toggleSelect(asset);
-                                Navigator.of(dialogCtx).pop();
-                              },
-                              borderRadius: 999,
-                              rippleColor: theme.accent,
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 14,
-                                  vertical: 8,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: isSelected
-                                      ? theme.surfaceSecondary
-                                      : theme.accent,
-                                  borderRadius: BorderRadius.circular(999),
-                                ),
-                                child: Text(
-                                  isSelected ? '取消选中' : '选中此图',
-                                  style: ThemeTypography.bodyStyle(
-                                    color: isSelected
-                                        ? theme.textPrimary
-                                        : theme.onAccent,
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w600,
+                          ),
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+                            child: Row(
+                              children: <Widget>[
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: <Widget>[
+                                      Text(
+                                        asset.displayName.isNotEmpty
+                                            ? asset.displayName
+                                            : '本地照片',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: ThemeTypography.bodyStyle(
+                                          color: theme.textPrimary,
+                                          fontSize: 14,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        asset.width > 0 && asset.height > 0
+                                            ? '${asset.width} × ${asset.height}'
+                                                  '${badge != null ? ' · $badge' : ''}'
+                                            : (badge ?? asset.mimeType),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: ThemeTypography.metaStyle(
+                                          color: theme.textSecondary,
+                                          fontSize: 12,
+                                        ),
+                                      ),
+                                    ],
                                   ),
                                 ),
-                              ),
+                                const SizedBox(width: 10),
+                                SpringPressable(
+                                  onTap: () {
+                                    _toggleSelect(asset);
+                                    Navigator.of(dialogCtx).pop();
+                                  },
+                                  borderRadius: 999,
+                                  rippleColor: theme.accent,
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 14,
+                                      vertical: 8,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: isSelected
+                                          ? theme.surfaceSecondary
+                                          : theme.accent,
+                                      borderRadius: BorderRadius.circular(999),
+                                    ),
+                                    child: Text(
+                                      isSelected ? '取消选中' : '选中此图',
+                                      style: ThemeTypography.bodyStyle(
+                                        color: isSelected
+                                            ? theme.textPrimary
+                                            : theme.onAccent,
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
-                          ],
-                        ),
+                          ),
+                        ],
                       ),
-                    ],
+                    ),
                   ),
                 ),
-              ),
-            ),
+              );
+            },
           ),
         );
       },
@@ -835,8 +853,12 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
   @override
   Widget build(BuildContext context) {
     final theme = widget.theme;
+    final spec = AppWindowSpec.of(context);
+    final bool isTabletLandscape = spec.useLeftNavRail;
     final canRead = _permissionStatus?.canReadMedia == true;
     final isLimited = _permissionStatus == LocalGalleryPermissionStatus.limited;
+    final bool showPersistentBucketRail =
+        isTabletLandscape && canRead && _buckets.isNotEmpty;
 
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: SystemUiOverlayStyle(
@@ -855,15 +877,39 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
               Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: <Widget>[
-                  _buildTopBar(theme, canRead: canRead),
-                  if (_pendingDraftImport != null)
-                    _buildDraftRecoveryBar(theme),
-                  if (isLimited) _buildLimitedAccessBanner(theme),
-                  if (canRead) _buildFilterRow(theme),
-                  Expanded(
-                    child: _buildBodyContent(theme, canRead: canRead),
+                  _buildTopBar(
+                    theme,
+                    spec: spec,
+                    canRead: canRead,
+                    hideBucketDropdown: showPersistentBucketRail,
                   ),
-                  if (canRead) _buildBottomBar(theme),
+                  if (_pendingDraftImport != null)
+                    _buildDraftRecoveryBar(theme, spec: spec),
+                  if (isLimited) _buildLimitedAccessBanner(theme, spec: spec),
+                  if (canRead) _buildFilterRow(theme, spec: spec),
+                  Expanded(
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        if (showPersistentBucketRail)
+                          KeyedSubtree(
+                            key: const Key(
+                              'local_picker_tablet_landscape_split',
+                            ),
+                            child: _buildTabletBucketRail(theme, spec: spec),
+                          ),
+                        Expanded(
+                          child: _buildBodyContent(
+                            theme,
+                            spec: spec,
+                            canRead: canRead,
+                            hasSideBucketRail: showPersistentBucketRail,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (canRead) _buildBottomBar(theme, spec: spec),
                 ],
               ),
               if (_importing) _buildImportingOverlay(theme),
@@ -874,10 +920,163 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
     );
   }
 
-  Widget _buildTopBar(AdaptivePhotoTheme theme, {required bool canRead}) {
+  Widget _buildTabletBucketRail(
+    AdaptivePhotoTheme theme, {
+    required AppWindowSpec spec,
+  }) {
+    return Padding(
+      padding: EdgeInsets.fromLTRB(spec.horizontalPadding, 4, 12, 12),
+      child: SizedBox(
+        width: 220.0,
+        child: OpticalSurfaceCard(
+          key: const Key('local_picker_tablet_bucket_rail'),
+          theme: theme,
+          color: theme.paperFrameBg,
+          borderRadius: 18,
+          elevation: 0.75,
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 4, 14, 8),
+                child: Text(
+                  '系统相册目录',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.metaStyle(
+                    color: theme.textSecondary,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              Expanded(
+                child: ListView.builder(
+                  physics: const BouncingScrollPhysics(
+                    parent: AlwaysScrollableScrollPhysics(),
+                  ),
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  itemCount: _buckets.length,
+                  itemBuilder: (context, index) {
+                    final bucket = _buckets[index];
+                    final bool selected = bucket.id == _selectedBucketId;
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: 4),
+                      child: Semantics(
+                        button: true,
+                        selected: selected,
+                        label: '${bucket.name}，共 ${bucket.count} 张',
+                        child: SpringPressable(
+                          key: ValueKey<String>(
+                            'local_picker_rail_bucket_${bucket.id}',
+                          ),
+                          onTap: () => unawaited(_switchBucket(bucket)),
+                          borderRadius: 12,
+                          rippleColor: theme.accent,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 7,
+                            ),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(12),
+                              color: selected
+                                  ? theme.accentSoft
+                                  : Colors.transparent,
+                              border: Border.all(
+                                color: selected
+                                    ? theme.accent.withValues(alpha: 0.32)
+                                    : Colors.transparent,
+                                width: 0.6,
+                              ),
+                            ),
+                            child: Row(
+                              children: <Widget>[
+                                ClipRRect(
+                                  borderRadius: BorderRadius.circular(7),
+                                  child: SizedBox(
+                                    width: 30,
+                                    height: 30,
+                                    child: bucket.coverId != null
+                                        ? _GalleryThumbImage(
+                                            assetId: bucket.coverId!,
+                                            galleryService: _gallery,
+                                            width: 96,
+                                            height: 96,
+                                            theme: theme,
+                                          )
+                                        : ColoredBox(
+                                            color: theme.surfaceSecondary,
+                                            child: Icon(
+                                              Icons.photo_library_outlined,
+                                              size: 14,
+                                              color: theme.textSecondary,
+                                            ),
+                                          ),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    bucket.name,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: ThemeTypography.metaStyle(
+                                      color: selected
+                                          ? theme.accent
+                                          : theme.textPrimary,
+                                      fontSize: 12.4,
+                                      fontWeight: selected
+                                          ? FontWeight.w600
+                                          : FontWeight.w500,
+                                    ),
+                                  ),
+                                ),
+                                if (bucket.count > 0) ...<Widget>[
+                                  const SizedBox(width: 6),
+                                  Text(
+                                    '${bucket.count}',
+                                    style: ThemeTypography.numeralStyle(
+                                      color: selected
+                                          ? theme.accent
+                                          : theme.textSecondary,
+                                      fontSize: 11,
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTopBar(
+    AdaptivePhotoTheme theme, {
+    required AppWindowSpec spec,
+    required bool canRead,
+    required bool hideBucketDropdown,
+  }) {
     final bucket = _currentBucket;
+    final bool isTablet = spec.isTabletDevice;
+    final bool compactBar = spec.isPhoneLandscape || spec.isCompactHeight;
     return Container(
-      padding: const EdgeInsets.fromLTRB(8, 6, 12, 8),
+      padding: EdgeInsets.fromLTRB(
+        isTablet ? spec.horizontalPadding - 5 : 8,
+        compactBar ? 2 : 6,
+        isTablet ? spec.horizontalPadding : 12,
+        compactBar ? 2 : 8,
+      ),
       decoration: BoxDecoration(
         color: theme.canvasBase,
         border: Border(
@@ -886,78 +1085,111 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
       ),
       child: Row(
         children: <Widget>[
-          IconButton(
+          GalleryBackButton(
             key: const Key('local_picker_close_btn'),
-            tooltip: '关闭',
-            onPressed: _importing ? null : () => Navigator.of(context).pop(),
-            icon: Icon(Icons.close_rounded, color: theme.textPrimary, size: 22),
+            theme: theme,
+            tooltip: '返回',
+            onTap: () {
+              if (_importing) return;
+              Navigator.of(context).pop();
+            },
           ),
-          const SizedBox(width: 2),
+          const SizedBox(width: 4),
           Expanded(
             child: canRead
-                ? Align(
-                    alignment: Alignment.centerLeft,
-                    child: SpringPressable(
-                      key: const Key('local_picker_bucket_dropdown'),
-                      onTap: _loadingBuckets ? null : _openBucketDropdownSheet,
-                      borderRadius: 999,
-                      rippleColor: theme.accent,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 7,
-                        ),
-                        decoration: BoxDecoration(
-                          color: theme.paperFrameBg,
-                          borderRadius: BorderRadius.circular(999),
-                          border: Border.all(
-                            color: theme.cardBorderColor,
-                            width: 0.6,
-                          ),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
+                ? (hideBucketDropdown
+                      // 平板横屏已有左侧持久化目录轨时隐藏冗余目录下拉胶囊，改为简洁当前目录标题
+                      ? Row(
                           children: <Widget>[
                             Flexible(
                               child: Text(
                                 bucket.name,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: ThemeTypography.bodyStyle(
+                                style: ThemeTypography.sectionHeadingStyle(
                                   color: theme.textPrimary,
-                                  fontSize: 14.5,
+                                  fontSize: 16.5,
                                   fontWeight: FontWeight.w600,
                                 ),
                               ),
                             ),
                             if (bucket.count > 0) ...<Widget>[
-                              const SizedBox(width: 5),
+                              const SizedBox(width: 8),
                               Text(
-                                '${bucket.count}',
+                                '${bucket.count} 张',
                                 style: ThemeTypography.numeralStyle(
                                   color: theme.textSecondary,
                                   fontSize: 12.5,
                                 ),
                               ),
                             ],
-                            const SizedBox(width: 2),
-                            Icon(
-                              Icons.keyboard_arrow_down_rounded,
-                              size: 18,
-                              color: theme.textSecondary,
-                            ),
                           ],
-                        ),
-                      ),
-                    ),
-                  )
+                        )
+                      : Align(
+                          alignment: Alignment.centerLeft,
+                          child: SpringPressable(
+                            key: const Key('local_picker_bucket_dropdown'),
+                            onTap: _loadingBuckets
+                                ? null
+                                : _openBucketDropdownSheet,
+                            borderRadius: 999,
+                            rippleColor: theme.accent,
+                            child: Container(
+                              padding: EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: compactBar ? 5 : 7,
+                              ),
+                              decoration: BoxDecoration(
+                                color: theme.paperFrameBg,
+                                borderRadius: BorderRadius.circular(999),
+                                border: Border.all(
+                                  color: theme.cardBorderColor,
+                                  width: 0.6,
+                                ),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  Flexible(
+                                    child: Text(
+                                      bucket.name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: ThemeTypography.bodyStyle(
+                                        color: theme.textPrimary,
+                                        fontSize: compactBar ? 13.5 : 14.5,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                  if (bucket.count > 0) ...<Widget>[
+                                    const SizedBox(width: 5),
+                                    Text(
+                                      '${bucket.count}',
+                                      style: ThemeTypography.numeralStyle(
+                                        color: theme.textSecondary,
+                                        fontSize: 12.5,
+                                      ),
+                                    ),
+                                  ],
+                                  const SizedBox(width: 2),
+                                  Icon(
+                                    Icons.keyboard_arrow_down_rounded,
+                                    size: 18,
+                                    color: theme.textSecondary,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ))
                 : Text(
                     '选择照片',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: ThemeTypography.sectionHeadingStyle(
                       color: theme.textPrimary,
-                      fontSize: 16.5,
+                      fontSize: compactBar ? 15.5 : 16.5,
                       fontWeight: FontWeight.w600,
                     ),
                   ),
@@ -986,29 +1218,43 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
     );
   }
 
-  Widget _buildDraftRecoveryBar(AdaptivePhotoTheme theme) {
+  Widget _buildDraftRecoveryBar(
+    AdaptivePhotoTheme theme, {
+    required AppWindowSpec spec,
+  }) {
     final count = _pendingDraftImport?.photos.length ?? 0;
+    final bool compactStrip = spec.isPhoneLandscape || spec.isCompactHeight;
+    final double hPad = spec.isTabletDevice ? spec.horizontalPadding : 12.0;
     return Container(
       key: const Key('local_picker_draft_recovery_bar'),
-      margin: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+      margin: EdgeInsets.fromLTRB(hPad, compactStrip ? 4 : 8, hPad, 0),
+      padding: EdgeInsets.symmetric(
+        horizontal: compactStrip ? 10 : 12,
+        vertical: compactStrip ? 4.5 : 9,
+      ),
       decoration: BoxDecoration(
         color: theme.paperFrameBg,
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(compactStrip ? 10 : 14),
         border: Border.all(color: theme.cardBorderColor, width: 0.6),
       ),
       child: Row(
         children: <Widget>[
-          Icon(Icons.history_rounded, size: 17, color: theme.accent),
-          const SizedBox(width: 8),
+          Icon(
+            Icons.history_rounded,
+            size: compactStrip ? 15 : 17,
+            color: theme.accent,
+          ),
+          const SizedBox(width: 6),
           Expanded(
             child: Text(
-              '发现上次未完成的 $count 张导入草稿',
+              compactStrip
+                  ? '有 $count 张待恢复草稿'
+                  : '发现上次未完成的 $count 张导入草稿',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: ThemeTypography.metaStyle(
                 color: theme.textPrimary,
-                fontSize: 12.5,
+                fontSize: compactStrip ? 11.5 : 12.5,
               ),
             ),
           ),
@@ -1019,7 +1265,10 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
             borderRadius: 999,
             rippleColor: theme.accent,
             child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
+              padding: EdgeInsets.symmetric(
+                horizontal: compactStrip ? 9 : 11,
+                vertical: compactStrip ? 3.5 : 5,
+              ),
               decoration: BoxDecoration(
                 color: theme.accent,
                 borderRadius: BorderRadius.circular(999),
@@ -1028,7 +1277,7 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
                 '一键恢复',
                 style: ThemeTypography.metaStyle(
                   color: theme.onAccent,
-                  fontSize: 12,
+                  fontSize: compactStrip ? 11.2 : 12,
                   fontWeight: FontWeight.w600,
                 ),
               ),
@@ -1039,32 +1288,42 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
     );
   }
 
-  Widget _buildLimitedAccessBanner(AdaptivePhotoTheme theme) {
+  Widget _buildLimitedAccessBanner(
+    AdaptivePhotoTheme theme, {
+    required AppWindowSpec spec,
+  }) {
+    final bool compactStrip = spec.isPhoneLandscape || spec.isCompactHeight;
+    final double hPad = spec.isTabletDevice ? spec.horizontalPadding : 12.0;
     return Container(
       key: const Key('local_picker_limited_banner'),
-      margin: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      margin: EdgeInsets.fromLTRB(hPad, compactStrip ? 4 : 8, hPad, 0),
+      padding: EdgeInsets.symmetric(
+        horizontal: compactStrip ? 10 : 12,
+        vertical: compactStrip ? 4 : 8,
+      ),
       decoration: BoxDecoration(
         color: theme.surfaceSecondary,
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(compactStrip ? 10 : 12),
         border: Border.all(color: theme.cardBorderColor, width: 0.6),
       ),
       child: Row(
         children: <Widget>[
           Icon(
             Icons.photo_library_outlined,
-            size: 16,
+            size: compactStrip ? 14.5 : 16,
             color: theme.textSecondary,
           ),
-          const SizedBox(width: 8),
+          const SizedBox(width: 6),
           Expanded(
             child: Text(
-              '当前仅授权访问部分照片，可补充授权以浏览全部分类',
-              maxLines: 2,
+              compactStrip
+                  ? '仅授权访问部分照片'
+                  : '当前仅授权访问部分照片，可补充授权以浏览全部分类',
+              maxLines: compactStrip ? 1 : 2,
               overflow: TextOverflow.ellipsis,
               style: ThemeTypography.metaStyle(
                 color: theme.textSecondary,
-                fontSize: 12,
+                fontSize: compactStrip ? 11.2 : 12,
               ),
             ),
           ),
@@ -1074,7 +1333,10 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
             onPressed: _requestGalleryPermission,
             style: TextButton.styleFrom(
               foregroundColor: theme.accent,
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              padding: EdgeInsets.symmetric(
+                horizontal: 8,
+                vertical: compactStrip ? 2 : 4,
+              ),
               minimumSize: Size.zero,
               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
             ),
@@ -1082,7 +1344,7 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
               '补充授权',
               style: ThemeTypography.metaStyle(
                 color: theme.accent,
-                fontSize: 12,
+                fontSize: compactStrip ? 11.5 : 12,
                 fontWeight: FontWeight.w600,
               ),
             ),
@@ -1092,13 +1354,23 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
     );
   }
 
-  Widget _buildFilterRow(AdaptivePhotoTheme theme) {
+  Widget _buildFilterRow(
+    AdaptivePhotoTheme theme, {
+    required AppWindowSpec spec,
+  }) {
     final animatedCount = _assets
         .where((asset) => _effectiveKindFor(asset) != LocalMediaAsset.kindStill)
         .length;
     final importedCount = _assets.where(_isAlreadyImported).length;
+    final bool compactStrip = spec.isPhoneLandscape || spec.isCompactHeight;
+    final double hPad = spec.isTabletDevice ? spec.horizontalPadding : 12.0;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
+      padding: EdgeInsets.fromLTRB(
+        hPad,
+        compactStrip ? 5 : 10,
+        hPad,
+        compactStrip ? 5 : 8,
+      ),
       child: Row(
         children: <Widget>[
           Expanded(
@@ -1121,7 +1393,7 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
                   _FilterCapsule(
                     chipKey: const Key('local_picker_filter_animated'),
                     label: animatedCount > 0
-                        ? '实况与动图 ($animatedCount)'
+                        ? '实况与动图 $animatedCount'
                         : '实况与动图',
                     selected: _filter == _PickerMediaFilter.animatedOnly,
                     theme: theme,
@@ -1138,8 +1410,8 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
                     _FilterCapsule(
                       chipKey: const Key('picker_hide_imported_chip'),
                       label: _hideImported
-                          ? '已隐藏已收录 ($importedCount)'
-                          : '隐藏已收录 ($importedCount)',
+                          ? '已隐藏已收录 $importedCount'
+                          : '隐藏已收录 $importedCount',
                       selected: _hideImported,
                       theme: theme,
                       onTap: () {
@@ -1183,7 +1455,12 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
     );
   }
 
-  Widget _buildBodyContent(AdaptivePhotoTheme theme, {required bool canRead}) {
+  Widget _buildBodyContent(
+    AdaptivePhotoTheme theme, {
+    required AppWindowSpec spec,
+    required bool canRead,
+    required bool hasSideBucketRail,
+  }) {
     if (_checkingPermission) {
       return Center(
         child: SizedBox(
@@ -1247,79 +1524,111 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
       );
     }
 
-    final width = MediaQuery.sizeOf(context).width;
-    final crossAxisCount = width >= 820 ? 5 : (width >= 540 ? 4 : 3);
+    final bool isTablet = spec.isTabletDevice;
+    final double gridSpacing = isTablet ? 4.0 : 3.0;
+    final double padLeft = hasSideBucketRail
+        ? 0.0
+        : (isTablet ? spec.horizontalPadding : 4.0);
+    final double padRight = isTablet ? spec.horizontalPadding : 4.0;
     final orderedVisibleIds = visible
         .map((asset) => asset.id)
         .toList(growable: false);
 
-    return GridDragSelectRegion(
-      controller: _dragSelectController,
-      enabled: !_importing,
-      orderedItemKeys: orderedVisibleIds,
-      isSelected: (id) => _selectedAssetsById.containsKey(id),
-      onApplySelection: _applyDragSelection,
-      scrollController: _scrollController,
-      child: GridView.builder(
-        key: const Key('local_picker_media_grid'),
-        controller: _scrollController,
-        physics: LockableBouncingScrollPhysics(
-          lockedListenable: _dragSelectController.isDraggingListenable,
-        ),
-        scrollCacheExtent: const ScrollCacheExtent.viewport(1.0),
-        padding: const EdgeInsets.fromLTRB(4, 2, 4, 16),
-        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-          crossAxisCount: crossAxisCount,
-          mainAxisSpacing: 3,
-          crossAxisSpacing: 3,
-        ),
-        itemCount: visible.length + (_hasMore ? 1 : 0),
-        itemBuilder: (context, index) {
-          if (index >= visible.length) {
-            if (!_loadingPage && !_nextPageScheduled) {
-              _nextPageScheduled = true;
-              WidgetsBinding.instance.addPostFrameCallback((_) {
-                _nextPageScheduled = false;
-                if (mounted && _hasMore && !_loadingPage) {
-                  unawaited(_loadNextPage());
-                }
-              });
-            }
-            return Center(
-              child: SizedBox(
-                width: 18,
-                height: 18,
-                child: CircularProgressIndicator(
-                  strokeWidth: 1.8,
-                  color: theme.accent,
-                ),
-              ),
-            );
-          }
-          final asset = visible[index];
-          final selectedOrder = _selectedIds.indexOf(asset.id);
-          final kind = _effectiveKindFor(asset);
-          final badge = LocalMediaAsset.badgeLabelForKind(kind);
-          final alreadyImported = _isAlreadyImported(asset);
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final double availW = math.max(
+          160.0,
+          constraints.maxWidth - padLeft - padRight,
+        );
+        final int computedCols = spec.gridColumnsForWidth(
+          availW,
+          targetTileWidth: isTablet ? 156.0 : 144.0,
+          minCols: 3,
+          maxCols: isTablet ? 7 : 6,
+        );
+        // 840x600 带左侧栏等紧凑宽屏下，确保每格宽 >= 116dp 杜绝角标重叠碰撞
+        final int maxSafeCols = hasSideBucketRail
+            ? math.max(3, (availW / 116.0).floor())
+            : (isTablet ? 7 : 6);
+        final int crossAxisCount = math.min(computedCols, maxSafeCols);
 
-          return GridDragSelectItem(
-            controller: _dragSelectController,
-            itemKey: asset.id,
-            index: index,
-            child: _MediaGridTile(
-              key: ValueKey<String>('local_picker_tile_${asset.id}'),
-              asset: asset,
-              galleryService: _gallery,
-              theme: theme,
-              selectedOrder: selectedOrder >= 0 ? selectedOrder + 1 : null,
-              badgeLabel: badge,
-              isAlreadyImported: alreadyImported,
-              onTap: () => _toggleSelect(asset),
-              onLongPress: () => unawaited(_openQuickPreview(asset)),
+        return GridDragSelectRegion(
+          controller: _dragSelectController,
+          enabled: !_importing,
+          orderedItemKeys: orderedVisibleIds,
+          isSelected: (id) => _selectedAssetsById.containsKey(id),
+          onApplySelection: _applyDragSelection,
+          scrollController: _scrollController,
+          child: KeyedSubtree(
+            key: const Key('local_picker_media_grid'),
+            child: GridView.builder(
+              key: const PageStorageKey<String>('local_picker_media_grid_scroll'),
+              controller: _scrollController,
+            physics: LockableBouncingScrollPhysics(
+              lockedListenable: _dragSelectController.isDraggingListenable,
             ),
-          );
-        },
-      ),
+            scrollCacheExtent: const ScrollCacheExtent.viewport(1.0),
+            padding: EdgeInsets.fromLTRB(
+              padLeft,
+              isTablet ? 4 : 2,
+              padRight,
+              16,
+            ),
+            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: crossAxisCount,
+              mainAxisSpacing: gridSpacing,
+              crossAxisSpacing: gridSpacing,
+            ),
+            itemCount: visible.length + (_hasMore ? 1 : 0),
+            itemBuilder: (context, index) {
+              if (index >= visible.length) {
+                if (!_loadingPage && !_nextPageScheduled) {
+                  _nextPageScheduled = true;
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    _nextPageScheduled = false;
+                    if (mounted && _hasMore && !_loadingPage) {
+                      unawaited(_loadNextPage());
+                    }
+                  });
+                }
+                return Center(
+                  child: SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 1.8,
+                      color: theme.accent,
+                    ),
+                  ),
+                );
+              }
+              final asset = visible[index];
+              final selectedOrder = _selectedIds.indexOf(asset.id);
+              final kind = _effectiveKindFor(asset);
+              final badge = LocalMediaAsset.badgeLabelForKind(kind);
+              final alreadyImported = _isAlreadyImported(asset);
+
+              return GridDragSelectItem(
+                controller: _dragSelectController,
+                itemKey: asset.id,
+                index: index,
+                child: _MediaGridTile(
+                  key: ValueKey<String>('local_picker_tile_${asset.id}'),
+                  asset: asset,
+                  galleryService: _gallery,
+                  theme: theme,
+                  selectedOrder: selectedOrder >= 0 ? selectedOrder + 1 : null,
+                  badgeLabel: badge,
+                  isAlreadyImported: alreadyImported,
+                  onTap: () => _toggleSelect(asset),
+                  onLongPress: () => unawaited(_openQuickPreview(asset)),
+                ),
+              );
+            },
+            ),
+          ),
+        );
+      },
     );
   }
 
@@ -1440,14 +1749,25 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
     );
   }
 
-  Widget _buildBottomBar(AdaptivePhotoTheme theme) {
+  Widget _buildBottomBar(
+    AdaptivePhotoTheme theme, {
+    required AppWindowSpec spec,
+  }) {
     final targetAlbum = _resolvedTargetAlbum;
     final selectedCount = _selectedIds.length;
     final canImport = selectedCount > 0 && !_importing;
+    final bool isTablet = spec.isTabletDevice;
+    final bool compactBar = spec.isPhoneLandscape || spec.isCompactHeight;
+    final double hPad = isTablet ? spec.horizontalPadding : 14.0;
 
     return Container(
       key: const Key('local_picker_bottom_bar'),
-      padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
+      padding: EdgeInsets.fromLTRB(
+        hPad,
+        compactBar ? 6 : 10,
+        hPad,
+        compactBar ? 6 : 12,
+      ),
       decoration: BoxDecoration(
         color: theme.paperFrameBg,
         border: Border(
@@ -1463,9 +1783,9 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
               borderRadius: 999,
               rippleColor: theme.accent,
               child: Container(
-                padding: const EdgeInsets.symmetric(
+                padding: EdgeInsets.symmetric(
                   horizontal: 12,
-                  vertical: 9,
+                  vertical: compactBar ? 6.5 : 9,
                 ),
                 decoration: BoxDecoration(
                   color: theme.surfaceSecondary,
@@ -1521,13 +1841,16 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
             rippleColor: theme.accent,
             child: AnimatedContainer(
               duration: theme.pack.effectiveSwitchDuration(context),
-              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+              padding: EdgeInsets.symmetric(
+                horizontal: 18,
+                vertical: compactBar ? 7.5 : 10,
+              ),
               decoration: BoxDecoration(
                 color: canImport ? theme.accent : theme.surfaceSecondary,
                 borderRadius: BorderRadius.circular(999),
               ),
               child: Text(
-                selectedCount > 0 ? '导入($selectedCount)' : '导入(0)',
+                selectedCount > 0 ? '导入 $selectedCount' : '导入 0',
                 maxLines: 1,
                 softWrap: false,
                 style: ThemeTypography.numeralStyle(
@@ -1931,151 +2254,161 @@ class _BucketPickerSheetState extends State<_BucketPickerSheet> {
   Widget build(BuildContext context) {
     final theme = widget.theme;
     final filtered = _filteredBuckets;
+    final bool isDesktopModal = GalleryModalSheetScope.isDesktopModalOf(
+      context,
+    );
 
-    return KeyboardAwareSheetWrapper(
-      theme: theme,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: <Widget>[
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
-            child: TextField(
-                  key: const Key('local_picker_bucket_search_input'),
-                  controller: _searchCtrl,
-                  onChanged: (value) => setState(() => _query = value),
-                  style: ThemeTypography.bodyStyle(
-                    color: theme.textPrimary,
-                    fontSize: 14,
-                  ),
-                  cursorColor: theme.accent,
-                  decoration: InputDecoration(
-                    hintText: '搜索手机相册分类（如 相机、微信、截屏）',
-                    hintStyle: ThemeTypography.metaStyle(
+    final Widget content = Column(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+          child: TextField(
+            key: const Key('local_picker_bucket_search_input'),
+            controller: _searchCtrl,
+            onChanged: (value) => setState(() => _query = value),
+            style: ThemeTypography.bodyStyle(
+              color: theme.textPrimary,
+              fontSize: 14,
+            ),
+            cursorColor: theme.accent,
+            decoration: InputDecoration(
+              hintText: '搜索手机相册分类（如 相机、微信、截屏）',
+              hintStyle: ThemeTypography.metaStyle(
+                color: theme.textSecondary,
+                fontSize: 13,
+              ),
+              prefixIcon: Icon(
+                Icons.search_rounded,
+                size: 18,
+                color: theme.textSecondary,
+              ),
+              filled: true,
+              fillColor: theme.surfaceSecondary,
+              isDense: true,
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 12,
+                vertical: 10,
+              ),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(14),
+                borderSide: BorderSide.none,
+              ),
+            ),
+          ),
+        ),
+        Flexible(
+          child: filtered.isEmpty
+              ? Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 32),
+                  child: Text(
+                    '没有找到匹配的相册分类',
+                    style: ThemeTypography.metaStyle(
                       color: theme.textSecondary,
                       fontSize: 13,
                     ),
-                    prefixIcon: Icon(
-                      Icons.search_rounded,
-                      size: 18,
-                      color: theme.textSecondary,
-                    ),
-                    filled: true,
-                    fillColor: theme.surfaceSecondary,
-                    isDense: true,
-                    contentPadding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 10,
-                    ),
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(14),
-                      borderSide: BorderSide.none,
-                    ),
                   ),
-                ),
-              ),
-              Flexible(
-                child: filtered.isEmpty
-                    ? Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 32),
-                        child: Text(
-                          '没有找到匹配的相册分类',
-                          style: ThemeTypography.metaStyle(
-                            color: theme.textSecondary,
-                            fontSize: 13,
+                )
+              : BoundedLazyList(
+                  itemCount: filtered.length,
+                  estimatedItemExtent: 65,
+                  verticalPadding: 18,
+                  child: ListView.separated(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 18),
+                    itemCount: filtered.length,
+                    separatorBuilder: (_, _) => Divider(
+                      height: 0.6,
+                      thickness: 0.6,
+                      color: theme.dividerColor,
+                    ),
+                    itemBuilder: (context, index) {
+                      final bucket = filtered[index];
+                      final selected = bucket.id == widget.selectedBucketId;
+                      return InkWell(
+                        key: ValueKey<String>(
+                          'local_picker_bucket_item_${bucket.id}',
+                        ),
+                        onTap: () {
+                          if (ModalRoute.of(context)?.isCurrent == true) {
+                            Navigator.of(context).pop(bucket);
+                          }
+                        },
+                        borderRadius: BorderRadius.circular(12),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 10),
+                          child: Row(
+                            children: <Widget>[
+                              ClipRRect(
+                                borderRadius: BorderRadius.circular(10),
+                                child: SizedBox(
+                                  width: 44,
+                                  height: 44,
+                                  child: bucket.coverId != null
+                                      ? _GalleryThumbImage(
+                                          assetId: bucket.coverId!,
+                                          galleryService: widget.galleryService,
+                                          width: 140,
+                                          height: 140,
+                                          theme: theme,
+                                        )
+                                      : ColoredBox(
+                                          color: theme.surfaceSecondary,
+                                          child: Icon(
+                                            Icons.photo_library_outlined,
+                                            size: 18,
+                                            color: theme.textSecondary,
+                                          ),
+                                        ),
+                                ),
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Text(
+                                  bucket.name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.bodyStyle(
+                                    color: theme.textPrimary,
+                                    fontSize: 14.5,
+                                    fontWeight: selected
+                                        ? FontWeight.w600
+                                        : FontWeight.w400,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Text(
+                                '${bucket.count}',
+                                style: ThemeTypography.numeralStyle(
+                                  color: theme.textSecondary,
+                                  fontSize: 13,
+                                ),
+                              ),
+                              if (selected) ...<Widget>[
+                                const SizedBox(width: 8),
+                                Icon(
+                                  Icons.check_rounded,
+                                  size: 18,
+                                  color: theme.accent,
+                                ),
+                              ],
+                            ],
                           ),
                         ),
-                      )
-                    : BoundedLazyList(
-                        itemCount: filtered.length,
-                        estimatedItemExtent: 65,
-                        verticalPadding: 18,
-                        child: ListView.separated(
-                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 18),
-                          itemCount: filtered.length,
-                          separatorBuilder: (_, _) => Divider(
-                            height: 0.6,
-                            thickness: 0.6,
-                            color: theme.dividerColor,
-                          ),
-                          itemBuilder: (context, index) {
-                          final bucket = filtered[index];
-                          final selected =
-                              bucket.id == widget.selectedBucketId;
-                          return InkWell(
-                            key: ValueKey<String>(
-                              'local_picker_bucket_item_${bucket.id}',
-                            ),
-                            onTap: () => Navigator.of(context).pop(bucket),
-                            borderRadius: BorderRadius.circular(12),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(vertical: 10),
-                              child: Row(
-                                children: <Widget>[
-                                  ClipRRect(
-                                    borderRadius: BorderRadius.circular(10),
-                                    child: SizedBox(
-                                      width: 44,
-                                      height: 44,
-                                      child: bucket.coverId != null
-                                          ? _GalleryThumbImage(
-                                              assetId: bucket.coverId!,
-                                              galleryService:
-                                                  widget.galleryService,
-                                              width: 140,
-                                              height: 140,
-                                              theme: theme,
-                                            )
-                                          : ColoredBox(
-                                              color: theme.surfaceSecondary,
-                                              child: Icon(
-                                                Icons.photo_library_outlined,
-                                                size: 18,
-                                                color: theme.textSecondary,
-                                              ),
-                                            ),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 12),
-                                  Expanded(
-                                    child: Text(
-                                      bucket.name,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: ThemeTypography.bodyStyle(
-                                        color: theme.textPrimary,
-                                        fontSize: 14.5,
-                                        fontWeight: selected
-                                            ? FontWeight.w600
-                                            : FontWeight.w400,
-                                      ),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  Text(
-                                    '${bucket.count}',
-                                    style: ThemeTypography.numeralStyle(
-                                      color: theme.textSecondary,
-                                      fontSize: 13,
-                                    ),
-                                  ),
-                                  if (selected) ...<Widget>[
-                                    const SizedBox(width: 8),
-                                    Icon(
-                                      Icons.check_rounded,
-                                      size: 18,
-                                      color: theme.accent,
-                                    ),
-                                  ],
-                                ],
-                              ),
-                            ),
-                          );
-                        },
-                      ),
-                      ),
-              ),
-            ],
-          ),
+                      );
+                    },
+                  ),
+                ),
+        ),
+      ],
+    );
+
+    if (isDesktopModal) {
+      return content;
+    }
+    return KeyboardAwareSheetWrapper(
+      theme: theme,
+      child: content,
     );
   }
 }

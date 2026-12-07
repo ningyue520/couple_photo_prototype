@@ -1,10 +1,14 @@
 ﻿$ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $backupPolicySource = Join-Path $root 'android/app/src/main/kotlin/com/withyou/couple_photo_prototype/BackupArchivePolicy.kt'
+$wye1CryptoSource = Join-Path $root 'android/app/src/main/kotlin/com/withyou/couple_photo_prototype/Wye1CryptoStream.kt'
+$backupEngineSource = Join-Path $root 'android/app/src/main/kotlin/com/withyou/couple_photo_prototype/BackupArchiveEngine.kt'
 $backupSource = Join-Path $root 'android/app/src/main/kotlin/com/withyou/couple_photo_prototype/BackupArchiveController.kt'
 $parserSource = Join-Path $root 'android/app/src/main/kotlin/com/withyou/couple_photo_prototype/MotionPhotoParser.kt'
 $errorClassifierSource = Join-Path $root 'android/app/src/main/kotlin/com/withyou/couple_photo_prototype/ErrorClassifier.kt'
 if (!(Test-Path $backupPolicySource)) { throw "BackupArchivePolicy.kt not found at $backupPolicySource" }
+if (!(Test-Path $wye1CryptoSource)) { throw "Wye1CryptoStream.kt not found at $wye1CryptoSource" }
+if (!(Test-Path $backupEngineSource)) { throw "BackupArchiveEngine.kt not found at $backupEngineSource" }
 if (!(Test-Path $backupSource)) { throw "BackupArchiveController.kt not found at $backupSource" }
 if (!(Test-Path $parserSource)) { throw "MotionPhotoParser.kt not found at $parserSource" }
 if (!(Test-Path $errorClassifierSource)) { throw "ErrorClassifier.kt not found at $errorClassifierSource" }
@@ -753,7 +757,7 @@ object BackupArchiveTest {
             writeCustomZip(
                 missingDeclared,
                 listOf(
-                    "manifest.json" to """{"schemaVersion":2,"files":[{"path":"user_photos/ghost.photo","size":10,"sha256":"abc"}]}""".toByteArray(),
+                    "manifest.json" to """{"schemaVersion":2,"files":[{"path":"user_photos/ghost.photo","size":10,"sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]}""".toByteArray(),
                     "library_state.json" to """{"albums":[]}""".toByteArray(),
                 ),
             )
@@ -986,6 +990,11 @@ object BackupArchiveTest {
                   ]
                 }
             """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+            val sha256Of: (ByteArray) -> String = { bytes ->
+                java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(bytes)
+                    .joinToString("") { "%02x".format(it) }
+            }
             val v61ManifestBytes = """
                 {
                   "schemaVersion": 2,
@@ -995,8 +1004,8 @@ object BackupArchiveTest {
                   "motionPhotoCount": 0,
                   "whisperCount": 0,
                   "files": [
-                    {"path": "library_state.json", "size": ${v61LibBytes.size}},
-                    {"path": "user_photos/legacy.0.photo", "size": ${v61PhotoBytes.size}}
+                    {"path": "library_state.json", "size": ${v61LibBytes.size}, "sha256": "${sha256Of(v61LibBytes)}"},
+                    {"path": "user_photos/legacy.0.photo", "size": ${v61PhotoBytes.size}, "sha256": "${sha256Of(v61PhotoBytes)}"}
                   ]
                 }
             """.trimIndent().toByteArray(StandardCharsets.UTF_8)
@@ -1049,7 +1058,7 @@ object BackupArchiveTest {
     [IO.File]::WriteAllText($testKt, $testSource, [Text.UTF8Encoding]::new($false))
 
     $classesDir = Join-Path $temp 'classes'
-    $compileArgs = @('-cp', $compiler, 'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler', '-no-stdlib', '-no-reflect', '-classpath', $stdlib, '-d', $classesDir, $jsonStubKt) + $stubFiles + @($errorClassifierSource, $parserSource, $backupPolicySource, $backupSource, $testKt)
+    $compileArgs = @('-cp', $compiler, 'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler', '-no-stdlib', '-no-reflect', '-classpath', $stdlib, '-d', $classesDir, $jsonStubKt) + $stubFiles + @($errorClassifierSource, $parserSource, $backupPolicySource, $wye1CryptoSource, $backupEngineSource, $backupSource, $testKt)
     & java @compileArgs
     if ($LASTEXITCODE -ne 0) { throw 'Kotlin compilation failed' }
 

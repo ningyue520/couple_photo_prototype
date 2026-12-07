@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -15,8 +16,10 @@ import '../services/sound_service.dart';
 import '../services/tilt_sensor_service.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
+import '../theme/app_window_spec.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
+import '../widgets/gallery_back_button.dart';
 import '../widgets/gallery_modal_sheet.dart';
 import '../widgets/gallery_page_route.dart';
 import '../widgets/glass_toast.dart';
@@ -242,7 +245,7 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
       _session = session;
       if (session != null) {
         _minZoom = session.minZoom.clamp(0.4, 1.0);
-        _maxZoom = session.maxZoom >= _minZoom ? session.maxZoom : 4.0;
+        _maxZoom = math.max(_minZoom, session.maxZoom >= _minZoom ? session.maxZoom : 4.0);
         _zoomRatio = 1.0.clamp(_minZoom, _maxZoom);
         _exposureEv = 0.0;
       }
@@ -257,12 +260,22 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
     final caps = await _camera.getCameraCapabilities();
     if (!mounted || _session == null) return;
     setState(() {
-      _minZoom = caps.minZoom;
-      _maxZoom = caps.maxZoom;
+      final double safeMinZoom = caps.minZoom.isFinite && caps.minZoom > 0
+          ? caps.minZoom
+          : 0.5;
+      final double safeMaxZoom = caps.maxZoom.isFinite
+          ? math.max(safeMinZoom, caps.maxZoom)
+          : math.max(safeMinZoom, 4.0);
+      _minZoom = safeMinZoom;
+      _maxZoom = safeMaxZoom;
       _zoomRatio = caps.zoomRatio.clamp(_minZoom, _maxZoom);
       _exposureSupported = caps.exposureSupported;
-      _minEv = caps.minEv;
-      _maxEv = caps.maxEv;
+      final double safeMinEv = caps.minEv.isFinite ? caps.minEv : -2.0;
+      final double safeMaxEv = caps.maxEv.isFinite
+          ? math.max(safeMinEv, caps.maxEv)
+          : math.max(safeMinEv, 2.0);
+      _minEv = safeMinEv;
+      _maxEv = safeMaxEv;
       _exposureEv = caps.ev.clamp(_minEv, _maxEv);
     });
   }
@@ -272,10 +285,11 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
     bool isPresetTap = false,
   }) async {
     if (_session == null || !targetRatio.isFinite) return;
-    final double clamped = targetRatio.clamp(
+    final double lowerZoom = math.min(
       isPresetTap ? 0.5 : _minZoom,
       _maxZoom,
     );
+    final double clamped = targetRatio.clamp(lowerZoom, _maxZoom);
     if (isPresetTap) {
       unawaited(HapticsService.instance.trigger(HapticCue.crownTick));
     } else {
@@ -307,7 +321,8 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
 
   Future<void> _applyExposureEv(double targetEv, {bool force = false}) async {
     if (_session == null || !_exposureSupported || !targetEv.isFinite) return;
-    final double clamped = targetEv.clamp(_minEv, _maxEv);
+    final double safeMaxEv = math.max(_minEv, _maxEv);
+    final double clamped = targetEv.clamp(_minEv, safeMaxEv);
     setState(() {
       _exposureEv = clamped;
     });
@@ -353,7 +368,16 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
     setState(() {
       _lensFacing = next;
       _session = switched;
-      _zoomRatio = 1.0.clamp(switched.minZoom, switched.maxZoom);
+      final double safeMin = switched.minZoom.isFinite && switched.minZoom > 0
+          ? switched.minZoom
+          : 0.5;
+      final double safeMax = math.max(
+        safeMin,
+        switched.maxZoom.isFinite ? switched.maxZoom : 4.0,
+      );
+      _minZoom = safeMin;
+      _maxZoom = safeMax;
+      _zoomRatio = 1.0.clamp(safeMin, safeMax);
       _exposureEv = 0.0;
     });
     unawaited(_syncCameraCapabilities());
@@ -656,11 +680,12 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
         Align(
           alignment: Alignment.centerLeft,
           child: Padding(
-            padding: const EdgeInsets.all(8),
-            child: IconButton(
+            padding: const EdgeInsets.fromLTRB(8, 6, 8, 2),
+            child: GalleryBackButton(
               key: const Key('camera_close_btn'),
-              onPressed: () => Navigator.of(context).pop(_savedAny),
-              icon: Icon(Icons.close_rounded, color: theme.textPrimary),
+              theme: theme,
+              tooltip: '关闭相机',
+              onTap: () => Navigator.of(context).pop(_savedAny),
             ),
           ),
         ),
@@ -796,6 +821,44 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
       );
     }
 
+    final spec = AppWindowSpec.of(context);
+    final bool useLandscapeRail =
+        spec.useCompactSplit || (spec.isLandscape && spec.width >= 640.0);
+    final Widget viewfinder = _buildViewfinderStage(
+      theme,
+      textureContent: textureContent,
+      ref: ref,
+      outlinePath: outlinePath,
+      isLandscapeRail: useLandscapeRail,
+      isCompactHeight: spec.isCompactHeight,
+    );
+
+    if (useLandscapeRail) {
+      final double railWidth = spec.width >= 1024.0
+          ? 176.0
+          : (spec.width >= 880.0 ? 156.0 : 144.0);
+      return Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(10, 8, 6, 8),
+              child: viewfinder,
+            ),
+          ),
+          SizedBox(
+            width: railWidth,
+            child: _buildLandscapeControlRail(
+              theme,
+              session,
+              compact: spec.isCompactHeight,
+              hasRef: ref != null,
+            ),
+          ),
+        ],
+      );
+    }
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
@@ -805,237 +868,7 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
         Expanded(
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 10),
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(20),
-              child: LayoutBuilder(
-                builder: (context, constraints) {
-                  final viewport = Size(
-                    constraints.maxWidth,
-                    constraints.maxHeight,
-                  );
-                  return GestureDetector(
-                    key: const Key('camera_viewport_gesture'),
-                    behavior: HitTestBehavior.opaque,
-                    onTapUp: (details) => _handleTapFocus(details, viewport),
-                    onLongPressStart: (_) =>
-                        setState(() => _comparingRaw = true),
-                    onLongPressEnd: (_) =>
-                        setState(() => _comparingRaw = false),
-                    onLongPressCancel: () =>
-                        setState(() => _comparingRaw = false),
-                    onScaleStart: (details) {
-                      _gestureStartScale = _overlayScale;
-                      _gestureStartOffset = _overlayOffset;
-                      _gestureStartFocal = details.localFocalPoint;
-                      _gestureStartZoom = _zoomRatio;
-                    },
-                    onScaleUpdate: (details) {
-                      if (_comparingRaw) return;
-                      if (_referencePhoto == null) {
-                        if (details.pointerCount >= 2 &&
-                            (details.scale - 1.0).abs() > 0.01) {
-                          unawaited(
-                            _applyZoomRatio(_gestureStartZoom * details.scale),
-                          );
-                        }
-                        return;
-                      }
-                      setState(() {
-                        _overlayScale =
-                            (_gestureStartScale * details.scale).clamp(0.5, 2.5);
-                        _overlayOffset =
-                            _gestureStartOffset +
-                            (details.localFocalPoint - _gestureStartFocal);
-                      });
-                    },
-                    child: Stack(
-                      fit: StackFit.expand,
-                      children: <Widget>[
-                        // 1. CameraX 120Hz 零拷贝纹理（严格尊重 handlesCropAndRotation，避免硬件已转正时二次旋转/拉伸）
-                        ColoredBox(
-                          color: const Color(0xFF141312),
-                          child: FittedBox(
-                            fit: BoxFit.cover,
-                            clipBehavior: Clip.hardEdge,
-                            child: textureContent,
-                          ),
-                        ),
-                        // 2. 叠影旧照或 Sobel 白色轮廓层
-                        if (ref != null && !_comparingRaw)
-                          Positioned.fill(
-                            child: IgnorePointer(
-                              child: Transform.translate(
-                                offset: _overlayOffset,
-                                child: Transform.scale(
-                                  scale: _overlayScale,
-                                  child: Transform.flip(
-                                    flipX: _mirrorOverlay,
-                                    child: Opacity(
-                                      opacity: _useEdgeOutline
-                                          ? (_overlayOpacity + 0.2).clamp(
-                                              0.35,
-                                              0.95,
-                                            )
-                                          : _overlayOpacity,
-                                      child: Image(
-                                        key: ValueKey<String>(
-                                          _useEdgeOutline && outlinePath != null
-                                              ? 'camera_outline_layer'
-                                              : 'camera_ghost_layer',
-                                        ),
-                                        image: _useEdgeOutline &&
-                                                outlinePath != null
-                                            ? FileImage(File(outlinePath))
-                                            : PhotoImageProviders.cover(
-                                                ref.assetPath,
-                                                cacheWidth: 960,
-                                              ),
-                                        fit: BoxFit.cover,
-                                        errorBuilder: (_, _, _) =>
-                                            const SizedBox.shrink(),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        // 3. 24 套纯矢量情侣姿势线稿层
-                        if (_selectedPose != null && !_comparingRaw)
-                          Positioned.fill(
-                            child: IgnorePointer(
-                              child: CustomPaint(
-                                key: ValueKey<String>(
-                                  'camera_pose_canvas_${_selectedPose!.id}',
-                                ),
-                                painter: CouplePoseGuidePainter(
-                                  pose: _selectedPose!,
-                                  color: const Color(0xE0FFFFFF),
-                                  strokeWidth: 1.9,
-                                  showGuideGrid: true,
-                                ),
-                              ),
-                            ),
-                          ),
-                        // 4. ±1.5° 水平仪微震吸附提示条
-                        Positioned(
-                          top: 12,
-                          left: 0,
-                          right: 0,
-                          child: IgnorePointer(
-                            child: Center(
-                              child: _LevelIndicatorPill(
-                                key: const Key('camera_level_indicator'),
-                                degrees: _levelDegrees,
-                                aligned: _isLevelAligned,
-                                accent: theme.accent,
-                              ),
-                            ),
-                          ),
-                        ),
-                        // 5. 快捷焦段刻度胶囊（0.5× / 1× / 2×）与状态提示
-                        Positioned(
-                          bottom: 12,
-                          left: 12,
-                          right: 12,
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: <Widget>[
-                              if (_comparingRaw || _selectedPose != null) ...<Widget>[
-                                IgnorePointer(
-                                  child: Center(
-                                    child: Container(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 12,
-                                        vertical: 5,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        color: const Color(0xA6171615),
-                                        borderRadius: BorderRadius.circular(999),
-                                      ),
-                                      child: Text(
-                                        _comparingRaw
-                                            ? '正在对比纯实景 · 松手恢复叠影'
-                                            : _selectedPose!.tip,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: ThemeTypography.metaStyle(
-                                          color: const Color(0xFFFAF8F5),
-                                          fontSize: 11.5,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(height: 8),
-                              ],
-                              _buildZoomPresetStrip(theme),
-                            ],
-                          ),
-                        ),
-                        // 6. 点按对焦环 + 紧邻上下滑动曝光 EV 补偿滑杆
-                        if (_focusPoint case final pt?)
-                          _buildFocusAndExposureOverlay(
-                            pt: pt,
-                            viewport: viewport,
-                            theme: theme,
-                          ),
-                        // 6b. 零黑屏快门闪白微反馈层
-                        Positioned.fill(
-                          child: IgnorePointer(
-                            child: AnimatedBuilder(
-                              animation: _shutterFlashCtrl,
-                              builder: (context, _) {
-                                if (!_shutterFlashCtrl.isAnimating &&
-                                    _shutterFlashCtrl.value == 0.0) {
-                                  return const SizedBox.shrink();
-                                }
-                                final double t = _shutterFlashCtrl.value;
-                                final double alpha =
-                                    ((1.0 - t) * 0.56).clamp(0.0, 0.56);
-                                if (alpha <= 0.004) {
-                                  return const SizedBox.shrink();
-                                }
-                                return ColoredBox(
-                                  key: const Key('camera_shutter_flash_overlay'),
-                                  color: Colors.white.withValues(alpha: alpha),
-                                );
-                              },
-                            ),
-                          ),
-                        ),
-                        // 7. 3s/5s 倒计时大字
-                        if (_countdownRemaining > 0)
-                          Center(
-                            child: Container(
-                              key: const Key('camera_countdown_badge'),
-                              width: 84,
-                              height: 84,
-                              alignment: Alignment.center,
-                              decoration: BoxDecoration(
-                                color: const Color(0x99171615),
-                                shape: BoxShape.circle,
-                                border: Border.all(
-                                  color: const Color(0x55FFFFFF),
-                                  width: 1.0,
-                                ),
-                              ),
-                              child: Text(
-                                '$_countdownRemaining',
-                                style: ThemeTypography.numeralStyle(
-                                  color: const Color(0xFFFFFFFF),
-                                  fontSize: 38,
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
-                            ),
-                          ),
-                      ],
-                    ),
-                  );
-                },
-              ),
-            ),
+            child: viewfinder,
           ),
         ),
         // 叠影微调与透明度滑块栏（有参考图时自动呈现）
@@ -1045,6 +878,468 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
         // 底部快门与功能栏
         _buildBottomShutterBar(theme),
       ],
+    );
+  }
+
+  Widget _buildViewfinderStage(
+    AdaptivePhotoTheme theme, {
+    required Widget textureContent,
+    required PhotoItem? ref,
+    required String? outlinePath,
+    required bool isLandscapeRail,
+    required bool isCompactHeight,
+  }) {
+    return ClipRRect(
+      key: const Key('camera_viewfinder_stage'),
+      borderRadius: BorderRadius.circular(20),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final viewport = Size(
+            constraints.maxWidth,
+            constraints.maxHeight,
+          );
+          return GestureDetector(
+            key: const Key('camera_viewport_gesture'),
+            behavior: HitTestBehavior.opaque,
+            onTapUp: (details) => _handleTapFocus(details, viewport),
+            onLongPressStart: (_) => setState(() => _comparingRaw = true),
+            onLongPressEnd: (_) => setState(() => _comparingRaw = false),
+            onLongPressCancel: () => setState(() => _comparingRaw = false),
+            onScaleStart: (details) {
+              _gestureStartScale = _overlayScale;
+              _gestureStartOffset = _overlayOffset;
+              _gestureStartFocal = details.localFocalPoint;
+              _gestureStartZoom = _zoomRatio;
+            },
+            onScaleUpdate: (details) {
+              if (_comparingRaw) return;
+              if (_referencePhoto == null) {
+                if (details.pointerCount >= 2 &&
+                    (details.scale - 1.0).abs() > 0.01) {
+                  unawaited(
+                    _applyZoomRatio(_gestureStartZoom * details.scale),
+                  );
+                }
+                return;
+              }
+              setState(() {
+                _overlayScale =
+                    (_gestureStartScale * details.scale).clamp(0.5, 2.5);
+                _overlayOffset =
+                    _gestureStartOffset +
+                    (details.localFocalPoint - _gestureStartFocal);
+              });
+            },
+            child: Stack(
+              fit: StackFit.expand,
+              children: <Widget>[
+                // 1. CameraX 120Hz 零拷贝纹理（严格尊重 handlesCropAndRotation，避免硬件已转正时二次旋转/拉伸）
+                ColoredBox(
+                  color: const Color(0xFF141312),
+                  child: FittedBox(
+                    fit: BoxFit.cover,
+                    clipBehavior: Clip.hardEdge,
+                    child: textureContent,
+                  ),
+                ),
+                // 2. 叠影旧照或 Sobel 白色轮廓层
+                if (ref != null && !_comparingRaw)
+                  Positioned.fill(
+                    child: IgnorePointer(
+                      child: Transform.translate(
+                        offset: _overlayOffset,
+                        child: Transform.scale(
+                          scale: _overlayScale,
+                          child: Transform.flip(
+                            flipX: _mirrorOverlay,
+                            child: Opacity(
+                              opacity: _useEdgeOutline
+                                  ? (_overlayOpacity + 0.2).clamp(
+                                      0.35,
+                                      0.95,
+                                    )
+                                  : _overlayOpacity,
+                              child: Image(
+                                key: ValueKey<String>(
+                                  _useEdgeOutline && outlinePath != null
+                                      ? 'camera_outline_layer'
+                                      : 'camera_ghost_layer',
+                                ),
+                                image: _useEdgeOutline && outlinePath != null
+                                    ? FileImage(File(outlinePath))
+                                    : PhotoImageProviders.cover(
+                                        ref.assetPath,
+                                        cacheWidth: 960,
+                                      ),
+                                fit: BoxFit.cover,
+                                errorBuilder: (_, _, _) =>
+                                    const SizedBox.shrink(),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                // 3. 24 套纯矢量情侣姿势线稿层
+                if (_selectedPose != null && !_comparingRaw)
+                  Positioned.fill(
+                    child: IgnorePointer(
+                      child: CustomPaint(
+                        key: ValueKey<String>(
+                          'camera_pose_canvas_${_selectedPose!.id}',
+                        ),
+                        painter: CouplePoseGuidePainter(
+                          pose: _selectedPose!,
+                          color: const Color(0xE0FFFFFF),
+                          strokeWidth: 1.9,
+                          showGuideGrid: true,
+                        ),
+                      ),
+                    ),
+                  ),
+                // 4. ±1.5° 水平仪微震吸附提示条
+                Positioned(
+                  top: 12,
+                  left: 0,
+                  right: 0,
+                  child: IgnorePointer(
+                    child: Center(
+                      child: _LevelIndicatorPill(
+                        key: const Key('camera_level_indicator'),
+                        degrees: _levelDegrees,
+                        aligned: _isLevelAligned,
+                        accent: theme.accent,
+                        onAccent: theme.onAccent,
+                      ),
+                    ),
+                  ),
+                ),
+                // 5. 快捷焦段刻度胶囊（0.5× / 1× / 2×）与状态提示 / 横屏悬浮姿势抽屉
+                if (isLandscapeRail && _poseDrawerOpen)
+                  Positioned(
+                    bottom: 8,
+                    left: 8,
+                    right: 8,
+                    child: _buildPoseDrawer(theme, compact: isCompactHeight),
+                  )
+                else
+                  Positioned(
+                    bottom: 12,
+                    left: 12,
+                    right: 12,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        if (_comparingRaw || _selectedPose != null) ...<Widget>[
+                          IgnorePointer(
+                            child: Center(
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 5,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xA6171615),
+                                  borderRadius: BorderRadius.circular(999),
+                                ),
+                                child: Text(
+                                  _comparingRaw
+                                      ? '正在对比纯实景 · 松手恢复叠影'
+                                      : _selectedPose!.tip,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.metaStyle(
+                                    color: const Color(0xFFFAF8F5),
+                                    fontSize: 11.5,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                        ],
+                        _buildZoomPresetStrip(theme),
+                      ],
+                    ),
+                  ),
+                // 6. 点按对焦环 + 紧邻上下滑动曝光 EV 补偿滑杆
+                if (_focusPoint case final pt?)
+                  _buildFocusAndExposureOverlay(
+                    pt: pt,
+                    viewport: viewport,
+                    theme: theme,
+                  ),
+                // 6b. 零黑屏快门闪白微反馈层
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: AnimatedBuilder(
+                      animation: _shutterFlashCtrl,
+                      builder: (context, _) {
+                        if (!_shutterFlashCtrl.isAnimating &&
+                            _shutterFlashCtrl.value == 0.0) {
+                          return const SizedBox.shrink();
+                        }
+                        final double t = _shutterFlashCtrl.value;
+                        final double alpha =
+                            ((1.0 - t) * 0.56).clamp(0.0, 0.56);
+                        if (alpha <= 0.004) {
+                          return const SizedBox.shrink();
+                        }
+                        return ColoredBox(
+                          key: const Key('camera_shutter_flash_overlay'),
+                          color: Colors.white.withValues(alpha: alpha),
+                        );
+                      },
+                    ),
+                  ),
+                ),
+                // 7. 3s/5s 倒计时大字
+                if (_countdownRemaining > 0)
+                  Center(
+                    child: Container(
+                      key: const Key('camera_countdown_badge'),
+                      width: 84,
+                      height: 84,
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: const Color(0x99171615),
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: const Color(0x55FFFFFF),
+                          width: 1.0,
+                        ),
+                      ),
+                      child: Text(
+                        '$_countdownRemaining',
+                        style: ThemeTypography.numeralStyle(
+                          color: const Color(0xFFFFFFFF),
+                          fontSize: 38,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildLandscapeControlRail(
+    AdaptivePhotoTheme theme,
+    CameraPreviewSession session, {
+    required bool compact,
+    required bool hasRef,
+  }) {
+    final flashIcon = switch (_flashMode) {
+      OverlayCameraService.flashAuto => Icons.flash_auto_rounded,
+      OverlayCameraService.flashOn => Icons.flash_on_rounded,
+      _ => Icons.flash_off_rounded,
+    };
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final double minH = math.max(0.0, constraints.maxHeight - 16.0);
+        return SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(6, 8, 10, 8),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(minHeight: minH),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: GalleryBackButton(
+                        key: const Key('camera_close_btn'),
+                        theme: theme,
+                        translucent: true,
+                        tooltip: '关闭相机',
+                        onTap: () {
+                          if (_capturing) return;
+                          Navigator.of(context).pop(_savedAny);
+                        },
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      alignment: WrapAlignment.center,
+                      children: <Widget>[
+                        if (session.hasFlash)
+                          _topPillButton(
+                            buttonKey: const Key('camera_flash_btn'),
+                            icon: flashIcon,
+                            label: switch (_flashMode) {
+                              OverlayCameraService.flashAuto => '自动',
+                              OverlayCameraService.flashOn => '常亮',
+                              _ => '关',
+                            },
+                            active: _flashMode != OverlayCameraService.flashOff,
+                            theme: theme,
+                            onTap: _cycleFlashMode,
+                          ),
+                        _topPillButton(
+                          buttonKey: const Key('camera_timer_btn'),
+                          icon: Icons.timer_outlined,
+                          label: _timerSeconds > 0 ? '${_timerSeconds}s' : '定时',
+                          active: _timerSeconds > 0,
+                          theme: theme,
+                          onTap: _cycleTimerSeconds,
+                        ),
+                        if (session.hasFront && session.hasBack)
+                          _topPillButton(
+                            buttonKey: const Key('camera_switch_lens_btn'),
+                            icon: Icons.cameraswitch_outlined,
+                            label: _lensFacing == OverlayCameraService.lensFront
+                                ? '前摄'
+                                : '后摄',
+                            active: false,
+                            theme: theme,
+                            onTap: _switchLens,
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+                Padding(
+                  padding: EdgeInsets.symmetric(vertical: compact ? 8 : 14),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      _buildShutterButton(
+                        theme,
+                        diameter: compact ? 62.0 : 70.0,
+                      ),
+                      SizedBox(height: compact ? 8 : 12),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        alignment: WrapAlignment.center,
+                        children: <Widget>[
+                          _bottomActionTool(
+                            buttonKey: const Key('camera_pick_ref_btn'),
+                            icon: Icons.photo_library_outlined,
+                            label: _referencePhoto != null ? '换旧照' : '选旧照',
+                            active: _referencePhoto != null,
+                            accent: theme.accent,
+                            compact: compact,
+                            onTap: _openReferencePhotoPicker,
+                          ),
+                          _bottomActionTool(
+                            buttonKey: const Key('camera_pose_toggle_btn'),
+                            icon: Icons.accessibility_new_rounded,
+                            label: _selectedPose?.name ?? '24 套姿势',
+                            active: _poseDrawerOpen || _selectedPose != null,
+                            accent: theme.accent,
+                            compact: compact,
+                            onTap: () {
+                              V3HapticsBridge.trigger('light_tap');
+                              setState(() => _poseDrawerOpen = !_poseDrawerOpen);
+                            },
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+                if (hasRef)
+                  _buildCompactOverlayAdjustColumn(theme)
+                else
+                  const SizedBox(height: 4),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildCompactOverlayAdjustColumn(AdaptivePhotoTheme theme) {
+    return Container(
+      padding: const EdgeInsets.fromLTRB(8, 8, 8, 8),
+      decoration: BoxDecoration(
+        color: const Color(0xCC1C1A18),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0x28FFFFFF), width: 0.6),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Text(
+            '叠影 ${(_overlayOpacity * 100).round()}%',
+            style: ThemeTypography.numeralStyle(
+              color: const Color(0xCCFAF8F5),
+              fontSize: 11,
+            ),
+          ),
+          Slider(
+            key: const Key('camera_opacity_slider'),
+            value: _overlayOpacity,
+            min: 0.15,
+            max: 0.75,
+            activeColor: theme.accent,
+            inactiveColor: const Color(0x40FFFFFF),
+            onChanged: (v) => setState(() => _overlayOpacity = v),
+          ),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            alignment: WrapAlignment.center,
+            children: <Widget>[
+              _topPillButton(
+                buttonKey: const Key('camera_outline_btn'),
+                icon: Icons.auto_fix_high_outlined,
+                label: _buildingOutline
+                    ? '提取中…'
+                    : (_useEdgeOutline ? '白轮廓已开' : '白轮廓'),
+                active: _useEdgeOutline,
+                theme: theme,
+                onTap: _buildingOutline ? () {} : _toggleEdgeOutline,
+              ),
+              _topPillButton(
+                buttonKey: const Key('camera_mirror_btn'),
+                icon: Icons.flip_rounded,
+                label: '镜像',
+                active: _mirrorOverlay,
+                theme: theme,
+                onTap: () {
+                  V3HapticsBridge.trigger('light_tap');
+                  setState(() => _mirrorOverlay = !_mirrorOverlay);
+                },
+              ),
+              _topPillButton(
+                buttonKey: const Key('camera_reset_overlay_btn'),
+                icon: Icons.restart_alt_rounded,
+                label: '复位',
+                active: false,
+                theme: theme,
+                onTap: _resetOverlayTransform,
+              ),
+              _topPillButton(
+                buttonKey: const Key('camera_clear_ref_btn'),
+                icon: Icons.layers_clear_outlined,
+                label: '移除',
+                active: false,
+                theme: theme,
+                onTap: () {
+                  V3HapticsBridge.trigger('light_tap');
+                  setState(() {
+                    _referencePhoto = null;
+                    _useEdgeOutline = false;
+                  });
+                },
+              ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 
@@ -1117,22 +1412,20 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
     const double ringSize = 56.0;
     const double sliderW = 40.0;
     const double sliderH = 112.0;
-    final double ringLeft = (pt.dx - ringSize * 0.5).clamp(
-      6.0,
-      (viewport.width - ringSize - 6.0).clamp(6.0, viewport.width),
-    );
-    final double ringTop = (pt.dy - ringSize * 0.5).clamp(
-      6.0,
-      (viewport.height - ringSize - 6.0).clamp(6.0, viewport.height),
-    );
+    final double maxRingLeft = math.max(6.0, viewport.width - ringSize - 6.0);
+    final double ringLeft = (pt.dx - ringSize * 0.5).clamp(6.0, maxRingLeft);
+    final double maxRingTop = math.max(6.0, viewport.height - ringSize - 6.0);
+    final double ringTop = (pt.dy - ringSize * 0.5).clamp(6.0, maxRingTop);
     final bool placeSliderOnLeft =
         ringLeft + ringSize + sliderW + 10 > viewport.width;
+    final double maxSliderLeft = math.max(4.0, viewport.width - sliderW);
     final double sliderLeft = placeSliderOnLeft
-        ? (ringLeft - sliderW - 6).clamp(4.0, viewport.width - sliderW)
-        : (ringLeft + ringSize + 6).clamp(4.0, viewport.width - sliderW);
+        ? (ringLeft - sliderW - 6).clamp(4.0, maxSliderLeft)
+        : (ringLeft + ringSize + 6).clamp(4.0, maxSliderLeft);
+    final double maxSliderTop = math.max(8.0, viewport.height - sliderH - 8.0);
     final double sliderTop = (ringTop + ringSize * 0.5 - sliderH * 0.5).clamp(
       8.0,
-      (viewport.height - sliderH - 8.0).clamp(8.0, viewport.height),
+      maxSliderTop,
     );
     final double evRange = (_maxEv - _minEv).abs() > 0.01
         ? (_maxEv - _minEv)
@@ -1217,7 +1510,8 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
                         builder: (context, box) {
                           final double trackH = box.maxHeight;
                           final double sunY =
-                              (1.0 - normalizedEv) * (trackH - 18).clamp(0, trackH);
+                              (1.0 - normalizedEv) *
+                              math.max(0.0, trackH - 18.0);
                           return Stack(
                             alignment: Alignment.topCenter,
                             children: <Widget>[
@@ -1280,17 +1574,15 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
       padding: const EdgeInsets.fromLTRB(8, 6, 10, 6),
       child: Row(
         children: <Widget>[
-          IconButton(
+          GalleryBackButton(
             key: const Key('camera_close_btn'),
+            theme: theme,
+            translucent: true,
             tooltip: '关闭相机',
-            onPressed: _capturing
-                ? null
-                : () => Navigator.of(context).pop(_savedAny),
-            icon: const Icon(
-              Icons.close_rounded,
-              color: Color(0xFFFAF8F5),
-              size: 22,
-            ),
+            onTap: () {
+              if (_capturing) return;
+              Navigator.of(context).pop(_savedAny);
+            },
           ),
           Expanded(
             child: SingleChildScrollView(
@@ -1309,7 +1601,7 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
                         _ => '关',
                       },
                       active: _flashMode != OverlayCameraService.flashOff,
-                      accent: theme.accent,
+                      theme: theme,
                       onTap: _cycleFlashMode,
                     ),
                   const SizedBox(width: 6),
@@ -1318,7 +1610,7 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
                     icon: Icons.timer_outlined,
                     label: _timerSeconds > 0 ? '${_timerSeconds}s' : '定时',
                     active: _timerSeconds > 0,
-                    accent: theme.accent,
+                    theme: theme,
                     onTap: _cycleTimerSeconds,
                   ),
                   if (session.hasFront && session.hasBack) ...<Widget>[
@@ -1330,7 +1622,7 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
                           ? '前摄'
                           : '后摄',
                       active: false,
-                      accent: theme.accent,
+                      theme: theme,
                       onTap: _switchLens,
                     ),
                   ],
@@ -1382,7 +1674,7 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
                       ? '提取中…'
                       : (_useEdgeOutline ? '白轮廓已开' : '白轮廓线稿'),
                   active: _useEdgeOutline,
-                  accent: theme.accent,
+                  theme: theme,
                   onTap: _buildingOutline ? () {} : _toggleEdgeOutline,
                 ),
                 const SizedBox(width: 8),
@@ -1391,7 +1683,7 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
                   icon: Icons.flip_rounded,
                   label: '水平镜像',
                   active: _mirrorOverlay,
-                  accent: theme.accent,
+                  theme: theme,
                   onTap: () {
                     V3HapticsBridge.trigger('light_tap');
                     setState(() => _mirrorOverlay = !_mirrorOverlay);
@@ -1403,7 +1695,7 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
                   icon: Icons.restart_alt_rounded,
                   label: '复位',
                   active: false,
-                  accent: theme.accent,
+                  theme: theme,
                   onTap: _resetOverlayTransform,
                 ),
                 const SizedBox(width: 8),
@@ -1412,7 +1704,7 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
                   icon: Icons.layers_clear_outlined,
                   label: '移除底图',
                   active: false,
-                  accent: theme.accent,
+                  theme: theme,
                   onTap: () {
                     V3HapticsBridge.trigger('light_tap');
                     setState(() {
@@ -1429,12 +1721,14 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
     );
   }
 
-  Widget _buildPoseDrawer(AdaptivePhotoTheme theme) {
+  Widget _buildPoseDrawer(AdaptivePhotoTheme theme, {bool compact = false}) {
     final poses = couplePosesForCategory(_poseCategory);
     return Container(
       key: const Key('camera_pose_drawer'),
-      margin: const EdgeInsets.fromLTRB(12, 8, 12, 2),
-      padding: const EdgeInsets.fromLTRB(10, 10, 10, 10),
+      margin: compact
+          ? EdgeInsets.zero
+          : const EdgeInsets.fromLTRB(12, 8, 12, 2),
+      padding: EdgeInsets.fromLTRB(10, compact ? 8 : 10, 10, compact ? 8 : 10),
       decoration: BoxDecoration(
         color: const Color(0xE61C1A18),
         borderRadius: BorderRadius.circular(18),
@@ -1449,9 +1743,9 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
             child: Row(
               children: <Widget>[
                 _poseCatChip(
-                  label: '全部(24)',
+                  label: '全部 24',
                   selected: _poseCategory == null,
-                  accent: theme.accent,
+                  theme: theme,
                   onTap: () => setState(() => _poseCategory = null),
                 ),
                 const SizedBox(width: 6),
@@ -1459,7 +1753,7 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
                   _poseCatChip(
                     label: cat.label,
                     selected: _poseCategory == cat,
-                    accent: theme.accent,
+                    theme: theme,
                     onTap: () => setState(() => _poseCategory = cat),
                   ),
                   const SizedBox(width: 6),
@@ -1467,9 +1761,9 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
               ],
             ),
           ),
-          const SizedBox(height: 10),
+          SizedBox(height: compact ? 6 : 10),
           SizedBox(
-            height: 82,
+            height: compact ? 68 : 82,
             child: ListView.separated(
               scrollDirection: Axis.horizontal,
               itemCount: poses.length + 1,
@@ -1575,6 +1869,54 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
     );
   }
 
+  Widget _buildShutterButton(
+    AdaptivePhotoTheme theme, {
+    double diameter = 70.0,
+  }) {
+    return SpringPressable(
+      key: const Key('camera_shutter_btn'),
+      onTap: _capturing ? null : _onShutterPressed,
+      borderRadius: 999,
+      rippleColor: theme.accent,
+      child: Container(
+        width: diameter,
+        height: diameter,
+        padding: const EdgeInsets.all(4),
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          border: Border.all(color: const Color(0xF0FAF8F5), width: 2.5),
+        ),
+        child: Container(
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: _capturing
+                ? theme.accent.withValues(alpha: 0.7)
+                : (_countdownRemaining > 0
+                      ? theme.dangerColor
+                      : const Color(0xFFFAF8F5)),
+          ),
+          alignment: Alignment.center,
+          child: _capturing
+              ? SizedBox(
+                  width: 22,
+                  height: 22,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: theme.onAccent,
+                  ),
+                )
+              : (_countdownRemaining > 0
+                    ? Icon(
+                        Icons.stop_rounded,
+                        color: theme.onDanger,
+                        size: 26,
+                      )
+                    : null),
+        ),
+      ),
+    );
+  }
+
   Widget _buildBottomShutterBar(AdaptivePhotoTheme theme) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(18, 12, 18, 16),
@@ -1596,48 +1938,7 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
             ),
           ),
           // 中心高定快门按钮
-          SpringPressable(
-            key: const Key('camera_shutter_btn'),
-            onTap: _capturing ? null : _onShutterPressed,
-            borderRadius: 999,
-            rippleColor: theme.accent,
-            child: Container(
-              width: 70,
-              height: 70,
-              padding: const EdgeInsets.all(4),
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                border: Border.all(color: const Color(0xF0FAF8F5), width: 2.5),
-              ),
-              child: Container(
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: _capturing
-                      ? theme.accent.withValues(alpha: 0.7)
-                      : (_countdownRemaining > 0
-                            ? theme.dangerColor
-                            : const Color(0xFFFAF8F5)),
-                ),
-                alignment: Alignment.center,
-                child: _capturing
-                    ? const SizedBox(
-                        width: 22,
-                        height: 22,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: Color(0xFF1A1816),
-                        ),
-                      )
-                    : (_countdownRemaining > 0
-                          ? const Icon(
-                              Icons.stop_rounded,
-                              color: Color(0xFFFFFFFF),
-                              size: 26,
-                            )
-                          : null),
-              ),
-            ),
-          ),
+          _buildShutterButton(theme),
           // 24 套姿势引导开关
           Expanded(
             child: Align(
@@ -1645,7 +1946,7 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
               child: _bottomActionTool(
                 buttonKey: const Key('camera_pose_toggle_btn'),
                 icon: Icons.accessibility_new_rounded,
-                label: _selectedPose?.name ?? '24姿势',
+                label: _selectedPose?.name ?? '24 套姿势',
                 active: _poseDrawerOpen || _selectedPose != null,
                 accent: theme.accent,
                 onTap: () {
@@ -1665,33 +1966,34 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
     required IconData icon,
     required String label,
     required bool active,
-    required Color accent,
+    required AdaptivePhotoTheme theme,
     required VoidCallback onTap,
   }) {
+    final Color fgColor = active ? theme.onAccent : const Color(0xFFFAF8F5);
     return GestureDetector(
       key: buttonKey,
       onTap: onTap,
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
         decoration: BoxDecoration(
-          color: active ? accent : const Color(0x28FFFFFF),
+          color: active ? theme.accent : const Color(0x28FFFFFF),
           borderRadius: BorderRadius.circular(999),
           border: Border.all(
-            color: active ? accent : const Color(0x30FFFFFF),
+            color: active ? theme.accent : const Color(0x30FFFFFF),
             width: 0.6,
           ),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
-            Icon(icon, size: 15, color: const Color(0xFFFAF8F5)),
+            Icon(icon, size: 15, color: fgColor),
             const SizedBox(width: 4),
             Text(
               label,
               maxLines: 1,
               softWrap: false,
               style: ThemeTypography.metaStyle(
-                color: const Color(0xFFFAF8F5),
+                color: fgColor,
                 fontSize: 11.5,
                 fontWeight: active ? FontWeight.w600 : FontWeight.w400,
               ),
@@ -1705,7 +2007,7 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
   Widget _poseCatChip({
     required String label,
     required bool selected,
-    required Color accent,
+    required AdaptivePhotoTheme theme,
     required VoidCallback onTap,
   }) {
     return GestureDetector(
@@ -1716,13 +2018,13 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4.5),
         decoration: BoxDecoration(
-          color: selected ? accent : const Color(0x1EFFFFFF),
+          color: selected ? theme.accent : const Color(0x1EFFFFFF),
           borderRadius: BorderRadius.circular(999),
         ),
         child: Text(
           label,
           style: ThemeTypography.metaStyle(
-            color: const Color(0xFFFAF8F5),
+            color: selected ? theme.onAccent : const Color(0xFFFAF8F5),
             fontSize: 11,
             fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
           ),
@@ -1738,6 +2040,7 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
     required bool active,
     required Color accent,
     required VoidCallback onTap,
+    bool compact = false,
   }) {
     return SpringPressable(
       key: buttonKey,
@@ -1745,8 +2048,14 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
       borderRadius: 14,
       rippleColor: accent,
       child: Container(
-        constraints: const BoxConstraints(minWidth: 64, maxWidth: 96),
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        constraints: BoxConstraints(
+          minWidth: compact ? 58 : 64,
+          maxWidth: compact ? 120 : 112,
+        ),
+        padding: EdgeInsets.symmetric(
+          horizontal: compact ? 8 : 10,
+          vertical: compact ? 6 : 8,
+        ),
         decoration: BoxDecoration(
           color: active
               ? accent.withValues(alpha: 0.28)
@@ -1760,7 +2069,7 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
-            Icon(icon, size: 20, color: const Color(0xFFFAF8F5)),
+            Icon(icon, size: compact ? 18 : 20, color: const Color(0xFFFAF8F5)),
             const SizedBox(height: 3),
             Text(
               label,
@@ -1768,7 +2077,7 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
               overflow: TextOverflow.ellipsis,
               style: ThemeTypography.metaStyle(
                 color: const Color(0xEEFAF8F5),
-                fontSize: 11,
+                fontSize: compact ? 10.5 : 11,
               ),
             ),
           ],
@@ -1784,22 +2093,25 @@ class _LevelIndicatorPill extends StatelessWidget {
     required this.degrees,
     required this.aligned,
     required this.accent,
+    required this.onAccent,
   });
 
   final double degrees;
   final bool aligned;
   final Color accent;
+  final Color onAccent;
 
   @override
   Widget build(BuildContext context) {
     final text = aligned
         ? '水平已对齐'
         : '${degrees >= 0 ? '+' : ''}${degrees.toStringAsFixed(1)}°';
+    final Color fgColor = aligned ? onAccent : const Color(0xFFFAF8F5);
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3.5),
       decoration: BoxDecoration(
         color: aligned
-            ? accent.withValues(alpha: 0.85)
+            ? accent.withValues(alpha: 0.90)
             : const Color(0x88171615),
         borderRadius: BorderRadius.circular(999),
         border: Border.all(
@@ -1813,13 +2125,13 @@ class _LevelIndicatorPill extends StatelessWidget {
           Icon(
             aligned ? Icons.check_circle_outline_rounded : Icons.straighten_rounded,
             size: 12.5,
-            color: const Color(0xFFFAF8F5),
+            color: fgColor,
           ),
           const SizedBox(width: 4),
           Text(
             text,
             style: ThemeTypography.numeralStyle(
-              color: const Color(0xFFFAF8F5),
+              color: fgColor,
               fontSize: 11,
               fontWeight: FontWeight.w600,
             ),
@@ -1844,8 +2156,10 @@ class _PublicReferencePhotoSheet extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final screenH = MediaQuery.sizeOf(context).height;
+    final double maxSheetH = math.max(180.0, math.min(500.0, screenH * 0.68));
+    final double sheetH = (screenH * 0.62).clamp(180.0, maxSheetH);
     return SizedBox(
-      height: (screenH * 0.62).clamp(240.0, 500.0),
+      height: sheetH,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[

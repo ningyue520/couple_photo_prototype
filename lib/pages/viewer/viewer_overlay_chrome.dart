@@ -21,6 +21,7 @@ class ViewerTopOverlayBar extends StatelessWidget {
     required this.onBackTap,
     required this.onMoreTap,
     this.onDarkroomInfoTap,
+    this.extraTrailingActions = const <Widget>[],
   });
 
   final bool visible;
@@ -30,6 +31,7 @@ class ViewerTopOverlayBar extends StatelessWidget {
   final VoidCallback onBackTap;
   final VoidCallback onMoreTap;
   final VoidCallback? onDarkroomInfoTap;
+  final List<Widget> extraTrailingActions;
 
   @override
   Widget build(BuildContext context) {
@@ -42,129 +44,156 @@ class ViewerTopOverlayBar extends StatelessWidget {
         child: SafeArea(
           bottom: false,
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(14, 8, 14, 8),
-            child: Row(
-              children: <Widget>[
-                Semantics(
-                  button: true,
-                  excludeSemantics: true,
-                  label: isFlipped ? '翻回正面' : '返回相册',
-                  child: Tooltip(
-                    message: '返回',
-                    child: SpringPressable(
-                      onTap: onBackTap,
-                      borderRadius: 999,
-                      rippleColor: theme.accent,
-                      child: LiquidGlassContainer(
+            padding: const EdgeInsets.fromLTRB(14, 9, 14, 9),
+            child: SizedBox(
+              height: 36,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: <Widget>[
+                  Semantics(
+                    button: true,
+                    excludeSemantics: true,
+                    label: isFlipped ? '翻回正面' : '返回相册',
+                    child: Tooltip(
+                      message: '返回',
+                      child: SpringPressable(
+                        onTap: onBackTap,
                         borderRadius: 999,
-                        blurSigma: 0,
-                        enableBlur: false,
-                        fillColor: theme.glassFillElevated,
-                        theme: theme,
-                        padding: const EdgeInsets.all(10),
-                        child: Icon(
-                          Icons.arrow_back_ios_new_rounded,
-                          size: 18,
-                          color: theme.textPrimary,
+                        rippleColor: theme.accent,
+                        child: LiquidGlassContainer(
+                          borderRadius: 999,
+                          blurSigma: 0,
+                          enableBlur: false,
+                          fillColor: theme.glassFillElevated,
+                          theme: theme,
+                          child: SizedBox(
+                            width: 36,
+                            height: 36,
+                            child: Center(
+                              child: Icon(
+                                Icons.arrow_back_ios_new_rounded,
+                                size: 17,
+                                color: theme.textPrimary,
+                              ),
+                            ),
+                          ),
                         ),
                       ),
                     ),
                   ),
-                ),
-                if (!isFlipped) ...<Widget>[
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Align(
-                      alignment: Alignment.centerRight,
-                      child: FittedBox(
-                        fit: BoxFit.scaleDown,
+                  if (!isFlipped) ...<Widget>[
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Align(
                         alignment: Alignment.centerRight,
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: <Widget>[
-                            LiquidGlassContainer(
-                              borderRadius: 999,
-                              blurSigma: 0,
-                              enableBlur: false,
-                              fillColor: theme.glassFillElevated,
-                              theme: theme,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 11,
-                                vertical: 6.5,
-                              ),
-                              child: Text(
-                                indexText,
-                                style: ThemeTypography.monoMetaStyle(
-                                  color: theme.textPrimary,
-                                  fontSize: 11.5,
-                                  letterSpacing: 1.2,
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          alignment: Alignment.centerRight,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.center,
+                            children: <Widget>[
+                              LiquidGlassContainer(
+                                borderRadius: 999,
+                                blurSigma: 0,
+                                enableBlur: false,
+                                fillColor: theme.glassFillElevated,
+                                theme: theme,
+                                child: Container(
+                                  height: 36,
+                                  alignment: Alignment.center,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                  ),
+                                  child: Text(
+                                    indexText,
+                                    style: ThemeTypography.monoMetaStyle(
+                                      color: theme.textPrimary,
+                                      fontSize: 11.5,
+                                      letterSpacing: 1.2,
+                                    ),
+                                  ),
                                 ),
                               ),
-                            ),
-                            if (onDarkroomInfoTap != null) ...<Widget>[
+                              if (onDarkroomInfoTap != null) ...<Widget>[
+                                const SizedBox(width: 6),
+                                SpringPressable(
+                                  key: const Key('viewer_darkroom_info_btn'),
+                                  onTap: onDarkroomInfoTap,
+                                  borderRadius: 999,
+                                  rippleColor: theme.accent,
+                                  child: Semantics(
+                                    button: true,
+                                    excludeSemantics: true,
+                                    label: '查看照片暗房参数与色票',
+                                    child: Tooltip(
+                                      message: '暗房参数',
+                                      child: LiquidGlassContainer(
+                                        borderRadius: 999,
+                                        blurSigma: 0,
+                                        enableBlur: false,
+                                        fillColor: theme.glassFillElevated,
+                                        theme: theme,
+                                        child: SizedBox(
+                                          width: 36,
+                                          height: 36,
+                                          child: Center(
+                                            child: Icon(
+                                              Icons.info_outline_rounded,
+                                              size: 17.5,
+                                              color: theme.textPrimary,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                              for (final action in extraTrailingActions) ...<Widget>[
+                                const SizedBox(width: 6),
+                                action,
+                              ],
                               const SizedBox(width: 6),
                               SpringPressable(
-                                key: const Key('viewer_darkroom_info_btn'),
-                                onTap: onDarkroomInfoTap,
+                                onTap: onMoreTap,
                                 borderRadius: 999,
                                 rippleColor: theme.accent,
                                 child: Semantics(
                                   button: true,
                                   excludeSemantics: true,
-                                  label: '查看照片暗房参数与色票',
+                                  label: '更多操作',
                                   child: Tooltip(
-                                    message: '暗房参数',
+                                    message: '更多操作',
                                     child: LiquidGlassContainer(
                                       borderRadius: 999,
                                       blurSigma: 0,
                                       enableBlur: false,
                                       fillColor: theme.glassFillElevated,
                                       theme: theme,
-                                      padding: const EdgeInsets.all(9.5),
-                                      child: Icon(
-                                        Icons.info_outline_rounded,
-                                        size: 18,
-                                        color: theme.textPrimary,
+                                      child: SizedBox(
+                                        width: 36,
+                                        height: 36,
+                                        child: Center(
+                                          child: Icon(
+                                            Icons.more_horiz_rounded,
+                                            size: 18.5,
+                                            color: theme.textPrimary,
+                                          ),
+                                        ),
                                       ),
                                     ),
                                   ),
                                 ),
                               ),
                             ],
-                            const SizedBox(width: 6),
-                            SpringPressable(
-                              onTap: onMoreTap,
-                              borderRadius: 999,
-                              rippleColor: theme.accent,
-                              child: Semantics(
-                                button: true,
-                                excludeSemantics: true,
-                                label: '更多操作',
-                                child: Tooltip(
-                                  message: '更多操作',
-                                  child: LiquidGlassContainer(
-                                    borderRadius: 999,
-                                    blurSigma: 0,
-                                    enableBlur: false,
-                                    fillColor: theme.glassFillElevated,
-                                    theme: theme,
-                                    padding: const EdgeInsets.all(9.5),
-                                    child: Icon(
-                                      Icons.more_horiz_rounded,
-                                      size: 19,
-                                      color: theme.textPrimary,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
+                          ),
                         ),
                       ),
                     ),
-                  ),
+                  ],
                 ],
-              ],
+              ),
             ),
           ),
         ),
@@ -300,15 +329,24 @@ class ViewerBottomOverlayBar extends StatelessWidget {
                                 minHeight: 40,
                               ),
                               child: Center(
-                                child: LiquidGlassContainer(
-                                  borderRadius: 999,
-                                  blurSigma: 0,
-                                  enableBlur: false,
-                                  fillColor: isVoicePlaying
-                                      ? theme.accent
-                                      : theme.glassFillElevated,
-                                  theme: theme,
-                                  padding: const EdgeInsets.all(7.5),
+                                child: Container(
+                                  width: 32,
+                                  height: 32,
+                                  alignment: Alignment.center,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    color: isVoicePlaying
+                                        ? theme.accent
+                                        : theme.surfaceSecondary.withValues(
+                                            alpha: theme.isLight ? 0.72 : 0.78,
+                                          ),
+                                    border: Border.all(
+                                      color: isVoicePlaying
+                                          ? theme.accent
+                                          : theme.cardBorderColor,
+                                      width: 0.6,
+                                    ),
+                                  ),
                                   child: isVoicePlaying
                                       ? RepaintBoundary(
                                           child: MiniVoiceBarsIndicator(
@@ -335,6 +373,7 @@ class ViewerBottomOverlayBar extends StatelessWidget {
                             key: heartButtonKey,
                             hearts: photo.initialHearts + extra,
                             theme: theme,
+                            embeddedInGlass: true,
                             onTap: onHeartTap,
                           );
                         },
@@ -401,7 +440,7 @@ class ViewerBottomOverlayBar extends StatelessWidget {
                                   ),
                                   const SizedBox(width: 8),
                                   Text(
-                                    '上滑翻面 ($whisperCount)',
+                                    '上滑翻面 · $whisperCount',
                                     style: ThemeTypography.monoMetaStyle(
                                       color: theme.textPrimary.withValues(
                                         alpha: (0.85 + 0.15 * hint).clamp(
@@ -438,11 +477,13 @@ class BreathingSparkleBadge extends StatefulWidget {
     required this.hearts,
     required this.theme,
     required this.onTap,
+    this.embeddedInGlass = false,
   });
 
   final int hearts;
   final AdaptivePhotoTheme theme;
   final VoidCallback onTap;
+  final bool embeddedInGlass;
 
   @override
   State<BreathingSparkleBadge> createState() => _BreathingSparkleBadgeState();
@@ -507,30 +548,74 @@ class _BreathingSparkleBadgeState extends State<BreathingSparkleBadge>
           rippleColor: widget.theme.accent,
           hapticCue: 'light_tap',
           feedbackStyle: SpringFeedbackStyle.ritual,
-          child: LiquidGlassContainer(
-            borderRadius: 999,
-            blurSigma: 0,
-            enableBlur: false,
-            fillColor: widget.theme.glassFillElevated,
-            theme: widget.theme,
-            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                Icon(Icons.auto_awesome, size: 16, color: widget.theme.accent),
-                const SizedBox(width: 5),
-                Text(
-                  '${widget.hearts}',
-                  style: ThemeTypography.monoMetaStyle(
-                    color: widget.theme.textPrimary,
-                    fontSize: 12,
-                    letterSpacing: 0.4,
-                    fontWeight: FontWeight.w600,
+          child: widget.embeddedInGlass
+              ? Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 11,
+                    vertical: 6,
+                  ),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(999),
+                    color: widget.theme.surfaceSecondary.withValues(
+                      alpha: widget.theme.isLight ? 0.72 : 0.78,
+                    ),
+                    border: Border.all(
+                      color: widget.theme.cardBorderColor,
+                      width: 0.6,
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Icon(
+                        Icons.auto_awesome,
+                        size: 16,
+                        color: widget.theme.accent,
+                      ),
+                      const SizedBox(width: 5),
+                      Text(
+                        '${widget.hearts}',
+                        style: ThemeTypography.monoMetaStyle(
+                          color: widget.theme.textPrimary,
+                          fontSize: 12,
+                          letterSpacing: 0.4,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                )
+              : LiquidGlassContainer(
+                  borderRadius: 999,
+                  blurSigma: 0,
+                  enableBlur: false,
+                  fillColor: widget.theme.glassFillElevated,
+                  theme: widget.theme,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 11,
+                    vertical: 6,
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Icon(
+                        Icons.auto_awesome,
+                        size: 16,
+                        color: widget.theme.accent,
+                      ),
+                      const SizedBox(width: 5),
+                      Text(
+                        '${widget.hearts}',
+                        style: ThemeTypography.monoMetaStyle(
+                          color: widget.theme.textPrimary,
+                          fontSize: 12,
+                          letterSpacing: 0.4,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-              ],
-            ),
-          ),
         ),
       ),
     );

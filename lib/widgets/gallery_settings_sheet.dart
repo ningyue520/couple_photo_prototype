@@ -3,6 +3,9 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../models/album_model.dart';
+import '../models/couple_space_model.dart';
+import '../pages/couple_co_manage_center_page.dart';
 import '../pages/trash_bin_page.dart';
 import '../pages/vault_gate_page.dart';
 import '../pages/wax_envelope_unseal_page.dart';
@@ -13,6 +16,7 @@ import '../services/media_import_service.dart';
 import '../services/memory_interaction_store.dart';
 import '../services/offline_vision_service.dart';
 import '../services/rituals_store.dart';
+import '../services/sync/couple_space_store.dart';
 import '../services/vault_store.dart';
 import '../services/voice_note_service.dart';
 import '../theme/app_motion.dart';
@@ -41,11 +45,15 @@ Future<void> showGallerySettingsSheet(
   BackupArchiveService? backupService,
   VaultStore? vaultStore,
   RitualsStore? ritualsStore,
+  CoupleSpaceStore? coupleSpaceStore,
   MediaImportService? mediaService,
   VoidCallback? onOpenTrashBin,
   VoidCallback? onOpenVault,
   VoidCallback? onOpenWidgetStudio,
   VoidCallback? onOpenWaxEnvelopeUnseal,
+  VoidCallback? onOpenCoupleSpaceHub,
+  VoidCallback? onOpenCoupleSyncCenter,
+  VoidCallback? onOpenCoupleActivityFeed,
 }) {
   V3HapticsBridge.trigger('light_tap');
   return showGalleryModalSheet<void>(
@@ -54,6 +62,12 @@ Future<void> showGallerySettingsSheet(
     sheetKey: const Key('gallery_settings_modal_sheet'),
     contentPadding: const EdgeInsets.fromLTRB(18, 2, 18, 8),
     maxHeightFactor: 0.88,
+    presentation: GallerySheetPresentation.sideDrawer,
+    themeListenable: libraryStore,
+    themeResolver: () => AdaptivePhotoTheme.fromGalleryTheme(
+      themeId: libraryStore.effectiveGalleryTheme(),
+      ambientTintEnabled: libraryStore.ambientTintEnabled,
+    ),
     builder: (sheetCtx) {
       return _GallerySettingsSheetContent(
         hostContext: context,
@@ -64,11 +78,15 @@ Future<void> showGallerySettingsSheet(
         backupService: backupService ?? BackupArchiveService.instance,
         vaultStore: vaultStore,
         ritualsStore: ritualsStore,
+        coupleSpaceStore: coupleSpaceStore,
         mediaService: mediaService ?? MediaImportService.instance,
         onOpenTrashBin: onOpenTrashBin,
         onOpenVault: onOpenVault,
         onOpenWidgetStudio: onOpenWidgetStudio,
         onOpenWaxEnvelopeUnseal: onOpenWaxEnvelopeUnseal,
+        onOpenCoupleSpaceHub: onOpenCoupleSpaceHub,
+        onOpenCoupleSyncCenter: onOpenCoupleSyncCenter,
+        onOpenCoupleActivityFeed: onOpenCoupleActivityFeed,
       );
     },
   );
@@ -85,10 +103,14 @@ class _GallerySettingsSheetContent extends StatefulWidget {
     this.onRestored,
     this.vaultStore,
     this.ritualsStore,
+    this.coupleSpaceStore,
     this.onOpenTrashBin,
     this.onOpenVault,
     this.onOpenWidgetStudio,
     this.onOpenWaxEnvelopeUnseal,
+    this.onOpenCoupleSpaceHub,
+    this.onOpenCoupleSyncCenter,
+    this.onOpenCoupleActivityFeed,
   });
 
   final BuildContext hostContext;
@@ -100,10 +122,14 @@ class _GallerySettingsSheetContent extends StatefulWidget {
   final VoidCallback? onRestored;
   final VaultStore? vaultStore;
   final RitualsStore? ritualsStore;
+  final CoupleSpaceStore? coupleSpaceStore;
   final VoidCallback? onOpenTrashBin;
   final VoidCallback? onOpenVault;
   final VoidCallback? onOpenWidgetStudio;
   final VoidCallback? onOpenWaxEnvelopeUnseal;
+  final VoidCallback? onOpenCoupleSpaceHub;
+  final VoidCallback? onOpenCoupleSyncCenter;
+  final VoidCallback? onOpenCoupleActivityFeed;
 
   @override
   State<_GallerySettingsSheetContent> createState() =>
@@ -124,6 +150,58 @@ class _GallerySettingsSheetContentState
   DateTime? _lastVersionTapAt;
   bool _copyingDiagnostics = false;
   bool _popped = false;
+  VaultStore? _cachedVaultStore;
+  Listenable? _mergedListenable;
+
+  void _rebuildMergedListenable(VaultStore? vaultStore) {
+    final visionService = OfflineVisionService.instance;
+    _cachedVaultStore = vaultStore;
+    _mergedListenable = Listenable.merge(<Listenable>[
+      widget.libraryStore,
+      widget.interactionStore,
+      visionService.enabledNotifier,
+      visionService.progressNotifier,
+      visionService.isRunningNotifier,
+      ?vaultStore,
+      ?widget.coupleSpaceStore,
+    ]);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final resolvedVault = _resolveVaultStore(listen: true);
+    if (_mergedListenable == null || !identical(resolvedVault, _cachedVaultStore)) {
+      _rebuildMergedListenable(resolvedVault);
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _GallerySettingsSheetContent oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.libraryStore, widget.libraryStore) ||
+        !identical(oldWidget.interactionStore, widget.interactionStore) ||
+        !identical(oldWidget.vaultStore, widget.vaultStore) ||
+        !identical(oldWidget.coupleSpaceStore, widget.coupleSpaceStore)) {
+      _rebuildMergedListenable(_resolveVaultStore(listen: true));
+    }
+  }
+
+  Future<Set<String>> _collectAllReferencedMediaPaths() async {
+    final activePaths = <String>{
+      ...widget.libraryStore.collectAllActiveMediaPaths(),
+    };
+    final rituals = widget.ritualsStore;
+    if (rituals != null) {
+      if (!rituals.isLoaded) {
+        try {
+          await rituals.load();
+        } catch (_) {}
+      }
+      activePaths.addAll(rituals.collectAllReferencedMediaPaths());
+    }
+    return activePaths;
+  }
 
   void _popSafely() {
     if (_popped || _busy || !mounted) return;
@@ -396,11 +474,20 @@ class _GallerySettingsSheetContentState
 
     BackupRestoreResult? restoreRes;
     String? freezeFailureMessage;
+    final coupleStore = widget.coupleSpaceStore;
+    var coupleFrozen = false;
     var libraryFrozen = false;
     var interactionFrozen = false;
     var ritualsFrozen = false;
     try {
       try {
+        if (coupleStore != null) {
+          await coupleStore.beginExclusiveStorageFreeze();
+          coupleFrozen = true;
+          try {
+            await coupleStore.disconnectTransport(disposeTransport: true);
+          } catch (_) {}
+        }
         await widget.libraryStore.beginExclusiveStorageFreeze();
         libraryFrozen = true;
         await widget.interactionStore.beginExclusiveStorageFreeze();
@@ -442,8 +529,14 @@ class _GallerySettingsSheetContentState
             await widget.interactionStore.endExclusiveStorageFreeze();
           }
         } finally {
-          if (libraryFrozen) {
-            await widget.libraryStore.endExclusiveStorageFreeze();
+          try {
+            if (libraryFrozen) {
+              await widget.libraryStore.endExclusiveStorageFreeze();
+            }
+          } finally {
+            if (coupleFrozen) {
+              coupleStore?.endExclusiveStorageFreeze();
+            }
           }
         }
       }
@@ -485,6 +578,8 @@ class _GallerySettingsSheetContentState
         widget.libraryStore.reloadFromDisk(),
         widget.interactionStore.reloadFromDisk(),
         if (widget.ritualsStore != null) widget.ritualsStore!.reloadFromDisk(),
+        if (coupleStore != null)
+          coupleStore.resetForBackupRestore().then<void>((_) {}),
       ]);
       if (widget.ritualsStore != null) {
         unawaited(
@@ -515,7 +610,8 @@ class _GallerySettingsSheetContentState
 
     widget.onRestored?.call();
     V3HapticsBridge.trigger('heart_bloom');
-    if (mounted) {
+    if (mounted && ModalRoute.of(context)?.isCurrent == true && !_popped) {
+      _popped = true;
       Navigator.of(context).pop();
     }
     final audioSuffix = info.customAudioCount > 0
@@ -527,8 +623,162 @@ class _GallerySettingsSheetContentState
     );
   }
 
+  Widget _buildFallbackCouplePhoto(
+    BuildContext ctx,
+    String photoId,
+    AdaptivePhotoTheme theme, {
+    required PhotoDecodeTier tier,
+    double? logicalWidth,
+  }) {
+    PhotoItem? found;
+    for (final entry in widget.libraryStore.allPhotoEntries()) {
+      if (entry.photo.id == photoId) {
+        found = entry.photo;
+        break;
+      }
+    }
+    if (found == null || found.assetPath.trim().isEmpty) {
+      return Container(
+        color: theme.surfaceSecondary,
+        alignment: Alignment.center,
+        child: Icon(
+          Icons.photo_outlined,
+          size: 18,
+          color: theme.textSecondary.withValues(alpha: 0.65),
+        ),
+      );
+    }
+    final double dpr = MediaQuery.devicePixelRatioOf(ctx);
+    final double logicalW = logicalWidth ?? MediaQuery.sizeOf(ctx).width;
+    return Image(
+      image: PhotoImageProviders.stillForTier(
+        found.assetPath,
+        tier: tier,
+        logicalScreenWidth: logicalW,
+        devicePixelRatio: dpr,
+        isAnimated: found.isAnimatedImage,
+        sha256: found.sha256,
+      ),
+      fit: BoxFit.cover,
+      gaplessPlayback: true,
+      errorBuilder: (context, error, stackTrace) => Container(
+        color: theme.surfaceSecondary,
+        alignment: Alignment.center,
+        child: Icon(
+          Icons.broken_image_outlined,
+          size: 18,
+          color: theme.textSecondary.withValues(alpha: 0.65),
+        ),
+      ),
+    );
+  }
+
+  CoupleCoManageCenterPage _buildFallbackCoManagePage(
+    CoupleSpaceStore store,
+    AdaptivePhotoTheme theme, {
+    required CoupleCoManageTab initialTab,
+  }) {
+    final albums = widget.libraryStore.albums;
+    final AlbumModel? primaryAlbum = albums.isNotEmpty ? albums.first : null;
+    final List<String>? candidateIds = primaryAlbum?.photos
+        .map((p) => p.id)
+        .toList(growable: false);
+    return CoupleCoManageCenterPage(
+      store: store,
+      theme: theme,
+      initialTab: initialTab,
+      albumId: primaryAlbum?.albumId ?? 'album_default',
+      albumTitle: primaryAlbum?.title ?? '双人默契挑图',
+      candidatePhotoIds: candidateIds,
+      photoThumbnailBuilder: (ctx, photoId) => _buildFallbackCouplePhoto(
+        ctx,
+        photoId,
+        theme,
+        tier: PhotoDecodeTier.microGrid,
+        logicalWidth: 84.0,
+      ),
+      photoPreviewBuilder: (ctx, photoId) => _buildFallbackCouplePhoto(
+        ctx,
+        photoId,
+        theme,
+        tier: PhotoDecodeTier.editorialCard,
+      ),
+    );
+  }
+
+  Future<void> _handleOpenCouplePage({
+    required VoidCallback? callback,
+    required Widget Function(CoupleSpaceStore store, AdaptivePhotoTheme theme)
+    pageBuilder,
+  }) async {
+    if (_busy || _popped || !mounted) return;
+    if (ModalRoute.of(context)?.isCurrent != true) return;
+    V3HapticsBridge.trigger('light_tap');
+    final navigator = Navigator.of(context);
+    final theme = _liveTheme;
+    _popped = true;
+    navigator.pop();
+    if (callback != null) {
+      callback();
+      return;
+    }
+    final externalStore = widget.coupleSpaceStore;
+    final store = externalStore ?? CoupleSpaceStore();
+    if (externalStore == null) {
+      unawaited(store.load().catchError((Object _) => false));
+    }
+    final routeFuture = navigator.push<void>(
+      GalleryPageRoute<void>(
+        builder: (_) => pageBuilder(store, theme),
+      ),
+    );
+    if (externalStore == null) {
+      unawaited(
+        routeFuture.whenComplete(() {
+          // 等待退场动画帧完全结束再释放兜底 Store，杜绝退场首帧 used-after-dispose 崩溃
+          unawaited(
+            Future<void>.delayed(
+              const Duration(milliseconds: 500),
+              store.dispose,
+            ),
+          );
+        }),
+      );
+    } else {
+      unawaited(routeFuture);
+    }
+  }
+
+  Future<void> _handleOpenCoupleCoManageCenter() => _handleOpenCouplePage(
+    callback: widget.onOpenCoupleSpaceHub,
+    pageBuilder: (store, theme) => _buildFallbackCoManagePage(
+      store,
+      theme,
+      initialTab: CoupleCoManageTab.space,
+    ),
+  );
+
+  Future<void> _handleOpenCoupleSyncQuickEntry() => _handleOpenCouplePage(
+    callback: widget.onOpenCoupleSyncCenter ?? widget.onOpenCoupleSpaceHub,
+    pageBuilder: (store, theme) => _buildFallbackCoManagePage(
+      store,
+      theme,
+      initialTab: CoupleCoManageTab.sync,
+    ),
+  );
+
+  Future<void> _handleOpenCoupleActivityQuickEntry() => _handleOpenCouplePage(
+    callback: widget.onOpenCoupleActivityFeed ?? widget.onOpenCoupleSpaceHub,
+    pageBuilder: (store, theme) => _buildFallbackCoManagePage(
+      store,
+      theme,
+      initialTab: CoupleCoManageTab.activity,
+    ),
+  );
+
   Future<void> _handleOpenTrashBin() async {
-    if (_busy || _popped) return;
+    if (_busy || _popped || !mounted) return;
+    if (ModalRoute.of(context)?.isCurrent != true) return;
     V3HapticsBridge.trigger('light_tap');
     final navigator = Navigator.of(context);
     _popped = true;
@@ -550,7 +800,8 @@ class _GallerySettingsSheetContentState
   }
 
   Future<void> _handleOpenWaxEnvelopeUnseal() async {
-    if (_busy || _popped) return;
+    if (_busy || _popped || !mounted) return;
+    if (ModalRoute.of(context)?.isCurrent != true) return;
     V3HapticsBridge.trigger('light_tap');
     final hostCtx = widget.hostContext;
     final navigator = Navigator.of(context);
@@ -596,7 +847,8 @@ class _GallerySettingsSheetContentState
   }
 
   Future<void> _handleOpenWidgetStudio() async {
-    if (_busy || _popped) return;
+    if (_busy || _popped || !mounted) return;
+    if (ModalRoute.of(context)?.isCurrent != true) return;
     V3HapticsBridge.trigger('light_tap');
     final hostCtx = widget.hostContext;
     final navigator = Navigator.of(context);
@@ -639,7 +891,8 @@ class _GallerySettingsSheetContentState
   }
 
   Future<void> _handleOpenVaultGate() async {
-    if (_busy || _popped) return;
+    if (_busy || _popped || !mounted) return;
+    if (ModalRoute.of(context)?.isCurrent != true) return;
     V3HapticsBridge.trigger('light_tap');
     final vaultStore = _resolveVaultStore(listen: false);
     final navigator = Navigator.of(context);
@@ -666,9 +919,10 @@ class _GallerySettingsSheetContentState
     if (_busy || _auditingStorage) return;
     V3HapticsBridge.trigger('light_tap');
     setState(() => _auditingStorage = true);
-    final activePaths = widget.libraryStore.collectAllActiveMediaPaths();
     StorageHealthReport report;
     try {
+      final activePaths = await _collectAllReferencedMediaPaths();
+      if (!mounted) return;
       report = await widget.mediaService.runStorageHealthAudit(
         activePaths: activePaths,
         dryRun: true,
@@ -687,6 +941,7 @@ class _GallerySettingsSheetContentState
     });
 
     final theme = _liveTheme;
+    final reduceMotion = AppMotion.reduceMotionOf(context);
     final vaultStore = _resolveVaultStore(listen: false);
     final showVaultSize =
         vaultStore?.isUnlocked == true && !vaultStore!.isDecoyMode;
@@ -695,6 +950,7 @@ class _GallerySettingsSheetContentState
 
     await showDialog<void>(
       context: context,
+      barrierDismissible: false,
       builder: (dCtx) {
         return StatefulBuilder(
           builder: (dCtx, setDialogState) {
@@ -708,157 +964,186 @@ class _GallerySettingsSheetContentState
               currentReport,
               includeVault: showVaultSize,
             );
-            return AlertDialog(
-              key: const Key('storage_audit_dialog'),
-              backgroundColor: theme.paperFrameBg,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(22),
-                side: BorderSide(
-                  color: theme.cardBorderColor,
-                  width: theme.cardBorderWidth,
+            return PopScope(
+              canPop: !purging,
+              child: AlertDialog(
+                key: const Key('storage_audit_dialog'),
+                backgroundColor: theme.paperFrameBg,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(22),
+                  side: BorderSide(
+                    color: theme.cardBorderColor,
+                    width: theme.cardBorderWidth,
+                  ),
                 ),
-              ),
-              title: Text(
-                '存储空间体检',
-                style: ThemeTypography.titleStyle(
-                  color: theme.textPrimary,
-                  fontSize: 17,
-                  letterSpacing: theme.pack.titleLetterSpacing * 0.6,
+                title: Text(
+                  '存储空间体检',
+                  style: ThemeTypography.titleStyle(
+                    color: theme.textPrimary,
+                    fontSize: 17,
+                    letterSpacing: theme.pack.titleLetterSpacing * 0.6,
+                  ),
                 ),
-              ),
-              content: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: <Widget>[
-                    _buildSegmentedStorageBar(dialogSnapshot, theme),
-                    const SizedBox(height: 12),
-                    _buildAuditRow(
-                      label: '照片原图（${currentReport.photoCount} 张）',
-                      value: _formatBytes(currentReport.photoBytes),
-                      theme: theme,
-                    ),
-                    _buildAuditRow(
-                      label: '实况伴生视频',
-                      value: _formatBytes(currentReport.motionBytes),
-                      theme: theme,
-                    ),
-                    _buildAuditRow(
-                      label: '专属配乐（${currentReport.audioCount} 首）',
-                      value: _formatBytes(currentReport.audioBytes),
-                      theme: theme,
-                    ),
-                    _buildAuditRow(
-                      label: '缩略图磁盘缓存',
-                      value: _formatBytes(currentReport.thumbCacheBytes),
-                      theme: theme,
-                    ),
-                    if (showVaultSize && currentReport.vaultBytes > 0)
+                content: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      _buildSegmentedStorageBar(
+                        dialogSnapshot,
+                        theme,
+                        reduceMotion: reduceMotion,
+                      ),
+                      const SizedBox(height: 12),
                       _buildAuditRow(
-                        label: '隐私暗室加密分舱',
-                        value: _formatBytes(currentReport.vaultBytes),
+                        label: '照片原图（${currentReport.photoCount} 张）',
+                        value: _formatBytes(currentReport.photoBytes),
                         theme: theme,
                       ),
-                    Divider(height: 16, color: theme.dividerColor),
-                    _buildAuditRow(
-                      label: '画廊私有总占用',
-                      value: _formatBytes(visibleTotalBytes),
-                      theme: theme,
-                      emphasize: true,
-                    ),
-                    const SizedBox(height: 8),
-                    Container(
-                      padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(12),
-                        color: canPurge
-                            ? theme.accent.withValues(
-                                alpha: theme.isLight ? 0.10 : 0.18,
-                              )
-                            : theme.cardSurfaceBg,
-                        border: Border.all(
+                      _buildAuditRow(
+                        label: '实况伴生视频',
+                        value: _formatBytes(currentReport.motionBytes),
+                        theme: theme,
+                      ),
+                      _buildAuditRow(
+                        label: '专属配乐（${currentReport.audioCount} 首）',
+                        value: _formatBytes(currentReport.audioBytes),
+                        theme: theme,
+                      ),
+                      _buildAuditRow(
+                        label: '缩略图磁盘缓存',
+                        value: _formatBytes(currentReport.thumbCacheBytes),
+                        theme: theme,
+                      ),
+                      if (showVaultSize && currentReport.vaultBytes > 0)
+                        _buildAuditRow(
+                          label: '隐私暗室加密分舱',
+                          value: _formatBytes(currentReport.vaultBytes),
+                          theme: theme,
+                        ),
+                      Divider(height: 16, color: theme.dividerColor),
+                      _buildAuditRow(
+                        label: '画廊私有总占用',
+                        value: _formatBytes(visibleTotalBytes),
+                        theme: theme,
+                        emphasize: true,
+                      ),
+                      const SizedBox(height: 8),
+                      Container(
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(12),
                           color: canPurge
-                              ? theme.accent.withValues(alpha: 0.35)
-                              : theme.cardBorderColor,
-                          width: 0.7,
+                              ? theme.accent.withValues(
+                                  alpha: theme.isLight ? 0.10 : 0.18,
+                                )
+                              : theme.cardSurfaceBg,
+                          border: Border.all(
+                            color: canPurge
+                                ? theme.accent.withValues(alpha: 0.35)
+                                : theme.cardBorderColor,
+                            width: 0.7,
+                          ),
+                        ),
+                        child: Text(
+                          LibraryMaintenanceHelper.buildSelfHealAdvice(
+                            currentReport,
+                          ),
+                          style: ThemeTypography.editorialCaptionStyle(
+                            fontSize: 12,
+                            height: 1.45,
+                            color: theme.textSecondary,
+                          ),
                         ),
                       ),
-                      child: Text(
-                        LibraryMaintenanceHelper.buildSelfHealAdvice(
-                          currentReport,
-                        ),
-                        style: ThemeTypography.editorialCaptionStyle(
-                          fontSize: 12,
-                          height: 1.45,
-                          color: theme.textSecondary,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              actions: <Widget>[
-                TextButton(
-                  onPressed: purging ? null : () => Navigator.of(dCtx).pop(),
-                  child: Text(
-                    '关闭',
-                    style: TextStyle(color: theme.textSecondary),
+                    ],
                   ),
                 ),
-                if (canPurge)
+                actions: <Widget>[
                   TextButton(
-                    key: const Key('storage_audit_purge_btn'),
                     onPressed: purging
                         ? null
-                        : () async {
-                            setDialogState(() => purging = true);
-                            try {
-                              final latestActive = widget.libraryStore
-                                  .collectAllActiveMediaPaths();
-                              final purgedReport = await widget.mediaService
-                                  .purgeOrphanMedia(
-                                    latestActive,
-                                    dryRun: false,
-                                  );
-                              final refreshedReport = await widget.mediaService
-                                  .runStorageHealthAudit(
-                                    activePaths: latestActive,
-                                    dryRun: true,
-                                  );
-                              if (mounted) {
-                                setState(() {
-                                  _lastAuditReport = refreshedReport;
-                                });
-                              }
-                              if (!dCtx.mounted) return;
-                              setDialogState(() {
-                                currentReport = refreshedReport;
-                                purging = false;
-                              });
-                              V3HapticsBridge.trigger('heart_bloom');
-                              _showToast(
-                                '已清理孤儿媒体，释放 ${_formatBytes(purgedReport.reclaimedBytes)}',
-                                icon: Icons.cleaning_services_outlined,
-                              );
-                            } catch (_) {
-                              if (dCtx.mounted) {
-                                setDialogState(() => purging = false);
-                              }
-                              _showToast(
-                                '清理孤儿媒体失败，请稍后重试',
-                                icon: Icons.error_outline_rounded,
-                              );
-                            }
+                        : () {
+                            if (ModalRoute.of(dCtx)?.isCurrent != true) return;
+                            Navigator.of(dCtx).pop();
                           },
                     child: Text(
-                      purging ? '清理中…' : '一键清理孤儿媒体',
-                      style: TextStyle(
-                        color: theme.accent,
-                        fontWeight: FontWeight.w600,
-                      ),
+                      '关闭',
+                      style: TextStyle(color: theme.textSecondary),
                     ),
                   ),
-              ],
+                  if (canPurge)
+                    TextButton(
+                      key: const Key('storage_audit_purge_btn'),
+                      onPressed: purging
+                          ? null
+                          : () async {
+                              if (purging || _busy) return;
+                              setDialogState(() => purging = true);
+                              if (mounted) {
+                                setState(() {
+                                  _busy = true;
+                                  _activePhaseLabel = '正在清理孤儿媒体…';
+                                  _progress = null;
+                                });
+                              }
+                              try {
+                                final latestActive =
+                                    await _collectAllReferencedMediaPaths();
+                                final purgedReport = await widget.mediaService
+                                    .purgeOrphanMedia(
+                                      latestActive,
+                                      dryRun: false,
+                                    );
+                                final refreshedReport = await widget.mediaService
+                                    .runStorageHealthAudit(
+                                      activePaths: latestActive,
+                                      dryRun: true,
+                                    );
+                                if (mounted) {
+                                  setState(() {
+                                    _lastAuditReport = refreshedReport;
+                                  });
+                                }
+                                if (dCtx.mounted) {
+                                  setDialogState(() {
+                                    currentReport = refreshedReport;
+                                    purging = false;
+                                  });
+                                }
+                                V3HapticsBridge.trigger('heart_bloom');
+                                _showToast(
+                                  '已清理孤儿媒体，释放 ${_formatBytes(purgedReport.reclaimedBytes)}',
+                                  icon: Icons.cleaning_services_outlined,
+                                );
+                              } catch (_) {
+                                if (dCtx.mounted) {
+                                  setDialogState(() => purging = false);
+                                }
+                                _showToast(
+                                  '清理孤儿媒体失败，请稍后重试',
+                                  icon: Icons.error_outline_rounded,
+                                );
+                              } finally {
+                                if (mounted) {
+                                  setState(() {
+                                    _busy = false;
+                                    _activePhaseLabel = null;
+                                    _progress = null;
+                                  });
+                                }
+                              }
+                            },
+                      child: Text(
+                        purging ? '清理中…' : '一键清理孤儿媒体',
+                        style: TextStyle(
+                          color: theme.accent,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
             );
           },
         );
@@ -1101,9 +1386,12 @@ class _GallerySettingsSheetContentState
               ),
               actions: <Widget>[
                 TextButton(
-                  onPressed: () => Navigator.of(
-                    dCtx,
-                  ).pop((confirmed: false, replaceLocalVault: false)),
+                  onPressed: () {
+                    if (ModalRoute.of(dCtx)?.isCurrent != true) return;
+                    Navigator.of(
+                      dCtx,
+                    ).pop((confirmed: false, replaceLocalVault: false));
+                  },
                   child: Text(
                     '取消',
                     style: TextStyle(color: theme.textSecondary),
@@ -1111,10 +1399,13 @@ class _GallerySettingsSheetContentState
                 ),
                 TextButton(
                   key: const Key('backup_restore_confirm_btn'),
-                  onPressed: () => Navigator.of(dCtx).pop((
-                    confirmed: true,
-                    replaceLocalVault: replaceLocalVault,
-                  )),
+                  onPressed: () {
+                    if (ModalRoute.of(dCtx)?.isCurrent != true) return;
+                    Navigator.of(dCtx).pop((
+                      confirmed: true,
+                      replaceLocalVault: replaceLocalVault,
+                    ));
+                  },
                   child: Text(
                     '确认恢复',
                     style: TextStyle(
@@ -1143,8 +1434,9 @@ class _GallerySettingsSheetContentState
 
   Widget _buildSegmentedStorageBar(
     StorageDashboardSnapshot snapshot,
-    AdaptivePhotoTheme theme,
-  ) {
+    AdaptivePhotoTheme theme, {
+    bool reduceMotion = false,
+  }) {
     final visibleSegments = snapshot.segments
         .where((seg) => seg.bytes > 0)
         .toList(growable: false);
@@ -1171,7 +1463,9 @@ class _GallerySettingsSheetContentState
                         1000,
                       ),
                       child: AnimatedContainer(
-                        duration: AppMotion.quickSwitch,
+                        duration: reduceMotion
+                            ? Duration.zero
+                            : AppMotion.quickSwitch,
                         curve: AppMotion.switchCurve,
                         color: _segmentColorFor(visibleSegments[i].kind, theme),
                       ),
@@ -1185,8 +1479,9 @@ class _GallerySettingsSheetContentState
 
   Widget _buildStorageDashboardCard(
     AdaptivePhotoTheme theme,
-    VaultStore? vaultStore,
-  ) {
+    VaultStore? vaultStore, {
+    required bool reduceMotion,
+  }) {
     final showVaultSize =
         vaultStore?.isUnlocked == true && !vaultStore!.isDecoyMode;
     final voiceNotes = widget.interactionStore.voiceNotesSnapshot;
@@ -1257,7 +1552,11 @@ class _GallerySettingsSheetContentState
             ],
           ),
           const SizedBox(height: 10),
-          _buildSegmentedStorageBar(snapshot, theme),
+          _buildSegmentedStorageBar(
+            snapshot,
+            theme,
+            reduceMotion: reduceMotion,
+          ),
           const SizedBox(height: 10),
           Wrap(
             spacing: 12,
@@ -1360,7 +1659,7 @@ class _GallerySettingsSheetContentState
           switchKey: const Key('settings_vault_facedown_lock_switch'),
           icon: Icons.screen_lock_rotation_rounded,
           title: '暗室扣桌翻转秒锁',
-          subtitle: '浏览暗室时将手机屏幕朝下扣放即刻无声上锁退出',
+          subtitle: '浏览暗室时将设备屏幕朝下扣放即刻无声上锁退出',
           value: store.vaultFaceDownLockEnabled,
           theme: theme,
           disabled: _busy,
@@ -1375,22 +1674,16 @@ class _GallerySettingsSheetContentState
 
   @override
   Widget build(BuildContext context) {
-    final vaultStore = _resolveVaultStore(listen: true);
-
+    final vaultStore = _cachedVaultStore;
     final visionService = OfflineVisionService.instance;
-    final listenables = <Listenable>[
-      widget.libraryStore,
-      widget.interactionStore,
-      visionService.enabledNotifier,
-      visionService.progressNotifier,
-      visionService.isRunningNotifier,
-      ?vaultStore,
-    ];
+    final bool reduceMotion = AppMotion.reduceMotionOf(context);
+    final Listenable effectiveListenable =
+        _mergedListenable ?? widget.libraryStore;
 
     return PopScope(
       canPop: !_busy,
       child: AnimatedBuilder(
-        animation: Listenable.merge(listenables),
+        animation: effectiveListenable,
         builder: (context, _) {
           final theme = _liveTheme;
           final spaceSaver = widget.libraryStore.spaceSaverEnabled;
@@ -1423,22 +1716,27 @@ class _GallerySettingsSheetContentState
                   const SizedBox(width: 8),
                   Semantics(
                     button: true,
+                    enabled: !_busy,
+                    excludeSemantics: true,
                     label: '关闭设置',
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: _popSafely,
+                    child: SpringPressable(
+                      onTap: _busy ? null : _popSafely,
+                      borderRadius: 999,
+                      rippleColor: theme.accent,
                       child: ConstrainedBox(
                         constraints: const BoxConstraints(
-                          minWidth: 44,
-                          minHeight: 44,
+                          minWidth: 48,
+                          minHeight: 48,
                         ),
                         child: Center(
                           child: Container(
-                            width: 30,
-                            height: 30,
+                            width: 34,
+                            height: 34,
                             decoration: BoxDecoration(
                               shape: BoxShape.circle,
-                              color: theme.surfaceSecondary,
+                              color: theme.surfaceSecondary.withValues(
+                                alpha: theme.isLight ? 0.85 : 0.92,
+                              ),
                               border: Border.all(
                                 color: theme.cardBorderColor,
                                 width: theme.cardBorderWidth,
@@ -1446,7 +1744,7 @@ class _GallerySettingsSheetContentState
                             ),
                             child: Icon(
                               Icons.close_rounded,
-                              size: 16,
+                              size: 16.5,
                               color: _busy
                                   ? theme.textSecondary.withValues(alpha: 0.4)
                                   : theme.textSecondary,
@@ -1570,6 +1868,10 @@ class _GallerySettingsSheetContentState
                         onTap: _handleOpenWaxEnvelopeUnseal,
                       ),
                       const SizedBox(height: 14),
+                      _buildSectionTitle('双人同框共管', theme),
+                      const SizedBox(height: 8),
+                      _buildCoupleCoManagementSection(theme),
+                      const SizedBox(height: 14),
                       _buildSectionTitle('体验精修与隐私防窥', theme),
                       const SizedBox(height: 8),
                       _buildV10ExperienceSection(theme),
@@ -1580,7 +1882,11 @@ class _GallerySettingsSheetContentState
                       const SizedBox(height: 14),
                       _buildSectionTitle('存储与隐私', theme),
                       const SizedBox(height: 8),
-                      _buildStorageDashboardCard(theme, vaultStore),
+                      _buildStorageDashboardCard(
+                        theme,
+                        vaultStore,
+                        reduceMotion: reduceMotion,
+                      ),
                       const SizedBox(height: 8),
                       _buildActionTile(
                         key: const Key('settings_trash_tile'),
@@ -1656,7 +1962,7 @@ class _GallerySettingsSheetContentState
                       vertical: 6,
                     ),
                     child: Text(
-                      '与你同框 · V10.0',
+                      '与你同框 · V11.2',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: ThemeTypography.monoMetaStyle(
@@ -1673,6 +1979,280 @@ class _GallerySettingsSheetContentState
         },
       ),
     );
+  }
+
+  Widget _buildCoupleCoManagementSection(AdaptivePhotoTheme theme) {
+    final store = widget.coupleSpaceStore;
+    final bool isPaired = store?.isPaired == true;
+    final PartnerUnboundNotice? unboundNotice =
+        store?.hasUnreadPartnerUnboundNotice == true
+        ? store?.partnerUnboundNotice
+        : null;
+    final String partnerName =
+        store?.space.partner?.displayName.trim().isNotEmpty == true
+        ? store!.space.partner!.displayName.trim()
+        : 'Ta';
+    final String unboundInitiator =
+        unboundNotice != null &&
+            unboundNotice.initiatorDisplayName.trim().isNotEmpty
+        ? unboundNotice.initiatorDisplayName.trim()
+        : 'Ta';
+    final int deviceCount = store?.space.deviceCount ?? 1;
+    final int pendingCount = store?.pendingOfflineOpCount ?? 0;
+    final int unreadActivities = store?.unreadActivityCount ?? 0;
+    final int nowMs = DateTime.now().millisecondsSinceEpoch;
+    final int sharedTrashCount =
+        store?.mergeEngine.trashBin.values
+            .where((e) => !e.isRestored && !e.isExpiredAt(nowMs))
+            .length ??
+        0;
+    final bool needsAttention =
+        isPaired && store?.syncStatus == CoupleSyncStatus.attentionNeeded;
+
+    final String subtitle;
+    if (isPaired) {
+      final parts = <String>[
+        '已与 $partnerName 共管',
+        '$deviceCount 台设备',
+        if (pendingCount > 0) '待传 $pendingCount 项',
+        if (sharedTrashCount > 0) '回收站 $sharedTrashCount 项',
+      ];
+      subtitle = parts.join(' · ');
+    } else if (unboundNotice != null) {
+      subtitle = '「$unboundInitiator 已解除双人绑定 · 查看详情」';
+    } else {
+      subtitle = '未配对 · 单人纯离线';
+    }
+
+    final String badgeText = isPaired
+        ? store!.syncStatus.label
+        : (unboundNotice != null ? '已解绑' : '0 外联');
+
+    final Color iconAccent = unboundNotice != null && !isPaired
+        ? theme.warmGoldInk
+        : (needsAttention
+              ? theme.amberInk
+              : (isPaired ? theme.successColor : theme.accent));
+
+    final Color badgeBg = needsAttention
+        ? theme.amberInk.withValues(alpha: theme.isLight ? 0.14 : 0.22)
+        : (isPaired
+              ? theme.successColor.withValues(alpha: theme.isLight ? 0.14 : 0.22)
+              : (unboundNotice != null
+                    ? theme.warmGoldInk.withValues(
+                        alpha: theme.isLight ? 0.14 : 0.22,
+                      )
+                    : theme.surfaceSecondary));
+    final Color badgeFg = needsAttention
+        ? theme.amberInk
+        : (isPaired
+              ? theme.successColor
+              : (unboundNotice != null
+                    ? theme.warmGoldInk
+                    : theme.textSecondary));
+
+    final List<({String label, VoidCallback? onTap})> summaryChips;
+    if (isPaired) {
+      summaryChips = <({String label, VoidCallback? onTap})>[
+        (
+          label: '待传 $pendingCount 项',
+          onTap: _busy ? null : _handleOpenCoupleSyncQuickEntry,
+        ),
+        (
+          label: '回收站 $sharedTrashCount 项',
+          onTap: _busy ? null : _handleOpenCoupleActivityQuickEntry,
+        ),
+        if (unreadActivities > 0)
+          (
+            label: '动态待阅 $unreadActivities 条',
+            onTap: _busy ? null : _handleOpenCoupleActivityQuickEntry,
+          )
+        else
+          (
+            label: '流量 ${_formatAuditBytes(store!.trafficAudit.totalBytes)}',
+            onTap: _busy ? null : _handleOpenCoupleSyncQuickEntry,
+          ),
+      ];
+    } else if (unboundNotice != null) {
+      summaryChips = const <({String label, VoidCallback? onTap})>[
+        (label: '本地回忆完整保留', onTap: null),
+        (label: '单人休眠 · 0 B 外联', onTap: null),
+      ];
+    } else {
+      summaryChips = const <({String label, VoidCallback? onTap})>[
+        (label: '单人休眠 · 0 B 外联', onTap: null),
+        (label: '火漆扫码配对', onTap: null),
+        (label: '多端同框共管', onTap: null),
+      ];
+    }
+
+    return OpticalSurfaceCard(
+      key: const Key('settings_couple_co_management_card'),
+      theme: theme,
+      borderRadius: 18,
+      compact: true,
+      suppressShadow: true,
+      padding: EdgeInsets.zero,
+      child: Opacity(
+        opacity: _busy ? 0.55 : 1.0,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Semantics(
+              button: true,
+              enabled: !_busy,
+              label: '双人同框共管中心，$subtitle',
+              child: SpringPressable(
+                key: const Key('settings_couple_space_hub_tile'),
+                onTap: _busy ? null : _handleOpenCoupleCoManageCenter,
+                borderRadius: 18,
+                pressedScale: 0.988,
+                rippleColor: theme.accent,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 13, 12, 10),
+                  child: Row(
+                    children: <Widget>[
+                      Container(
+                        width: 38,
+                        height: 38,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: iconAccent.withValues(
+                            alpha: theme.isLight ? 0.13 : 0.22,
+                          ),
+                          border: Border.all(
+                            color: iconAccent.withValues(alpha: 0.28),
+                            width: 0.6,
+                          ),
+                        ),
+                        child: Icon(
+                          unboundNotice != null && !isPaired
+                              ? Icons.link_off_rounded
+                              : (isPaired
+                                    ? Icons.favorite_rounded
+                                    : Icons.favorite_outline_rounded),
+                          size: 19,
+                          color: iconAccent,
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            Text(
+                              '双人同框共管中心',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: ThemeTypography.bodyStyle(
+                                fontSize: 14.4,
+                                fontWeight: FontWeight.w600,
+                                color: theme.textPrimary,
+                              ),
+                            ),
+                            const SizedBox(height: 2.5),
+                            Text(
+                              subtitle,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: ThemeTypography.editorialCaptionStyle(
+                                fontSize: 11.8,
+                                color: theme.textSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8.5,
+                          vertical: 3,
+                        ),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(999),
+                          color: badgeBg,
+                        ),
+                        child: Text(
+                          badgeText,
+                          style: ThemeTypography.monoMetaStyle(
+                            color: badgeFg,
+                            fontSize: 10.6,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      Icon(
+                        Icons.chevron_right_rounded,
+                        size: 19,
+                        color: theme.textSecondary,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 0, 12, 13),
+              child: Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: summaryChips
+                    .map((chip) {
+                      final Widget pill = Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8.5,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(999),
+                          color: theme.surfaceSecondary.withValues(
+                            alpha: theme.isLight ? 0.65 : 0.72,
+                          ),
+                          border: Border.all(
+                            color: theme.cardBorderColor,
+                            width: 0.5,
+                          ),
+                        ),
+                        child: Text(
+                          chip.label,
+                          style: ThemeTypography.monoMetaStyle(
+                            color: theme.textSecondary,
+                            fontSize: 10.6,
+                          ),
+                        ),
+                      );
+                      if (chip.onTap == null) {
+                        return pill;
+                      }
+                      return Semantics(
+                        button: true,
+                        enabled: !_busy,
+                        label: chip.label,
+                        child: SpringPressable(
+                          onTap: chip.onTap,
+                          borderRadius: 999,
+                          rippleColor: theme.accent,
+                          child: pill,
+                        ),
+                      );
+                    })
+                    .toList(growable: false),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  String _formatAuditBytes(int bytes) {
+    if (bytes <= 0) return '0 B';
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
   }
 
   Widget _buildOfflineVisionCard(
@@ -2031,87 +2611,92 @@ class _GallerySettingsSheetContentState
     required VoidCallback onTap,
     String? trailingBadge,
   }) {
-    return Opacity(
-      opacity: disabled ? 0.55 : 1.0,
-      child: SpringPressable(
-        key: key,
-        onTap: disabled ? () {} : onTap,
-        borderRadius: 18,
-        pressedScale: 0.985,
-        rippleColor: theme.accent,
-        child: OpticalSurfaceCard(
-          theme: theme,
+    return Semantics(
+      button: true,
+      enabled: !disabled,
+      label: trailingBadge == null ? '$title，$subtitle' : '$title，$subtitle，$trailingBadge',
+      child: Opacity(
+        opacity: disabled ? 0.55 : 1.0,
+        child: SpringPressable(
+          key: key,
+          onTap: disabled ? null : onTap,
           borderRadius: 18,
-          compact: true,
-          suppressShadow: true,
-          padding: const EdgeInsets.fromLTRB(14, 12, 12, 12),
-          child: Row(
-            children: <Widget>[
-              Container(
-                width: 36,
-                height: 36,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: theme.accent.withValues(
-                    alpha: theme.isLight ? 0.12 : 0.20,
-                  ),
-                ),
-                child: Icon(icon, size: 19, color: theme.accent),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Text(
-                      title,
-                      style: AppTheme.bodyStyle.copyWith(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w500,
-                        color: theme.textPrimary,
-                      ),
-                    ),
-                    const SizedBox(height: 2.5),
-                    Text(
-                      subtitle,
-                      style: AppTheme.secondaryMetaStyle.copyWith(
-                        fontSize: 11.8,
-                        color: theme.textSecondary,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              if (trailingBadge != null) ...<Widget>[
-                const SizedBox(width: 6),
+          pressedScale: 0.985,
+          rippleColor: theme.accent,
+          child: OpticalSurfaceCard(
+            theme: theme,
+            borderRadius: 18,
+            compact: true,
+            suppressShadow: true,
+            padding: const EdgeInsets.fromLTRB(14, 12, 12, 12),
+            child: Row(
+              children: <Widget>[
                 Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 2.5,
-                  ),
+                  width: 36,
+                  height: 36,
                   decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(999),
+                    shape: BoxShape.circle,
                     color: theme.accent.withValues(
-                      alpha: theme.isLight ? 0.14 : 0.24,
+                      alpha: theme.isLight ? 0.12 : 0.20,
                     ),
                   ),
-                  child: Text(
-                    trailingBadge,
-                    style: ThemeTypography.metaStyle(
-                      color: theme.accent,
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w600,
-                    ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+                  child: Icon(icon, size: 19, color: theme.accent),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        title,
+                        style: AppTheme.bodyStyle.copyWith(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w500,
+                          color: theme.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 2.5),
+                      Text(
+                        subtitle,
+                        style: AppTheme.secondaryMetaStyle.copyWith(
+                          fontSize: 11.8,
+                          color: theme.textSecondary,
+                        ),
+                      ),
+                    ],
                   ),
+                ),
+                if (trailingBadge != null) ...<Widget>[
+                  const SizedBox(width: 6),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 2.5,
+                    ),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(999),
+                      color: theme.accent.withValues(
+                        alpha: theme.isLight ? 0.14 : 0.24,
+                      ),
+                    ),
+                    child: Text(
+                      trailingBadge,
+                      style: ThemeTypography.metaStyle(
+                        color: theme.accent,
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                      ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+                    ),
+                  ),
+                ],
+                const SizedBox(width: 6),
+                Icon(
+                  Icons.chevron_right_rounded,
+                  size: 19,
+                  color: theme.textSecondary,
                 ),
               ],
-              const SizedBox(width: 6),
-              Icon(
-                Icons.chevron_right_rounded,
-                size: 19,
-                color: theme.textSecondary,
-              ),
-            ],
+            ),
           ),
         ),
       ),
@@ -2164,6 +2749,7 @@ class _BackupExportDialogState extends State<_BackupExportDialog> {
   }
 
   void _handleConfirm() {
+    if (ModalRoute.of(context)?.isCurrent != true) return;
     final needPassphrase = _encrypt || _includeVault;
     if (!needPassphrase) {
       Navigator.of(context).pop((
@@ -2385,7 +2971,7 @@ class _BackupExportDialogState extends State<_BackupExportDialog> {
             ] else ...<Widget>[
               const SizedBox(height: 10),
               Text(
-                '备份文件包含相册与照片，将保存到你指定的手机文件夹中。',
+                '备份文件包含相册与照片，将保存到你指定的设备文件夹中。',
                 style: AppTheme.secondaryMetaStyle.copyWith(
                   fontSize: 11.8,
                   height: 1.45,
@@ -2408,7 +2994,10 @@ class _BackupExportDialogState extends State<_BackupExportDialog> {
       ),
       actions: <Widget>[
         TextButton(
-          onPressed: () => Navigator.of(context).pop(null),
+          onPressed: () {
+            if (ModalRoute.of(context)?.isCurrent != true) return;
+            Navigator.of(context).pop(null);
+          },
           child: Text(
             '取消',
             style: TextStyle(color: theme.textSecondary),
@@ -2484,7 +3073,9 @@ class _UnlockBackupPassphraseDialogState
     if (!mounted) return;
     if (unlocked.status == BackupOpStatus.ready &&
         !unlocked.requiresPassphrase) {
-      Navigator.of(context).pop((info: unlocked, passphrase: entered));
+      if (ModalRoute.of(context)?.isCurrent == true) {
+        Navigator.of(context).pop((info: unlocked, passphrase: entered));
+      }
       return;
     }
     setState(() {
@@ -2498,7 +3089,9 @@ class _UnlockBackupPassphraseDialogState
   @override
   Widget build(BuildContext context) {
     final theme = widget.theme;
-    return AlertDialog(
+    return PopScope(
+      canPop: !_verifying,
+      child: AlertDialog(
       key: const Key('backup_unlock_passphrase_dialog'),
       backgroundColor: theme.paperFrameBg,
       shape: RoundedRectangleBorder(
@@ -2576,7 +3169,12 @@ class _UnlockBackupPassphraseDialogState
       ),
       actions: <Widget>[
         TextButton(
-          onPressed: _verifying ? null : () => Navigator.of(context).pop(null),
+          onPressed: _verifying
+              ? null
+              : () {
+                  if (ModalRoute.of(context)?.isCurrent != true) return;
+                  Navigator.of(context).pop(null);
+                },
           child: Text(
             '取消',
             style: TextStyle(color: theme.textSecondary),
@@ -2594,6 +3192,7 @@ class _UnlockBackupPassphraseDialogState
           ),
         ),
       ],
+      ),
     );
   }
 }

@@ -13,10 +13,13 @@ import '../services/album_library_store.dart';
 import '../services/media_import_service.dart';
 import '../services/memory_interaction_store.dart';
 import '../services/rituals_store.dart';
+import '../services/sync/couple_space_store.dart';
 import '../theme/app_theme.dart';
+import '../theme/app_window_spec.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
+import '../widgets/gallery_back_button.dart';
 import '../widgets/gallery_modal_sheet.dart';
 import '../widgets/gallery_page_route.dart';
 import '../widgets/glass_toast.dart';
@@ -32,6 +35,7 @@ Future<void> openFootprintAndAnnualPage(
   required AlbumLibraryStore libraryStore,
   required MemoryInteractionStore interactionStore,
   RitualsStore? ritualsStore,
+  CoupleSpaceStore? coupleSpaceStore,
 }) {
   return Navigator.of(context).push<void>(
     GalleryPageRoute<void>(
@@ -40,6 +44,7 @@ Future<void> openFootprintAndAnnualPage(
         libraryStore: libraryStore,
         interactionStore: interactionStore,
         ritualsStore: ritualsStore,
+        coupleSpaceStore: coupleSpaceStore,
       ),
     ),
   );
@@ -87,12 +92,14 @@ class FootprintAndAnnualPage extends StatefulWidget {
     required this.libraryStore,
     required this.interactionStore,
     this.ritualsStore,
+    this.coupleSpaceStore,
   });
 
   final AdaptivePhotoTheme theme;
   final AlbumLibraryStore libraryStore;
   final MemoryInteractionStore interactionStore;
   final RitualsStore? ritualsStore;
+  final CoupleSpaceStore? coupleSpaceStore;
 
   @override
   State<FootprintAndAnnualPage> createState() => _FootprintAndAnnualPageState();
@@ -109,6 +116,7 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
   int? _selectedYear;
   bool _backfillingGps = false;
   bool _exportingPoster = false;
+  bool _tabletAnnualMode = false;
 
   // 按 libraryRevision / interactionRevision 记忆化足迹索引与年度汇总，避免点选交互全库重扫。
   int _cachedLibRev = -1;
@@ -469,12 +477,8 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
       }
       if (pngBytes == null || pngBytes.isEmpty) return;
 
-      final outDir = Directory(
-        '${Directory.systemTemp.path}${Platform.pathSeparator}shared_postcards',
-      );
-      if (!await outDir.exists()) {
-        await outDir.create(recursive: true);
-      }
+      final outDir = await MediaImportService.instance
+          .resolveExportCacheDirectory();
       unawaited(_pruneStaleSharedExports(outDir));
       final fileName =
           'withyou_annual_${year}_${DateTime.now().millisecondsSinceEpoch}.png';
@@ -543,6 +547,7 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
     if (index < 0) return;
     final screenWidth = MediaQuery.sizeOf(context).width;
     final dpr = MediaQuery.devicePixelRatioOf(context);
+    final double thumbDecodeWidth = math.min(screenWidth / 3.0, 240.0);
     final viewerEntries = entry.album.photos
         .map((p) => LibraryPhotoEntry(album: entry.album, photo: p))
         .toList(growable: false);
@@ -551,7 +556,7 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
         item.photo.id: PhotoImageProviders.stillForTier(
           item.photo.assetPath,
           tier: PhotoDecodeTier.microGrid,
-          logicalScreenWidth: screenWidth,
+          logicalScreenWidth: thumbDecodeWidth,
           devicePixelRatio: dpr,
           isAnimated: item.photo.isAnimatedImage,
           sha256: item.photo.sha256,
@@ -566,6 +571,7 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
           interactionStore: widget.interactionStore,
           thumbnailProviders: thumbProviders,
           ritualsStore: widget.ritualsStore,
+          coupleSpaceStore: widget.coupleSpaceStore,
         ),
       ),
     );
@@ -596,6 +602,296 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
         _activeFilterKey != null && _activeFilterKey!.startsWith('province:')
             ? _activeFilterKey!.substring('province:'.length)
             : null;
+    final AppWindowSpec windowSpec = AppWindowSpec.of(context);
+    final bool isSplitLandscape = windowSpec.useCompactSplit;
+    final bool isTabletPortrait =
+        windowSpec.isTabletDevice && !isSplitLandscape;
+    final double hPad = windowSpec.horizontalPadding;
+
+    Widget buildBodyContent() {
+      if (isSplitLandscape) {
+        if (_tabletAnnualMode) {
+          return Padding(
+            key: const Key('footprint_tablet_annual_split'),
+            padding: EdgeInsets.fromLTRB(hPad, 6, hPad, 12),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                Expanded(
+                  flex: 56,
+                  child: LayoutBuilder(
+                    builder: (context, constraints) {
+                      final double availW = constraints.maxWidth;
+                      final double designW = math.min(
+                        480.0,
+                        math.max(280.0, availW),
+                      );
+                      return SingleChildScrollView(
+                        key: const PageStorageKey<String>(
+                          'footprint_annual_poster_scroll',
+                        ),
+                        physics: const BouncingScrollPhysics(
+                          parent: AlwaysScrollableScrollPhysics(),
+                        ),
+                        padding: const EdgeInsets.only(bottom: 16),
+                        child: Align(
+                          key: const Key('split_left_pane_top'),
+                          alignment: Alignment.topCenter,
+                          child: ConstrainedBox(
+                            key: const Key('annual_poster_stage'),
+                            constraints: BoxConstraints(maxWidth: designW),
+                            child: KeyedSubtree(
+                              key: const Key(
+                                'footprint_tablet_annual_poster_guard',
+                              ),
+                              child: _buildAnnualPosterPreview(
+                                pack,
+                                theme,
+                                annualData,
+                                posterLogicalWidth: designW,
+                              ),
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+                const SizedBox(width: 18),
+                Expanded(
+                  flex: 44,
+                  child: KeyedSubtree(
+                    key: const Key('split_right_pane_top'),
+                    child: SingleChildScrollView(
+                      key: const PageStorageKey<String>(
+                        'footprint_annual_right_scroll',
+                      ),
+                      physics: const BouncingScrollPhysics(
+                        parent: AlwaysScrollableScrollPhysics(),
+                      ),
+                      padding: const EdgeInsets.only(bottom: 16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: <Widget>[
+                          _buildAnnualHeader(pack, theme, years, activeYear),
+                          const SizedBox(height: 12),
+                          _buildFootprintStatsBanner(
+                            pack,
+                            theme,
+                            provinceCount: provinceCounts.length,
+                            cityCount: cityCounts.length,
+                            locatedCount:
+                                allEntries.length - secretEntries.length,
+                            secretCount: secretEntries.length,
+                            compact: windowSpec.isCompactHeight,
+                          ),
+                          const SizedBox(height: 12),
+                          _buildAnnualExportActions(pack, theme, activeYear),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          );
+        }
+
+        return LayoutBuilder(
+          builder: (context, constraints) {
+            final double availW = constraints.maxWidth;
+            final double availH = constraints.maxHeight;
+            final bool compactLandscape = availH < 440.0;
+            final double gap = compactLandscape ? 12.0 : 18.0;
+            final double innerW = math.max(320.0, availW - hPad * 2 - gap);
+            final int leftFlex = compactLandscape ? 54 : 58;
+            final int rightFlex = 100 - leftFlex;
+            final double rightPaneW = innerW * (rightFlex / 100.0);
+            final int gridCols = windowSpec.gridColumnsForWidth(
+              rightPaneW,
+              targetTileWidth: compactLandscape ? 136.0 : 162.0,
+              minCols: 2,
+              maxCols: 3,
+            );
+
+            return Padding(
+              key: const Key('footprint_tablet_landscape_split'),
+              padding: EdgeInsets.fromLTRB(
+                hPad,
+                compactLandscape ? 4 : 6,
+                hPad,
+                compactLandscape ? 8 : 14,
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  Expanded(
+                    flex: leftFlex,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        KeyedSubtree(
+                          key: const Key('split_left_pane_top'),
+                          child: _buildFootprintStatsBanner(
+                            pack,
+                            theme,
+                            provinceCount: provinceCounts.length,
+                            cityCount: cityCounts.length,
+                            locatedCount:
+                                allEntries.length - secretEntries.length,
+                            secretCount: secretEntries.length,
+                            compact: compactLandscape,
+                          ),
+                        ),
+                        SizedBox(height: compactLandscape ? 8 : 10),
+                        Expanded(
+                          child: _buildVectorChinaMapCard(
+                            pack,
+                            theme,
+                            provinceCounts: provinceCounts,
+                            selectedProvince: selectedProvince,
+                            overseasCityCounts: overseasCityCounts,
+                            fillAvailableHeight: true,
+                            compact: compactLandscape,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  SizedBox(width: gap),
+                  Expanded(
+                    flex: rightFlex,
+                    child: SingleChildScrollView(
+                      key: const PageStorageKey<String>('footprint_map_scroll'),
+                      controller: _scrollController,
+                      physics: const BouncingScrollPhysics(
+                        parent: AlwaysScrollableScrollPhysics(),
+                      ),
+                      padding: const EdgeInsets.only(bottom: 20),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: <Widget>[
+                          KeyedSubtree(
+                            key: const Key('split_right_pane_top'),
+                            child: _buildRightFilterHeaderCard(
+                              pack,
+                              theme,
+                              sortedCities: sortedCities,
+                              secretCount: secretEntries.length,
+                              filteredCount: filteredEntries.length,
+                              compact: compactLandscape,
+                            ),
+                          ),
+                          if (!compactLandscape &&
+                              sortedCities.isNotEmpty) ...<Widget>[
+                            const SizedBox(height: 10),
+                            _buildTabletCityRankCard(
+                              pack,
+                              sortedCities: sortedCities,
+                            ),
+                          ],
+                          SizedBox(height: compactLandscape ? 8 : 10),
+                          _buildFilteredPhotoSection(
+                            pack,
+                            theme,
+                            entries: filteredEntries,
+                            isSecretMode: _activeFilterKey == '__secret__',
+                            crossAxisCount: gridCols,
+                            sectionWidth: rightPaneW,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            );
+          },
+        );
+      }
+
+      final Widget singleColumnScroll = CustomScrollView(
+        key: const PageStorageKey<String>('footprint_map_scroll'),
+        controller: _scrollController,
+        scrollCacheExtent: windowSpec.scrollCacheExtentSpec,
+        physics: const BouncingScrollPhysics(
+          parent: AlwaysScrollableScrollPhysics(),
+        ),
+        slivers: <Widget>[
+          SliverPadding(
+            padding: EdgeInsets.fromLTRB(hPad, 6, hPad, 28),
+            sliver: SliverList(
+              delegate: SliverChildListDelegate(<Widget>[
+                _buildFootprintStatsBanner(
+                  pack,
+                  theme,
+                  provinceCount: provinceCounts.length,
+                  cityCount: cityCounts.length,
+                  locatedCount: allEntries.length - secretEntries.length,
+                  secretCount: secretEntries.length,
+                ),
+                const SizedBox(height: 14),
+                _buildVectorChinaMapCard(
+                  pack,
+                  theme,
+                  provinceCounts: provinceCounts,
+                  selectedProvince: selectedProvince,
+                  overseasCityCounts: overseasCityCounts,
+                ),
+                const SizedBox(height: 12),
+                _buildFilterChipsRow(
+                  pack,
+                  theme,
+                  sortedCities: sortedCities,
+                  secretCount: secretEntries.length,
+                ),
+                const SizedBox(height: 12),
+                _buildFilteredPhotoSection(
+                  pack,
+                  theme,
+                  entries: filteredEntries,
+                  isSecretMode: _activeFilterKey == '__secret__',
+                  crossAxisCount: isTabletPortrait ? 3 : 2,
+                  sectionWidth: math.max(
+                    240.0,
+                    (isTabletPortrait
+                            ? math.min(windowSpec.width, 760.0)
+                            : windowSpec.width) -
+                        hPad * 2,
+                  ),
+                ),
+                const SizedBox(height: 24),
+                _buildAnnualHeader(pack, theme, years, activeYear),
+                const SizedBox(height: 12),
+                KeyedSubtree(
+                  key: const Key('annual_poster_stage'),
+                  child: _buildAnnualPosterPreview(
+                    pack,
+                    theme,
+                    annualData,
+                    posterLogicalWidth: isTabletPortrait
+                        ? math.min(windowSpec.width, 760.0) - hPad * 2
+                        : windowSpec.width - hPad * 2,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                _buildAnnualExportActions(pack, theme, activeYear),
+              ]),
+            ),
+          ),
+        ],
+      );
+      if (isTabletPortrait) {
+        return Center(
+          child: ConstrainedBox(
+            key: const Key('footprint_tablet_portrait_stage'),
+            constraints: const BoxConstraints(maxWidth: 760.0),
+            child: singleColumnScroll,
+          ),
+        );
+      }
+      return singleColumnScroll;
+    }
 
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: SystemUiOverlayStyle(
@@ -611,60 +907,14 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
         body: SafeArea(
         child: Column(
           children: <Widget>[
-            _buildTopBar(context, pack, theme),
-            Expanded(
-              child: CustomScrollView(
-                controller: _scrollController,
-                physics: const BouncingScrollPhysics(
-                  parent: AlwaysScrollableScrollPhysics(),
-                ),
-                slivers: <Widget>[
-                  SliverPadding(
-                    padding: const EdgeInsets.fromLTRB(16, 6, 16, 28),
-                    sliver: SliverList(
-                      delegate: SliverChildListDelegate(<Widget>[
-                        _buildFootprintStatsBanner(
-                          pack,
-                          theme,
-                          provinceCount: provinceCounts.length,
-                          cityCount: cityCounts.length,
-                          locatedCount: allEntries.length - secretEntries.length,
-                          secretCount: secretEntries.length,
-                        ),
-                        const SizedBox(height: 14),
-                        _buildVectorChinaMapCard(
-                          pack,
-                          theme,
-                          provinceCounts: provinceCounts,
-                          selectedProvince: selectedProvince,
-                          overseasCityCounts: overseasCityCounts,
-                        ),
-                        const SizedBox(height: 12),
-                        _buildFilterChipsRow(
-                          pack,
-                          theme,
-                          sortedCities: sortedCities,
-                          secretCount: secretEntries.length,
-                        ),
-                        const SizedBox(height: 12),
-                        _buildFilteredPhotoSection(
-                          pack,
-                          theme,
-                          entries: filteredEntries,
-                          isSecretMode: _activeFilterKey == '__secret__',
-                        ),
-                        const SizedBox(height: 24),
-                        _buildAnnualHeader(pack, theme, years, activeYear),
-                        const SizedBox(height: 12),
-                        _buildAnnualPosterPreview(pack, theme, annualData),
-                        const SizedBox(height: 12),
-                        _buildAnnualExportActions(pack, theme, activeYear),
-                      ]),
-                    ),
-                  ),
-                ],
-              ),
+            _buildTopBar(
+              context,
+              pack,
+              theme,
+              windowSpec: windowSpec,
+              showTabletModeSwitcher: isSplitLandscape,
             ),
+            Expanded(child: buildBodyContent()),
           ],
         ),
       ),
@@ -697,36 +947,35 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
   Widget _buildTopBar(
     BuildContext context,
     GalleryThemePack pack,
-    AdaptivePhotoTheme theme,
-  ) {
+    AdaptivePhotoTheme theme, {
+    required AppWindowSpec windowSpec,
+    bool showTabletModeSwitcher = false,
+  }) {
+    final double hPad = windowSpec.horizontalPadding;
+    final bool compactTop = windowSpec.isCompactHeight;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
+      padding: EdgeInsets.fromLTRB(
+        hPad,
+        compactTop ? 2 : 6,
+        hPad,
+        compactTop ? 2 : 4,
+      ),
       child: Row(
         children: <Widget>[
-          SpringPressable(
+          GalleryBackButton(
             key: const Key('footprint_back_btn'),
-            onTap: () => Navigator.of(context).pop(),
-            borderRadius: 999,
-            rippleColor: pack.accent,
-            child: Container(
-              width: 38,
-              height: 38,
-              decoration: BoxDecoration(
-                color: pack.cardSurface,
-                shape: BoxShape.circle,
-                border: Border.all(color: pack.cardBorder, width: 0.6),
-              ),
-              child: Icon(
-                Icons.arrow_back_ios_new_rounded,
-                size: 16,
-                color: pack.textPrimary,
-              ),
-            ),
+            theme: theme,
+            onTap: () {
+              if (ModalRoute.of(context)?.isCurrent == true) {
+                Navigator.of(context).pop();
+              }
+            },
           ),
-          const SizedBox(width: 10),
+          const SizedBox(width: 6),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
               children: <Widget>[
                 Text(
                   '足迹与年度画报',
@@ -734,22 +983,65 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
                   overflow: TextOverflow.ellipsis,
                   style: ThemeTypography.sectionHeadingStyle(
                     color: pack.textPrimary,
-                    fontSize: 17,
+                    fontSize: compactTop ? 15.5 : 17,
                     fontWeight: FontWeight.w600,
                   ),
                 ),
-                Text(
-                  '100% 离线矢量地图 · 仅统计公开相册',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.metaStyle(
-                    color: pack.textSecondary,
-                    fontSize: 11,
+                if (!compactTop)
+                  Text(
+                    '100% 离线矢量地图 · 仅统计公开相册',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.metaStyle(
+                      color: pack.textSecondary,
+                      fontSize: 11,
+                    ),
                   ),
-                ),
               ],
             ),
           ),
+          if (showTabletModeSwitcher) ...<Widget>[
+            const SizedBox(width: 8),
+            Container(
+              padding: const EdgeInsets.all(2.5),
+              decoration: BoxDecoration(
+                color: pack.cardSurface,
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(color: pack.cardBorder, width: 0.6),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  _buildTabletModeChip(
+                    key: const Key('footprint_tablet_mode_map'),
+                    label: '足迹地图',
+                    active: !_tabletAnnualMode,
+                    pack: pack,
+                    onTap: _exportingPoster
+                        ? null
+                        : () {
+                            if (!_tabletAnnualMode) return;
+                            V3HapticsBridge.trigger('light_tap');
+                            setState(() => _tabletAnnualMode = false);
+                          },
+                  ),
+                  _buildTabletModeChip(
+                    key: const Key('footprint_tablet_mode_annual'),
+                    label: '年度画报',
+                    active: _tabletAnnualMode,
+                    pack: pack,
+                    onTap: _exportingPoster
+                        ? null
+                        : () {
+                            if (_tabletAnnualMode) return;
+                            V3HapticsBridge.trigger('light_tap');
+                            setState(() => _tabletAnnualMode = true);
+                          },
+                  ),
+                ],
+              ),
+            ),
+          ],
           const SizedBox(width: 8),
           SpringPressable(
             key: const Key('footprint_backfill_gps_btn'),
@@ -776,6 +1068,8 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
                   const SizedBox(width: 4),
                   Text(
                     _backfillingGps ? '补读中…' : '补读GPS',
+                    maxLines: 1,
+                    softWrap: false,
                     style: ThemeTypography.metaStyle(
                       color: pack.textPrimary,
                       fontSize: 11,
@@ -791,6 +1085,225 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
     );
   }
 
+  Widget _buildTabletModeChip({
+    required Key key,
+    required String label,
+    required bool active,
+    required GalleryThemePack pack,
+    required VoidCallback? onTap,
+  }) {
+    final bool enabled = onTap != null;
+    return Semantics(
+      button: true,
+      enabled: enabled,
+      selected: active,
+      label: label,
+      child: Opacity(
+        opacity: enabled ? 1.0 : 0.45,
+        child: GestureDetector(
+          key: key,
+          behavior: HitTestBehavior.opaque,
+          onTap: onTap,
+          child: Container(
+            constraints: const BoxConstraints(minHeight: 44),
+            alignment: Alignment.center,
+            padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(999),
+              color: active ? pack.accent : Colors.transparent,
+            ),
+            child: Text(
+              label,
+              maxLines: 1,
+              softWrap: false,
+              style: ThemeTypography.metaStyle(
+                color: active ? pack.onAccent : pack.textSecondary,
+                fontSize: 11.8,
+                fontWeight: active ? FontWeight.w600 : FontWeight.w500,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTabletCityRankCard(
+    GalleryThemePack pack, {
+    required List<MapEntry<String, int>> sortedCities,
+  }) {
+    final topCities = sortedCities.take(5).toList(growable: false);
+    final int maxCount = topCities.isEmpty ? 1 : math.max(1, topCities.first.value);
+    return Container(
+      key: const Key('footprint_tablet_city_rank_card'),
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
+      decoration: BoxDecoration(
+        color: pack.cardSurface,
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: pack.cardBorder, width: 0.6),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Text(
+            '城市足迹统计榜',
+            style: ThemeTypography.metaStyle(
+              color: pack.textSecondary,
+              fontSize: 11.5,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 6),
+          for (int i = 0; i < topCities.length; i++) ...<Widget>[
+            Semantics(
+              button: true,
+              selected: _activeFilterKey == 'city:${topCities[i].key}',
+              label: '${topCities[i].key}，${topCities[i].value} 张照片',
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () {
+                  V3HapticsBridge.trigger('light_tap');
+                  final k = 'city:${topCities[i].key}';
+                  setState(() {
+                    _activeFilterKey = _activeFilterKey == k ? null : k;
+                  });
+                },
+                child: Container(
+                  constraints: const BoxConstraints(minHeight: 44),
+                  alignment: Alignment.centerLeft,
+                  padding: const EdgeInsets.symmetric(vertical: 6),
+                  child: Row(
+                    children: <Widget>[
+                      SizedBox(
+                        width: 68,
+                        child: Text(
+                          topCities[i].key,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: ThemeTypography.metaStyle(
+                            color: _activeFilterKey == 'city:${topCities[i].key}'
+                                ? pack.accent
+                                : pack.textPrimary,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(999),
+                          child: Container(
+                            height: 6,
+                            color: pack.surfaceSecondary,
+                            alignment: Alignment.centerLeft,
+                            child: FractionallySizedBox(
+                              widthFactor: (topCities[i].value / maxCount).clamp(
+                                0.12,
+                                1.0,
+                              ),
+                              child: Container(color: pack.accent),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        '${topCities[i].value}',
+                        style: ThemeTypography.monoMetaStyle(
+                          color: pack.textSecondary,
+                          fontSize: 11,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  /// 右栏顶部齐平筛选总卡：与左栏统计卡同材质、同圆角、同顶线齐平，彻底消除右栏孤立悬浮胶囊。
+  Widget _buildRightFilterHeaderCard(
+    GalleryThemePack pack,
+    AdaptivePhotoTheme theme, {
+    required List<MapEntry<String, int>> sortedCities,
+    required int secretCount,
+    required int filteredCount,
+    bool compact = false,
+  }) {
+    final String activeTitle;
+    if (_activeFilterKey == null) {
+      activeTitle = '全部足迹影集';
+    } else if (_activeFilterKey == '__secret__') {
+      activeTitle = '秘密角落';
+    } else if (_activeFilterKey!.startsWith('province:')) {
+      activeTitle = _activeFilterKey!.substring('province:'.length);
+    } else if (_activeFilterKey!.startsWith('city:')) {
+      activeTitle = _activeFilterKey!.substring('city:'.length);
+    } else {
+      activeTitle = '足迹筛选';
+    }
+
+    return Container(
+      key: const Key('footprint_right_filter_header_card'),
+      padding: EdgeInsets.fromLTRB(
+        14,
+        compact ? 8 : 11,
+        14,
+        compact ? 8 : 11,
+      ),
+      decoration: BoxDecoration(
+        color: pack.cardSurface,
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: pack.cardBorder, width: 0.6),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Icon(Icons.photo_library_outlined, size: 14, color: pack.accent),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  activeTitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.metaStyle(
+                    color: pack.textPrimary,
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              Text(
+                '$filteredCount 帧',
+                maxLines: 1,
+                softWrap: false,
+                style: ThemeTypography.monoMetaStyle(
+                  color: pack.textSecondary,
+                  fontSize: 11.2,
+                ),
+              ),
+            ],
+          ),
+          SizedBox(height: compact ? 6 : 8),
+          _buildFilterChipsRow(
+            pack,
+            theme,
+            sortedCities: sortedCities,
+            secretCount: secretCount,
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildFootprintStatsBanner(
     GalleryThemePack pack,
     AdaptivePhotoTheme theme, {
@@ -798,9 +1311,13 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
     required int cityCount,
     required int locatedCount,
     required int secretCount,
+    bool compact = false,
   }) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      padding: EdgeInsets.symmetric(
+        horizontal: compact ? 10 : 14,
+        vertical: compact ? 7 : 12,
+      ),
       decoration: BoxDecoration(
         color: pack.cardSurface,
         borderRadius: BorderRadius.circular(18),
@@ -846,9 +1363,101 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
     required Map<String, int> provinceCounts,
     required String? selectedProvince,
     required Map<String, int> overseasCityCounts,
+    bool fillAvailableHeight = false,
+    bool compact = false,
   }) {
+    Widget buildMapCanvas() {
+      return AspectRatio(
+        aspectRatio: 1.42,
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final mapSize = Size(
+              constraints.maxWidth,
+              constraints.maxHeight,
+            );
+            return GestureDetector(
+              key: const Key('footprint_vector_map_canvas'),
+              behavior: HitTestBehavior.opaque,
+              onTapUp: (details) => _handleMapTap(
+                details.localPosition,
+                mapSize,
+                provinceCounts,
+              ),
+              child: RepaintBoundary(
+                child: CustomPaint(
+                  size: mapSize,
+                  painter: _ChinaFootprintMapPainter(
+                    pack: pack,
+                    provinceCounts: provinceCounts,
+                    selectedProvince: selectedProvince,
+                  ),
+                ),
+              ),
+            );
+          },
+        ),
+      );
+    }
+
+    Widget buildOverseasChips() {
+      final chips = overseasCityCounts.entries.map((entry) {
+        final filterKey = 'city:${entry.key}';
+        final active = _activeFilterKey == filterKey;
+        return SpringPressable(
+          onTap: () {
+            V3HapticsBridge.trigger('light_tap');
+            setState(() {
+              _activeFilterKey = active ? null : filterKey;
+            });
+          },
+          borderRadius: 999,
+          rippleColor: pack.accent,
+          child: Container(
+            padding: const EdgeInsets.symmetric(
+              horizontal: 9,
+              vertical: 4,
+            ),
+            decoration: BoxDecoration(
+              color: active ? pack.accent : pack.surfaceSecondary,
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(
+                color: active ? pack.accent : pack.cardBorder,
+                width: 0.6,
+              ),
+            ),
+            child: Text(
+              '海外 · ${entry.key} ${entry.value}',
+              maxLines: 1,
+              softWrap: false,
+              style: ThemeTypography.metaStyle(
+                color: active ? pack.onAccent : pack.textPrimary,
+                fontSize: 11,
+              ),
+            ),
+          ),
+        );
+      }).toList();
+
+      if (fillAvailableHeight) {
+        return SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          physics: const BouncingScrollPhysics(),
+          child: Row(
+            children: <Widget>[
+              for (int i = 0; i < chips.length; i++) ...<Widget>[
+                if (i > 0) const SizedBox(width: 6),
+                chips[i],
+              ],
+            ],
+          ),
+        );
+      }
+      return Wrap(spacing: 6, runSpacing: 6, children: chips);
+    }
+
     return Container(
-      padding: const EdgeInsets.all(14),
+      key: const Key('footprint_china_map_card'),
+      padding: EdgeInsets.all(compact ? 10 : 14),
       decoration: BoxDecoration(
         color: pack.cardSurface,
         borderRadius: BorderRadius.circular(20),
@@ -870,7 +1479,7 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
                   overflow: TextOverflow.ellipsis,
                   style: ThemeTypography.metaStyle(
                     color: pack.textSecondary,
-                    fontSize: 12,
+                    fontSize: compact ? 11.2 : 12,
                     fontWeight: FontWeight.w500,
                   ),
                 ),
@@ -889,78 +1498,14 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
                 ),
             ],
           ),
-          const SizedBox(height: 10),
-          AspectRatio(
-            aspectRatio: 1.42,
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                final mapSize = Size(
-                  constraints.maxWidth,
-                  constraints.maxHeight,
-                );
-                return GestureDetector(
-                  key: const Key('footprint_vector_map_canvas'),
-                  behavior: HitTestBehavior.opaque,
-                  onTapUp: (details) => _handleMapTap(
-                    details.localPosition,
-                    mapSize,
-                    provinceCounts,
-                  ),
-                  child: RepaintBoundary(
-                    child: CustomPaint(
-                      size: mapSize,
-                      painter: _ChinaFootprintMapPainter(
-                        pack: pack,
-                        provinceCounts: provinceCounts,
-                        selectedProvince: selectedProvince,
-                      ),
-                    ),
-                  ),
-                );
-              },
-            ),
-          ),
+          SizedBox(height: compact ? 6 : 10),
+          if (fillAvailableHeight)
+            Expanded(child: Center(child: buildMapCanvas()))
+          else
+            buildMapCanvas(),
           if (overseasCityCounts.isNotEmpty) ...<Widget>[
-            const SizedBox(height: 10),
-            Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              children: overseasCityCounts.entries.map((entry) {
-                final filterKey = 'city:${entry.key}';
-                final active = _activeFilterKey == filterKey;
-                return SpringPressable(
-                  onTap: () {
-                    V3HapticsBridge.trigger('light_tap');
-                    setState(() {
-                      _activeFilterKey = active ? null : filterKey;
-                    });
-                  },
-                  borderRadius: 999,
-                  rippleColor: pack.accent,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 9,
-                      vertical: 4,
-                    ),
-                    decoration: BoxDecoration(
-                      color: active ? pack.accent : pack.surfaceSecondary,
-                      borderRadius: BorderRadius.circular(999),
-                      border: Border.all(
-                        color: active ? pack.accent : pack.cardBorder,
-                        width: 0.6,
-                      ),
-                    ),
-                    child: Text(
-                      '海外 · ${entry.key} ${entry.value}',
-                      style: ThemeTypography.metaStyle(
-                        color: active ? pack.onAccent : pack.textPrimary,
-                        fontSize: 11,
-                      ),
-                    ),
-                  ),
-                );
-              }).toList(),
-            ),
+            SizedBox(height: compact ? 6 : 10),
+            buildOverseasChips(),
           ],
         ],
       ),
@@ -1022,7 +1567,7 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
           const SizedBox(width: 8),
           _FilterPill(
             key: const Key('footprint_chip_secret'),
-            label: '秘密角落 ($secretCount)',
+            label: '秘密角落 $secretCount',
             active: _activeFilterKey == '__secret__',
             pack: pack,
             onTap: () => setState(() => _activeFilterKey = '__secret__'),
@@ -1050,6 +1595,8 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
     AdaptivePhotoTheme theme, {
     required List<_PublicPhotoFootprint> entries,
     required bool isSecretMode,
+    int crossAxisCount = 3,
+    double? sectionWidth,
   }) {
     if (entries.isEmpty) {
       return Container(
@@ -1082,6 +1629,14 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
     }
 
     final displayEntries = entries.take(18).toList(growable: false);
+    final double resolvedSectionW =
+        sectionWidth ?? math.max(240.0, MediaQuery.sizeOf(context).width - 32.0);
+    final double spacing = crossAxisCount <= 2 ? 10.0 : 8.0;
+    final double tileLogicalWidth = math.max(
+      64.0,
+      (resolvedSectionW - spacing * (crossAxisCount - 1)) / crossAxisCount,
+    );
+    final double dpr = MediaQuery.devicePixelRatioOf(context);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
@@ -1097,74 +1652,99 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
             ),
           ),
         StaticMatrixGrid(
-          crossAxisCount: 3,
-          mainAxisSpacing: 8,
-          crossAxisSpacing: 8,
-          childAspectRatio: 0.86,
+          crossAxisCount: crossAxisCount,
+          mainAxisSpacing: spacing,
+          crossAxisSpacing: spacing,
+          childAspectRatio: crossAxisCount <= 2 ? 0.80 : 0.78,
           children: List<Widget>.generate(displayEntries.length, (index) {
             final entry = displayEntries[index];
-            return GestureDetector(
-              onTap: () => isSecretMode
-                  ? _openAssignCitySheet(entry)
-                  : _openPhotoDetail(entry),
-              child: Container(
-                decoration: BoxDecoration(
-                  color: pack.surfaceSecondary,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: pack.cardBorder, width: 0.6),
-                ),
-                clipBehavior: Clip.antiAlias,
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: <Widget>[
-                    Image(
-                      image: PhotoImageProviders.stillForTier(
-                        entry.photo.assetPath,
-                        tier: PhotoDecodeTier.microGrid,
-                        logicalScreenWidth: MediaQuery.sizeOf(context).width,
-                        devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
-                        isAnimated: entry.photo.isAnimatedImage,
-                        sha256: entry.photo.sha256,
-                      ),
-                      fit: BoxFit.cover,
-                      errorBuilder: (_, _, _) => Container(
-                        color: pack.surfaceSecondary,
-                        alignment: Alignment.center,
-                        child: Icon(
-                          Icons.photo_outlined,
-                          size: 20,
-                          color: pack.textSecondary,
-                        ),
-                      ),
-                    ),
-                    Positioned(
-                      left: 6,
-                      right: 6,
-                      bottom: 6,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 3,
-                        ),
-                        decoration: BoxDecoration(
-                          color: const Color(0xB8181614),
-                          borderRadius: BorderRadius.circular(6),
-                        ),
-                        child: Text(
-                          isSecretMode
-                              ? '+ 补选城市'
-                              : (entry.geo?.city ?? '秘密角落'),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: ThemeTypography.metaStyle(
-                            color: Colors.white,
-                            fontSize: 10,
-                            fontWeight: FontWeight.w500,
+            final bool hasCity = entry.geo != null;
+            final String labelText = isSecretMode
+                ? '+ 补选城市'
+                : (entry.geo?.city ?? '秘密角落');
+            return RepaintBoundary(
+              child: GestureDetector(
+                onTap: () => isSecretMode
+                    ? _openAssignCitySheet(entry)
+                    : _openPhotoDetail(entry),
+                child: Container(
+                  decoration: BoxDecoration(
+                    color: pack.cardSurface,
+                    borderRadius: BorderRadius.circular(13),
+                    border: Border.all(color: pack.cardBorder, width: 0.6),
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      Expanded(
+                        child: Image(
+                          image: PhotoImageProviders.stillForTier(
+                            entry.photo.assetPath,
+                            tier: PhotoDecodeTier.microGrid,
+                            logicalScreenWidth: tileLogicalWidth,
+                            devicePixelRatio: dpr,
+                            isAnimated: entry.photo.isAnimatedImage,
+                            sha256: entry.photo.sha256,
+                          ),
+                          fit: BoxFit.cover,
+                          alignment: entry.photo.smartAlignment,
+                          errorBuilder: (_, _, _) => Container(
+                            color: pack.surfaceSecondary,
+                            alignment: Alignment.center,
+                            child: Icon(
+                              Icons.photo_outlined,
+                              size: 20,
+                              color: pack.textSecondary,
+                            ),
                           ),
                         ),
                       ),
-                    ),
-                  ],
+                      Container(
+                        height: 30,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        decoration: BoxDecoration(
+                          color: pack.cardSurface,
+                          border: Border(
+                            top: BorderSide(
+                              color: pack.cardBorder.withValues(alpha: 0.55),
+                              width: 0.5,
+                            ),
+                          ),
+                        ),
+                        child: Row(
+                          children: <Widget>[
+                            Icon(
+                              isSecretMode
+                                  ? Icons.add_location_alt_outlined
+                                  : (hasCity
+                                        ? Icons.place_outlined
+                                        : Icons.explore_outlined),
+                              size: 11.5,
+                              color: isSecretMode || hasCity
+                                  ? pack.accent
+                                  : pack.textSecondary,
+                            ),
+                            const SizedBox(width: 4),
+                            Expanded(
+                              child: Text(
+                                labelText,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ThemeTypography.metaStyle(
+                                  color: isSecretMode
+                                      ? pack.accent
+                                      : pack.textPrimary,
+                                  fontSize: 10.8,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
             );
@@ -1207,35 +1787,48 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
         Wrap(
           spacing: 6,
           runSpacing: 6,
-          children: years.take(4).map((y) {
+          children: years.map((y) {
             final selected = y == activeYear;
-            return SpringPressable(
-              key: Key('annual_year_chip_$y'),
-              onTap: () {
-                V3HapticsBridge.trigger('light_tap');
-                setState(() => _selectedYear = y);
-              },
-              borderRadius: 999,
-              rippleColor: pack.accent,
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 11,
-                  vertical: 5.5,
-                ),
-                decoration: BoxDecoration(
-                  color: selected ? pack.accent : pack.cardSurface,
-                  borderRadius: BorderRadius.circular(999),
-                  border: Border.all(
-                    color: selected ? pack.accent : pack.cardBorder,
-                    width: 0.6,
-                  ),
-                ),
-                child: Text(
-                  '$y',
-                  style: ThemeTypography.monoMetaStyle(
-                    color: selected ? pack.onAccent : pack.textPrimary,
-                    fontSize: 11.2,
-                    fontWeight: FontWeight.w600,
+            return Semantics(
+              button: true,
+              enabled: !_exportingPoster,
+              selected: selected,
+              label: '$y 年',
+              child: Opacity(
+                opacity: _exportingPoster ? 0.55 : 1.0,
+                child: SpringPressable(
+                  key: Key('annual_year_chip_$y'),
+                  onTap: _exportingPoster
+                      ? null
+                      : () {
+                          V3HapticsBridge.trigger('light_tap');
+                          setState(() => _selectedYear = y);
+                        },
+                  borderRadius: 999,
+                  rippleColor: pack.accent,
+                  child: Container(
+                    constraints: const BoxConstraints(minHeight: 38),
+                    alignment: Alignment.center,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: selected ? pack.accent : pack.cardSurface,
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: selected ? pack.accent : pack.cardBorder,
+                        width: 0.6,
+                      ),
+                    ),
+                    child: Text(
+                      '$y',
+                      style: ThemeTypography.monoMetaStyle(
+                        color: selected ? pack.onAccent : pack.textPrimary,
+                        fontSize: 11.4,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
                   ),
                 ),
               ),
@@ -1249,8 +1842,16 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
   Widget _buildAnnualPosterPreview(
     GalleryThemePack pack,
     AdaptivePhotoTheme theme,
-    _AnnualSummaryData data,
-  ) {
+    _AnnualSummaryData data, {
+    double? posterLogicalWidth,
+  }) {
+    final double resolvedPosterW =
+        posterLogicalWidth ??
+        math.min(MediaQuery.sizeOf(context).width - 32.0, 480.0);
+    final double highlightTileW = math.max(
+      72.0,
+      (resolvedPosterW - 52.0) / math.max(1, data.highlights.length),
+    );
     final coupleLabel = widget.libraryStore.coupleLabel.trim().isEmpty
         ? '与你同框'
         : widget.libraryStore.coupleLabel.trim();
@@ -1412,7 +2013,7 @@ class _FootprintAndAnnualPageState extends State<FootprintAndAnnualPage> {
                               image: PhotoImageProviders.stillForTier(
                                 data.highlights[i].photo.assetPath,
                                 tier: PhotoDecodeTier.microGrid,
-                                logicalScreenWidth: MediaQuery.sizeOf(context).width,
+                                logicalScreenWidth: highlightTileW,
                                 devicePixelRatio: MediaQuery.devicePixelRatioOf(
                                   context,
                                 ),
@@ -1879,101 +2480,113 @@ class _CityPickerBottomSheetState extends State<_CityPickerBottomSheet> {
   Widget build(BuildContext context) {
     final pack = widget.theme.pack;
     final matches = OfflineGeoCatalog.searchCities(_query, limit: 30);
+    final bool isDesktopModal = GalleryModalSheetScope.isDesktopModalOf(
+      context,
+    );
 
-    return KeyboardAwareSheetWrapper(
-      theme: widget.theme,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: <Widget>[
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 2, 16, 10),
-            child: OpticalSurfaceCard(
-              theme: widget.theme,
-              borderRadius: 12,
-              elevation: 0.15,
-              color: pack.canvasBase,
-              padding: const EdgeInsets.symmetric(horizontal: 12),
-              child: TextField(
-                key: const Key('footprint_city_search_input'),
-                controller: _controller,
-                onChanged: (v) => setState(() => _query = v),
-                style: ThemeTypography.bodyStyle(
-                  color: pack.textPrimary,
-                  fontSize: 14,
+    final Widget content = Column(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 2, 16, 10),
+          child: OpticalSurfaceCard(
+            theme: widget.theme,
+            borderRadius: 12,
+            elevation: 0.15,
+            color: pack.canvasBase,
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: TextField(
+              key: const Key('footprint_city_search_input'),
+              controller: _controller,
+              onChanged: (v) => setState(() => _query = v),
+              style: ThemeTypography.bodyStyle(
+                color: pack.textPrimary,
+                fontSize: 14,
+              ),
+              decoration: InputDecoration(
+                border: InputBorder.none,
+                hintText: '搜索城市、景点或国家（如 大理、京都、三亚）',
+                hintStyle: ThemeTypography.metaStyle(
+                  color: pack.textSecondary,
+                  fontSize: 13,
                 ),
-                decoration: InputDecoration(
-                  border: InputBorder.none,
-                  hintText: '搜索城市、景点或国家（如 大理、京都、三亚）',
-                  hintStyle: ThemeTypography.metaStyle(
-                    color: pack.textSecondary,
-                    fontSize: 13,
-                  ),
-                  icon: Icon(
-                    Icons.search_rounded,
-                    size: 18,
-                    color: pack.textSecondary,
-                  ),
+                icon: Icon(
+                  Icons.search_rounded,
+                  size: 18,
+                  color: pack.textSecondary,
                 ),
               ),
             ),
           ),
-          Flexible(
-            child: BoundedLazyList(
+        ),
+        Flexible(
+          child: BoundedLazyList(
+            itemCount: matches.length,
+            estimatedItemExtent: 46,
+            verticalPadding: 16,
+            child: ListView.separated(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
               itemCount: matches.length,
-              estimatedItemExtent: 46,
-              verticalPadding: 16,
-              child: ListView.separated(
-                padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                itemCount: matches.length,
-                separatorBuilder: (_, _) =>
-                    Container(height: 0.6, color: pack.cardBorder),
-                itemBuilder: (context, index) {
-                  final city = matches[index];
-                  return Semantics(
-                    button: true,
-                    label: '选择城市 ${city.displayLabel}',
-                    child: InkWell(
-                      key: Key('footprint_city_option_${city.name}'),
-                      onTap: () => Navigator.of(context).pop(city),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 12),
-                        child: Row(
-                          children: <Widget>[
-                            Icon(
-                              Icons.location_on_outlined,
-                              size: 16,
-                              color: pack.accent,
-                            ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Text(
-                                city.displayLabel,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: ThemeTypography.bodyStyle(
-                                  color: pack.textPrimary,
-                                  fontSize: 14,
-                                ),
+              separatorBuilder: (_, _) =>
+                  Container(height: 0.6, color: pack.cardBorder),
+              itemBuilder: (context, index) {
+                final city = matches[index];
+                return Semantics(
+                  button: true,
+                  label: '选择城市 ${city.displayLabel}',
+                  child: InkWell(
+                    key: Key('footprint_city_option_${city.name}'),
+                    onTap: () {
+                      if (ModalRoute.of(context)?.isCurrent == true) {
+                        Navigator.of(context).pop(city);
+                      }
+                    },
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 12),
+                      child: Row(
+                        children: <Widget>[
+                          Icon(
+                            Icons.location_on_outlined,
+                            size: 16,
+                            color: pack.accent,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              city.displayLabel,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: ThemeTypography.bodyStyle(
+                                color: pack.textPrimary,
+                                fontSize: 14,
                               ),
                             ),
-                            Text(
-                              city.isChina ? '国内' : city.country,
-                              style: ThemeTypography.metaStyle(
-                                color: pack.textSecondary,
-                                fontSize: 11,
-                              ),
+                          ),
+                          Text(
+                            city.isChina ? '国内' : city.country,
+                            style: ThemeTypography.metaStyle(
+                              color: pack.textSecondary,
+                              fontSize: 11,
                             ),
-                          ],
-                        ),
+                          ),
+                        ],
                       ),
                     ),
-                  );
-                },
-              ),
+                  ),
+                );
+              },
             ),
           ),
-        ],
-      ),
+        ),
+      ],
+    );
+
+    if (isDesktopModal) {
+      return content;
+    }
+    return KeyboardAwareSheetWrapper(
+      theme: widget.theme,
+      child: content,
     );
   }
 }

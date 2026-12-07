@@ -561,6 +561,27 @@ class MemoryInteractionStore extends ChangeNotifier {
     _scheduleWrite();
   }
 
+  /// 按确定性目标值同步照片额外心动数（用于双人 `dualHeartToggle` 幂等回放与取消心动，绝不虚增）。
+  void setExtraHearts(String photoId, int count) {
+    final cleanId = photoId.trim();
+    if (cleanId.isEmpty) return;
+    final clamped = count < 0 ? 0 : count;
+    final current = extraHeartsFor(cleanId);
+    if (current == clamped) return;
+    if (clamped == 0) {
+      _hearts.remove(cleanId);
+    } else {
+      _hearts[cleanId] = clamped;
+    }
+    _heartNotifiers[cleanId]?.value = clamped;
+    _bumpPhotoInteractionNotifier(cleanId);
+    _updateTotal();
+    if (!_disposed) {
+      notifyListeners();
+    }
+    _scheduleWrite();
+  }
+
   void markFlipDiscovered() {
     if (_hasDiscoveredFlip) return;
     _hasDiscoveredFlip = true;

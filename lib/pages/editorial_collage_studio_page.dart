@@ -15,10 +15,12 @@ import '../services/media_import_service.dart';
 import '../services/overlay_camera_service.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
+import '../theme/app_window_spec.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
 import '../utils/image_providers.dart';
 import '../widgets/album_action_sheets.dart';
+import '../widgets/gallery_back_button.dart';
 import '../widgets/gallery_modal_sheet.dart';
 import '../widgets/gallery_page_route.dart';
 import '../widgets/glass_toast.dart';
@@ -294,13 +296,19 @@ class _EditorialCollageStudioPageState
       sheetKey: const Key('collage_text_editor_sheet'),
       maxHeightFactor: 0.86,
       contentPadding: const EdgeInsets.fromLTRB(18, 2, 18, 14),
-      builder: (sheetCtx) => KeyboardAwareSheetWrapper(
-        theme: _canvasTheme,
-        child: _CollageTextEditorSheet(
+      builder: (sheetCtx) {
+        final editor = _CollageTextEditorSheet(
           theme: _canvasTheme,
           initialConfig: _config,
-        ),
-      ),
+        );
+        if (GalleryModalSheetScope.isDesktopModalOf(sheetCtx)) {
+          return editor;
+        }
+        return KeyboardAwareSheetWrapper(
+          theme: _canvasTheme,
+          child: editor,
+        );
+      },
     );
     if (!mounted || updated == null) return;
     setState(() => _config = updated);
@@ -354,12 +362,7 @@ class _EditorialCollageStudioPageState
     }
     if (bytes == null || bytes.isEmpty) return null;
 
-    final dir = Directory(
-      '${Directory.systemTemp.path}${Platform.pathSeparator}shared_postcards',
-    );
-    if (!await dir.exists()) {
-      await dir.create(recursive: true);
-    }
+    final dir = await MediaImportService.instance.resolveExportCacheDirectory();
     unawaited(_pruneStaleSharedExports(dir));
     final ts = DateTime.now().millisecondsSinceEpoch;
     final fileName = 'withyou_${_config.template.id}_$ts.png';
@@ -599,11 +602,444 @@ class _EditorialCollageStudioPageState
   @override
   Widget build(BuildContext context) {
     final theme = _canvasTheme;
+    final windowSpec = AppWindowSpec.of(context);
     final screenWidth = MediaQuery.sizeOf(context).width;
     final safeBottom = MediaQuery.paddingOf(context).bottom;
+    final bool isTabletLandscape = windowSpec.useLeftNavRail;
+    final bool useSplit = windowSpec.useCompactSplit || isTabletLandscape;
+    final bool isTabletPortrait =
+        windowSpec.isTabletDevice && !isTabletLandscape;
+    final bool isCompactHeight = windowSpec.isCompactHeight;
     final compact = screenWidth <= 345;
-    final hPad = compact ? 14.0 : 18.0;
+    final double hPad = useSplit
+        ? windowSpec.horizontalPadding
+        : (compact ? 14.0 : windowSpec.horizontalPadding);
     final activePhotos = _effectivePhotosForTemplate;
+    final Color stageBackdrop = theme.surfaceSecondary.withValues(
+      alpha: theme.isLight ? 0.56 : 0.42,
+    );
+
+    Widget wrapExportableCanvas(Widget canvasBody) {
+      final Color outerFill =
+          _config.template == CollageTemplateKind.polaroidDesk
+          ? theme.canvasBase
+          : theme.paperFrameBg;
+      // 展示阴影、圆角与光学微光放在 RepaintBoundary 外层，导出 PNG 保持纯净实底直角不留透明缺角
+      return OpticalSurfaceCard(
+        theme: theme,
+        color: outerFill,
+        borderRadius: 18,
+        padding: EdgeInsets.zero,
+        clipBehavior: Clip.antiAlias,
+        child: RepaintBoundary(
+          key: _canvasBoundaryKey,
+          child: canvasBody,
+        ),
+      );
+    }
+
+    Widget buildCanvasStage({required double maxCanvasWidth}) {
+      return Padding(
+        padding: EdgeInsets.fromLTRB(hPad, 8, hPad, 10),
+        child: Container(
+          key: const Key('collage_canvas_stage'),
+          decoration: BoxDecoration(
+            color: stageBackdrop,
+            borderRadius: BorderRadius.circular(22),
+            border: Border.all(
+              color: theme.cardBorderColor.withValues(alpha: 0.65),
+              width: theme.cardBorderWidth,
+            ),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: SingleChildScrollView(
+            key: const PageStorageKey<String>('collage_canvas_scroll'),
+            physics: const BouncingScrollPhysics(),
+            padding: const EdgeInsets.fromLTRB(14, 14, 14, 16),
+            child: Center(
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: maxCanvasWidth),
+                child: _hasEnoughPhotos
+                    ? wrapExportableCanvas(
+                        _buildTemplateCanvas(
+                          context,
+                          theme: theme,
+                          photos: activePhotos,
+                        ),
+                      )
+                    : _buildNeedMorePhotosGuide(theme),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    Widget buildTemplateSelector({required bool wrapLayout}) {
+      Widget chipFor(CollageTemplateKind tpl) {
+        final active = _config.template == tpl;
+        return Semantics(
+          button: true,
+          selected: active,
+          label: tpl.label,
+          child: SpringPressable(
+            key: ValueKey<String>('collage_tpl_${tpl.id}'),
+            onTap: () {
+              V3HapticsBridge.trigger('light_tap');
+              setState(() {
+                _config = _config.copyWith(template: tpl);
+              });
+            },
+            borderRadius: 999,
+            rippleColor: theme.accent,
+            child: AnimatedContainer(
+              duration: AppMotion.reduceMotionOf(context)
+                  ? Duration.zero
+                  : const Duration(milliseconds: 180),
+              constraints: const BoxConstraints(minHeight: 40),
+              alignment: Alignment.center,
+              padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 8),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(999),
+                color: active
+                    ? theme.controlActiveBg
+                    : theme.surfaceSecondary.withValues(alpha: 0.72),
+                border: Border.all(
+                  color: active ? theme.controlActiveBg : theme.cardBorderColor,
+                  width: theme.cardBorderWidth,
+                ),
+              ),
+              child: Text(
+                tpl.label,
+                maxLines: 1,
+                softWrap: false,
+                style: ThemeTypography.metaStyle(
+                  color: active ? theme.controlActiveFg : theme.textPrimary,
+                  fontSize: 12,
+                  fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+
+      if (wrapLayout) {
+        return MediaQuery.withClampedTextScaling(
+          maxScaleFactor: 1.25,
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: CollageTemplateKind.values
+                .map(chipFor)
+                .toList(growable: false),
+          ),
+        );
+      }
+      return MediaQuery.withClampedTextScaling(
+        maxScaleFactor: 1.25,
+        child: SingleChildScrollView(
+          key: const PageStorageKey<String>('collage_template_chips_scroll'),
+          scrollDirection: Axis.horizontal,
+          physics: const BouncingScrollPhysics(),
+          child: Row(
+            children: <Widget>[
+              for (int i = 0; i < CollageTemplateKind.values.length; i++) ...<Widget>[
+                if (i > 0) const SizedBox(width: 7),
+                chipFor(CollageTemplateKind.values[i]),
+              ],
+            ],
+          ),
+        ),
+      );
+    }
+
+    Widget buildThemeAndTextBar({bool showInlineNameTag = true}) {
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  physics: const BouncingScrollPhysics(),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: GalleryThemeId.values.map((id) {
+                      final pack = GalleryThemePack.of(id);
+                      final selected = _config.themeId == id;
+                      return Semantics(
+                        button: true,
+                        selected: selected,
+                        label: '底色：${id.label}',
+                        child: GestureDetector(
+                          key: ValueKey<String>(
+                            'collage_theme_${id.storageValue}',
+                          ),
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () {
+                            V3HapticsBridge.trigger('light_tap');
+                            setState(() {
+                              _config = _config.copyWith(themeId: id);
+                            });
+                          },
+                          child: SizedBox(
+                            width: 44,
+                            height: 44,
+                            child: Center(
+                              child: Container(
+                                width: 28,
+                                height: 28,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: pack.canvasBase,
+                                  border: Border.all(
+                                    color: selected
+                                        ? theme.accent
+                                        : theme.cardBorderColor,
+                                    width: selected ? 2.2 : 0.9,
+                                  ),
+                                ),
+                                child: selected
+                                    ? Center(
+                                        child: Container(
+                                          width: 8,
+                                          height: 8,
+                                          decoration: BoxDecoration(
+                                            shape: BoxShape.circle,
+                                            color: pack.accent,
+                                          ),
+                                        ),
+                                      )
+                                    : null,
+                              ),
+                            ),
+                          ),
+                        ),
+                      );
+                    }).toList(growable: false),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              SpringPressable(
+                key: const Key('collage_edit_text_btn'),
+                onTap: _openTextWatermarkEditor,
+                borderRadius: 999,
+                rippleColor: theme.accent,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6.5,
+                  ),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(999),
+                    color: theme.surfaceSecondary,
+                    border: Border.all(
+                      color: theme.cardBorderColor,
+                      width: theme.cardBorderWidth,
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Icon(
+                        Icons.text_fields_rounded,
+                        size: 13.5,
+                        color: theme.accent,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        '标题与水印',
+                        style: ThemeTypography.metaStyle(
+                          color: theme.textPrimary,
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if (showInlineNameTag) ...<Widget>[
+            const SizedBox(height: 2),
+            Row(
+              children: <Widget>[
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 2.5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: theme.surfaceSecondary.withValues(alpha: 0.78),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    '当前相纸 · ${_config.themeId.label}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.metaStyle(
+                      color: theme.textSecondary,
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ],
+      );
+    }
+
+    Widget buildExportActionsBar({required bool stackedForRail}) {
+      final bool isRemoteTpl =
+          _config.template == CollageTemplateKind.remoteOldPhotoComposite;
+      final Widget saveGalleryBtn = _ExportActionButton(
+        buttonKey: const Key('collage_save_gallery_btn'),
+        label: _exporting ? '导出中…' : '保存相册',
+        icon: Icons.download_rounded,
+        primary: true,
+        disabled: _exporting || !_hasEnoughPhotos,
+        theme: theme,
+        onTap: () => _handleExportFile(share: false),
+      );
+      final Widget shareBtn = _ExportActionButton(
+        buttonKey: const Key('collage_share_btn'),
+        label: '分享给 TA',
+        icon: Icons.ios_share_rounded,
+        primary: false,
+        disabled: _exporting || !_hasEnoughPhotos,
+        theme: theme,
+        onTap: () => _handleExportFile(share: true),
+      );
+      final Widget saveToLibraryBtn = _ExportActionButton(
+        buttonKey: const Key('collage_save_to_library_btn'),
+        label: _exporting ? '处理中…' : '存入相册',
+        icon: Icons.photo_album_outlined,
+        primary: false,
+        disabled: _exporting || !_hasEnoughPhotos,
+        theme: theme,
+        onTap: _handleSaveCompositeToLibrary,
+      );
+
+      return MediaQuery.withClampedTextScaling(
+        maxScaleFactor: 1.2,
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final bool useTwoRows =
+                isRemoteTpl && (stackedForRail || constraints.maxWidth < 360.0);
+            if (useTwoRows) {
+              // 主按钮独占一行 + 双次按钮并排一行，防止 340dp/300dp 侧栏或窄屏挤爆截断
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  saveGalleryBtn,
+                  const SizedBox(height: 8),
+                  Row(
+                    children: <Widget>[
+                      Expanded(child: saveToLibraryBtn),
+                      const SizedBox(width: 8),
+                      Expanded(child: shareBtn),
+                    ],
+                  ),
+                ],
+              );
+            }
+            return Row(
+              children: <Widget>[
+                if (isRemoteTpl) ...<Widget>[
+                  Expanded(child: saveToLibraryBtn),
+                  const SizedBox(width: 8),
+                ],
+                Expanded(child: saveGalleryBtn),
+                const SizedBox(width: 8),
+                Expanded(child: shareBtn),
+              ],
+            );
+          },
+        ),
+      );
+    }
+
+    final double railWidth = isTabletLandscape
+        ? 340.0
+        : math.min(300.0, windowSpec.width * 0.42);
+    final double splitBottomPad = safeBottom > 0 ? safeBottom + 10 : 14;
+
+    Widget buildSplitControlScrollContent({required bool includeExportsInside}) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Text(
+            '版式与模板',
+            style: ThemeTypography.metaStyle(
+              color: theme.textSecondary,
+              fontSize: 11.5,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 8),
+          buildTemplateSelector(wrapLayout: true),
+          if (_config.template ==
+              CollageTemplateKind.remoteOldPhotoComposite) ...<Widget>[
+            const SizedBox(height: 12),
+            Text(
+              '画面融合参数',
+              style: ThemeTypography.metaStyle(
+                color: theme.textSecondary,
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 8),
+            _buildRemoteCompositeControls(theme, compact || isCompactHeight),
+          ],
+          const SizedBox(height: 14),
+          Row(
+            children: <Widget>[
+              Text(
+                '相纸底色与文字',
+                style: ThemeTypography.metaStyle(
+                  color: theme.textSecondary,
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const Spacer(),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                decoration: BoxDecoration(
+                  color: theme.surfaceSecondary,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  _config.themeId.label,
+                  style: ThemeTypography.metaStyle(
+                    color: theme.accent,
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          buildThemeAndTextBar(showInlineNameTag: false),
+          if (includeExportsInside) ...<Widget>[
+            const SizedBox(height: 14),
+            Divider(height: 0.6, thickness: 0.6, color: theme.dividerColor),
+            const SizedBox(height: 12),
+            buildExportActionsBar(stackedForRail: true),
+          ],
+        ],
+      );
+    }
 
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: SystemUiOverlayStyle(
@@ -622,39 +1058,26 @@ class _EditorialCollageStudioPageState
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
-              // 顶部极净导航栏
+              // 顶部极净导航栏（外边距对齐 spec.horizontalPadding）
               Padding(
-                padding: EdgeInsets.fromLTRB(hPad - 2, 8, hPad, 8),
+                padding: EdgeInsets.fromLTRB(
+                  hPad,
+                  isCompactHeight ? 2 : 8,
+                  hPad,
+                  isCompactHeight ? 2 : 6,
+                ),
                 child: Row(
                   children: <Widget>[
-                    Semantics(
-                      button: true,
-                      label: '返回',
-                      child: SpringPressable(
-                        key: const Key('collage_back_btn'),
-                        onTap: () => Navigator.of(context).pop(),
-                        borderRadius: 999,
-                        rippleColor: theme.accent,
-                        child: Container(
-                          width: 36,
-                          height: 36,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: theme.cardSurfaceBg,
-                            border: Border.all(
-                              color: theme.cardBorderColor,
-                              width: theme.cardBorderWidth,
-                            ),
-                          ),
-                          child: Icon(
-                            Icons.arrow_back_ios_new_rounded,
-                            size: 16,
-                            color: theme.textPrimary,
-                          ),
-                        ),
-                      ),
+                    GalleryBackButton(
+                      key: const Key('collage_back_btn'),
+                      theme: theme,
+                      onTap: () {
+                        if (ModalRoute.of(context)?.isCurrent == true) {
+                          Navigator.of(context).pop();
+                        }
+                      },
                     ),
-                    const SizedBox(width: 10),
+                    const SizedBox(width: 6),
                     Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
@@ -666,7 +1089,9 @@ class _EditorialCollageStudioPageState
                             overflow: TextOverflow.ellipsis,
                             style: ThemeTypography.titleStyle(
                               color: theme.textPrimary,
-                              fontSize: compact ? 17.5 : 19.0,
+                              fontSize: isCompactHeight
+                                  ? 16.5
+                                  : (compact ? 17.5 : 19.0),
                               letterSpacing: theme.pack.titleLetterSpacing * 0.5,
                             ),
                           ),
@@ -728,277 +1153,238 @@ class _EditorialCollageStudioPageState
                 ),
               ),
 
-              // 中央可滚动出片画布预览区
-              Expanded(
-                child: SingleChildScrollView(
-                  physics: const BouncingScrollPhysics(),
-                  padding: EdgeInsets.fromLTRB(hPad, 6, hPad, 16),
-                  child: Center(
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 440),
-                      child: _hasEnoughPhotos
-                          ? RepaintBoundary(
-                              key: _canvasBoundaryKey,
-                              child: _buildTemplateCanvas(
-                                context,
-                                theme: theme,
-                                photos: activePhotos,
-                              ),
-                            )
-                          : _buildNeedMorePhotosGuide(theme),
-                    ),
-                  ),
-                ),
-              ),
-
-              // 底部极净控制面板（模板 + 5 套底色 + 参数 + 导出）
-              Container(
-                padding: EdgeInsets.fromLTRB(
-                  hPad,
-                  11,
-                  hPad,
-                  safeBottom > 0 ? safeBottom + 8 : 12,
-                ),
-                decoration: BoxDecoration(
-                  color: theme.paperFrameBg,
-                  border: Border(
-                    top: BorderSide(
-                      color: theme.cardBorderColor,
-                      width: theme.cardBorderWidth,
-                    ),
-                  ),
-                ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: <Widget>[
-                    // 1) 4 套招牌模板横滑切换
-                    SizedBox(
-                      height: 34,
-                      child: ListView.separated(
-                        scrollDirection: Axis.horizontal,
-                        physics: const BouncingScrollPhysics(),
-                        itemCount: CollageTemplateKind.values.length,
-                        separatorBuilder: (_, _) => const SizedBox(width: 7),
-                        itemBuilder: (context, index) {
-                          final tpl = CollageTemplateKind.values[index];
-                          final active = _config.template == tpl;
-                          return SpringPressable(
-                            key: ValueKey<String>('collage_tpl_${tpl.id}'),
-                            onTap: () {
-                              V3HapticsBridge.trigger('light_tap');
-                              setState(() {
-                                _config = _config.copyWith(template: tpl);
-                              });
-                            },
-                            borderRadius: 999,
-                            rippleColor: theme.accent,
-                            child: AnimatedContainer(
-                              duration: AppMotion.reduceMotionOf(context)
-                                  ? Duration.zero
-                                  : const Duration(milliseconds: 180),
-                              alignment: Alignment.center,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                              ),
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(999),
-                                color: active
-                                    ? theme.controlActiveBg
-                                    : theme.surfaceSecondary.withValues(
-                                        alpha: 0.72,
-                                      ),
-                                border: Border.all(
-                                  color: active
-                                      ? theme.controlActiveBg
-                                      : theme.cardBorderColor,
-                                  width: theme.cardBorderWidth,
-                                ),
-                              ),
-                              child: Text(
-                                tpl.label,
-                                style: ThemeTypography.metaStyle(
-                                  color: active
-                                      ? theme.controlActiveFg
-                                      : theme.textPrimary,
-                                  fontSize: 12,
-                                  fontWeight: active
-                                      ? FontWeight.w600
-                                      : FontWeight.w400,
-                                ),
-                              ),
-                            ),
-                          );
-                        },
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-
-                    // 2) 模板 4 专属控件（双拼 / 羽化 / 羽化滑条 / 互换左右）
-                    if (_config.template ==
-                        CollageTemplateKind.remoteOldPhotoComposite) ...<Widget>[
-                      _buildRemoteCompositeControls(theme, compact),
-                      const SizedBox(height: 9),
-                    ],
-
-                    // 3) 5 套纯色主题底布圆点 + 文本水印编辑钮
-                    Row(
-                      children: <Widget>[
-                        Expanded(
-                          child: SingleChildScrollView(
-                            scrollDirection: Axis.horizontal,
-                            physics: const BouncingScrollPhysics(),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: GalleryThemeId.values.map((id) {
-                                final pack = GalleryThemePack.of(id);
-                                final selected = _config.themeId == id;
-                                return Padding(
-                                  padding: const EdgeInsets.only(right: 8),
-                                  child: Semantics(
-                                    button: true,
-                                    selected: selected,
-                                    label: '底色：${id.label}',
-                                    child: GestureDetector(
-                                      key: ValueKey<String>(
-                                        'collage_theme_${id.storageValue}',
-                                      ),
-                                      onTap: () {
-                                        V3HapticsBridge.trigger('light_tap');
-                                        setState(() {
-                                          _config = _config.copyWith(
-                                            themeId: id,
-                                          );
-                                        });
-                                      },
-                                      child: Container(
-                                        width: 24,
-                                        height: 24,
-                                        decoration: BoxDecoration(
-                                          shape: BoxShape.circle,
-                                          color: pack.canvasBase,
-                                          border: Border.all(
-                                            color: selected
-                                                ? theme.accent
-                                                : theme.cardBorderColor,
-                                            width: selected ? 2.0 : 0.8,
-                                          ),
-                                        ),
-                                        child: selected
-                                            ? Center(
-                                                child: Container(
-                                                  width: 7,
-                                                  height: 7,
-                                                  decoration: BoxDecoration(
-                                                    shape: BoxShape.circle,
-                                                    color: pack.accent,
-                                                  ),
-                                                ),
-                                              )
-                                            : null,
-                                      ),
-                                    ),
-                                  ),
-                                );
-                              }).toList(growable: false),
-                            ),
+              if (useSplit)
+                Expanded(
+                  child: Row(
+                    key: const Key('collage_tablet_landscape_split'),
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      Expanded(
+                        flex: 62,
+                        child: Padding(
+                          padding: EdgeInsets.fromLTRB(
+                            hPad,
+                            12,
+                            12,
+                            splitBottomPad,
                           ),
-                        ),
-                        const SizedBox(width: 8),
-                        SpringPressable(
-                          key: const Key('collage_edit_text_btn'),
-                          onTap: _openTextWatermarkEditor,
-                          borderRadius: 999,
-                          rippleColor: theme.accent,
                           child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 5.5,
-                            ),
+                            key: const Key('split_left_pane_top'),
                             decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(999),
-                              color: theme.surfaceSecondary,
+                              color: stageBackdrop,
+                              borderRadius: BorderRadius.circular(22),
                               border: Border.all(
-                                color: theme.cardBorderColor,
+                                color: theme.cardBorderColor.withValues(
+                                  alpha: 0.65,
+                                ),
                                 width: theme.cardBorderWidth,
                               ),
                             ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: <Widget>[
-                                Icon(
-                                  Icons.text_fields_rounded,
-                                  size: 13.5,
-                                  color: theme.accent,
-                                ),
-                                const SizedBox(width: 4),
-                                Text(
-                                  '标题与水印',
-                                  style: ThemeTypography.metaStyle(
-                                    color: theme.textPrimary,
-                                    fontSize: 11.5,
-                                    fontWeight: FontWeight.w500,
-                                  ),
-                                ),
-                              ],
+                            clipBehavior: Clip.antiAlias,
+                            child: SizedBox.expand(
+                              key: const Key('collage_canvas_stage'),
+                              child: LayoutBuilder(
+                                builder: (context, constraints) {
+                                  final double availW = math.max(
+                                    0.0,
+                                    constraints.maxWidth,
+                                  );
+                                  final double availH = math.max(
+                                    0.0,
+                                    constraints.maxHeight,
+                                  );
+                                  final double maxCanvasH = math.max(
+                                    0.0,
+                                    availH - 24.0,
+                                  );
+                                  final double maxCanvasW = math.max(
+                                    0.0,
+                                    availW - 24.0,
+                                  );
+                                  if (!_hasEnoughPhotos) {
+                                    return Center(
+                                      child: SingleChildScrollView(
+                                        physics: const BouncingScrollPhysics(),
+                                        padding: const EdgeInsets.all(16),
+                                        child: ConstrainedBox(
+                                          constraints: const BoxConstraints(
+                                            maxWidth: 420.0,
+                                          ),
+                                          child: _buildNeedMorePhotosGuide(
+                                            theme,
+                                          ),
+                                        ),
+                                      ),
+                                    );
+                                  }
+                                  final double designCanvasW = math.min(
+                                    520.0,
+                                    math.max(280.0, maxCanvasW),
+                                  );
+                                  return SingleChildScrollView(
+                                    key: const PageStorageKey<String>(
+                                      'collage_canvas_scroll',
+                                    ),
+                                    physics: const BouncingScrollPhysics(
+                                      parent: AlwaysScrollableScrollPhysics(),
+                                    ),
+                                    padding: const EdgeInsets.all(14),
+                                    child: ConstrainedBox(
+                                      constraints: BoxConstraints(
+                                        minHeight: math.max(0.0, maxCanvasH - 4.0),
+                                      ),
+                                      child: Center(
+                                        child: ConstrainedBox(
+                                          key: const Key(
+                                            'collage_tablet_canvas_height_guard',
+                                          ),
+                                          constraints: BoxConstraints(
+                                            maxWidth: designCanvasW,
+                                          ),
+                                          child: wrapExportableCanvas(
+                                            _buildTemplateCanvas(
+                                              context,
+                                              theme: theme,
+                                              photos: activePhotos,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  );
+                                },
+                              ),
                             ),
                           ),
                         ),
-                      ],
-                    ),
-                    const SizedBox(height: 11),
+                      ),
+                      Padding(
+                        padding: EdgeInsets.fromLTRB(
+                          4,
+                          12,
+                          hPad,
+                          splitBottomPad,
+                        ),
+                        child: SizedBox(
+                          key: const Key('split_right_pane_top'),
+                          width: railWidth,
+                          child: OpticalSurfaceCard(
+                            key: const Key('collage_tablet_control_rail'),
+                            theme: theme,
+                            color: theme.paperFrameBg,
+                            borderRadius: 22,
+                            elevation: 0.9,
+                            clipBehavior: Clip.antiAlias,
+                            child: isCompactHeight
+                                ? SingleChildScrollView(
+                                    key: const PageStorageKey<String>(
+                                      'collage_rail_scroll',
+                                    ),
+                                    physics: const BouncingScrollPhysics(
+                                      parent: AlwaysScrollableScrollPhysics(),
+                                    ),
+                                    padding: const EdgeInsets.all(14),
+                                    child: buildSplitControlScrollContent(
+                                      includeExportsInside: true,
+                                    ),
+                                  )
+                                : Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.stretch,
+                                    children: <Widget>[
+                                      Expanded(
+                                        child: SingleChildScrollView(
+                                          key: const PageStorageKey<String>(
+                                            'collage_rail_scroll',
+                                          ),
+                                          physics: const BouncingScrollPhysics(
+                                            parent:
+                                                AlwaysScrollableScrollPhysics(),
+                                          ),
+                                          padding: const EdgeInsets.all(16),
+                                          child: buildSplitControlScrollContent(
+                                            includeExportsInside: false,
+                                          ),
+                                        ),
+                                      ),
+                                      Container(
+                                        padding: const EdgeInsets.fromLTRB(
+                                          16,
+                                          12,
+                                          16,
+                                          14,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          border: Border(
+                                            top: BorderSide(
+                                              color: theme.dividerColor,
+                                              width: 0.6,
+                                            ),
+                                          ),
+                                        ),
+                                        child: buildExportActionsBar(
+                                          stackedForRail: true,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                )
+              else ...<Widget>[
+                // 中央可滚动出片画布预览区（平板竖屏宽画布，手机竖屏原样）
+                Expanded(
+                  child: buildCanvasStage(
+                    maxCanvasWidth: isTabletPortrait ? 520.0 : 440.0,
+                  ),
+                ),
 
-                    // 4) 底部导出操作栏（防溢出 FittedBox / Expanded）
-                    MediaQuery.withClampedTextScaling(
-                      maxScaleFactor: 1.2,
-                      child: Row(
+                // 底部极净控制面板（模板 + 5 套底色 + 参数 + 导出）
+                Container(
+                  padding: EdgeInsets.fromLTRB(
+                    hPad,
+                    11,
+                    hPad,
+                    safeBottom > 0 ? safeBottom + 8 : 12,
+                  ),
+                  decoration: BoxDecoration(
+                    color: theme.paperFrameBg,
+                    border: Border(
+                      top: BorderSide(
+                        color: theme.cardBorderColor,
+                        width: theme.cardBorderWidth,
+                      ),
+                    ),
+                  ),
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: isTabletPortrait ? 680.0 : double.infinity,
+                      ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: <Widget>[
+                          buildTemplateSelector(wrapLayout: false),
+                          const SizedBox(height: 10),
                           if (_config.template ==
-                              CollageTemplateKind.remoteOldPhotoComposite) ...<Widget>[
-                            Expanded(
-                              child: _ExportActionButton(
-                                buttonKey: const Key(
-                                  'collage_save_to_library_btn',
-                                ),
-                                label: _exporting ? '处理中…' : '存入相册',
-                                icon: Icons.photo_album_outlined,
-                                primary: false,
-                                disabled: _exporting || !_hasEnoughPhotos,
-                                theme: theme,
-                                onTap: _handleSaveCompositeToLibrary,
-                              ),
-                            ),
-                            const SizedBox(width: 8),
+                              CollageTemplateKind
+                                  .remoteOldPhotoComposite) ...<Widget>[
+                            _buildRemoteCompositeControls(theme, compact),
+                            const SizedBox(height: 9),
                           ],
-                          Expanded(
-                            child: _ExportActionButton(
-                              buttonKey: const Key('collage_save_gallery_btn'),
-                              label: _exporting ? '导出中…' : '保存相册',
-                              icon: Icons.download_rounded,
-                              primary: true,
-                              disabled: _exporting || !_hasEnoughPhotos,
-                              theme: theme,
-                              onTap: () => _handleExportFile(share: false),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: _ExportActionButton(
-                              buttonKey: const Key('collage_share_btn'),
-                              label: '分享给 TA',
-                              icon: Icons.ios_share_rounded,
-                              primary: false,
-                              disabled: _exporting || !_hasEnoughPhotos,
-                              theme: theme,
-                              onTap: () => _handleExportFile(share: true),
-                            ),
-                          ),
+                          buildThemeAndTextBar(showInlineNameTag: true),
+                          const SizedBox(height: 10),
+                          buildExportActionsBar(stackedForRail: false),
                         ],
                       ),
                     ),
-                  ],
+                  ),
                 ),
-              ),
+              ],
             ],
           ),
         ),
@@ -1247,7 +1633,7 @@ class _EditorialCollageStudioPageState
     }
   }
 
-  /// 模板 1：极简杂志双联 / 三联刊
+  /// 模板 1：极简杂志双联 / 三联刊（纯实底画布，供外层展示卡与导出共享零缺角）
   Widget _buildEditorialSpreadCanvas(
     BuildContext context,
     AdaptivePhotoTheme theme,
@@ -1257,11 +1643,9 @@ class _EditorialCollageStudioPageState
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final isTriad = photos.length >= 3;
 
-    return OpticalSurfaceCard(
+    return Container(
       key: const Key('collage_canvas_editorial'),
-      theme: theme,
       color: theme.paperFrameBg,
-      borderRadius: 18,
       padding: const EdgeInsets.fromLTRB(18, 22, 18, 20),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1422,11 +1806,9 @@ class _EditorialCollageStudioPageState
     final screenWidth = MediaQuery.sizeOf(context).width;
     final dpr = MediaQuery.devicePixelRatioOf(context);
 
-    return OpticalSurfaceCard(
+    return Container(
       key: const Key('collage_canvas_film_roll'),
-      theme: theme,
       color: theme.paperFrameBg,
-      borderRadius: 18,
       padding: const EdgeInsets.fromLTRB(16, 18, 16, 18),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1613,11 +1995,9 @@ class _EditorialCollageStudioPageState
       );
     }
 
-    return OpticalSurfaceCard(
+    return Container(
       key: const Key('collage_canvas_polaroid'),
-      theme: theme,
       color: theme.canvasBase,
-      borderRadius: 18,
       padding: const EdgeInsets.fromLTRB(16, 20, 16, 18),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1704,109 +2084,149 @@ class _EditorialCollageStudioPageState
         _config.compositeMode == RemoteCompositeMode.featherBlend;
     final featherHalf = (_config.featherWidthRatio * 0.5).clamp(0.04, 0.18);
 
+    Widget buildPhotoPlane({
+      required int slotIndex,
+      required PhotoItem photo,
+      required double offsetX,
+      required double offsetY,
+      required bool isLeft,
+      required double scaleFactor,
+    }) {
+      final bool draggingThis =
+          isLeft ? _remoteDraggingLeft : _remoteDraggingRight;
+      return ClipRect(
+        child: Stack(
+          fit: StackFit.expand,
+          children: <Widget>[
+            Transform.translate(
+              offset: Offset(offsetX * scaleFactor, offsetY * scaleFactor),
+              child: Image(
+                image: PhotoImageProviders.stillForTier(
+                  photo.assetPath,
+                  tier: PhotoDecodeTier.fullHero,
+                  logicalScreenWidth: screenWidth * 0.6,
+                  devicePixelRatio: dpr,
+                  isAnimated: photo.isAnimatedImage,
+                  sha256: photo.sha256,
+                ),
+                fit: BoxFit.cover,
+                alignment: photo.smartAlignment,
+                width: double.infinity,
+                height: double.infinity,
+                gaplessPlayback: true,
+                errorBuilder: (_, _, _) => ColoredBox(
+                  color: theme.surfaceSecondary,
+                ),
+              ),
+            ),
+            if (!_exporting && draggingThis && _remoteSnapX)
+              IgnorePointer(
+                child: Center(
+                  child: Container(
+                    key: ValueKey<String>('collage_remote_snap_v_$slotIndex'),
+                    width: 0.9,
+                    color: theme.accent.withValues(alpha: 0.85),
+                  ),
+                ),
+              ),
+            if (!_exporting && draggingThis && _remoteSnapY)
+              IgnorePointer(
+                child: Center(
+                  child: Container(
+                    key: ValueKey<String>('collage_remote_snap_h_$slotIndex'),
+                    height: 0.9,
+                    color: theme.accent.withValues(alpha: 0.85),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      );
+    }
+
+    void handleRemotePanDelta({
+      required bool isLeft,
+      required Offset delta,
+      required double scaleFactor,
+    }) {
+      final double curX = isLeft ? _config.leftOffsetX : _config.rightOffsetX;
+      final double curY = isLeft ? _config.leftOffsetY : _config.rightOffsetY;
+      final double safeFactor = scaleFactor > 0.2 ? scaleFactor : 1.0;
+      final snapped = CollageSlotTransform.applyMagneticSnap(
+        Offset(curX + delta.dx / safeFactor, curY + delta.dy / safeFactor),
+        maxOffset: 60.0,
+      );
+      if ((snapped.snappedX && !_remoteSnapX) ||
+          (snapped.snappedY && !_remoteSnapY)) {
+        V3HapticsBridge.trigger('light_tap');
+      }
+      setState(() {
+        _remoteSnapX = snapped.snappedX;
+        _remoteSnapY = snapped.snappedY;
+        _config = isLeft
+            ? _config.copyWith(
+                leftOffsetX: snapped.offset.dx,
+                leftOffsetY: snapped.offset.dy,
+              )
+            : _config.copyWith(
+                rightOffsetX: snapped.offset.dx,
+                rightOffsetY: snapped.offset.dy,
+              );
+      });
+    }
+
+    void endRemoteDrag() {
+      setState(() {
+        _remoteDraggingLeft = false;
+        _remoteDraggingRight = false;
+        _remoteSnapX = false;
+        _remoteSnapY = false;
+      });
+    }
+
     Widget buildDraggableHalf({
       required int slotIndex,
       required PhotoItem photo,
       required double offsetX,
       required double offsetY,
       required bool isLeft,
-      required void Function(Offset nextOffset, bool snapX, bool snapY)
-      onUpdate,
+      required double scaleFactor,
     }) {
-      final bool draggingThis =
-          isLeft ? _remoteDraggingLeft : _remoteDraggingRight;
       return GestureDetector(
+        behavior: HitTestBehavior.opaque,
         onPanStart: (_) {
           setState(() {
-            if (isLeft) {
-              _remoteDraggingLeft = true;
-            } else {
-              _remoteDraggingRight = true;
-            }
+            _remoteDraggingLeft = isLeft;
+            _remoteDraggingRight = !isLeft;
           });
         },
-        onPanUpdate: (details) {
-          final snapped = CollageSlotTransform.applyMagneticSnap(
-            Offset(offsetX + details.delta.dx, offsetY + details.delta.dy),
-            maxOffset: 60.0,
-          );
-          if ((snapped.snappedX && !_remoteSnapX) ||
-              (snapped.snappedY && !_remoteSnapY)) {
-            V3HapticsBridge.trigger('light_tap');
-          }
-          onUpdate(snapped.offset, snapped.snappedX, snapped.snappedY);
-        },
-        onPanEnd: (_) {
-          setState(() {
-            _remoteDraggingLeft = false;
-            _remoteDraggingRight = false;
-            _remoteSnapX = false;
-            _remoteSnapY = false;
-          });
-        },
-        onPanCancel: () {
-          setState(() {
-            _remoteDraggingLeft = false;
-            _remoteDraggingRight = false;
-            _remoteSnapX = false;
-            _remoteSnapY = false;
-          });
-        },
-        child: ClipRect(
-          child: Stack(
-            fit: StackFit.expand,
-            children: <Widget>[
-              Transform.translate(
-                offset: Offset(offsetX, offsetY),
-                child: Image(
-                  image: PhotoImageProviders.stillForTier(
-                    photo.assetPath,
-                    tier: PhotoDecodeTier.fullHero,
-                    logicalScreenWidth: screenWidth * 0.6,
-                    devicePixelRatio: dpr,
-                    isAnimated: photo.isAnimatedImage,
-                  ),
-                  fit: BoxFit.cover,
-                  alignment: photo.smartAlignment,
-                  width: double.infinity,
-                  height: double.infinity,
-                  gaplessPlayback: true,
-                  errorBuilder: (_, _, _) => ColoredBox(
-                    color: theme.surfaceSecondary,
-                  ),
-                ),
-              ),
-              if (draggingThis && _remoteSnapX)
-                IgnorePointer(
-                  child: Center(
-                    child: Container(
-                      key: ValueKey<String>('collage_remote_snap_v_$slotIndex'),
-                      width: 0.9,
-                      color: theme.accent.withValues(alpha: 0.85),
-                    ),
-                  ),
-                ),
-              if (draggingThis && _remoteSnapY)
-                IgnorePointer(
-                  child: Center(
-                    child: Container(
-                      key: ValueKey<String>('collage_remote_snap_h_$slotIndex'),
-                      height: 0.9,
-                      color: theme.accent.withValues(alpha: 0.85),
-                    ),
-                  ),
-                ),
-            ],
-          ),
+        onPanUpdate: (details) => handleRemotePanDelta(
+          isLeft: isLeft,
+          delta: details.delta,
+          scaleFactor: scaleFactor,
+        ),
+        onPanEnd: (_) => endRemoteDrag(),
+        onPanCancel: endRemoteDrag,
+        child: buildPhotoPlane(
+          slotIndex: slotIndex,
+          photo: photo,
+          offsetX: offsetX,
+          offsetY: offsetY,
+          isLeft: isLeft,
+          scaleFactor: scaleFactor,
         ),
       );
     }
 
-    return OpticalSurfaceCard(
+    final List<String> pairDates = <String>[
+      left.photo.dateLabel.trim(),
+      right.photo.dateLabel.trim(),
+    ].where((s) => s.isNotEmpty).toList(growable: false);
+    final String pairDateText = pairDates.join('  ×  ');
+
+    return Container(
       key: const Key('collage_canvas_remote_composite'),
-      theme: theme,
       color: theme.paperFrameBg,
-      borderRadius: 18,
       padding: const EdgeInsets.fromLTRB(14, 14, 14, 16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1816,110 +2236,103 @@ class _EditorialCollageStudioPageState
             borderRadius: BorderRadius.circular(12),
             child: AspectRatio(
               aspectRatio: 1.08,
-              child: isFeather
-                  ? Stack(
-                      fit: StackFit.expand,
-                      children: <Widget>[
-                        Positioned.fill(
-                          child: buildDraggableHalf(
-                            slotIndex: 0,
-                            photo: left.photo,
-                            offsetX: _config.leftOffsetX,
-                            offsetY: _config.leftOffsetY,
-                            isLeft: true,
-                            onUpdate: (nextOffset, snapX, snapY) {
-                              setState(() {
-                                _remoteSnapX = snapX;
-                                _remoteSnapY = snapY;
-                                _config = _config.copyWith(
-                                  leftOffsetX: nextOffset.dx,
-                                  leftOffsetY: nextOffset.dy,
-                                );
-                              });
-                            },
-                          ),
-                        ),
-                        Positioned.fill(
-                          child: ShaderMask(
-                            blendMode: BlendMode.dstIn,
-                            shaderCallback: (rect) {
-                              return LinearGradient(
-                                begin: Alignment.centerLeft,
-                                end: Alignment.centerRight,
-                                stops: <double>[
-                                  (0.5 - featherHalf).clamp(0.05, 0.48),
-                                  (0.5 + featherHalf).clamp(0.52, 0.95),
-                                ],
-                                colors: const <Color>[
-                                  Colors.transparent,
-                                  Colors.white,
-                                ],
-                              ).createShader(rect);
-                            },
-                            child: buildDraggableHalf(
-                              slotIndex: 1,
-                              photo: right.photo,
-                              offsetX: _config.rightOffsetX,
-                              offsetY: _config.rightOffsetY,
-                              isLeft: false,
-                              onUpdate: (nextOffset, snapX, snapY) {
-                                setState(() {
-                                  _remoteSnapX = snapX;
-                                  _remoteSnapY = snapY;
-                                  _config = _config.copyWith(
-                                    rightOffsetX: nextOffset.dx,
-                                    rightOffsetY: nextOffset.dy,
-                                  );
-                                });
-                              },
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final double halfW = constraints.maxWidth * 0.5;
+                  final double scaleFactor = (halfW / 180.0).clamp(0.45, 2.2);
+                  if (isFeather) {
+                    // 顶层单一手势分发：左半按住拖左图，右半按住拖右图，根治右图拦截手势导致左图拖不动的 Bug
+                    return GestureDetector(
+                      key: const Key('collage_feather_pan_surface'),
+                      behavior: HitTestBehavior.opaque,
+                      onPanStart: (details) {
+                        final bool hitLeft =
+                            details.localPosition.dx < halfW;
+                        setState(() {
+                          _remoteDraggingLeft = hitLeft;
+                          _remoteDraggingRight = !hitLeft;
+                        });
+                      },
+                      onPanUpdate: (details) {
+                        handleRemotePanDelta(
+                          isLeft: _remoteDraggingLeft,
+                          delta: details.delta,
+                          scaleFactor: scaleFactor,
+                        );
+                      },
+                      onPanEnd: (_) => endRemoteDrag(),
+                      onPanCancel: endRemoteDrag,
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: <Widget>[
+                          Positioned.fill(
+                            child: buildPhotoPlane(
+                              slotIndex: 0,
+                              photo: left.photo,
+                              offsetX: _config.leftOffsetX,
+                              offsetY: _config.leftOffsetY,
+                              isLeft: true,
+                              scaleFactor: scaleFactor,
                             ),
                           ),
-                        ),
-                      ],
-                    )
-                  : Row(
-                      children: <Widget>[
-                        Expanded(
-                          child: buildDraggableHalf(
-                            slotIndex: 0,
-                            photo: left.photo,
-                            offsetX: _config.leftOffsetX,
-                            offsetY: _config.leftOffsetY,
-                            isLeft: true,
-                            onUpdate: (nextOffset, snapX, snapY) {
-                              setState(() {
-                                _remoteSnapX = snapX;
-                                _remoteSnapY = snapY;
-                                _config = _config.copyWith(
-                                  leftOffsetX: nextOffset.dx,
-                                  leftOffsetY: nextOffset.dy,
-                                );
-                              });
-                            },
+                          Positioned.fill(
+                            child: ShaderMask(
+                              blendMode: BlendMode.dstIn,
+                              shaderCallback: (rect) {
+                                return LinearGradient(
+                                  begin: Alignment.centerLeft,
+                                  end: Alignment.centerRight,
+                                  stops: <double>[
+                                    (0.5 - featherHalf).clamp(0.05, 0.48),
+                                    (0.5 + featherHalf).clamp(0.52, 0.95),
+                                  ],
+                                  colors: const <Color>[
+                                    Colors.transparent,
+                                    Colors.white,
+                                  ],
+                                ).createShader(rect);
+                              },
+                              child: buildPhotoPlane(
+                                slotIndex: 1,
+                                photo: right.photo,
+                                offsetX: _config.rightOffsetX,
+                                offsetY: _config.rightOffsetY,
+                                isLeft: false,
+                                scaleFactor: scaleFactor,
+                              ),
+                            ),
                           ),
+                        ],
+                      ),
+                    );
+                  }
+                  return Row(
+                    children: <Widget>[
+                      Expanded(
+                        child: buildDraggableHalf(
+                          slotIndex: 0,
+                          photo: left.photo,
+                          offsetX: _config.leftOffsetX,
+                          offsetY: _config.leftOffsetY,
+                          isLeft: true,
+                          scaleFactor: scaleFactor,
                         ),
-                        Container(width: 1.5, color: theme.paperFrameBg),
-                        Expanded(
-                          child: buildDraggableHalf(
-                            slotIndex: 1,
-                            photo: right.photo,
-                            offsetX: _config.rightOffsetX,
-                            offsetY: _config.rightOffsetY,
-                            isLeft: false,
-                            onUpdate: (nextOffset, snapX, snapY) {
-                              setState(() {
-                                _remoteSnapX = snapX;
-                                _remoteSnapY = snapY;
-                                _config = _config.copyWith(
-                                  rightOffsetX: nextOffset.dx,
-                                  rightOffsetY: nextOffset.dy,
-                                );
-                              });
-                            },
-                          ),
+                      ),
+                      Container(width: 1.5, color: theme.paperFrameBg),
+                      Expanded(
+                        child: buildDraggableHalf(
+                          slotIndex: 1,
+                          photo: right.photo,
+                          offsetX: _config.rightOffsetX,
+                          offsetY: _config.rightOffsetY,
+                          isLeft: false,
+                          scaleFactor: scaleFactor,
                         ),
-                      ],
-                    ),
+                      ),
+                    ],
+                  );
+                },
+              ),
             ),
           ),
           if (_config.showWatermark) ...<Widget>[
@@ -1940,19 +2353,21 @@ class _EditorialCollageStudioPageState
                     ),
                   ),
                 ),
-                const SizedBox(width: 8),
-                Flexible(
-                  child: Text(
-                    '${left.photo.dateLabel}  ×  ${right.photo.dateLabel}',
-                    maxLines: 1,
-                    textAlign: TextAlign.right,
-                    overflow: TextOverflow.ellipsis,
-                    style: ThemeTypography.metaStyle(
-                      color: theme.textSecondary,
-                      fontSize: 10.5,
-                    ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+                if (pairDateText.isNotEmpty) ...<Widget>[
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      pairDateText,
+                      maxLines: 1,
+                      textAlign: TextAlign.right,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.metaStyle(
+                        color: theme.textSecondary,
+                        fontSize: 10.5,
+                      ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+                    ),
                   ),
-                ),
+                ],
               ],
             ),
           ],
@@ -2041,6 +2456,7 @@ class _InteractiveCollageSlotState extends State<_InteractiveCollageSlot> {
         logicalScreenWidth: widget.screenWidth,
         devicePixelRatio: widget.dpr,
         isAnimated: photo.isAnimatedImage,
+        sha256: photo.sha256,
       ),
       fit: BoxFit.cover,
       alignment: photo.smartAlignment,
@@ -2055,141 +2471,160 @@ class _InteractiveCollageSlotState extends State<_InteractiveCollageSlot> {
       ),
     );
 
-    final Widget transformedContent = ClipRRect(
-      borderRadius: BorderRadius.circular(widget.radius),
-      child: Stack(
-        fit: StackFit.expand,
-        children: <Widget>[
-          Transform.translate(
-            offset: transform.offset,
-            child: Transform.scale(
-              scale: transform.scale,
-              child: imageWidget,
-            ),
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final double refSide = math
+            .min(
+              constraints.maxWidth.isFinite ? constraints.maxWidth : 240.0,
+              constraints.maxHeight.isFinite ? constraints.maxHeight : 240.0,
+            )
+            .clamp(80.0, 600.0);
+        final double scaleFactor = (refSide / 240.0).clamp(0.4, 2.5);
+
+        final Widget transformedContent = ClipRRect(
+          borderRadius: BorderRadius.circular(widget.radius),
+          child: Stack(
+            fit: StackFit.expand,
+            children: <Widget>[
+              Transform.translate(
+                offset: Offset(
+                  transform.offset.dx * scaleFactor,
+                  transform.offset.dy * scaleFactor,
+                ),
+                child: Transform.scale(
+                  scale: transform.scale,
+                  child: imageWidget,
+                ),
+              ),
+              if (!widget.exporting && _isInteracting && _snappedX)
+                IgnorePointer(
+                  child: Center(
+                    child: Container(
+                      key: ValueKey<String>(
+                        'collage_snap_guide_v_${widget.slotIndex}',
+                      ),
+                      width: 0.9,
+                      color: theme.accent.withValues(alpha: 0.9),
+                    ),
+                  ),
+                ),
+              if (!widget.exporting && _isInteracting && _snappedY)
+                IgnorePointer(
+                  child: Center(
+                    child: Container(
+                      key: ValueKey<String>(
+                        'collage_snap_guide_h_${widget.slotIndex}',
+                      ),
+                      height: 0.9,
+                      color: theme.accent.withValues(alpha: 0.9),
+                    ),
+                  ),
+                ),
+            ],
           ),
-          if (!widget.exporting && _isInteracting && _snappedX)
-            IgnorePointer(
-              child: Center(
-                child: Container(
-                  key: ValueKey<String>(
-                    'collage_snap_guide_v_${widget.slotIndex}',
+        );
+
+        if (widget.exporting) {
+          return transformedContent;
+        }
+
+        return DragTarget<int>(
+          onWillAcceptWithDetails: (details) => details.data != widget.slotIndex,
+          onAcceptWithDetails: (details) => widget.onSwapWithSlot(details.data),
+          builder: (context, candidateData, rejectedData) {
+            final bool isDropHovering = candidateData.isNotEmpty;
+            return LongPressDraggable<int>(
+              data: widget.slotIndex,
+              delay: const Duration(milliseconds: 360),
+              onDragStarted: () {
+                V3HapticsBridge.trigger('light_tap');
+              },
+              feedback: Material(
+                type: MaterialType.transparency,
+                child: Opacity(
+                  opacity: 0.88,
+                  child: Container(
+                    width: 96,
+                    height: 96,
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: theme.accent, width: 1.8),
+                      boxShadow: theme.opticalCardShadows(elevation: 1.4),
+                    ),
+                    clipBehavior: Clip.antiAlias,
+                    child: imageWidget,
                   ),
-                  width: 0.9,
-                  color: theme.accent.withValues(alpha: 0.9),
                 ),
               ),
-            ),
-          if (!widget.exporting && _isInteracting && _snappedY)
-            IgnorePointer(
-              child: Center(
-                child: Container(
-                  key: ValueKey<String>(
-                    'collage_snap_guide_h_${widget.slotIndex}',
+              childWhenDragging: Opacity(
+                opacity: 0.42,
+                child: transformedContent,
+              ),
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onDoubleTap: () {
+                  if (!transform.isIdentity) {
+                    V3HapticsBridge.trigger('light_tap');
+                    widget.onTransformChanged(CollageSlotTransform.identity);
+                  }
+                },
+                onScaleStart: (details) {
+                  _startScale = transform.scale;
+                  _startOffset = transform.offset;
+                  _startFocal = details.localFocalPoint;
+                  setState(() => _isInteracting = true);
+                },
+                onScaleUpdate: (details) {
+                  final double nextScale = (_startScale * details.scale).clamp(
+                    CollageSlotTransform.minScale,
+                    CollageSlotTransform.maxScale,
+                  );
+                  final double maxPan = 48.0 + (nextScale - 1.0) * 60.0;
+                  final Offset deltaNormalized =
+                      (details.localFocalPoint - _startFocal) / scaleFactor;
+                  final Offset rawOffset = _startOffset + deltaNormalized;
+                  final snapped = CollageSlotTransform.applyMagneticSnap(
+                    rawOffset,
+                    maxOffset: maxPan,
+                  );
+                  if ((snapped.snappedX && !_snappedX) ||
+                      (snapped.snappedY && !_snappedY)) {
+                    V3HapticsBridge.trigger('light_tap');
+                  }
+                  setState(() {
+                    _snappedX = snapped.snappedX;
+                    _snappedY = snapped.snappedY;
+                  });
+                  widget.onTransformChanged(
+                    CollageSlotTransform(
+                      scale: nextScale,
+                      offset: snapped.offset,
+                    ),
+                  );
+                },
+                onScaleEnd: (_) {
+                  setState(() {
+                    _isInteracting = false;
+                    _snappedX = false;
+                    _snappedY = false;
+                  });
+                },
+                child: AnimatedContainer(
+                  duration: AppMotion.reduceMotionOf(context)
+                      ? Duration.zero
+                      : AppMotion.quickSwitch,
+                  curve: AppMotion.switchCurve,
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(widget.radius),
+                    border: isDropHovering
+                        ? Border.all(color: theme.accent, width: 2.0)
+                        : null,
                   ),
-                  height: 0.9,
-                  color: theme.accent.withValues(alpha: 0.9),
+                  child: transformedContent,
                 ),
               ),
-            ),
-        ],
-      ),
-    );
-
-    if (widget.exporting) {
-      return transformedContent;
-    }
-
-    return DragTarget<int>(
-      onWillAcceptWithDetails: (details) => details.data != widget.slotIndex,
-      onAcceptWithDetails: (details) => widget.onSwapWithSlot(details.data),
-      builder: (context, candidateData, rejectedData) {
-        final bool isDropHovering = candidateData.isNotEmpty;
-        return LongPressDraggable<int>(
-          data: widget.slotIndex,
-          delay: const Duration(milliseconds: 360),
-          onDragStarted: () {
-            V3HapticsBridge.trigger('light_tap');
+            );
           },
-          feedback: Material(
-            type: MaterialType.transparency,
-            child: Opacity(
-              opacity: 0.88,
-              child: Container(
-                width: 96,
-                height: 96,
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: theme.accent, width: 1.8),
-                  boxShadow: theme.opticalCardShadows(elevation: 1.4),
-                ),
-                clipBehavior: Clip.antiAlias,
-                child: imageWidget,
-              ),
-            ),
-          ),
-          childWhenDragging: Opacity(
-            opacity: 0.42,
-            child: transformedContent,
-          ),
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onDoubleTap: () {
-              if (!transform.isIdentity) {
-                V3HapticsBridge.trigger('light_tap');
-                widget.onTransformChanged(CollageSlotTransform.identity);
-              }
-            },
-            onScaleStart: (details) {
-              _startScale = transform.scale;
-              _startOffset = transform.offset;
-              _startFocal = details.localFocalPoint;
-              setState(() => _isInteracting = true);
-            },
-            onScaleUpdate: (details) {
-              final double nextScale = (_startScale * details.scale).clamp(
-                CollageSlotTransform.minScale,
-                CollageSlotTransform.maxScale,
-              );
-              final double maxPan = 48.0 + (nextScale - 1.0) * 60.0;
-              final Offset rawOffset =
-                  _startOffset + (details.localFocalPoint - _startFocal);
-              final snapped = CollageSlotTransform.applyMagneticSnap(
-                rawOffset,
-                maxOffset: maxPan,
-              );
-              if ((snapped.snappedX && !_snappedX) ||
-                  (snapped.snappedY && !_snappedY)) {
-                V3HapticsBridge.trigger('light_tap');
-              }
-              setState(() {
-                _snappedX = snapped.snappedX;
-                _snappedY = snapped.snappedY;
-              });
-              widget.onTransformChanged(
-                CollageSlotTransform(scale: nextScale, offset: snapped.offset),
-              );
-            },
-            onScaleEnd: (_) {
-              setState(() {
-                _isInteracting = false;
-                _snappedX = false;
-                _snappedY = false;
-              });
-            },
-            child: AnimatedContainer(
-              duration: AppMotion.reduceMotionOf(context)
-                  ? Duration.zero
-                  : AppMotion.quickSwitch,
-              curve: AppMotion.switchCurve,
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(widget.radius),
-                border: isDropHovering
-                    ? Border.all(color: theme.accent, width: 2.0)
-                    : null,
-              ),
-              child: transformedContent,
-            ),
-          ),
         );
       },
     );
@@ -2219,43 +2654,50 @@ class _ExportActionButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final bg = primary ? theme.controlActiveBg : theme.cardSurfaceBg;
     final fg = primary ? theme.controlActiveFg : theme.textPrimary;
-    return Opacity(
-      opacity: disabled ? 0.45 : 1.0,
-      child: SpringPressable(
-        key: buttonKey,
-        onTap: disabled ? () {} : onTap,
-        borderRadius: 999,
-        rippleColor: theme.accent,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(999),
-            color: bg,
-            border: primary
-                ? null
-                : Border.all(
-                    color: theme.cardBorderColor,
-                    width: theme.cardBorderWidth,
+    return Semantics(
+      button: true,
+      enabled: !disabled,
+      label: label,
+      child: Opacity(
+        opacity: disabled ? 0.45 : 1.0,
+        child: SpringPressable(
+          key: buttonKey,
+          onTap: disabled ? null : onTap,
+          borderRadius: 999,
+          rippleColor: theme.accent,
+          child: Container(
+            constraints: const BoxConstraints(minHeight: 44),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(999),
+              color: bg,
+              border: primary
+                  ? null
+                  : Border.all(
+                      color: theme.cardBorderColor,
+                      width: theme.cardBorderWidth,
+                    ),
+            ),
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Icon(icon, size: 15, color: fg),
+                  const SizedBox(width: 5),
+                  Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.metaStyle(
+                      color: fg,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
-          ),
-          child: FittedBox(
-            fit: BoxFit.scaleDown,
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                Icon(icon, size: 15, color: fg),
-                const SizedBox(width: 5),
-                Text(
-                  label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ThemeTypography.metaStyle(
-                    color: fg,
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
@@ -2400,7 +2842,11 @@ class _CollageTextEditorSheetState extends State<_CollageTextEditorSheet> {
                   children: <Widget>[
                     Expanded(
                       child: TextButton(
-                        onPressed: () => Navigator.of(context).pop(),
+                        onPressed: () {
+                          if (ModalRoute.of(context)?.isCurrent == true) {
+                            Navigator.of(context).pop();
+                          }
+                        },
                         child: Text(
                           '取消',
                           style: TextStyle(color: theme.textSecondary),
@@ -2412,6 +2858,7 @@ class _CollageTextEditorSheetState extends State<_CollageTextEditorSheet> {
                       child: SpringPressable(
                         key: const Key('collage_text_apply_btn'),
                         onTap: () {
+                          if (ModalRoute.of(context)?.isCurrent != true) return;
                           Navigator.of(context).pop(
                             widget.initialConfig.copyWith(
                               title: _titleCtrl.text.trim(),
@@ -2529,9 +2976,14 @@ class _PublicLibraryPhotoPickerSheetState
             const <LibraryPhotoEntry>[]);
 
     final canConfirm = _picked.length >= widget.minCount;
+    final double maxSheetH = math.max(
+      180.0,
+      math.min(560.0, screenSize.height * 0.72),
+    );
+    final double sheetH = (screenSize.height * 0.66).clamp(180.0, maxSheetH);
 
     return SizedBox(
-      height: (screenSize.height * 0.68).clamp(280.0, 560.0),
+      height: sheetH,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
@@ -2550,32 +3002,43 @@ class _PublicLibraryPhotoPickerSheetState
                       ),
                     ),
                     const SizedBox(width: 8),
-                    SpringPressable(
-                      key: const Key('collage_picker_confirm_btn'),
-                      onTap: canConfirm
-                          ? () => Navigator.of(context).pop(_picked)
-                          : () {},
-                      borderRadius: 999,
-                      rippleColor: theme.accent,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 14,
-                          vertical: 6.5,
-                        ),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(999),
-                          color: canConfirm
-                              ? theme.controlActiveBg
-                              : theme.surfaceSecondary,
-                        ),
-                        child: Text(
-                          '确定',
-                          style: ThemeTypography.metaStyle(
+                    Semantics(
+                      button: true,
+                      enabled: canConfirm,
+                      label: '确定',
+                      child: SpringPressable(
+                        key: const Key('collage_picker_confirm_btn'),
+                        onTap: canConfirm
+                            ? () {
+                                if (ModalRoute.of(context)?.isCurrent == true) {
+                                  Navigator.of(context).pop(_picked);
+                                }
+                              }
+                            : null,
+                        borderRadius: 999,
+                        rippleColor: theme.accent,
+                        child: Container(
+                          constraints: const BoxConstraints(minHeight: 40),
+                          alignment: Alignment.center,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 8,
+                          ),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
                             color: canConfirm
-                                ? theme.controlActiveFg
-                                : theme.textSecondary,
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w600,
+                                ? theme.controlActiveBg
+                                : theme.surfaceSecondary,
+                          ),
+                          child: Text(
+                            '确定',
+                            style: ThemeTypography.metaStyle(
+                              color: canConfirm
+                                  ? theme.controlActiveFg
+                                  : theme.textSecondary,
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                            ),
                           ),
                         ),
                       ),
@@ -2642,6 +3105,7 @@ class _PublicLibraryPhotoPickerSheetState
                                   logicalScreenWidth: screenSize.width / 3,
                                   devicePixelRatio: dpr,
                                   isAnimated: entry.photo.isAnimatedImage,
+                                  sha256: entry.photo.sha256,
                                 ),
                                 fit: BoxFit.cover,
                                 gaplessPlayback: true,

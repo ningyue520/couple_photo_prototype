@@ -1,6 +1,6 @@
+import 'dart:async';
 import 'dart:collection';
 import 'dart:math' as math;
-import 'dart:ui';
 
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
@@ -8,8 +8,10 @@ import 'package:material_ui/material_ui.dart';
 import '../../../models/album_model.dart';
 import '../../../services/album_library_store.dart';
 import '../../../services/haptics_service.dart';
+import '../../../services/sound_service.dart';
 import '../../../theme/app_motion.dart';
 import '../../../theme/app_theme.dart';
+import '../../../theme/app_window_spec.dart';
 import '../../../theme/gallery_theme_pack.dart';
 import '../../../theme/theme_typography.dart';
 import '../../../utils/image_providers.dart';
@@ -160,6 +162,7 @@ class DeskHomeCategoryPage extends StatefulWidget {
     this.onBrowseCategoryPhotos,
     this.onHighlightNewConsumed,
     this.scrollToTopSignal,
+    this.cardSoundEnabled = true,
   });
 
   final String category;
@@ -197,6 +200,7 @@ class DeskHomeCategoryPage extends StatefulWidget {
   final ValueChanged<List<LibraryPhotoEntry>>? onBrowseCategoryPhotos;
   final VoidCallback? onHighlightNewConsumed;
   final ValueListenable<int>? scrollToTopSignal;
+  final bool cardSoundEnabled;
 
   @override
   State<DeskHomeCategoryPage> createState() => _DeskHomeCategoryPageState();
@@ -207,10 +211,21 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
   final ValueNotifier<String?> _focusedAlbumId = ValueNotifier<String?>(null);
   final ValueNotifier<int> _deckGlintEpoch = ValueNotifier<int>(0);
   final ValueNotifier<bool> _mainFrameInView = ValueNotifier<bool>(true);
+  late final Listenable _mainFrameListenable;
+  late final Listenable _landscapeMainFrameListenable;
 
   @override
   void initState() {
     super.initState();
+    _mainFrameListenable = Listenable.merge(<Listenable>[
+      _focusedAlbumId,
+      _deckGlintEpoch,
+      _mainFrameInView,
+    ]);
+    _landscapeMainFrameListenable = Listenable.merge(<Listenable>[
+      _focusedAlbumId,
+      _deckGlintEpoch,
+    ]);
     _syncFocusedAlbum(previousRecentId: null);
     widget.scrollToTopSignal?.addListener(_onScrollToTopRequested);
   }
@@ -391,23 +406,79 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
     final screenWidth = screenSize.width;
     final screenHeight = screenSize.height;
     final dpr = MediaQuery.devicePixelRatioOf(context);
+    final AppWindowSpec windowSpec = AppWindowSpec.of(context);
+
+    // V11.0 平板横屏重构为左桌台 40% 固定驻留 + 右相册墙 60% 独立流畅滚动双栏舞台
+    if (windowSpec.useTwoPaneHome && albums.isNotEmpty) {
+      return isAllCategory
+          ? _buildTabletLandscapeAllDualPane(
+              context: context,
+              albums: albums,
+              theme: theme,
+              windowSpec: windowSpec,
+              dpr: dpr,
+            )
+          : _buildTabletLandscapeSubcategoryDualPane(
+              context: context,
+              albums: albums,
+              theme: theme,
+              windowSpec: windowSpec,
+              dpr: dpr,
+            );
+    }
+
     final bool isWide = screenWidth >= 520;
-    final bool isCompactHeight = screenHeight <= 620;
-    final double hPad = isWide ? 24.0 : (screenWidth <= 340 ? 16.0 : 20.0);
+    final bool isCompactHeight = windowSpec.isCompactHeight || screenHeight <= 620;
+    final double hPad = windowSpec.isTabletDevice
+        ? windowSpec.horizontalPadding
+        : (windowSpec.isPhoneLandscape
+              ? 20.0
+              : (isWide ? 24.0 : (screenWidth <= 340 ? 16.0 : 20.0)));
     final double sectionGap = isCompactHeight ? 1.0 : 10.0;
-    final bool isTabletWide = screenWidth >= 600.0;
-    final double maxStageWidth = isTabletWide
-        ? math.min(screenWidth - 48.0, 920.0)
-        : (isWide ? 540.0 : double.infinity);
+    final bool isTabletPortrait =
+        windowSpec.isTabletDevice && !windowSpec.useLeftNavRail;
+    final bool isPhoneLandscape = windowSpec.isPhoneLandscape;
+    final double maxStageWidth = isTabletPortrait
+        ? windowSpec.contentMaxWidth
+        : (isPhoneLandscape
+              ? 560.0
+              : (screenWidth >= 600.0
+                    ? math.min(screenWidth - 48.0, 920.0)
+                    : (isWide ? 540.0 : double.infinity)));
 
     Widget constrainStage(Widget child) {
-      if (!isWide) return child;
+      if (!isWide && !isPhoneLandscape) return child;
       return Center(
         child: ConstrainedBox(
           constraints: BoxConstraints(maxWidth: maxStageWidth),
           child: child,
         ),
       );
+    }
+
+    // 平板竖屏主相框与下方把玩小物行居中限宽 620dp，手机横屏限宽 560dp 防主相框切半，手机竖屏 100% 保持原样。
+    Widget constrainMainFrameStage(Widget child, {Key? boundsKey}) {
+      if (isTabletPortrait) {
+        return Center(
+          child: ConstrainedBox(
+            key: boundsKey,
+            constraints: const BoxConstraints(
+              maxWidth: AppWindowSpec.tabletPortraitMainFrameMaxWidth,
+            ),
+            child: child,
+          ),
+        );
+      }
+      if (isPhoneLandscape) {
+        return Center(
+          child: ConstrainedBox(
+            key: boundsKey,
+            constraints: const BoxConstraints(maxWidth: 560.0),
+            child: child,
+          ),
+        );
+      }
+      return constrainStage(child);
     }
 
     return NotificationListener<ScrollUpdateNotification>(
@@ -429,6 +500,7 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
       child: CustomScrollView(
         key: PageStorageKey<String>('cat_scroll_${widget.category}'),
         controller: _scrollController,
+        scrollCacheExtent: windowSpec.scrollCacheExtentSpec,
         physics: const BouncingScrollPhysics(
           parent: AlwaysScrollableScrollPhysics(),
         ),
@@ -463,6 +535,7 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
                       theme: theme,
                       screenWidth: screenWidth,
                       dpr: dpr,
+                      cardSoundEnabled: widget.cardSoundEnabled,
                       nearestAnniversary: widget.category == '纪念日'
                           ? widget.nearestAnniversary
                           : null,
@@ -479,7 +552,7 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
                   ),
                 ),
               ),
-              // 下半区：2 列精装分册网格 + 末尾虚线新建卡位
+              // 下半区：2–3 列精装分册网格 + 末尾虚线新建卡位
               _DeskSubcategoryAlbumsGridSliver(
                 category: widget.category,
                 albums: albums,
@@ -517,7 +590,7 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
                 theme: theme,
                 safeBottom: widget.safeBottom,
                 onCreateAlbum: widget.onCreateAlbum,
-                customBody: constrainStage(
+                customBody: constrainMainFrameStage(
                   DeskEmptyGalleryStage(
                     category: widget.category,
                     theme: theme,
@@ -548,7 +621,7 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
             // V8.0-M4：彻底移除首页顶部「动态瞬间」大横条；平时 0 遮挡顶格呈现主画报大相框，仅在真实往年今日显示回忆胶囊
             if (widget.capsuleWidget != null)
               SliverToBoxAdapter(
-                child: constrainStage(
+                child: constrainMainFrameStage(
                   Padding(
                     padding: EdgeInsets.fromLTRB(hPad, 0, hPad, sectionGap),
                     child: widget.capsuleWidget!,
@@ -558,15 +631,11 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
 
             // 1. 中央立体装裱「桌立主相框」（局部订阅焦点变化 + 实体相纸微光）
             SliverToBoxAdapter(
-              child: constrainStage(
+              child: constrainMainFrameStage(
                 Padding(
                   padding: EdgeInsets.fromLTRB(hPad, 0, hPad, sectionGap),
                   child: AnimatedBuilder(
-                    animation: Listenable.merge(<Listenable>[
-                      _focusedAlbumId,
-                      _deckGlintEpoch,
-                      _mainFrameInView,
-                    ]),
+                    animation: _mainFrameListenable,
                     builder: (context, _) {
                       final focusIdx =
                           _resolveSafeFocusIndex(albums, _focusedAlbumId.value);
@@ -580,7 +649,9 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
                         album: focusedAlbum,
                         albumTheme: focusedTheme,
                         pageTheme: theme,
-                        screenWidth: screenWidth,
+                        screenWidth: isTabletPortrait
+                            ? AppWindowSpec.tabletPortraitMainFrameMaxWidth
+                            : (isPhoneLandscape ? 560.0 : screenWidth),
                         dpr: dpr,
                         tilt: widget.tilt,
                         highlightNew:
@@ -592,6 +663,9 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
                         deckIndex: focusIdx,
                         deckTotal: albums.length,
                         compactHeight: isCompactHeight,
+                        coverAspectRatioOverride: isPhoneLandscape
+                            ? 2.55
+                            : null,
                         onOpenAlbum: () => widget.onOpenAlbum(focusedAlbum),
                         onLongPress: () => widget.onLongPressAlbum(
                           focusedAlbum,
@@ -601,12 +675,13 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
                     },
                   ),
                 ),
+                boundsKey: const Key('desk_tablet_portrait_main_frame_bounds'),
               ),
             ),
 
             // 2. 桌面下半区「双把玩小物」：左 3D 可抽拉相纸叠 + 右方案 2 轻日历徽章分栏卡
             SliverToBoxAdapter(
-              child: constrainStage(
+              child: constrainMainFrameStage(
                 Padding(
                   padding: EdgeInsets.fromLTRB(hPad, 0, hPad, sectionGap),
                   child: ValueListenableBuilder<String?>(
@@ -638,6 +713,7 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
                         screenWidth: screenWidth,
                         dpr: dpr,
                         compactHeight: isCompactHeight,
+                        soundEnabled: widget.cardSoundEnabled,
                         memoCardChild: memoCardChild!,
                         onFocusChanged: _selectFocusedIndex,
                         onOpenAlbum: widget.onOpenAlbum,
@@ -674,6 +750,477 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
           ],
         ],
       ),
+    );
+  }
+
+  /// V11.0 平板横屏「全部」双栏高定桌面：
+  /// - 左侧 40% 固定驻留：桌立主相框（严格 `<= 52%` 视口高）+ 下方 `01/02` 叠牌与纪念日备忘卡；
+  /// - 右侧 60% 独立流畅滚动：2–3 列精装相册封面墙 + 分类折叠合集抽屉。
+  Widget _buildTabletLandscapeAllDualPane({
+    required BuildContext context,
+    required List<AlbumModel> albums,
+    required AdaptivePhotoTheme theme,
+    required AppWindowSpec windowSpec,
+    required double dpr,
+  }) {
+    final double hPad = windowSpec.horizontalPadding;
+    final double viewportHeight = MediaQuery.sizeOf(context).height;
+    final double maxMainFrameHeight = viewportHeight * 0.52;
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final double availW = constraints.maxWidth;
+        final double availH = constraints.maxHeight;
+        const double columnGap = 24.0;
+        final double innerW = math.max(320.0, availW - hPad * 2 - columnGap);
+        final double leftPaneW = innerW * 0.40;
+        final double rightPaneW = innerW * 0.60;
+        final int rightCols = albums.length <= 2
+            ? 2
+            : windowSpec.deskRightWallColumnsForWidth(rightPaneW);
+        final bool tightLeftHeight = availH < 560.0;
+        // 严格约束主相框总高度 <= 52% 视口高（按实际限幅字号扣除装裱外框、footer 与桌立编号高度，杜绝大字溢出）。
+        final double effectiveMaxFrameH = math.min(
+          maxMainFrameHeight,
+          math.max(196.0, availH - (tightLeftHeight ? 114.0 : 136.0)),
+        );
+        final double clampedLeftTextScale =
+            MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 1.2);
+        final double footerReserve =
+            (tightLeftHeight ? 114.0 : 124.0) +
+            (clampedLeftTextScale - 1.0) * 36.0;
+        final double maxCoverH = math.max(
+          72.0,
+          effectiveMaxFrameH - footerReserve,
+        );
+        final double coverW = math.max(150.0, leftPaneW - 18.0);
+        final double coverAspectRatio = math
+            .max(1.52, coverW / maxCoverH)
+            .clamp(1.52, 4.2);
+
+        final Widget leftDeskPane = MediaQuery.withClampedTextScaling(
+          maxScaleFactor: 1.2,
+          child: Padding(
+            key: const Key('desk_landscape_left_pane'),
+            padding: EdgeInsets.fromLTRB(0, 6, 0, widget.safeBottom + 14),
+            child: SingleChildScrollView(
+              physics: const BouncingScrollPhysics(),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  ConstrainedBox(
+                    constraints: BoxConstraints(maxHeight: effectiveMaxFrameH),
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      alignment: Alignment.topCenter,
+                      child: SizedBox(
+                        width: leftPaneW,
+                        child: AnimatedBuilder(
+                          animation: _landscapeMainFrameListenable,
+                          builder: (context, _) {
+                            final focusIdx = _resolveSafeFocusIndex(
+                              albums,
+                              _focusedAlbumId.value,
+                            );
+                            final focusedAlbum = albums[focusIdx];
+                            final focusedTheme =
+                                AdaptivePhotoTheme.fromAlbumWithPack(
+                                  focusedAlbum,
+                                  themeId: widget.themeId,
+                                  ambientTintEnabled: widget.ambientTintEnabled,
+                                );
+                            return _DeskMainFrameStage(
+                              album: focusedAlbum,
+                              albumTheme: focusedTheme,
+                              pageTheme: theme,
+                              screenWidth: leftPaneW,
+                              dpr: dpr,
+                              tilt: widget.tilt,
+                              highlightNew:
+                                  widget.recentlyAddedAlbumId ==
+                                  focusedAlbum.albumId,
+                              onHighlightNewConsumed:
+                                  widget.onHighlightNewConsumed,
+                              deckChangeEpoch: _deckGlintEpoch.value,
+                              enableTiltGlint: widget.isPageActive,
+                              deckIndex: focusIdx,
+                              deckTotal: albums.length,
+                              compactHeight: tightLeftHeight,
+                              coverAspectRatioOverride: coverAspectRatio,
+                              onOpenAlbum: () =>
+                                  widget.onOpenAlbum(focusedAlbum),
+                              onLongPress: () => widget.onLongPressAlbum(
+                                focusedAlbum,
+                                focusedTheme,
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                    ),
+                  ),
+                  SizedBox(height: tightLeftHeight ? 10 : 14),
+                  ValueListenableBuilder<String?>(
+                    valueListenable: _focusedAlbumId,
+                    child: DeskCalendarMemoCard(
+                      theme: theme,
+                      screenWidth: leftPaneW,
+                      coupleLabel: widget.coupleLabel,
+                      coupleSignature: widget.coupleSignature,
+                      togetherDays: widget.togetherDays,
+                      nextMilestoneSummary: widget.nextMilestoneSummary,
+                      nearestAnniversary: widget.nearestAnniversary,
+                      anniversaryCount: widget.anniversaryCount,
+                      capsule: widget.capsule,
+                      capsuleDismissed: widget.capsuleDismissed,
+                      motionCount: widget.motionEntries.length,
+                      albumCount: albums.length,
+                      compactHeight: tightLeftHeight,
+                      onCoupleProfileTap: widget.onCoupleProfileTap,
+                      onOpenMotionMoments: widget.onOpenMotionMoments,
+                      onCapsuleQuickTap: widget.onCapsuleQuickTap,
+                    ),
+                    builder: (context, focusedId, memoCardChild) {
+                      // 仅 1 本相册时省略多余的 01/01 重复小叠牌，让纪念日卡舒展完整铺满左栏底区。
+                      if (albums.length <= 1) {
+                        return memoCardChild!;
+                      }
+                      final focusIdx = _resolveSafeFocusIndex(
+                        albums,
+                        focusedId,
+                      );
+                      return _DeskInteractivePropsRow(
+                        albums: albums,
+                        focusedIndex: focusIdx,
+                        theme: theme,
+                        screenWidth: leftPaneW,
+                        paneWidth: leftPaneW,
+                        dpr: dpr,
+                        compactHeight: tightLeftHeight,
+                        soundEnabled: widget.cardSoundEnabled,
+                        memoCardChild: memoCardChild!,
+                        onFocusChanged: _selectFocusedIndex,
+                        onOpenAlbum: widget.onOpenAlbum,
+                      );
+                    },
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+
+        final int totalSlots = albums.length + 1;
+        final int wallRowCount = (totalSlots + rightCols - 1) ~/ rightCols;
+        final double wallCardW = math.max(
+          140.0,
+          (rightPaneW - 14.0 * (rightCols - 1)) / rightCols,
+        );
+        final double clampedWallScale =
+            MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 1.35);
+        final double extraTextH = math.max(
+          0.0,
+          (clampedWallScale - 1.0) * 38.0,
+        );
+        final double wallRowH = math.max(
+          186.0,
+          (wallCardW - 15.0) / 1.48 + 82.0 + extraTextH,
+        );
+
+        final Widget rightWallPane = NotificationListener<ScrollUpdateNotification>(
+          onNotification: (notification) {
+            if (notification.metrics.axis == Axis.vertical &&
+                notification.scrollDelta != null) {
+              widget.onScrollDelta(
+                notification.scrollDelta!,
+                notification.metrics.pixels,
+              );
+            }
+            return false;
+          },
+          child: MediaQuery.withClampedTextScaling(
+            maxScaleFactor: 1.35,
+            child: CustomScrollView(
+              key: PageStorageKey<String>('cat_scroll_${widget.category}'),
+              controller: _scrollController,
+            scrollCacheExtent: windowSpec.scrollCacheExtentSpec,
+            physics: const BouncingScrollPhysics(
+              parent: AlwaysScrollableScrollPhysics(),
+            ),
+            slivers: <Widget>[
+              if (widget.capsuleWidget != null)
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(0, 6, 0, 14),
+                    child: widget.capsuleWidget!,
+                  ),
+                ),
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    0,
+                    widget.capsuleWidget != null ? 2 : 6,
+                    0,
+                    12,
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.baseline,
+                    textBaseline: TextBaseline.alphabetic,
+                    children: <Widget>[
+                      Expanded(
+                        child: Text(
+                          '精装相册封面墙',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: ThemeTypography.sectionHeadingStyle(
+                            color: theme.textPrimary,
+                            fontSize: 15.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 9,
+                          vertical: 3,
+                        ),
+                        decoration: BoxDecoration(
+                          color: theme.surfaceSecondary.withValues(
+                            alpha: theme.isLight ? 0.72 : 0.84,
+                          ),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                          '共 ${albums.length} 册',
+                          maxLines: 1,
+                          style: ThemeTypography.monoMetaStyle(
+                            color: theme.textSecondary,
+                            fontSize: 11.5,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              SliverPadding(
+                padding: const EdgeInsets.fromLTRB(0, 0, 0, 6),
+                sliver: SliverList(
+                  delegate: SliverChildBuilderDelegate(
+                    (context, rowIdx) {
+                      final int startIdx = rowIdx * rightCols;
+                      return ValueListenableBuilder<String?>(
+                        valueListenable: _focusedAlbumId,
+                        builder: (context, focusedId, _) {
+                          return Padding(
+                            padding: const EdgeInsets.only(bottom: 14),
+                            child: SizedBox(
+                              height: wallRowH,
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: <Widget>[
+                                  for (int col = 0; col < rightCols; col++) ...<Widget>[
+                                    if (col > 0) const SizedBox(width: 14),
+                                    Expanded(
+                                      child: _buildRightWallSlot(
+                                        slotIdx: startIdx + col,
+                                        albums: albums,
+                                        focusedId: focusedId,
+                                        theme: theme,
+                                        paneWidth: rightPaneW,
+                                        dpr: dpr,
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ),
+                          );
+                        },
+                      );
+                    },
+                    childCount: wallRowCount,
+                  ),
+                ),
+              ),
+              SliverToBoxAdapter(
+                child: SizedBox(height: widget.safeBottom + 28),
+              ),
+            ],
+            ),
+          ),
+        );
+
+        return Padding(
+          padding: EdgeInsets.symmetric(horizontal: hPad),
+          child: Row(
+            key: const Key('desk_tablet_landscape_dual_pane'),
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Expanded(flex: 40, child: leftDeskPane),
+              const SizedBox(width: columnGap),
+              Expanded(
+                flex: 60,
+                child: KeyedSubtree(
+                  key: const Key('desk_landscape_right_pane'),
+                  child: rightWallPane,
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildRightWallSlot({
+    required int slotIdx,
+    required List<AlbumModel> albums,
+    required String? focusedId,
+    required AdaptivePhotoTheme theme,
+    required double paneWidth,
+    required double dpr,
+  }) {
+    if (slotIdx > albums.length) {
+      return const SizedBox.shrink();
+    }
+    if (slotIdx == albums.length) {
+      return _DeskSubcategoryCreateCard(
+        category: '',
+        theme: theme,
+        onTap: widget.onCreateAlbum,
+      );
+    }
+    final album = albums[slotIdx];
+    final albumTheme = AdaptivePhotoTheme.fromAlbumWithPack(
+      album,
+      themeId: widget.themeId,
+      ambientTintEnabled: widget.ambientTintEnabled,
+    );
+    return _DeskSubcategoryAlbumGridCard(
+      album: album,
+      pageTheme: theme,
+      albumTheme: albumTheme,
+      screenWidth: paneWidth,
+      dpr: dpr,
+      highlighted: focusedId == album.albumId,
+      onTap: () => widget.onOpenAlbum(album),
+      onLongPress: () => widget.onLongPressAlbum(album, albumTheme),
+    );
+  }
+
+  /// V11.0 平板横屏子分类双栏高定排布：左 40% 分类总台 + 右 60% 独立滚动精装分册网格。
+  Widget _buildTabletLandscapeSubcategoryDualPane({
+    required BuildContext context,
+    required List<AlbumModel> albums,
+    required AdaptivePhotoTheme theme,
+    required AppWindowSpec windowSpec,
+    required double dpr,
+  }) {
+    final double hPad = windowSpec.horizontalPadding;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        const double columnGap = 24.0;
+        final double innerW = math.max(
+          320.0,
+          constraints.maxWidth - hPad * 2 - columnGap,
+        );
+        final double leftPaneW = innerW * 0.40;
+        final double rightPaneW = innerW * 0.60;
+        final int rightCols = windowSpec.deskRightWallColumnsForWidth(
+          rightPaneW,
+        );
+
+        return Padding(
+          padding: EdgeInsets.symmetric(horizontal: hPad),
+          child: Row(
+            key: const Key('desk_tablet_landscape_subcat_dual_pane'),
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Expanded(
+                flex: 40,
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(0, 6, 0, widget.safeBottom + 16),
+                  child: Align(
+                    alignment: Alignment.topCenter,
+                    child: SingleChildScrollView(
+                      physics: const BouncingScrollPhysics(),
+                      child: _DeskSubcategoryOverviewCard(
+                        category: widget.category,
+                        albums: albums,
+                        theme: theme,
+                        screenWidth: leftPaneW,
+                        dpr: dpr,
+                        cardSoundEnabled: widget.cardSoundEnabled,
+                        nearestAnniversary: widget.category == '纪念日'
+                            ? widget.nearestAnniversary
+                            : null,
+                        onBrowseAllPhotos: (entries) {
+                          if (entries.isNotEmpty &&
+                              widget.onBrowseCategoryPhotos != null) {
+                            widget.onBrowseCategoryPhotos!(entries);
+                          } else if (albums.isNotEmpty) {
+                            widget.onOpenAlbum(albums.first);
+                          }
+                        },
+                        onOpenAlbum: widget.onOpenAlbum,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: columnGap),
+              Expanded(
+                flex: 60,
+                child: NotificationListener<ScrollUpdateNotification>(
+                  onNotification: (notification) {
+                    if (notification.metrics.axis == Axis.vertical &&
+                        notification.scrollDelta != null) {
+                      widget.onScrollDelta(
+                        notification.scrollDelta!,
+                        notification.metrics.pixels,
+                      );
+                    }
+                    return false;
+                  },
+                  child: CustomScrollView(
+                    key: PageStorageKey<String>('cat_scroll_${widget.category}'),
+                    controller: _scrollController,
+                    scrollCacheExtent: windowSpec.scrollCacheExtentSpec,
+                    physics: const BouncingScrollPhysics(
+                      parent: AlwaysScrollableScrollPhysics(),
+                    ),
+                    slivers: <Widget>[
+                      const SliverToBoxAdapter(child: SizedBox(height: 6)),
+                      _DeskSubcategoryAlbumsGridSliver(
+                        category: widget.category,
+                        albums: albums,
+                        theme: theme,
+                        themeId: widget.themeId,
+                        ambientTintEnabled: widget.ambientTintEnabled,
+                        screenWidth: rightPaneW,
+                        dpr: dpr,
+                        hPad: 0.0,
+                        isWide: false,
+                        maxStageWidth: double.infinity,
+                        columnsOverride: rightCols,
+                        onOpenAlbum: widget.onOpenAlbum,
+                        onLongPressAlbum: widget.onLongPressAlbum,
+                        onCreateAlbum: widget.onCreateAlbum,
+                      ),
+                      SliverToBoxAdapter(
+                        child: SizedBox(height: widget.safeBottom + 28),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
     );
   }
 }
@@ -1287,6 +1834,7 @@ class _DeskSubcategoryOverviewCard extends StatefulWidget {
     required this.theme,
     required this.screenWidth,
     required this.dpr,
+    this.cardSoundEnabled = true,
     this.nearestAnniversary,
     required this.onBrowseAllPhotos,
     required this.onOpenAlbum,
@@ -1297,6 +1845,7 @@ class _DeskSubcategoryOverviewCard extends StatefulWidget {
   final AdaptivePhotoTheme theme;
   final double screenWidth;
   final double dpr;
+  final bool cardSoundEnabled;
   final ResolvedAnniversary? nearestAnniversary;
   final ValueChanged<List<LibraryPhotoEntry>> onBrowseAllPhotos;
   final ValueChanged<AlbumModel> onOpenAlbum;
@@ -1401,6 +1950,7 @@ class _DeskSubcategoryOverviewCardState
                 devicePixelRatio: widget.dpr,
                 width: narrow ? 112 : 134,
                 height: narrow ? 114 : 130,
+                soundEnabled: widget.cardSoundEnabled,
                 onSingleCardTap: () {
                   if (allEntries.isNotEmpty) {
                     widget.onBrowseAllPhotos(allEntries);
@@ -1565,6 +2115,7 @@ class _DeskSubcategoryAlbumsGridSliver extends StatelessWidget {
     required this.hPad,
     required this.isWide,
     required this.maxStageWidth,
+    this.columnsOverride,
     required this.onOpenAlbum,
     required this.onLongPressAlbum,
     required this.onCreateAlbum,
@@ -1580,6 +2131,7 @@ class _DeskSubcategoryAlbumsGridSliver extends StatelessWidget {
   final double hPad;
   final bool isWide;
   final double maxStageWidth;
+  final int? columnsOverride;
   final ValueChanged<AlbumModel> onOpenAlbum;
   final void Function(AlbumModel album, AdaptivePhotoTheme albumTheme)
       onLongPressAlbum;
@@ -1598,7 +2150,7 @@ class _DeskSubcategoryAlbumsGridSliver extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     // 总格数 = 所有分册 + 1 枚末尾虚线新建卡位，宽屏（>=600dp）舒适扩展为 3 列，窄屏 2 列。
-    final int columns = screenWidth >= 600.0 ? 3 : 2;
+    final int columns = columnsOverride ?? (screenWidth >= 600.0 ? 3 : 2);
     final int totalSlots = albums.length + 1;
     final int rowCount = (totalSlots + columns - 1) ~/ columns;
 
@@ -1703,6 +2255,7 @@ class _DeskSubcategoryAlbumGridCard extends StatelessWidget {
     required this.albumTheme,
     required this.screenWidth,
     required this.dpr,
+    this.highlighted = false,
     required this.onTap,
     required this.onLongPress,
   });
@@ -1712,6 +2265,7 @@ class _DeskSubcategoryAlbumGridCard extends StatelessWidget {
   final AdaptivePhotoTheme albumTheme;
   final double screenWidth;
   final double dpr;
+  final bool highlighted;
   final VoidCallback onTap;
   final VoidCallback onLongPress;
 
@@ -1750,9 +2304,10 @@ class _DeskSubcategoryAlbumGridCard extends StatelessWidget {
             ),
           ];
 
-    return GestureDetector(
-      onLongPress: onLongPress,
-      child: SpringPressable(
+    return RepaintBoundary(
+      child: GestureDetector(
+        onLongPress: onLongPress,
+        child: SpringPressable(
         key: ValueKey<String>('subcat_album_card_${album.albumId}'),
         onTap: onTap,
         borderRadius: cardRadius,
@@ -1763,8 +2318,10 @@ class _DeskSubcategoryAlbumGridCard extends StatelessWidget {
             borderRadius: BorderRadius.circular(cardRadius),
             color: pageTheme.paperFrameBg,
             border: Border.all(
-              color: pageTheme.cardBorderColor,
-              width: pack.cardBorderWidth,
+              color: highlighted
+                  ? pageTheme.accent.withValues(alpha: 0.72)
+                  : pageTheme.cardBorderColor,
+              width: highlighted ? 1.1 : pack.cardBorderWidth,
             ),
             boxShadow: shadows,
           ),
@@ -1841,6 +2398,7 @@ class _DeskSubcategoryAlbumGridCard extends StatelessWidget {
           ),
         ),
       ),
+    ),
     );
   }
 }
@@ -1859,9 +2417,11 @@ class _DeskSubcategoryCreateCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final double radius = (theme.cardRadius * 0.84).clamp(16.0, 20.0);
+    final String label =
+        category.trim().isEmpty ? '新建相册' : '新建「$category」相册';
     return Semantics(
       button: true,
-      label: '新建$category分册',
+      label: label,
       child: SpringPressable(
         key: const Key('desk_subcategory_create_album_card'),
         onTap: onTap,
@@ -1898,7 +2458,7 @@ class _DeskSubcategoryCreateCard extends StatelessWidget {
                 ),
                 const SizedBox(height: 8),
                 Text(
-                  '新建$category分册',
+                  label,
                   textAlign: TextAlign.center,
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
@@ -1985,6 +2545,7 @@ class _DeskMainFrameStage extends StatelessWidget {
     this.onHighlightNewConsumed,
     this.deckChangeEpoch = 0,
     this.enableTiltGlint = false,
+    this.coverAspectRatioOverride,
   });
 
   final AlbumModel album;
@@ -2002,6 +2563,7 @@ class _DeskMainFrameStage extends StatelessWidget {
   final VoidCallback? onHighlightNewConsumed;
   final int deckChangeEpoch;
   final bool enableTiltGlint;
+  final double? coverAspectRatioOverride;
 
   @override
   Widget build(BuildContext context) {
@@ -2052,7 +2614,8 @@ class _DeskMainFrameStage extends StatelessWidget {
                   onHighlightNewConsumed: onHighlightNewConsumed,
                   deckChangeEpoch: deckChangeEpoch,
                   enableTiltGlint: enableTiltGlint,
-                  coverAspectRatio: compactHeight ? 2.35 : null,
+                  coverAspectRatio:
+                      coverAspectRatioOverride ?? (compactHeight ? 2.35 : null),
                   onOpenAlbum: onOpenAlbum,
                   onLongPress: onLongPress,
                   showPlayButton: false,
@@ -2134,9 +2697,14 @@ class DeskEmptyGalleryStage extends StatelessWidget {
     final double topGap = compactHeight ? 2.0 : 8.0;
     final double sectionGap = compactHeight ? 10.0 : 14.0;
 
+    final AppWindowSpec windowSpec = AppWindowSpec.of(context);
+    final double bottomPad = windowSpec.useLeftNavRail
+        ? safeBottom + 24.0
+        : (windowSpec.isCompactHeight ? safeBottom + 20.0 : safeBottom + 104.0);
+
     return Padding(
       key: const Key('desk_empty_gallery_stage'),
-      padding: EdgeInsets.fromLTRB(hPad, topGap, hPad, safeBottom + 104),
+      padding: EdgeInsets.fromLTRB(hPad, topGap, hPad, bottomPad),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -2315,18 +2883,29 @@ class _DeskEmptyApertureWindow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final AppWindowSpec windowSpec = AppWindowSpec.of(context);
     final pack = theme.pack;
-    final double height = compact ? 54.0 : 94.0;
-    final double iconBoxSize = compact ? 32.0 : 42.0;
+    final double height = compact
+        ? 58.0
+        : (windowSpec.isTabletDevice ? 116.0 : 96.0);
+    final double iconBoxSize = compact ? 34.0 : (windowSpec.isTabletDevice ? 48.0 : 42.0);
 
     return Container(
       height: height,
       width: double.infinity,
       decoration: BoxDecoration(
-        color: theme.surfaceSecondary.withValues(
-          alpha: theme.isLight ? 0.55 : 0.72,
-        ),
+        color: theme.isLight
+            ? theme.surfaceSecondary.withValues(alpha: 0.55)
+            : Color.lerp(theme.surfaceSecondary, theme.paperFrameBg, 0.35),
         borderRadius: BorderRadius.circular(pack.photoRadius),
+        gradient: RadialGradient(
+          center: Alignment.center,
+          radius: 0.85,
+          colors: <Color>[
+            theme.accent.withValues(alpha: theme.isLight ? 0.12 : 0.20),
+            Colors.transparent,
+          ],
+        ),
       ),
       alignment: Alignment.center,
       child: Container(
@@ -2335,12 +2914,16 @@ class _DeskEmptyApertureWindow extends StatelessWidget {
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(99.0),
           color: theme.paperFrameBg.withValues(
-            alpha: theme.isLight ? 0.88 : 0.65,
+            alpha: theme.isLight ? 0.90 : 0.78,
+          ),
+          border: Border.all(
+            color: theme.accent.withValues(alpha: theme.isLight ? 0.22 : 0.30),
+            width: 0.7,
           ),
         ),
         child: Icon(
           Icons.photo_album_outlined,
-          size: compact ? 16 : 20,
+          size: compact ? 16 : 21,
           color: theme.accent,
         ),
       ),
@@ -2441,8 +3024,10 @@ class _DeskInteractivePropsRow extends StatelessWidget {
     required this.focusedIndex,
     required this.theme,
     required this.screenWidth,
+    this.paneWidth,
     required this.dpr,
     required this.compactHeight,
+    this.soundEnabled = true,
     required this.memoCardChild,
     required this.onFocusChanged,
     required this.onOpenAlbum,
@@ -2452,47 +3037,73 @@ class _DeskInteractivePropsRow extends StatelessWidget {
   final int focusedIndex;
   final AdaptivePhotoTheme theme;
   final double screenWidth;
+  final double? paneWidth;
   final double dpr;
   final bool compactHeight;
+  final bool soundEnabled;
   final Widget memoCardChild;
   final ValueChanged<int> onFocusChanged;
   final ValueChanged<AlbumModel> onOpenAlbum;
 
   @override
   Widget build(BuildContext context) {
-    final bool ultraNarrow = screenWidth <= 340;
-    final double deckWidth = screenWidth >= 520
-        ? 146.0
-        : (ultraNarrow ? 96.0 : 120.0);
-    final double deckHeight = compactHeight ? 90.0 : 112.0;
-    final double gap = ultraNarrow ? 10.0 : 14.0;
-
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.center,
-      children: <Widget>[
-        DeskAlbumDeckStack(
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final double layoutW = constraints.hasBoundedWidth &&
+                constraints.maxWidth.isFinite
+            ? constraints.maxWidth
+            : (paneWidth ?? screenWidth);
+        final bool ultraNarrow = layoutW <= 340;
+        final double deckWidth = paneWidth != null
+            ? (layoutW < 340
+                  ? 94.0
+                  : (layoutW < 410 ? 106.0 : 120.0))
+            : (screenWidth >= 520 ? 146.0 : (ultraNarrow ? 96.0 : 120.0));
+        final double deckHeight = compactHeight ? 90.0 : 112.0;
+        final double gap = ultraNarrow ? 10.0 : (paneWidth != null ? 12.0 : 14.0);
+        final Widget deckWidget = DeskAlbumDeckStack(
           albums: albums,
           focusedIndex: focusedIndex,
           theme: theme,
-          screenWidth: screenWidth,
+          screenWidth: layoutW,
           devicePixelRatio: dpr,
           width: deckWidth,
           height: deckHeight,
+          soundEnabled: soundEnabled,
           onFocusChanged: onFocusChanged,
           onOpenAlbum: onOpenAlbum,
-        ),
-        SizedBox(width: gap),
-        Expanded(child: memoCardChild),
-      ],
+        );
+        // 窄双栏（例如 840dp 平板横屏左栏约 260dp）避免并排挤压纪念日卡到 <150dp，自动切换为优雅纵向堆叠。
+        if (paneWidth != null && layoutW < 280.0) {
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Center(child: deckWidget),
+              const SizedBox(height: 10),
+              memoCardChild,
+            ],
+          );
+        }
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: <Widget>[
+            deckWidget,
+            SizedBox(width: gap),
+            Expanded(child: memoCardChild),
+          ],
+        );
+      },
     );
   }
 }
 
-/// 左下角：可点击 / 手指轻划抽拉的 3D 叠放相册相纸叠。
+/// 左下角：可点击 / 上下拖拽 / 左右轻划抽拉的 3D 叠放相册相纸叠。
 ///
-/// 使用 `ValueNotifier<double>` 驱动拖拽偏移并缓存静态相纸子树，确保拖动时零整卡 rebuild；
-/// 拨动顶层相纸后，相纸沿自然弧线滑出并沉入叠底，同时触发 `HapticsService.polaroidDrop`，
-/// 并通过 [onFocusChanged] 联动切换中央桌立主相框展示的相册。
+/// 使用 `ValueNotifier<Offset>` 驱动拖拽偏移并缓存静态相纸子树，确保拖动时零整卡 rebuild；
+/// - 拖拽越过 `22dp` 切换门槛瞬间触发 1 次 `HapticCue.preDetentTension` 蓄力微震（带 `14dp` 迟滞防反复震）；
+/// - 轻点或松手换卡触发全机型清晰双脉冲 `HapticCue.polaroidDrop`，并服从音效开关播放轻纸片微音效；
+/// - 同时支持左右轻划切牌（与上下拖拽互不冲突），并通过 [onFocusChanged] 联动中央桌立主相框。
 class DeskAlbumDeckStack extends StatefulWidget {
   const DeskAlbumDeckStack({
     super.key,
@@ -2505,7 +3116,16 @@ class DeskAlbumDeckStack extends StatefulWidget {
     required this.onOpenAlbum,
     this.width = 120.0,
     this.height = 112.0,
+    this.soundEnabled = true,
+    this.onHapticCue,
+    this.onSoundEffect,
   });
+
+  /// 拖拽越过切换门槛触发蓄力微震的距离阈值（22dp）。
+  static const double swapDragThreshold = 22.0;
+
+  /// 蓄力微震迟滞回退重武装阈值（14dp）。
+  static const double preDetentRearmThreshold = 14.0;
 
   final List<AlbumModel> albums;
   final int focusedIndex;
@@ -2516,6 +3136,9 @@ class DeskAlbumDeckStack extends StatefulWidget {
   final ValueChanged<AlbumModel> onOpenAlbum;
   final double width;
   final double height;
+  final bool soundEnabled;
+  final ValueChanged<HapticCue>? onHapticCue;
+  final ValueChanged<AppSoundEffect>? onSoundEffect;
 
   @override
   State<DeskAlbumDeckStack> createState() => _DeskAlbumDeckStackState();
@@ -2527,19 +3150,42 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
   late final CurvedAnimation _swapCurve;
   late final Animation<double> _outgoingOpacityAnim;
   late final AnimationController _snapCtrl;
-  final ValueNotifier<double> _dragDyNotifier = ValueNotifier<double>(0.0);
+  final ValueNotifier<Offset> _dragOffsetNotifier = ValueNotifier<Offset>(
+    Offset.zero,
+  );
   late final Listenable _animListenable;
 
   int _outgoingIndex = 0;
+  int _outgoingDirection = 1;
   bool _hasOutgoing = false;
-  double _snapStartDy = 0.0;
-  double _dragVelocityY = 0.0;
+  Offset _snapStartOffset = Offset.zero;
+  double _rawDragAxisDelta = 0.0;
+  double _dragPrimaryVelocity = 0.0;
+  Axis? _activeDragAxis;
   bool _isDragging = false;
+  bool _preDetentArmed = true;
 
   // 按 albumId 轻 LRU 缓存静态封面图片层（与动态 badgeText 解耦，连抽零闪空且严控内存）
   static const int _maxCoverCacheEntries = 12;
   final LinkedHashMap<String, ({String sig, Widget child})> _coverLruCache =
       LinkedHashMap<String, ({String sig, Widget child})>();
+
+  void _emitHaptic(HapticCue cue) {
+    if (widget.onHapticCue != null) {
+      widget.onHapticCue!(cue);
+    } else {
+      unawaited(HapticsService.instance.trigger(cue));
+    }
+  }
+
+  void _emitPaperFlipSound() {
+    if (!widget.soundEnabled) return;
+    if (widget.onSoundEffect != null) {
+      widget.onSoundEffect!(AppSoundEffect.paperFlip);
+    } else {
+      unawaited(SoundService.instance.playSfx(AppSoundEffect.paperFlip));
+    }
+  }
 
   @override
   void initState() {
@@ -2564,13 +3210,13 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
       duration: AppMotion.quickSwitch,
     )..addStatusListener((status) {
         if (status == AnimationStatus.completed && mounted) {
-          _dragDyNotifier.value = 0.0;
+          _dragOffsetNotifier.value = Offset.zero;
         }
       });
     _animListenable = Listenable.merge(<Listenable>[
       _swapCurve,
       _snapCtrl,
-      _dragDyNotifier,
+      _dragOffsetNotifier,
     ]);
   }
 
@@ -2579,8 +3225,11 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
     super.didUpdateWidget(oldWidget);
     if (widget.albums.length < 2) {
       _hasOutgoing = false;
-      _dragDyNotifier.value = 0.0;
+      _dragOffsetNotifier.value = Offset.zero;
+      _rawDragAxisDelta = 0.0;
+      _activeDragAxis = null;
       _isDragging = false;
+      _preDetentArmed = true;
       _swapCtrl.value = 1.0;
     }
   }
@@ -2591,7 +3240,7 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
     _swapCurve.dispose();
     _swapCtrl.dispose();
     _snapCtrl.dispose();
-    _dragDyNotifier.dispose();
+    _dragOffsetNotifier.dispose();
     super.dispose();
   }
 
@@ -2670,16 +3319,16 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
     );
   }
 
-  double _liveDragDy() {
+  Offset _liveDragOffset() {
     if (_snapCtrl.isAnimating) {
-      return lerpDouble(
-            _snapStartDy,
-            0.0,
+      return Offset.lerp(
+            _snapStartOffset,
+            Offset.zero,
             Curves.easeOutCubic.transform(_snapCtrl.value),
           ) ??
-          0.0;
+          Offset.zero;
     }
-    return _dragDyNotifier.value;
+    return _dragOffsetNotifier.value;
   }
 
   double _rubberBand(double d) {
@@ -2688,7 +3337,7 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
     return 36.0 * ((e2x - 1.0) / (e2x + 1.0));
   }
 
-  void _cycleNextAlbum() {
+  void _cycleAlbum({int step = 1}) {
     final count = widget.albums.length;
     if (count == 0) return;
     if (count == 1) {
@@ -2698,14 +3347,18 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
     if (_swapCtrl.isAnimating && _swapCtrl.value < 0.35) return;
 
     _snapCtrl.stop();
-    HapticsService.instance.trigger(HapticCue.polaroidDrop);
+    _emitHaptic(HapticCue.polaroidDrop);
+    _emitPaperFlipSound();
     final currentIdx = widget.focusedIndex.clamp(0, count - 1);
-    final nextIdx = (currentIdx + 1) % count;
+    final nextIdx = (currentIdx + step + count) % count;
 
     if (AppMotion.reduceMotionOf(context)) {
-      _dragDyNotifier.value = 0.0;
-      _snapStartDy = 0.0;
+      _dragOffsetNotifier.value = Offset.zero;
+      _snapStartOffset = Offset.zero;
+      _rawDragAxisDelta = 0.0;
+      _activeDragAxis = null;
       _isDragging = false;
+      _preDetentArmed = true;
       _hasOutgoing = false;
       _swapCtrl.value = 1.0;
       widget.onFocusChanged(nextIdx);
@@ -2713,46 +3366,79 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
     }
 
     _outgoingIndex = currentIdx;
+    _outgoingDirection = step >= 0 ? 1 : -1;
     _hasOutgoing = true;
-    _dragDyNotifier.value = 0.0;
-    _snapStartDy = 0.0;
+    _dragOffsetNotifier.value = Offset.zero;
+    _snapStartOffset = Offset.zero;
+    _rawDragAxisDelta = 0.0;
+    _activeDragAxis = null;
     _isDragging = false;
+    _preDetentArmed = true;
     widget.onFocusChanged(nextIdx);
     _swapCtrl.forward(from: 0.0);
   }
 
-  void _onVerticalDragStart(DragStartDetails details) {
+  void _beginAxisDrag(Axis axis) {
     if (widget.albums.length < 2) return;
     if (_swapCtrl.isAnimating && _swapCtrl.value < 0.35) return;
     _snapCtrl.stop();
+    _activeDragAxis = axis;
     _isDragging = true;
-    _dragVelocityY = 0.0;
-    _dragDyNotifier.value = 0.0;
+    _rawDragAxisDelta = 0.0;
+    _dragPrimaryVelocity = 0.0;
+    _preDetentArmed = true;
+    _dragOffsetNotifier.value = Offset.zero;
   }
 
-  void _onVerticalDragUpdate(DragUpdateDetails details) {
-    if (!_isDragging || widget.albums.length < 2) return;
-    _dragVelocityY = details.primaryDelta ?? details.delta.dy;
-    _dragDyNotifier.value = _rubberBand(_dragDyNotifier.value + details.delta.dy);
+  void _updateAxisDrag(Axis axis, double delta, double? primaryDelta) {
+    if (!_isDragging || _activeDragAxis != axis || widget.albums.length < 2) {
+      return;
+    }
+    _dragPrimaryVelocity = primaryDelta ?? delta;
+    _rawDragAxisDelta += delta;
+    final double absDist = _rawDragAxisDelta.abs();
+    if (_preDetentArmed && absDist >= DeskAlbumDeckStack.swapDragThreshold) {
+      _preDetentArmed = false;
+      _emitHaptic(HapticCue.preDetentTension);
+    } else if (!_preDetentArmed &&
+        absDist <= DeskAlbumDeckStack.preDetentRearmThreshold) {
+      _preDetentArmed = true;
+    }
+    final double band = _rubberBand(_rawDragAxisDelta);
+    _dragOffsetNotifier.value = axis == Axis.vertical
+        ? Offset(0.0, band)
+        : Offset(band, 0.0);
   }
 
   void _snapBack() {
     _isDragging = false;
+    _activeDragAxis = null;
+    _rawDragAxisDelta = 0.0;
+    _preDetentArmed = true;
     if (AppMotion.reduceMotionOf(context)) {
       _snapCtrl.stop();
-      _dragDyNotifier.value = 0.0;
-      _snapStartDy = 0.0;
+      _dragOffsetNotifier.value = Offset.zero;
+      _snapStartOffset = Offset.zero;
       return;
     }
-    _snapStartDy = _dragDyNotifier.value;
+    _snapStartOffset = _dragOffsetNotifier.value;
     _snapCtrl.forward(from: 0.0);
   }
 
-  void _onVerticalDragEnd(DragEndDetails details) {
-    if (!_isDragging) return;
-    final vy = details.primaryVelocity ?? (_dragVelocityY * 45.0);
-    if (_dragDyNotifier.value.abs() >= 22.0 || vy.abs() >= 240.0) {
-      _cycleNextAlbum();
+  void _endAxisDrag(Axis axis, DragEndDetails details) {
+    if (!_isDragging || _activeDragAxis != axis) return;
+    final double vel =
+        details.primaryVelocity ?? (_dragPrimaryVelocity * 45.0);
+    if (_rawDragAxisDelta.abs() >= DeskAlbumDeckStack.swapDragThreshold ||
+        vel.abs() >= 240.0) {
+      if (axis == Axis.horizontal) {
+        final bool swipeRight = _rawDragAxisDelta != 0.0
+            ? _rawDragAxisDelta > 0.0
+            : vel > 0.0;
+        _cycleAlbum(step: swipeRight ? -1 : 1);
+      } else {
+        _cycleAlbum(step: 1);
+      }
       return;
     }
     _snapBack();
@@ -2777,11 +3463,28 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
         label: canCycle ? '拨动相纸叠切换桌立相册' : '查看桌立相册',
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTap: _cycleNextAlbum,
-          onVerticalDragStart: canCycle ? _onVerticalDragStart : null,
-          onVerticalDragUpdate: canCycle ? _onVerticalDragUpdate : null,
-          onVerticalDragEnd: canCycle ? _onVerticalDragEnd : null,
+          onTap: () => _cycleAlbum(step: 1),
+          onVerticalDragStart: canCycle
+              ? (_) => _beginAxisDrag(Axis.vertical)
+              : null,
+          onVerticalDragUpdate: canCycle
+              ? (d) => _updateAxisDrag(Axis.vertical, d.delta.dy, d.primaryDelta)
+              : null,
+          onVerticalDragEnd: canCycle
+              ? (d) => _endAxisDrag(Axis.vertical, d)
+              : null,
           onVerticalDragCancel: canCycle ? _snapBack : null,
+          onHorizontalDragStart: canCycle
+              ? (_) => _beginAxisDrag(Axis.horizontal)
+              : null,
+          onHorizontalDragUpdate: canCycle
+              ? (d) =>
+                    _updateAxisDrag(Axis.horizontal, d.delta.dx, d.primaryDelta)
+              : null,
+          onHorizontalDragEnd: canCycle
+              ? (d) => _endAxisDrag(Axis.horizontal, d)
+              : null,
+          onHorizontalDragCancel: canCycle ? _snapBack : null,
           child: SizedBox(
             width: widget.width,
             height: widget.height,
@@ -2789,7 +3492,7 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
               animation: _animListenable,
               builder: (context, _) {
                 final double t = _swapCurve.value;
-                final double dragDy = _liveDragDy();
+                final Offset dragOffset = _liveDragOffset();
                 final List<Widget> layers = <Widget>[];
 
                 if (count == 0) {
@@ -2848,16 +3551,20 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
                         ? (slot + (1.0 - t))
                         : slot.toDouble();
                     final double angle = switch (slot) {
-                      0 => 0.0 + (dragDy * 0.0022),
+                      0 =>
+                        0.0 +
+                            (dragOffset.dy * 0.0022) +
+                            (dragOffset.dx * 0.0024),
                       1 =>
                         slot1Base *
                             (1.0 - (1.0 - t) * (_hasOutgoing ? 0.3 : 0.0)),
                       _ => slot2Base,
                     };
-                    final double dx = slotFloat * 5.0;
+                    final double dx =
+                        slotFloat * 5.0 + (slot == 0 ? dragOffset.dx : 0.0);
                     final double dy =
                         (2.0 + (visibleLayers - 1 - slotFloat) * 2.5) +
-                        (slot == 0 ? dragDy : 0.0);
+                        (slot == 0 ? dragOffset.dy : 0.0);
 
                     layers.add(
                       _buildPositionedPrint(
@@ -2880,9 +3587,10 @@ class _DeskAlbumDeckStackState extends State<DeskAlbumDeckStack>
                       t < 0.99) {
                     final outAlbum = albums[_outgoingIndex];
                     final double arc = math.sin(math.pi * t);
-                    final double slideX = -24.0 * arc + 10.0 * t;
+                    final double dir = _outgoingDirection.toDouble();
+                    final double slideX = -24.0 * dir * arc + 10.0 * t;
                     final double slideY = -18.0 * arc + 4.0 * t;
-                    final double outAngle = -0.14 * arc + 0.06 * t;
+                    final double outAngle = -0.14 * dir * arc + 0.06 * t;
 
                     final Widget outLayer = _buildPositionedPrint(
                       key: ValueKey<String>('desk_deck_out_${outAlbum.albumId}'),
@@ -3063,27 +3771,28 @@ class _DeskPrintPaperSlab extends StatelessWidget {
                 ),
         );
 
-    return Container(
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(outerRadius),
-        color: theme.paperFrameBg,
-        border: Border.all(
-          color: theme.cardBorderColor,
-          width: pack.cardBorderWidth,
+    return RepaintBoundary(
+      child: Container(
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(outerRadius),
+          color: theme.paperFrameBg,
+          border: Border.all(
+            color: theme.cardBorderColor,
+            width: pack.cardBorderWidth,
+          ),
+          boxShadow: shadows,
         ),
-        boxShadow: shadows,
-      ),
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(5, 5, 5, 6),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
-            Expanded(child: coverContent),
-            const SizedBox(height: 5),
-            Row(
-              children: <Widget>[
-                Icon(
-                  Icons.layers_outlined,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(5, 5, 5, 6),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Expanded(child: coverContent),
+              const SizedBox(height: 5),
+              Row(
+                children: <Widget>[
+                  Icon(
+                    Icons.layers_outlined,
                   size: 10.5,
                   color: theme.textSecondary,
                 ),
@@ -3112,6 +3821,7 @@ class _DeskPrintPaperSlab extends StatelessWidget {
           ],
         ),
       ),
+    ),
     );
   }
 }

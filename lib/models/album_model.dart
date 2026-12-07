@@ -281,7 +281,8 @@ class PhotoItem {
   bool get hasLocalMotionVideo =>
       motionVideoPath != null &&
       motionVideoPath!.isNotEmpty &&
-      !motionVideoPath!.startsWith('assets/');
+      !motionVideoPath!.startsWith('assets/') &&
+      !motionVideoPath!.startsWith('sync://');
 
   int get effectiveTakenAtMs => takenAtMs ?? capturedAtEpochMs ?? createdAtMs;
 
@@ -293,7 +294,10 @@ class PhotoItem {
 
   bool get isLandscape => aspectHint == 'landscape';
 
-  bool get isLocalFile => !assetPath.startsWith('assets/');
+  bool get isSyncedRemoteBlob => assetPath.startsWith('sync://');
+
+  bool get isLocalFile =>
+      !assetPath.startsWith('assets/') && !assetPath.startsWith('sync://');
 
   Color get ambientColor => _parseHexColor(ambientHex, const Color(0xFFF4EFE8));
 

@@ -31,9 +31,15 @@ Future<void> showWidgetStudioSheet(
   return showGalleryModalSheet<void>(
     context: context,
     theme: theme,
-    showDragHandle: false,
+    showDragHandle: true,
     contentPadding: EdgeInsets.zero,
-    maxHeightFactor: 0.94,
+    maxHeightFactor: 0.90,
+    presentation: GallerySheetPresentation.dialog,
+    themeListenable: libraryStore,
+    themeResolver: () => AdaptivePhotoTheme.fromGalleryTheme(
+      themeId: libraryStore.effectiveGalleryTheme(),
+      ambientTintEnabled: libraryStore.ambientTintEnabled,
+    ),
     builder: (sheetCtx) => _WidgetStudioSheet(
       theme: theme,
       libraryStore: libraryStore,
@@ -68,6 +74,28 @@ class _WidgetStudioSheetState extends State<_WidgetStudioSheet> {
   String _selectedSize = '4x2';
   bool _pinning = false;
   bool _showManualGuide = false;
+  late Listenable _mergedListenable;
+
+  @override
+  void initState() {
+    super.initState();
+    _mergedListenable = Listenable.merge(<Listenable>[
+      widget.ritualsStore,
+      widget.libraryStore,
+    ]);
+  }
+
+  @override
+  void didUpdateWidget(covariant _WidgetStudioSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.ritualsStore, widget.ritualsStore) ||
+        !identical(oldWidget.libraryStore, widget.libraryStore)) {
+      _mergedListenable = Listenable.merge(<Listenable>[
+        widget.ritualsStore,
+        widget.libraryStore,
+      ]);
+    }
+  }
 
   AdaptivePhotoTheme get _liveTheme => AdaptivePhotoTheme.fromGalleryTheme(
     themeId: widget.libraryStore.effectiveGalleryTheme(),
@@ -136,57 +164,28 @@ class _WidgetStudioSheetState extends State<_WidgetStudioSheet> {
   @override
   Widget build(BuildContext context) {
     final screenSize = MediaQuery.sizeOf(context);
-    final padding = MediaQuery.paddingOf(context);
     final hPad = screenSize.width <= 340 ? 16.0 : 20.0;
-    final maxHeight = ((screenSize.height - padding.top) * 0.90).clamp(
-      320.0,
-      740.0,
-    );
 
     return MediaQuery.withClampedTextScaling(
       maxScaleFactor: 1.2,
       child: AnimatedBuilder(
-        animation: Listenable.merge(<Listenable>[
-          widget.ritualsStore,
-          widget.libraryStore,
-        ]),
+        animation: _mergedListenable,
         builder: (context, _) {
           final theme = _liveTheme;
           final pref = widget.ritualsStore.widgetPreference;
           final previewPack = _resolvePreviewPack(pref);
           final previewPhoto = _resolvePreviewPhoto(pref);
           final albums = widget.libraryStore.albums;
+          final bool isDesktopModal =
+              GalleryModalSheetScope.isDesktopModalOf(context);
 
-          return ConstrainedBox(
-            constraints: BoxConstraints(maxHeight: maxHeight),
-            child: Container(
-              key: const Key('widget_studio_sheet'),
-              decoration: BoxDecoration(
-                color: theme.paperFrameBg,
-                borderRadius: const BorderRadius.vertical(
-                  top: Radius.circular(28),
-                ),
-                border: Border(
-                  top: BorderSide(color: theme.cardBorderColor, width: 0.6),
-                ),
-              ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: <Widget>[
-                Padding(
-                  padding: const EdgeInsets.only(top: 10, bottom: 10),
-                  child: Center(
-                    child: Container(
-                      width: 36,
-                      height: 4,
-                      decoration: BoxDecoration(
-                        color: theme.textSecondary.withValues(alpha: 0.3),
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                    ),
-                  ),
-                ),
+          return KeyedSubtree(
+            key: const Key('widget_studio_sheet'),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                SizedBox(height: isDesktopModal ? 14 : 4),
                 Padding(
                   padding: EdgeInsets.symmetric(horizontal: hPad),
                   child: Row(
@@ -206,7 +205,7 @@ class _WidgetStudioSheetState extends State<_WidgetStudioSheet> {
                             ),
                             const SizedBox(height: 2),
                             Text(
-                              '纯色高定桌面画框 · 仅展示公开相册，绝不泄露暗室与回收站',
+                              '极净桌面画框 · 仅展示公开相册',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: ThemeTypography.metaStyle(
@@ -218,7 +217,15 @@ class _WidgetStudioSheetState extends State<_WidgetStudioSheet> {
                         ),
                       ),
                       IconButton(
-                        onPressed: () => Navigator.of(context).pop(),
+                        tooltip: '关闭桌面小组件设置',
+                        constraints: const BoxConstraints(
+                          minWidth: 44,
+                          minHeight: 44,
+                        ),
+                        onPressed: () {
+                          if (ModalRoute.of(context)?.isCurrent != true) return;
+                          Navigator.of(context).pop();
+                        },
                         icon: Icon(
                           Icons.close_rounded,
                           size: 20,
@@ -236,7 +243,7 @@ class _WidgetStudioSheetState extends State<_WidgetStudioSheet> {
                       hPad,
                       4,
                       hPad,
-                      (padding.bottom > 0 ? padding.bottom : 14) + 12,
+                      isDesktopModal ? 18 : 16,
                     ),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -301,12 +308,8 @@ class _WidgetStudioSheetState extends State<_WidgetStudioSheet> {
                           ),
                         ),
                         const SizedBox(height: 14),
-                        // 实时预览舞台
+                        // 实时预览舞台（叠加极轻柔和模拟桌面径向光晕）
                         Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 18,
-                          ),
                           decoration: BoxDecoration(
                             color: theme.canvasBase,
                             borderRadius: BorderRadius.circular(20),
@@ -315,13 +318,40 @@ class _WidgetStudioSheetState extends State<_WidgetStudioSheet> {
                               width: 0.6,
                             ),
                           ),
-                          alignment: Alignment.center,
-                          child: _WidgetLivePreviewCard(
-                            size: _selectedSize,
-                            pack: previewPack,
-                            pref: pref,
-                            libraryStore: widget.libraryStore,
-                            photo: previewPhoto,
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(19.4),
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                gradient: RadialGradient(
+                                  center: const Alignment(0, -0.15),
+                                  radius: 0.92,
+                                  colors: <Color>[
+                                    previewPack.accent.withValues(
+                                      alpha: theme.isLight ? 0.11 : 0.16,
+                                    ),
+                                    previewPack.secondaryAccent.withValues(
+                                      alpha: theme.isLight ? 0.04 : 0.06,
+                                    ),
+                                    Colors.transparent,
+                                  ],
+                                ),
+                              ),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 14,
+                                  vertical: 18,
+                                ),
+                                child: Center(
+                                  child: _WidgetLivePreviewCard(
+                                    size: _selectedSize,
+                                    pack: previewPack,
+                                    pref: pref,
+                                    libraryStore: widget.libraryStore,
+                                    photo: previewPhoto,
+                                  ),
+                                ),
+                              ),
+                            ),
                           ),
                         ),
                         const SizedBox(height: 18),
@@ -511,7 +541,7 @@ class _WidgetStudioSheetState extends State<_WidgetStudioSheet> {
                             for (final h in const <int>[3, 6, 12, 24])
                               _modeChip(
                                 chipKey: ValueKey<String>('widget_refresh_$h'),
-                                label: '${h}h',
+                                label: '每 $h 小时',
                                 selected: pref.refreshHours == h,
                                 theme: theme,
                                 compact: true,
@@ -609,7 +639,6 @@ class _WidgetStudioSheetState extends State<_WidgetStudioSheet> {
                 ),
               ],
             ),
-            ),
           );
         },
       ),
@@ -662,7 +691,12 @@ class _WidgetStudioSheetState extends State<_WidgetStudioSheet> {
               decoration: BoxDecoration(
                 color: swatchColor,
                 shape: BoxShape.circle,
-                border: Border.all(color: theme.cardBorderColor, width: 0.6),
+                border: Border.all(
+                  color: swatchColor.computeLuminance() > 0.65
+                      ? const Color(0x331F1C19)
+                      : const Color(0x33FFFFFF),
+                  width: 0.8,
+                ),
               ),
             ),
             const SizedBox(width: 6),

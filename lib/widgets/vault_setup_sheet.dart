@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
 import '../services/diagnostic_log_service.dart';
 import '../services/vault_service.dart';
 import '../services/vault_store.dart';
+import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
 import 'gallery_modal_sheet.dart';
@@ -54,7 +56,8 @@ class VaultSetupSheet extends StatefulWidget {
       theme: theme,
       showDragHandle: false,
       contentPadding: EdgeInsets.zero,
-      maxHeightFactor: 0.94,
+      maxHeightFactor: 0.90,
+      presentation: GallerySheetPresentation.dialog,
       builder: (sheetCtx) => VaultSetupSheet(
         vaultStore: vaultStore,
         theme: theme,
@@ -162,10 +165,14 @@ class _VaultSetupSheetState extends State<VaultSetupSheet> {
     V3HapticsBridge.trigger('light_tap');
     switch (_step) {
       case _VaultSheetStep.overview:
-        Navigator.of(context).pop(false);
+        if (ModalRoute.of(context)?.isCurrent == true) {
+          Navigator.of(context).pop(false);
+        }
         return;
       case _VaultSheetStep.setupPrimary:
-        Navigator.of(context).pop(false);
+        if (ModalRoute.of(context)?.isCurrent == true) {
+          Navigator.of(context).pop(false);
+        }
         return;
       case _VaultSheetStep.setupConfirm:
         _transitionTo(_VaultSheetStep.setupPrimary, initialDigits: _primaryPinBuffer);
@@ -420,7 +427,9 @@ class _VaultSetupSheetState extends State<VaultSetupSheet> {
         theme: widget.theme,
         icon: Icons.verified_user_outlined,
       );
-      Navigator.of(context).pop(true);
+      if (ModalRoute.of(context)?.isCurrent == true) {
+        Navigator.of(context).pop(true);
+      }
     } on VaultException catch (error) {
       if (!mounted) return;
       V3HapticsBridge.trigger('magnetic_snap');
@@ -460,7 +469,9 @@ class _VaultSetupSheetState extends State<VaultSetupSheet> {
         theme: widget.theme,
         icon: Icons.verified_user_outlined,
       );
-      Navigator.of(context).pop(true);
+      if (ModalRoute.of(context)?.isCurrent == true) {
+        Navigator.of(context).pop(true);
+      }
     } on VaultException catch (error) {
       if (!mounted) return;
       V3HapticsBridge.trigger('magnetic_snap');
@@ -751,14 +762,16 @@ class _VaultSetupSheetState extends State<VaultSetupSheet> {
     );
   }
 
-  Widget _buildPinDots(AdaptivePhotoTheme theme) {
+  Widget _buildPinDots(AdaptivePhotoTheme theme, {required bool reduceMotion}) {
     final totalSlots = _activeDigits.length > 6 ? _maxPinLength : 6;
     return Row(
       mainAxisAlignment: MainAxisAlignment.center,
       children: List<Widget>.generate(totalSlots, (index) {
         final filled = index < _activeDigits.length;
         return AnimatedContainer(
-          duration: const Duration(milliseconds: 140),
+          duration: reduceMotion
+              ? Duration.zero
+              : const Duration(milliseconds: 140),
           curve: Curves.easeOutCubic,
           margin: const EdgeInsets.symmetric(horizontal: 6),
           width: filled ? 12.5 : 10.5,
@@ -869,7 +882,11 @@ class _VaultSetupSheetState extends State<VaultSetupSheet> {
     );
   }
 
-  Widget _buildKeypadBody(AdaptivePhotoTheme theme, {required bool compact}) {
+  Widget _buildKeypadBody(
+    AdaptivePhotoTheme theme, {
+    required bool compact,
+    required bool reduceMotion,
+  }) {
     final bioAvailable = widget.vaultStore.biometricAvailable;
     final pack = theme.pack;
     final canSubmit = _primaryButtonEnabled;
@@ -888,7 +905,7 @@ class _VaultSetupSheetState extends State<VaultSetupSheet> {
           ),
         ),
         SizedBox(height: compact ? 12 : 16),
-        _buildPinDots(theme),
+        _buildPinDots(theme, reduceMotion: reduceMotion),
         SizedBox(height: compact ? 12 : 16),
         Row(
           children: <Widget>[
@@ -1024,14 +1041,20 @@ class _VaultSetupSheetState extends State<VaultSetupSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = widget.theme;
+    final theme = GalleryModalSheetScope.themeOf(context) ?? widget.theme;
     final pack = theme.pack;
-    final media = MediaQuery.of(context);
-    final safeBottom = media.padding.bottom;
-    final compact = media.size.height < 700 || media.size.width < 360;
-    final maxSheetHeight =
-        (media.size.height - media.padding.top - (safeBottom > 0 ? safeBottom : 12.0) - 12.0)
-            .clamp(200.0, 740.0);
+    final Size screenSize = MediaQuery.sizeOf(context);
+    final double topPadding = MediaQuery.paddingOf(context).top;
+    final bool reduceMotion = AppMotion.reduceMotionOf(context);
+    final bool isDesktopModal = GalleryModalSheetScope.isDesktopModalOf(
+      context,
+    );
+    final compact = !isDesktopModal &&
+        (screenSize.height < 700 || screenSize.width < 360);
+    final double maxSheetHeight = math.min(
+      740.0,
+      math.max(180.0, screenSize.height - topPadding - 16.0),
+    );
 
     final showBackArrow = _isKeypadStep &&
         (_step != _VaultSheetStep.setupPrimary);
@@ -1041,106 +1064,46 @@ class _VaultSetupSheetState extends State<VaultSetupSheet> {
       child: AnimatedBuilder(
         animation: widget.vaultStore,
         builder: (context, _) {
-          return Padding(
-            padding: EdgeInsets.fromLTRB(
-              12,
-              0,
-              12,
-              safeBottom > 0 ? safeBottom : 12,
-            ),
-            child: ConstrainedBox(
-              key: const Key('vault_setup_sheet'),
-              constraints: BoxConstraints(maxHeight: maxSheetHeight),
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(26),
-                  color: theme.paperFrameBg,
-                  border: Border.all(
-                    color: theme.cardBorderColor,
-                    width: theme.cardBorderWidth,
-                  ),
-                  boxShadow: <BoxShadow>[
-                    BoxShadow(
-                      color: theme.subtleShadowColor,
-                      blurRadius: 24,
-                      offset: const Offset(0, 8),
-                    ),
-                  ],
-                ),
-                child: Material(
-                  type: MaterialType.transparency,
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(18, 12, 18, 16),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: <Widget>[
-                        Center(
-                          child: Container(
-                            width: 36,
-                            height: 3.5,
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(99),
-                              color: theme.textSecondary.withValues(alpha: 0.35),
-                            ),
-                          ),
+          final Widget innerContent = Material(
+            type: MaterialType.transparency,
+            child: Padding(
+              padding: isDesktopModal
+                  ? const EdgeInsets.fromLTRB(22, 16, 16, 20)
+                  : const EdgeInsets.fromLTRB(18, 10, 12, 16),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  if (!isDesktopModal) ...<Widget>[
+                    Center(
+                      child: Container(
+                        width: 36,
+                        height: 3.5,
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(99),
+                          color: theme.textSecondary.withValues(alpha: 0.35),
                         ),
-                        const SizedBox(height: 10),
-                        Row(
-                          children: <Widget>[
-                            if (showBackArrow) ...<Widget>[
-                              Semantics(
-                                button: true,
-                                label: '返回上一步',
-                                child: SpringPressable(
-                                  key: const Key('vault_setup_back_btn'),
-                                  onTap: _busy ? null : _handleStepBack,
-                                  borderRadius: 999,
-                                  rippleColor: theme.accent,
-                                  child: Container(
-                                    width: 34,
-                                    height: 34,
-                                    decoration: BoxDecoration(
-                                      shape: BoxShape.circle,
-                                      color: theme.cardSurfaceBg,
-                                      border: Border.all(
-                                        color: theme.cardBorderColor,
-                                        width: theme.cardBorderWidth,
-                                      ),
-                                    ),
-                                    child: Icon(
-                                      Icons.arrow_back_ios_new_rounded,
-                                      size: 14,
-                                      color: theme.textSecondary,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                            ],
-                            Expanded(
-                              child: Text(
-                                _stepTitle(),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: ThemeTypography.sectionHeadingStyle(
-                                  color: theme.textPrimary,
-                                  fontSize: 17.5,
-                                  letterSpacing: pack.titleLetterSpacing * 0.6,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            Semantics(
-                              button: true,
-                              label: '关闭设置面板',
-                              child: SpringPressable(
-                                key: const Key('vault_setup_close_btn'),
-                                onTap: _busy
-                                    ? null
-                                    : () => Navigator.of(context).pop(false),
-                                borderRadius: 999,
-                                rippleColor: theme.accent,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                  ],
+                  Row(
+                    children: <Widget>[
+                      if (showBackArrow) ...<Widget>[
+                        Semantics(
+                          button: true,
+                          enabled: !_busy,
+                          excludeSemantics: true,
+                          label: '返回上一步',
+                          child: SpringPressable(
+                            key: const Key('vault_setup_back_btn'),
+                            onTap: _busy ? null : _handleStepBack,
+                            borderRadius: 999,
+                            rippleColor: theme.accent,
+                            child: SizedBox(
+                              width: 44,
+                              height: 44,
+                              child: Center(
                                 child: Container(
                                   width: 34,
                                   height: 34,
@@ -1153,79 +1116,156 @@ class _VaultSetupSheetState extends State<VaultSetupSheet> {
                                     ),
                                   ),
                                   child: Icon(
-                                    Icons.close_rounded,
-                                    size: 16,
+                                    Icons.arrow_back_ios_new_rounded,
+                                    size: 14,
                                     color: theme.textSecondary,
                                   ),
                                 ),
                               ),
                             ),
-                          ],
+                          ),
                         ),
-                        const SizedBox(height: 12),
-                        Flexible(
-                          child: SingleChildScrollView(
-                            physics: const BouncingScrollPhysics(),
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: <Widget>[
-                                if (_step == _VaultSheetStep.overview)
-                                  _buildOverviewBody(theme)
-                                else
-                                  _buildKeypadBody(theme, compact: compact),
-                                if (_errorText != null) ...<Widget>[
-                                  const SizedBox(height: 10),
-                                  Container(
-                                    key: const Key('vault_setup_error_banner'),
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 9,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      borderRadius: BorderRadius.circular(12),
-                                      color: theme.dangerColor.withValues(
-                                        alpha: theme.isLight ? 0.10 : 0.18,
-                                      ),
-                                      border: Border.all(
-                                        color: theme.dangerColor.withValues(
-                                          alpha: 0.35,
-                                        ),
-                                      ),
-                                    ),
-                                    child: Row(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: <Widget>[
-                                        Icon(
-                                          Icons.error_outline_rounded,
-                                          size: 16,
-                                          color: theme.dangerColor,
-                                        ),
-                                        const SizedBox(width: 8),
-                                        Expanded(
-                                          child: Text(
-                                            _errorText!,
-                                            style: ThemeTypography.metaStyle(
-                                              color: theme.dangerColor,
-                                              fontSize: 12.2,
-                                            ),
-                                          ),
-                                        ),
-                                      ],
-                                    ),
+                        const SizedBox(width: 4),
+                      ],
+                      Expanded(
+                        child: Text(
+                          _stepTitle(),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: ThemeTypography.sectionHeadingStyle(
+                            color: theme.textPrimary,
+                            fontSize: 17.5,
+                            letterSpacing: pack.titleLetterSpacing * 0.6,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      Semantics(
+                        button: true,
+                        enabled: !_busy,
+                        excludeSemantics: true,
+                        label: '关闭设置面板',
+                        child: SpringPressable(
+                          key: const Key('vault_setup_close_btn'),
+                          onTap: _busy
+                              ? null
+                              : () {
+                                  if (ModalRoute.of(context)?.isCurrent !=
+                                      true) {
+                                    return;
+                                  }
+                                  Navigator.of(context).pop(false);
+                                },
+                          borderRadius: 999,
+                          rippleColor: theme.accent,
+                          child: SizedBox(
+                            width: 44,
+                            height: 44,
+                            child: Center(
+                              child: Container(
+                                width: 34,
+                                height: 34,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: theme.cardSurfaceBg,
+                                  border: Border.all(
+                                    color: theme.cardBorderColor,
+                                    width: theme.cardBorderWidth,
                                   ),
-                                ],
-                              ],
+                                ),
+                                child: Icon(
+                                  Icons.close_rounded,
+                                  size: 16,
+                                  color: theme.textSecondary,
+                                ),
+                              ),
                             ),
                           ),
                         ),
-                      ],
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Flexible(
+                    child: SingleChildScrollView(
+                      physics: const BouncingScrollPhysics(),
+                      child: Padding(
+                        padding: const EdgeInsets.only(right: 6),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: <Widget>[
+                            if (_step == _VaultSheetStep.overview)
+                              _buildOverviewBody(theme)
+                            else
+                              _buildKeypadBody(
+                                theme,
+                                compact: compact,
+                                reduceMotion: reduceMotion,
+                              ),
+                            if (_errorText != null) ...<Widget>[
+                              const SizedBox(height: 10),
+                              Container(
+                                key: const Key('vault_setup_error_banner'),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 9,
+                                ),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(12),
+                                  color: theme.dangerColor.withValues(
+                                    alpha: theme.isLight ? 0.10 : 0.18,
+                                  ),
+                                  border: Border.all(
+                                    color: theme.dangerColor.withValues(
+                                      alpha: 0.35,
+                                    ),
+                                  ),
+                                ),
+                                child: Row(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: <Widget>[
+                                    Icon(
+                                      Icons.error_outline_rounded,
+                                      size: 16,
+                                      color: theme.dangerColor,
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Text(
+                                        _errorText!,
+                                        style: ThemeTypography.metaStyle(
+                                          color: theme.dangerColor,
+                                          fontSize: 12.2,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
                     ),
                   ),
-                ),
+                ],
               ),
             ),
+          );
+
+          // 宿主 GalleryModalSheet（手机端与平板弹窗）已提供顶圆角、边框、阴影与 SafeArea，去除手机端双层卡片套娃。
+          if (isDesktopModal) {
+            return Container(
+              key: const Key('vault_setup_sheet'),
+              child: innerContent,
+            );
+          }
+
+          return ConstrainedBox(
+            key: const Key('vault_setup_sheet'),
+            constraints: BoxConstraints(maxHeight: maxSheetHeight),
+            child: innerContent,
           );
         },
       ),

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -18,25 +19,41 @@ import 'spring_pressable.dart';
 /// 瘦身版 B 轻分段半屏面板的页签枚举。
 enum CoupleHubTab { anniversaries, profile }
 
-/// 展示《与你同框》瘦身版 B 轻分段半屏极简面板（纪念日 | 双人档案）。
+/// 展示《与你同框》瘦身版 B 轻分段半屏极简面板（纪念日 | 我的档案 / 双人档案）。
 Future<void> showCoupleAnniversarySheet(
   BuildContext context, {
   required AlbumLibraryStore libraryStore,
   required AdaptivePhotoTheme theme,
   CoupleHubTab initialTab = CoupleHubTab.anniversaries,
   RitualsStore? ritualsStore,
+  bool isPaired = false,
+  String? pairedSelfName,
+  String? pairedPartnerName,
+  VoidCallback? onOpenCoupleSpace,
+  void Function(String selfName, String? partnerName)? onProfileSaved,
 }) {
   return showGalleryModalSheet<void>(
     context: context,
     theme: theme,
     showDragHandle: false,
     contentPadding: EdgeInsets.zero,
-    maxHeightFactor: 0.94,
+    maxHeightFactor: 0.90,
+    presentation: GallerySheetPresentation.dialog,
+    themeListenable: libraryStore,
+    themeResolver: () => AdaptivePhotoTheme.fromGalleryTheme(
+      themeId: libraryStore.effectiveGalleryTheme(),
+      ambientTintEnabled: libraryStore.ambientTintEnabled,
+    ),
     builder: (sheetCtx) => _CoupleAnniversarySheet(
       libraryStore: libraryStore,
       theme: theme,
       initialTab: initialTab,
       ritualsStore: ritualsStore,
+      isPaired: isPaired,
+      pairedSelfName: pairedSelfName,
+      pairedPartnerName: pairedPartnerName,
+      onOpenCoupleSpace: onOpenCoupleSpace,
+      onProfileSaved: onProfileSaved,
     ),
   );
 }
@@ -47,12 +64,22 @@ class _CoupleAnniversarySheet extends StatefulWidget {
     required this.theme,
     required this.initialTab,
     this.ritualsStore,
+    this.isPaired = false,
+    this.pairedSelfName,
+    this.pairedPartnerName,
+    this.onOpenCoupleSpace,
+    this.onProfileSaved,
   });
 
   final AlbumLibraryStore libraryStore;
   final AdaptivePhotoTheme theme;
   final CoupleHubTab initialTab;
   final RitualsStore? ritualsStore;
+  final bool isPaired;
+  final String? pairedSelfName;
+  final String? pairedPartnerName;
+  final VoidCallback? onOpenCoupleSpace;
+  final void Function(String selfName, String? partnerName)? onProfileSaved;
 
   @override
   State<_CoupleAnniversarySheet> createState() =>
@@ -73,6 +100,7 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
   late final TextEditingController _sigCtrl;
   late String _connector;
   late final String _initialFormattedLabel;
+  late final String _initialSoloSelfName;
   late final String _initialSignature;
   bool _connectorExpanded = false;
   bool _savingProfile = false;
@@ -85,13 +113,29 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
     super.initState();
     _activeTab = widget.initialTab;
     final parsed = CoupleLabelParser.parse(widget.libraryStore.coupleLabel);
-    _selfCtrl = TextEditingController(text: parsed.selfName);
-    _partnerCtrl = TextEditingController(text: parsed.partnerName);
+    final String? selfOverride =
+        (widget.pairedSelfName != null &&
+            widget.pairedSelfName!.trim().isNotEmpty)
+        ? widget.pairedSelfName!.trim()
+        : null;
+    final String? partnerOverride =
+        (widget.pairedPartnerName != null &&
+            widget.pairedPartnerName!.trim().isNotEmpty)
+        ? widget.pairedPartnerName!.trim()
+        : null;
+    final String initialSelf = widget.isPaired
+        ? (selfOverride ?? parsed.selfName)
+        : (selfOverride ??
+              CoupleLabelParser.soloNameOf(widget.libraryStore.coupleLabel));
+    final String initialPartner = partnerOverride ?? parsed.partnerName;
+    _selfCtrl = TextEditingController(text: initialSelf);
+    _partnerCtrl = TextEditingController(text: initialPartner);
     _connector = parsed.connector;
     _sigCtrl = TextEditingController(text: widget.libraryStore.coupleSignature);
+    _initialSoloSelfName = initialSelf.trim();
     _initialFormattedLabel = CoupleLabelParser.format(
-      selfName: parsed.selfName,
-      partnerName: parsed.partnerName,
+      selfName: initialSelf,
+      partnerName: initialPartner,
       connector: parsed.connector,
     );
     _initialSignature = widget.libraryStore.coupleSignature.trim();
@@ -121,9 +165,16 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
     connector: _connector,
   );
 
-  bool get _hasProfileChanges =>
-      _currentFormattedLabel != _initialFormattedLabel ||
-      _sigCtrl.text.trim() != _initialSignature;
+  bool get _hasProfileChanges {
+    if (_sigCtrl.text.trim() != _initialSignature) return true;
+    if (!widget.isPaired) {
+      final cleanSelf = _selfCtrl.text.trim().isEmpty
+          ? CoupleLabelParser.defaultSelfName
+          : _selfCtrl.text.trim();
+      return cleanSelf != _initialSoloSelfName;
+    }
+    return _currentFormattedLabel != _initialFormattedLabel;
+  }
 
   void _swapPartnerNames() {
     HapticFeedback.selectionClick();
@@ -157,27 +208,35 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
     setState(() {});
   }
 
-  void _safePop() {
-    if (_popped || !mounted) return;
-    if (ModalRoute.of(context)?.isCurrent != true) return;
+  bool _safePop() {
+    if (_popped || !mounted) return false;
+    if (ModalRoute.of(context)?.isCurrent != true) return false;
     _popped = true;
     Navigator.of(context).pop();
+    return true;
   }
 
   Future<void> _openEditor({AnniversaryItem? existing}) async {
     if (_editorOpen) return;
     _editorOpen = true;
     V3HapticsBridge.trigger('light_tap');
+    final activeTheme = GalleryModalSheetScope.themeOf(context) ?? widget.theme;
     try {
       final result = await showGalleryModalSheet<_AnniversaryEditorOutcome>(
         context: context,
-        theme: widget.theme,
+        theme: activeTheme,
         showDragHandle: false,
         contentPadding: EdgeInsets.zero,
-        maxHeightFactor: 0.94,
+        maxHeightFactor: 0.90,
+        presentation: GallerySheetPresentation.dialog,
+        themeListenable: widget.libraryStore,
+        themeResolver: () => AdaptivePhotoTheme.fromGalleryTheme(
+          themeId: widget.libraryStore.effectiveGalleryTheme(),
+          ambientTintEnabled: widget.libraryStore.ambientTintEnabled,
+        ),
         builder: (editorCtx) => _AnniversaryEditorSheet(
           libraryStore: widget.libraryStore,
-          theme: widget.theme,
+          theme: activeTheme,
           existing: existing,
           ritualsStore: widget.ritualsStore,
         ),
@@ -191,7 +250,7 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
       GlassToast.show(
         context,
         message,
-        theme: widget.theme,
+        theme: GalleryModalSheetScope.themeOf(context) ?? widget.theme,
         icon: result == _AnniversaryEditorOutcome.deleted
             ? Icons.delete_outline_rounded
             : Icons.check_circle_outline_rounded,
@@ -209,13 +268,39 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
     });
     try {
       final store = widget.libraryStore;
-      store.updateCoupleProfile(
-        coupleLabel: _currentFormattedLabel,
-        signature: _sigCtrl.text,
-      );
+      final String cleanSelf = _selfCtrl.text.trim().isEmpty
+          ? CoupleLabelParser.defaultSelfName
+          : _selfCtrl.text.trim();
+      final String cleanPartner = _partnerCtrl.text.trim().isEmpty
+          ? CoupleLabelParser.defaultPartnerName
+          : _partnerCtrl.text.trim();
+      if (widget.isPaired) {
+        store.updateCoupleProfile(
+          coupleLabel: _currentFormattedLabel,
+          signature: _sigCtrl.text,
+        );
+      } else {
+        store.updateSoloProfile(
+          selfName: cleanSelf,
+          signature: _sigCtrl.text,
+        );
+      }
       await store.flushChanges();
       if (widget.ritualsStore != null) {
-        unawaited(widget.ritualsStore!.syncFromLibrary(store));
+        unawaited(
+          widget.ritualsStore!
+              .syncFromLibrary(store)
+              .catchError((Object _) {}),
+        );
+      }
+      // 主档案已落盘成功后，外层回调异常独立兜底，绝不误报「档案尚未保存」假失败
+      try {
+        widget.onProfileSaved?.call(
+          cleanSelf,
+          widget.isPaired ? cleanPartner : null,
+        );
+      } catch (error, stackTrace) {
+        debugPrint('onProfileSaved callback error: $error\n$stackTrace');
       }
       if (!mounted) return;
       _safePop();
@@ -232,20 +317,20 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = widget.theme;
+    final theme = GalleryModalSheetScope.themeOf(context) ?? widget.theme;
     final isLight = theme.isLight;
+    final bool isDesktopModal = GalleryModalSheetScope.isDesktopModalOf(
+      context,
+    );
     final bool isTopRoute = ModalRoute.of(context)?.isCurrent ?? true;
-    final double effectiveInset = isTopRoute
-        ? MediaQuery.viewInsetsOf(context).bottom
-        : 0.0;
+    final double effectiveInset = isDesktopModal
+        ? 0.0
+        : (isTopRoute ? MediaQuery.viewInsetsOf(context).bottom : 0.0);
     final screenSize = MediaQuery.sizeOf(context);
-    final padding = MediaQuery.paddingOf(context);
-    final safeTop = padding.top;
-    final safeBottom = padding.bottom;
+    final safeTop = MediaQuery.paddingOf(context).top;
     final bool isNarrow = screenSize.width <= 340;
     final double hPad = isNarrow ? 16.0 : 22.0;
 
-    final Color sheetBg = theme.paperFrameBg;
     final Color segmentTrackBg = isLight
         ? theme.surfaceSecondary
         : theme.canvasBase;
@@ -256,187 +341,189 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
     final Color handleColor = theme.textSecondary.withValues(
       alpha: isLight ? 0.28 : 0.34,
     );
-    final Color shadowInk = theme.pack.opticalShadowInk;
-    final double avail =
-        (screenSize.height - effectiveInset - safeTop).clamp(120.0, 640.0);
+    final double avail = math.min(
+      640.0,
+      math.max(120.0, screenSize.height - effectiveInset - safeTop),
+    );
     final double maxHeight = effectiveInset > 0 ? avail : (avail * 0.90);
+
+    // 宿主 GalleryModalSheet（手机底部 Sheet 与平板弹窗）已提供顶圆角、边框、受光边与 SafeArea，严禁手机端二次套娃。
+    Widget sheetContainer = Container(
+      key: const Key('couple_anniversary_sheet'),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          if (!isDesktopModal)
+            // 手机竖屏：顶部居中极淡细拉手
+            Padding(
+              padding: const EdgeInsets.only(top: 10, bottom: 14),
+              child: Center(
+                child: Container(
+                  key: const Key('couple_anniversary_phone_handle'),
+                  width: 36,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: handleColor,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                ),
+              ),
+            )
+          else
+            const SizedBox(height: 18),
+          // 顶部控制行：左轻分段胶囊贴左 + 右极简「+ 添加」与平板关闭钮
+          Padding(
+            padding: EdgeInsets.symmetric(horizontal: hPad),
+            child: Row(
+              children: <Widget>[
+                Expanded(
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      alignment: Alignment.centerLeft,
+                      child: Container(
+                        padding: const EdgeInsets.all(3.5),
+                        decoration: BoxDecoration(
+                          color: segmentTrackBg,
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            _SegmentPillButton(
+                              buttonKey: const Key(
+                                'couple_tab_anniversaries',
+                              ),
+                              label: '纪念日',
+                              selected: _activeTab ==
+                                  CoupleHubTab.anniversaries,
+                              activeBg: segmentActiveBg,
+                              theme: theme,
+                              compact: isNarrow,
+                              onTap: () {
+                                if (_activeTab ==
+                                    CoupleHubTab.anniversaries) {
+                                  return;
+                                }
+                                V3HapticsBridge.trigger('glass_switch');
+                                setState(
+                                  () => _activeTab =
+                                      CoupleHubTab.anniversaries,
+                                );
+                              },
+                            ),
+                            _SegmentPillButton(
+                              buttonKey: const Key('couple_tab_profile'),
+                              label: widget.isPaired ? '双人档案' : '我的档案',
+                              selected: _activeTab == CoupleHubTab.profile,
+                              activeBg: segmentActiveBg,
+                              theme: theme,
+                              compact: isNarrow,
+                              onTap: () {
+                                if (_activeTab == CoupleHubTab.profile) {
+                                  return;
+                                }
+                                V3HapticsBridge.trigger('glass_switch');
+                                setState(
+                                  () => _activeTab = CoupleHubTab.profile,
+                                );
+                              },
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                if (_activeTab == CoupleHubTab.anniversaries) ...<Widget>[
+                  const SizedBox(width: 10),
+                  SpringPressable(
+                    key: const Key('anniversary_add_btn'),
+                    onTap: () => _openEditor(),
+                    borderRadius: 999,
+                    rippleColor: theme.accent,
+                    child: Container(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: isNarrow ? 12 : 16,
+                        vertical: 9,
+                      ),
+                      decoration: BoxDecoration(
+                        color: addPillBg,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Icon(
+                            Icons.add_rounded,
+                            size: 15.5,
+                            color: theme.textPrimary,
+                          ),
+                          const SizedBox(width: 3),
+                          Text(
+                            '添加',
+                            maxLines: 1,
+                            softWrap: false,
+                            style: ThemeTypography.bodyStyle(
+                              color: theme.textPrimary,
+                              fontSize: 13.5,
+                              height: 1.15,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+                if (isDesktopModal) ...<Widget>[
+                  const SizedBox(width: 8),
+                  _DesktopSheetCloseButton(
+                    buttonKey: const Key('couple_sheet_close_btn'),
+                    semanticLabel: '关闭档案与纪念日面板',
+                    theme: theme,
+                    onTap: _safePop,
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(height: 14),
+          // 内容区（支持窄屏与键盘弹出平滑滚动）
+          Flexible(
+            child: AnimatedBuilder(
+              animation: widget.libraryStore,
+              builder: (context, _) {
+                return SingleChildScrollView(
+                  physics: const BouncingScrollPhysics(),
+                  padding: EdgeInsets.fromLTRB(
+                    hPad,
+                    2,
+                    hPad,
+                    isDesktopModal ? 22 : 18,
+                  ),
+                  child: _activeTab == CoupleHubTab.anniversaries
+                      ? _buildAnniversariesTab(theme)
+                      : _buildProfileTab(theme),
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+
+    if (isDesktopModal) {
+      return sheetContainer;
+    }
 
     return Padding(
       padding: EdgeInsets.only(bottom: effectiveInset),
       child: ConstrainedBox(
         constraints: BoxConstraints(maxHeight: maxHeight),
-        child: Container(
-          key: const Key('couple_anniversary_sheet'),
-          decoration: BoxDecoration(
-            color: sheetBg,
-            borderRadius: const BorderRadius.vertical(
-              top: Radius.circular(28),
-            ),
-            border: Border(
-              top: BorderSide(
-                color: theme.cardBorderColor,
-                width: 0.6,
-              ),
-            ),
-            boxShadow: <BoxShadow>[
-              BoxShadow(
-                color: shadowInk.withValues(alpha: isLight ? 0.10 : 0.36),
-                blurRadius: 28,
-                offset: const Offset(0, -6),
-              ),
-            ],
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              // 顶部居中极淡细拉手
-              Padding(
-                padding: const EdgeInsets.only(top: 10, bottom: 14),
-                child: Center(
-                  child: Container(
-                    width: 36,
-                    height: 4,
-                    decoration: BoxDecoration(
-                      color: handleColor,
-                      borderRadius: BorderRadius.circular(999),
-                    ),
-                  ),
-                ),
-              ),
-              // 顶部控制行：左轻分段胶囊贴左 + 右极简「+ 添加」贴右缘
-              Padding(
-                padding: EdgeInsets.symmetric(horizontal: hPad),
-                child: Row(
-                  children: <Widget>[
-                    Expanded(
-                      child: Align(
-                        alignment: Alignment.centerLeft,
-                        child: FittedBox(
-                          fit: BoxFit.scaleDown,
-                          alignment: Alignment.centerLeft,
-                          child: Container(
-                            padding: const EdgeInsets.all(3.5),
-                            decoration: BoxDecoration(
-                              color: segmentTrackBg,
-                              borderRadius: BorderRadius.circular(999),
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: <Widget>[
-                                _SegmentPillButton(
-                                  buttonKey: const Key(
-                                    'couple_tab_anniversaries',
-                                  ),
-                                  label: '纪念日',
-                                  selected: _activeTab ==
-                                      CoupleHubTab.anniversaries,
-                                  activeBg: segmentActiveBg,
-                                  theme: theme,
-                                  compact: isNarrow,
-                                  onTap: () {
-                                    if (_activeTab ==
-                                        CoupleHubTab.anniversaries) {
-                                      return;
-                                    }
-                                    V3HapticsBridge.trigger('glass_switch');
-                                    setState(
-                                      () => _activeTab =
-                                          CoupleHubTab.anniversaries,
-                                    );
-                                  },
-                                ),
-                                _SegmentPillButton(
-                                  buttonKey: const Key('couple_tab_profile'),
-                                  label: '双人档案',
-                                  selected: _activeTab == CoupleHubTab.profile,
-                                  activeBg: segmentActiveBg,
-                                  theme: theme,
-                                  compact: isNarrow,
-                                  onTap: () {
-                                    if (_activeTab == CoupleHubTab.profile) {
-                                      return;
-                                    }
-                                    V3HapticsBridge.trigger('glass_switch');
-                                    setState(
-                                      () => _activeTab = CoupleHubTab.profile,
-                                    );
-                                  },
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                    if (_activeTab == CoupleHubTab.anniversaries) ...<Widget>[
-                      const SizedBox(width: 10),
-                      SpringPressable(
-                        key: const Key('anniversary_add_btn'),
-                        onTap: () => _openEditor(),
-                        borderRadius: 999,
-                        rippleColor: theme.accent,
-                        child: Container(
-                          padding: EdgeInsets.symmetric(
-                            horizontal: isNarrow ? 12 : 16,
-                            vertical: 9,
-                          ),
-                          decoration: BoxDecoration(
-                            color: addPillBg,
-                            borderRadius: BorderRadius.circular(999),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: <Widget>[
-                              Icon(
-                                Icons.add_rounded,
-                                size: 15.5,
-                                color: theme.textPrimary,
-                              ),
-                              const SizedBox(width: 3),
-                              Text(
-                                '添加',
-                                maxLines: 1,
-                                softWrap: false,
-                                style: ThemeTypography.bodyStyle(
-                                  color: theme.textPrimary,
-                                  fontSize: 13.5,
-                                  height: 1.15,
-                                  fontWeight: FontWeight.w500,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-              const SizedBox(height: 14),
-              // 内容区（支持窄屏与键盘弹出平滑滚动）
-              Flexible(
-                child: AnimatedBuilder(
-                  animation: widget.libraryStore,
-                  builder: (context, _) {
-                    return SingleChildScrollView(
-                      physics: const BouncingScrollPhysics(),
-                      padding: EdgeInsets.fromLTRB(
-                        hPad,
-                        2,
-                        hPad,
-                        (safeBottom > 0 ? safeBottom : 14) + 10,
-                      ),
-                      child: _activeTab == CoupleHubTab.anniversaries
-                          ? _buildAnniversariesTab(theme)
-                          : _buildProfileTab(theme),
-                    );
-                  },
-                ),
-              ),
-            ],
-          ),
-        ),
+        child: sheetContainer,
       ),
     );
   }
@@ -571,7 +658,13 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
     final String partnerDisplay = _partnerCtrl.text.trim().isEmpty
         ? CoupleLabelParser.defaultPartnerName
         : _partnerCtrl.text.trim();
-    final String previewLabel = _currentFormattedLabel;
+    final String previewLabel = widget.isPaired
+        ? _currentFormattedLabel
+        : CoupleLabelParser.displayLabelForMode(
+            widget.libraryStore.coupleLabel,
+            isPaired: false,
+            selfNameOverride: selfDisplay,
+          );
     final String sigText = _sigCtrl.text.trim();
     final String previewSig = sigText.isEmpty
         ? _signaturePresets.first
@@ -582,7 +675,7 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        // 1. 实时双人扉页藏书票预览卡（方案 A：纯净微交叠双首字圆章）
+        // 1. 实时扉页藏书票预览卡（单人态单枚圆章 / 双人态微交叠双首字圆章）
         Container(
           key: const Key('couple_profile_bookplate_preview'),
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
@@ -598,7 +691,9 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
                 mainAxisAlignment: MainAxisAlignment.end,
                 children: <Widget>[
                   Text(
-                    elapsedDays != null ? 'DAY $elapsedDays' : 'WITH YOU',
+                    elapsedDays != null
+                        ? 'DAY $elapsedDays'
+                        : (widget.isPaired ? 'WITH YOU' : 'MY GALLERY'),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: ThemeTypography.metaStyle(
@@ -615,14 +710,24 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
                 ],
               ),
               const SizedBox(height: 2),
-              _OverlappingMonogramSeals(
-                selfChar: CoupleLabelParser.monogramOf(selfDisplay),
-                partnerChar: CoupleLabelParser.monogramOf(
-                  partnerDisplay,
-                  fallback: CoupleLabelParser.defaultPartnerName,
+              if (widget.isPaired)
+                _OverlappingMonogramSeals(
+                  selfChar: CoupleLabelParser.monogramOf(selfDisplay),
+                  partnerChar: CoupleLabelParser.monogramOf(
+                    partnerDisplay,
+                    fallback: CoupleLabelParser.defaultPartnerName,
+                  ),
+                  theme: theme,
+                )
+              else
+                _SingleMonogramSeal(
+                  char: CoupleLabelParser.monogramOf(
+                    selfDisplay == CoupleLabelParser.defaultSelfName
+                        ? previewLabel
+                        : selfDisplay,
+                  ),
+                  theme: theme,
                 ),
-                theme: theme,
-              ),
               const SizedBox(height: 9),
               Text(
                 previewLabel,
@@ -652,12 +757,12 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
         ),
         const SizedBox(height: 12),
 
-        // 2. 中部一体化「双人落款」精装卡盒 + ⇄ 互换
+        // 2. 中部落款编辑卡（单人模式仅我的称呼；双人模式双槽 + 连接符 + ⇄ 互换）
         Row(
           children: <Widget>[
             Expanded(
               child: Text(
-                '双人落款',
+                widget.isPaired ? '双人落款' : '我的称呼',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: ThemeTypography.metaStyle(
@@ -667,27 +772,79 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
                 ),
               ),
             ),
-            SpringPressable(
-              key: const Key('couple_swap_names_btn'),
-              onTap: _swapPartnerNames,
-              borderRadius: 999,
-              rippleColor: theme.accent,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-                child: Text(
-                  '⇄ 互换',
-                  style: ThemeTypography.metaStyle(
-                    color: theme.accent,
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w600,
+            if (widget.isPaired)
+              SpringPressable(
+                key: const Key('couple_swap_names_btn'),
+                onTap: _swapPartnerNames,
+                borderRadius: 999,
+                rippleColor: theme.accent,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 3,
+                  ),
+                  child: Text(
+                    '⇄ 互换',
+                    style: ThemeTypography.metaStyle(
+                      color: theme.accent,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
               ),
-            ),
           ],
         ),
         const SizedBox(height: 6),
-        Container(
+        if (!widget.isPaired)
+          Container(
+            padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+            decoration: BoxDecoration(
+              color: boxBg,
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: hairline, width: 0.6),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Text(
+                  '本机画册默认落款',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.metaStyle(
+                    color: theme.textSecondary,
+                    fontSize: 10.0,
+                  ),
+                ),
+                const SizedBox(height: 3),
+                TextField(
+                  key: const Key('couple_self_name_field'),
+                  controller: _selfCtrl,
+                  maxLength: 12,
+                  style: ThemeTypography.bodyStyle(
+                    color: theme.textPrimary,
+                    fontSize: 14.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                  cursorColor: theme.accent,
+                  decoration: InputDecoration(
+                    isDense: true,
+                    counterText: '',
+                    hintText: '我的称呼（如：阿墨）',
+                    hintStyle: ThemeTypography.bodyStyle(
+                      color: theme.textSecondary.withValues(alpha: 0.6),
+                      fontSize: 13.5,
+                    ),
+                    border: InputBorder.none,
+                    contentPadding: const EdgeInsets.symmetric(vertical: 4),
+                  ),
+                ),
+              ],
+            ),
+          )
+        else
+          Container(
           padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
           decoration: BoxDecoration(
             color: boxBg,
@@ -1062,7 +1219,210 @@ class _CoupleAnniversarySheetState extends State<_CoupleAnniversarySheet> {
             ),
           ],
         ),
+        if (!widget.isPaired) ...<Widget>[
+          const SizedBox(height: 12),
+          _SoloCoupleSpaceInviteBanner(
+            theme: theme,
+            cardBg: cardBg,
+            hairline: hairline,
+            onTap: widget.onOpenCoupleSpace == null
+                ? null
+                : () {
+                    final callback = widget.onOpenCoupleSpace!;
+                    if (_safePop()) {
+                      callback();
+                    }
+                  },
+          ),
+        ],
       ],
+    );
+  }
+}
+
+/// 单人模式克制单首字圆章（零双人交叠隐喻）。
+class _SingleMonogramSeal extends StatelessWidget {
+  const _SingleMonogramSeal({
+    required this.char,
+    required this.theme,
+  });
+
+  final String char;
+  final AdaptivePhotoTheme theme;
+
+  @override
+  Widget build(BuildContext context) {
+    const double size = 38.0;
+    final Color bg = theme.accent.withValues(
+      alpha: theme.isLight ? 0.14 : 0.24,
+    );
+    return Container(
+      key: const Key('couple_solo_monogram_seal'),
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        color: bg,
+        shape: BoxShape.circle,
+        border: Border.all(
+          color: theme.accent.withValues(alpha: 0.48),
+          width: 0.7,
+        ),
+      ),
+      alignment: Alignment.center,
+      child: Text(
+        char,
+        style: ThemeTypography.titleStyle(
+          color: theme.accent,
+          fontSize: 15.0,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    );
+  }
+}
+
+/// 单人档案底部极克制柔和的双人空间引导卡。
+class _SoloCoupleSpaceInviteBanner extends StatelessWidget {
+  const _SoloCoupleSpaceInviteBanner({
+    required this.theme,
+    required this.cardBg,
+    required this.hairline,
+    this.onTap,
+  });
+
+  final AdaptivePhotoTheme theme;
+  final Color cardBg;
+  final Color hairline;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final Widget body = Container(
+      key: const Key('couple_solo_open_space_card'),
+      padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
+      decoration: BoxDecoration(
+        color: cardBg,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: hairline, width: 0.6),
+      ),
+      child: Row(
+        children: <Widget>[
+          Container(
+            width: 28,
+            height: 28,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: theme.accent.withValues(
+                alpha: theme.isLight ? 0.12 : 0.20,
+              ),
+            ),
+            child: Icon(
+              Icons.favorite_border_rounded,
+              size: 14.5,
+              color: theme.accent,
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Text(
+                  '开启双人同框空间',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.bodyStyle(
+                    color: theme.textPrimary,
+                    fontSize: 12.8,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 1),
+                Text(
+                  '扫码配对后自动解锁双人落款',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: ThemeTypography.metaStyle(
+                    color: theme.textSecondary,
+                    fontSize: 11.0,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (onTap != null) ...<Widget>[
+            const SizedBox(width: 6),
+            Icon(
+              Icons.chevron_right_rounded,
+              size: 16,
+              color: theme.textSecondary,
+            ),
+          ],
+        ],
+      ),
+    );
+    if (onTap == null) return body;
+    return SpringPressable(
+      onTap: onTap,
+      borderRadius: 14,
+      rippleColor: theme.accent,
+      child: body,
+    );
+  }
+}
+
+class _DesktopSheetCloseButton extends StatelessWidget {
+  const _DesktopSheetCloseButton({
+    required this.buttonKey,
+    required this.semanticLabel,
+    required this.theme,
+    required this.onTap,
+  });
+
+  final Key buttonKey;
+  final String semanticLabel;
+  final AdaptivePhotoTheme theme;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      button: true,
+      enabled: onTap != null,
+      excludeSemantics: true,
+      label: semanticLabel,
+      child: SpringPressable(
+        key: buttonKey,
+        onTap: onTap,
+        borderRadius: 999,
+        rippleColor: theme.accent,
+        child: SizedBox(
+          width: 44,
+          height: 44,
+          child: Center(
+            child: Container(
+              width: 32,
+              height: 32,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: theme.surfaceSecondary.withValues(
+                  alpha: theme.isLight ? 0.80 : 0.88,
+                ),
+                border: Border.all(
+                  color: theme.cardBorderColor,
+                  width: 0.6,
+                ),
+              ),
+              child: Icon(
+                Icons.close_rounded,
+                size: 16,
+                color: theme.textSecondary,
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }
@@ -1564,14 +1924,21 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
   }
 
   Future<void> _pickLunarDate() async {
+    final activeTheme = GalleryModalSheetScope.themeOf(context) ?? widget.theme;
     final picked = await showGalleryModalSheet<LunarDate>(
       context: context,
-      theme: widget.theme,
+      theme: activeTheme,
       showDragHandle: false,
       contentPadding: EdgeInsets.zero,
-      maxHeightFactor: 0.90,
+      maxHeightFactor: 0.88,
+      presentation: GallerySheetPresentation.dialog,
+      themeListenable: widget.libraryStore,
+      themeResolver: () => AdaptivePhotoTheme.fromGalleryTheme(
+        themeId: widget.libraryStore.effectiveGalleryTheme(),
+        ambientTintEnabled: widget.libraryStore.ambientTintEnabled,
+      ),
       builder: (_) => _LunarDatePickerSheet(
-        theme: widget.theme,
+        theme: activeTheme,
         initial: LunarDate(
           year: _lunarYear,
           month: _lunarMonth,
@@ -1720,122 +2087,117 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = widget.theme;
+    final theme = GalleryModalSheetScope.themeOf(context) ?? widget.theme;
     final isLight = theme.isLight;
+    final bool isDesktopModal = GalleryModalSheetScope.isDesktopModalOf(
+      context,
+    );
     final bool isTopRoute = ModalRoute.of(context)?.isCurrent ?? true;
-    final double effectiveInset = isTopRoute
-        ? MediaQuery.viewInsetsOf(context).bottom
-        : 0.0;
+    final double effectiveInset = isDesktopModal
+        ? 0.0
+        : (isTopRoute ? MediaQuery.viewInsetsOf(context).bottom : 0.0);
     final screenSize = MediaQuery.sizeOf(context);
-    final padding = MediaQuery.paddingOf(context);
-    final safeTop = padding.top;
-    final safeBottom = padding.bottom;
+    final safeTop = MediaQuery.paddingOf(context).top;
     final double hPad = screenSize.width <= 340 ? 16.0 : 22.0;
     final Color fieldBg = isLight
         ? theme.surfaceSecondary.withValues(alpha: 0.55)
         : theme.surfaceSecondary.withValues(alpha: 0.85);
-    final Color shadowInk = theme.pack.opticalShadowInk;
-    final double avail =
-        (screenSize.height - effectiveInset - safeTop).clamp(120.0, 560.0);
+    final double avail = math.min(
+      560.0,
+      math.max(120.0, screenSize.height - effectiveInset - safeTop),
+    );
     final double maxHeight = effectiveInset > 0 ? avail : (avail * 0.90);
 
-    return Padding(
-      padding: EdgeInsets.only(bottom: effectiveInset),
-      child: ConstrainedBox(
-        constraints: BoxConstraints(maxHeight: maxHeight),
-        child: Container(
-          key: const Key('anniversary_editor_sheet'),
-          decoration: BoxDecoration(
-            color: theme.paperFrameBg,
-            borderRadius: const BorderRadius.vertical(
-              top: Radius.circular(28),
-            ),
-            border: Border(
-              top: BorderSide(color: theme.cardBorderColor, width: 0.6),
-            ),
-            boxShadow: <BoxShadow>[
-              BoxShadow(
-                color: shadowInk.withValues(alpha: isLight ? 0.10 : 0.36),
-                blurRadius: 28,
-                offset: const Offset(0, -6),
+    // 宿主 GalleryModalSheet 已提供外框、顶圆角、边框、受光边与 SafeArea，严禁手机端二次套娃。
+    Widget editorSheet = Container(
+      key: const Key('anniversary_editor_sheet'),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          if (!isDesktopModal)
+            Padding(
+              padding: const EdgeInsets.only(top: 10, bottom: 10),
+              child: Center(
+                child: Container(
+                  width: 36,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: theme.textSecondary.withValues(
+                      alpha: isLight ? 0.28 : 0.34,
+                    ),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                ),
               ),
-            ],
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              Padding(
-                padding: const EdgeInsets.only(top: 10, bottom: 10),
-                child: Center(
+            )
+          else
+            const SizedBox(height: 18),
+          // 顶部标题与右侧「保存」及平板关闭按钮
+          Padding(
+            padding: EdgeInsets.symmetric(horizontal: hPad),
+            child: Row(
+              children: <Widget>[
+                Expanded(
+                  child: Text(
+                    _isEditing ? '编辑纪念日' : '添加纪念日',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.sectionHeadingStyle(
+                      color: theme.textPrimary,
+                      fontSize: 16.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                SpringPressable(
+                  key: const Key('anniversary_editor_save_btn'),
+                  onTap: _busy ? null : _save,
+                  borderRadius: 999,
+                  rippleColor: theme.accent,
                   child: Container(
-                    width: 36,
-                    height: 4,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 7.5,
+                    ),
                     decoration: BoxDecoration(
-                      color: theme.textSecondary.withValues(
-                        alpha: isLight ? 0.28 : 0.34,
-                      ),
+                      color: theme.accent,
                       borderRadius: BorderRadius.circular(999),
                     ),
-                  ),
-                ),
-              ),
-              // 顶部标题与右侧「保存」按钮
-              Padding(
-                padding: EdgeInsets.symmetric(horizontal: hPad),
-                child: Row(
-                  children: <Widget>[
-                    Expanded(
-                      child: Text(
-                        _isEditing ? '编辑纪念日' : '添加纪念日',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: ThemeTypography.sectionHeadingStyle(
-                          color: theme.textPrimary,
-                          fontSize: 16.5,
-                          fontWeight: FontWeight.w600,
-                        ),
+                    child: Text(
+                      _busy ? '保存中…' : '保存',
+                      style: ThemeTypography.bodyStyle(
+                        color: theme.onAccent,
+                        fontSize: 13.0,
+                        height: 1.15,
+                        fontWeight: FontWeight.w600,
                       ),
                     ),
-                    const SizedBox(width: 8),
-                    SpringPressable(
-                      key: const Key('anniversary_editor_save_btn'),
-                      onTap: _busy ? null : _save,
-                      borderRadius: 999,
-                      rippleColor: theme.accent,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 16,
-                          vertical: 7.5,
-                        ),
-                        decoration: BoxDecoration(
-                          color: theme.accent,
-                          borderRadius: BorderRadius.circular(999),
-                        ),
-                        child: Text(
-                          _busy ? '保存中…' : '保存',
-                          style: ThemeTypography.bodyStyle(
-                            color: theme.onAccent,
-                            fontSize: 13.0,
-                            height: 1.15,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 12),
-              Flexible(
-                child: SingleChildScrollView(
-                  physics: const BouncingScrollPhysics(),
-                  padding: EdgeInsets.fromLTRB(
-                    hPad,
-                    2,
-                    hPad,
-                    (safeBottom > 0 ? safeBottom : 14) + 10,
                   ),
+                ),
+                if (isDesktopModal) ...<Widget>[
+                  const SizedBox(width: 8),
+                  _DesktopSheetCloseButton(
+                    buttonKey: const Key('anniversary_editor_close_btn'),
+                    semanticLabel: '关闭纪念日编辑',
+                    theme: theme,
+                    onTap: _busy ? null : () => _safePop(null),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+          Flexible(
+            child: SingleChildScrollView(
+              physics: const BouncingScrollPhysics(),
+              padding: EdgeInsets.fromLTRB(
+                hPad,
+                2,
+                hPad,
+                isDesktopModal ? 22 : 18,
+              ),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -2266,7 +2628,17 @@ class _AnniversaryEditorSheetState extends State<_AnniversaryEditorSheet> {
               ),
             ],
           ),
-        ),
+        );
+
+    if (isDesktopModal) {
+      return editorSheet;
+    }
+
+    return Padding(
+      padding: EdgeInsets.only(bottom: effectiveInset),
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: maxHeight),
+        child: editorSheet,
       ),
     );
   }
@@ -2356,6 +2728,14 @@ class _LunarDatePickerSheetState extends State<_LunarDatePickerSheet> {
   late int _month;
   late int _day;
   late bool _isLeapMonth;
+  bool _popped = false;
+
+  void _safePop([LunarDate? result]) {
+    if (_popped || !mounted) return;
+    if (ModalRoute.of(context)?.isCurrent != true) return;
+    _popped = true;
+    Navigator.of(context).pop(result);
+  }
 
   @override
   void initState() {
@@ -2391,7 +2771,7 @@ class _LunarDatePickerSheetState extends State<_LunarDatePickerSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = widget.theme;
+    final theme = GalleryModalSheetScope.themeOf(context) ?? widget.theme;
     final nowYear = DateTime.now().year;
     final minYear = (nowYear - 70).clamp(
       LunarCalendar.minYear,
@@ -2409,24 +2789,18 @@ class _LunarDatePickerSheetState extends State<_LunarDatePickerSheet> {
       isLeapMonth: _isLeapMonth,
     );
     final leapOfYear = LunarCalendar.leapMonthOfYear(_year);
+    final bool isDesktopModal = GalleryModalSheetScope.isDesktopModalOf(
+      context,
+    );
 
-    return ConstrainedBox(
-      constraints: BoxConstraints(
-        maxHeight: (MediaQuery.sizeOf(context).height * 0.72).clamp(280, 540),
-      ),
-      child: Container(
-        key: const Key('lunar_date_picker_sheet'),
-        decoration: BoxDecoration(
-          color: theme.paperFrameBg,
-          borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
-          border: Border(
-            top: BorderSide(color: theme.cardBorderColor, width: 0.6),
-          ),
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
+    // 宿主 GalleryModalSheet 已提供外框、顶圆角、边框与 SafeArea，严禁手机端二次套娃。
+    final Widget sheetBody = Container(
+      key: const Key('lunar_date_picker_sheet'),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          if (!isDesktopModal)
             Padding(
               padding: const EdgeInsets.only(top: 10, bottom: 10),
               child: Center(
@@ -2439,198 +2813,216 @@ class _LunarDatePickerSheetState extends State<_LunarDatePickerSheet> {
                   ),
                 ),
               ),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 0, 16, 10),
-              child: Row(
-                children: <Widget>[
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: <Widget>[
-                        Text(
-                          '选择农历日期',
-                          style: ThemeTypography.sectionHeadingStyle(
-                            color: theme.textPrimary,
-                            fontSize: 16,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        if (solar != null) ...<Widget>[
-                          const SizedBox(height: 2),
-                          Text(
-                            '对应公历 ${solar.year}.${solar.month.toString().padLeft(2, '0')}.${solar.day.toString().padLeft(2, '0')}',
-                            style: ThemeTypography.metaStyle(
-                              color: theme.textSecondary,
-                              fontSize: 12,
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                  SpringPressable(
-                    key: const Key('lunar_picker_confirm_btn'),
-                    onTap: () {
-                      Navigator.of(context).pop(
-                        LunarDate(
-                          year: _year,
-                          month: _month,
-                          day: _day,
-                          isLeapMonth: _isLeapMonth,
-                        ),
-                      );
-                    },
-                    borderRadius: 999,
-                    rippleColor: theme.accent,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: 7.5,
-                      ),
-                      decoration: BoxDecoration(
-                        color: theme.accent,
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                      child: Text(
-                        '确定',
-                        style: ThemeTypography.bodyStyle(
-                          color: theme.onAccent,
-                          fontSize: 13,
+            )
+          else
+            const SizedBox(height: 18),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 0, 16, 10),
+            child: Row(
+              children: <Widget>[
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Text(
+                        '选择农历日期',
+                        style: ThemeTypography.sectionHeadingStyle(
+                          color: theme.textPrimary,
+                          fontSize: 16,
                           fontWeight: FontWeight.w600,
                         ),
                       ),
+                      if (solar != null) ...<Widget>[
+                        const SizedBox(height: 2),
+                        Text(
+                          '对应公历 ${solar.year}.${solar.month.toString().padLeft(2, '0')}.${solar.day.toString().padLeft(2, '0')}',
+                          style: ThemeTypography.metaStyle(
+                            color: theme.textSecondary,
+                            fontSize: 12,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                SpringPressable(
+                  key: const Key('lunar_picker_confirm_btn'),
+                  onTap: () {
+                    _safePop(
+                      LunarDate(
+                        year: _year,
+                        month: _month,
+                        day: _day,
+                        isLeapMonth: _isLeapMonth,
+                      ),
+                    );
+                  },
+                  borderRadius: 999,
+                  rippleColor: theme.accent,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 7.5,
                     ),
+                    decoration: BoxDecoration(
+                      color: theme.accent,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      '确定',
+                      style: ThemeTypography.bodyStyle(
+                        color: theme.onAccent,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ),
+                if (isDesktopModal) ...<Widget>[
+                  const SizedBox(width: 4),
+                  _DesktopSheetCloseButton(
+                    buttonKey: const Key('lunar_picker_close_btn'),
+                    semanticLabel: '关闭农历日期选择',
+                    theme: theme,
+                    onTap: () => _safePop(),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          Divider(height: 0.6, thickness: 0.6, color: theme.dividerColor),
+          Flexible(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(20, 14, 20, 22),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  // 年份加减控制
+                  Row(
+                    children: <Widget>[
+                      Text(
+                        '农历年份',
+                        style: ThemeTypography.metaStyle(
+                          color: theme.textSecondary,
+                          fontSize: 12.5,
+                        ),
+                      ),
+                      const Spacer(),
+                      IconButton(
+                        onPressed: _year > minYear
+                            ? () => setState(() {
+                                _year--;
+                                _normalizeDay();
+                              })
+                            : null,
+                        icon: Icon(
+                          Icons.remove_circle_outline_rounded,
+                          size: 20,
+                          color: theme.textPrimary,
+                        ),
+                      ),
+                      Text(
+                        '$_year 年',
+                        style: ThemeTypography.numeralStyle(
+                          color: theme.textPrimary,
+                          fontSize: 15.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      IconButton(
+                        onPressed: _year < maxYear
+                            ? () => setState(() {
+                                _year++;
+                                _normalizeDay();
+                              })
+                            : null,
+                        icon: Icon(
+                          Icons.add_circle_outline_rounded,
+                          size: 20,
+                          color: theme.textPrimary,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    '月份',
+                    style: ThemeTypography.metaStyle(
+                      color: theme.textSecondary,
+                      fontSize: 12.5,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: <Widget>[
+                      for (var m = 1; m <= 12; m++) ...<Widget>[
+                        _buildLunarChip(
+                          label: LunarCalendar.formatMonthOnly(m),
+                          selected: _month == m && !_isLeapMonth,
+                          theme: theme,
+                          onTap: () => setState(() {
+                            _month = m;
+                            _isLeapMonth = false;
+                            _normalizeDay();
+                          }),
+                        ),
+                        if (leapOfYear == m)
+                          _buildLunarChip(
+                            label: LunarCalendar.formatMonthOnly(
+                              m,
+                              isLeapMonth: true,
+                            ),
+                            selected: _month == m && _isLeapMonth,
+                            theme: theme,
+                            onTap: () => setState(() {
+                              _month = m;
+                              _isLeapMonth = true;
+                              _normalizeDay();
+                            }),
+                          ),
+                      ],
+                    ],
+                  ),
+                  const SizedBox(height: 14),
+                  Text(
+                    '日期（共 $daysInMonth 天）',
+                    style: ThemeTypography.metaStyle(
+                      color: theme.textSecondary,
+                      fontSize: 12.5,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: <Widget>[
+                      for (var d = 1; d <= daysInMonth; d++)
+                        _buildLunarChip(
+                          label: LunarCalendar.formatDayOnly(d),
+                          selected: _day == d,
+                          theme: theme,
+                          onTap: () => setState(() => _day = d),
+                        ),
+                    ],
                   ),
                 ],
               ),
             ),
-            Divider(height: 0.6, thickness: 0.6, color: theme.dividerColor),
-            Flexible(
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.fromLTRB(20, 14, 20, 22),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    // 年份加减控制
-                    Row(
-                      children: <Widget>[
-                        Text(
-                          '农历年份',
-                          style: ThemeTypography.metaStyle(
-                            color: theme.textSecondary,
-                            fontSize: 12.5,
-                          ),
-                        ),
-                        const Spacer(),
-                        IconButton(
-                          onPressed: _year > minYear
-                              ? () => setState(() {
-                                  _year--;
-                                  _normalizeDay();
-                                })
-                              : null,
-                          icon: Icon(
-                            Icons.remove_circle_outline_rounded,
-                            size: 20,
-                            color: theme.textPrimary,
-                          ),
-                        ),
-                        Text(
-                          '$_year 年',
-                          style: ThemeTypography.numeralStyle(
-                            color: theme.textPrimary,
-                            fontSize: 15.5,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        IconButton(
-                          onPressed: _year < maxYear
-                              ? () => setState(() {
-                                  _year++;
-                                  _normalizeDay();
-                                })
-                              : null,
-                          icon: Icon(
-                            Icons.add_circle_outline_rounded,
-                            size: 20,
-                            color: theme.textPrimary,
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-                    Text(
-                      '月份',
-                      style: ThemeTypography.metaStyle(
-                        color: theme.textSecondary,
-                        fontSize: 12.5,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: <Widget>[
-                        for (var m = 1; m <= 12; m++) ...<Widget>[
-                          _buildLunarChip(
-                            label: LunarCalendar.formatMonthOnly(m),
-                            selected: _month == m && !_isLeapMonth,
-                            theme: theme,
-                            onTap: () => setState(() {
-                              _month = m;
-                              _isLeapMonth = false;
-                              _normalizeDay();
-                            }),
-                          ),
-                          if (leapOfYear == m)
-                            _buildLunarChip(
-                              label: LunarCalendar.formatMonthOnly(
-                                m,
-                                isLeapMonth: true,
-                              ),
-                              selected: _month == m && _isLeapMonth,
-                              theme: theme,
-                              onTap: () => setState(() {
-                                _month = m;
-                                _isLeapMonth = true;
-                                _normalizeDay();
-                              }),
-                            ),
-                        ],
-                      ],
-                    ),
-                    const SizedBox(height: 14),
-                    Text(
-                      '日期（共 $daysInMonth 天）',
-                      style: ThemeTypography.metaStyle(
-                        color: theme.textSecondary,
-                        fontSize: 12.5,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 6,
-                      children: <Widget>[
-                        for (var d = 1; d <= daysInMonth; d++)
-                          _buildLunarChip(
-                            label: LunarCalendar.formatDayOnly(d),
-                            selected: _day == d,
-                            theme: theme,
-                            onTap: () => setState(() => _day = d),
-                          ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ],
-        ),
+          ),
+        ],
       ),
+    );
+
+    if (isDesktopModal) return sheetBody;
+    final double screenH = MediaQuery.sizeOf(context).height;
+    final double maxSheetH = math.min(540.0, math.max(180.0, screenH * 0.72));
+    return ConstrainedBox(
+      constraints: BoxConstraints(maxHeight: maxSheetH),
+      child: sheetBody,
     );
   }
 

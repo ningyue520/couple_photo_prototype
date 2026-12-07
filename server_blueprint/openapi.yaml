@@ -1,0 +1,1281 @@
+openapi: 3.1.0
+info:
+  title: WithYou V11.1 Zero-Knowledge Couple Sync API
+  version: 11.1.0
+  summary: 端到端零知识加密情侣双人实时同步与 R2 密文直传完整闭环契约
+  description: |
+    《与你同框》V11.1 上云预备协议规范（OpenAPI 3.1 + WebSocket 信令扩展）。
+
+    ### 核心安全与隐私假设（零知识红线）
+    1. **严格端到端加密（E2EE）**：所有业务元数据（OpLog）与媒体/语音块（Blob）必须在客户端经
+       RFC 7748 X25519 + HKDF-SHA256 + AES-256-GCM 加密后方可上行。服务端执行 Fail-Closed 零知识守卫，
+       拒绝一切明文字段或非 `application/octet-stream` 媒体上传（`400 E2EE_PLAINTEXT_REJECTED`），
+       同时跳过已验证合法 Base64 的高熵密文字段防止误杀随机密文。
+    2. **暗室（Vault）物理隔离**：任何包含 `vault`、`decoy`、`.wyv`/`.wyvm`、目录穿越（`..`、`\`、编码逃逸）
+       或 NUL 字节的请求均会被服务端立即拦截（`400 VAULT_ISOLATION_VIOLATION`）。
+    3. **单人零外联**：客户端未配对或未显式配置云端地址时不得发起任何 HTTP/WebSocket 请求。
+    4. **完整同步闭环接口**：健康检查、火漆配对房间（创建/加入/轮询）、设备会话滚动换签、OpLog 增量游标推拉、
+       WebSocket 实时广播与同屏信令、R2 密文块预签名直传与显式转正（含 Worker HMAC 兜底直传路由）、
+       空间配额查询、体面解绑（410 墓碑与延迟物理清理）。
+  license:
+    name: Proprietary - WithYou Prototype
+
+servers:
+  - url: https://sync.example.com
+    description: 生产环境 Cloudflare Workers 自定义域名（必须使用 HTTPS / WSS 且关闭 workers.dev，经 WAF 防护）
+  - url: https://withyou-couple-sync-dev.{subdomain}.workers.dev
+    description: 开发验证环境（[env.dev]）Cloudflare Workers 域名
+    variables:
+      subdomain:
+        default: your-account
+
+tags:
+  - name: Health
+    description: 服务探活与协议版本协商
+  - name: Pairing
+    description: 火漆配对房间创建、加入、轮询与体面解绑（仅中转 X25519 公钥与加密握手包）
+  - name: Auth
+    description: 设备短期访问令牌与滚动刷新令牌换签
+  - name: OpLog
+    description: 端到端加密 CRDT OpLog 增量游标推拉
+  - name: Realtime
+    description: Durable Objects WebSocket 实时广播与归一化同屏加密信令
+  - name: Blobs
+    description: R2 零出口流量费密文块 CAS 预签名直传、显式转正、中转兜底与下载
+  - name: Quota
+    description: 情侣空间配额、游标水位与在线设备概览
+
+paths:
+  /v1/health:
+    get:
+      operationId: getHealth
+      tags: [Health]
+      summary: 服务健康检查与协议版本协商
+      description: 无需鉴权。返回边缘节点时间、协议版本号、E2EE 强制状态及是否启用 R2 原生 SigV4 直传。
+      responses:
+        '200':
+          description: 服务健康
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+
+  /v1/pairing/rooms:
+    post:
+      operationId: managePairingRoom
+      tags: [Pairing]
+      summary: 配对房间创建、伴侣加入与握手轮询
+      description: |
+        基于强一致 Durable Object 实现 10 分钟一次性火漆配对房间：
+        - `action = "create"`：发起方上传 32 字节 X25519 公钥与加密握手包，获取 8 位短码与发起方令牌。
+          - **防空间劫持与跨设备覆盖硬规则**：匿名创建仅允许全新 `spaceId`（已初始化空间返回 `409 SPACE_ALREADY_EXISTS`）；
+            已有空间重开配对房必须携带有效 `Authorization: Bearer <accessToken>`，且令牌中的 `sid/mid/did` 必须与请求体完全一致。
+          - **限流**：按加盐哈希客户端 IP 独立限流（固定时间窗口 `10 req/min`）。
+        - `action = "join"`：凭 8 位短码原子抢占并核销房间，交换双方 X25519 公钥密文包，签发新设备令牌。
+          - 默认 `joinMode = "partner"`：强制要求 `memberId !== hostMemberId` 且禁止复用任何已有 `deviceId`；
+          - 显式 `joinMode = "same_member_device"`：允许同成员添置第二台设备，必须携带原成员有效 Bearer Token，且禁止复用已有 `deviceId`；
+          - 若后续空间设备注册失败，自动触发补偿回滚恢复房间状态，避免房主公钥被污染与永久废房。
+          - **限流**：按加盐哈希客户端 IP 独立限流（固定时间窗口 `15 req/min`），单个房间非法加入超限将熔断销毁。
+        - `action = "poll"`：发起方轮询伴侣加入结果（需携带发起方有效 Bearer Token，服务端复核空间未解绑与设备激活态）。
+          - **限流**：按 `roomCode` 独立限流（固定时间窗口 `30 req/min`），避免同一 Wi-Fi 下房主轮询挤占伴侣 `join` 配额。
+        每空间严格限制最多 2 位成员（`maxMembers = 2`）、每成员最多 5 台活跃设备，已吊销 `deviceId` 禁止复活。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/PairingCreateRequest'
+                - $ref: '#/components/schemas/PairingJoinRequest'
+                - $ref: '#/components/schemas/PairingPollRequest'
+              discriminator:
+                propertyName: action
+                mapping:
+                  create: '#/components/schemas/PairingCreateRequest'
+                  join: '#/components/schemas/PairingJoinRequest'
+                  poll: '#/components/schemas/PairingPollRequest'
+      responses:
+        '200':
+          description: 加入或轮询成功
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/PairingJoinResponse'
+                  - $ref: '#/components/schemas/PairingPollResponse'
+        '201':
+          description: 配对房间创建成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PairingCreateResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '410':
+          $ref: '#/components/responses/SpaceUnbound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /v1/sessions/refresh:
+    post:
+      operationId: refreshDeviceSession
+      tags: [Auth]
+      summary: 设备会话滚动换签
+      description: |
+        使用 Refresh Token 换取新的短期 Access Token（默认 15 分钟）与新的 Refresh Token（默认 30 天）。
+        - 按 `deviceId` 隔离固定时间窗口限流（`30 req/min`），防止单台异常设备拖垮伴侣换签；
+        - 旧 Refresh Token 原子失效，同时自动清理超出有效期的历史 `used_refresh_jtis` 记录；
+        - 若检测到已核销令牌被重放，将立即吊销该设备会话、**强制关闭该设备全部活跃 WebSocket 连接（4401 `DEVICE_REVOKED`）**，
+          并返回 `401 TOKEN_REUSE_DETECTED`。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SessionRefreshRequest'
+      responses:
+        '200':
+          description: 换签成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionTokenPair'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '410':
+          $ref: '#/components/responses/SpaceUnbound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /v1/spaces/{spaceId}/ops:
+    parameters:
+      - $ref: '#/components/parameters/SpaceId'
+    get:
+      operationId: pullEncryptedOps
+      tags: [OpLog]
+      summary: 按服务端游标增量拉取密文 OpLog（Pull）
+      description: 按 `deviceId` 隔离固定时间窗口限流（默认 `60 req/min`）。`sinceCursor` 与 `limit` 必须为纯十进制非负整数。
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: sinceCursor
+          in: query
+          description: 客户端已持久化的最后一条服务端游标（不含本条，首次同步传 0）
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+        - name: limit
+          in: query
+          description: 单次拉取上限（1..200）
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 100
+      responses:
+        '200':
+          description: 返回严格递增游标的加密 OpLog 列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OpPullResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '410':
+          $ref: '#/components/responses/SpaceUnbound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+    post:
+      operationId: pushEncryptedOps
+      tags: [OpLog]
+      summary: 批量幂等推送密文 OpLog 并广播实时房间（Push）
+      description: |
+        - 事务化原子写入 DO SQLite（`transactionSync`），提交后才向在线伴侣广播 `op_broadcast`，防止部分落盘漏播；
+        - 按 `deviceId` 隔离固定时间窗口限流（默认 `60 req/min`），与 WS `op_push` 共享同一限流桶及空间 OpLog 容量配额；
+        - 强校验请求体 `deviceId` 及每条信封的 `senderMemberId`/`senderDeviceId` 与鉴权令牌一致（不匹配返回 `403 FORBIDDEN`）。
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OpPushRequest'
+      responses:
+        '200':
+          description: 推送并落盘成功，同时触发 WebSocket 房间实时密文广播
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OpPushResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '410':
+          $ref: '#/components/responses/SpaceUnbound'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /v1/spaces/{spaceId}/ws:
+    parameters:
+      - $ref: '#/components/parameters/SpaceId'
+    get:
+      operationId: connectRealtimeRoom
+      tags: [Realtime]
+      summary: WebSocket 实时广播与同屏信令通道
+      description: |
+        通过 HTTP Upgrade 切换至 RFC 6455 WebSocket，接入该空间专属 Cloudflare Durable Object 实时房间
+        （采用 WebSocket Hibernation API，空闲零计费）。
+
+        鉴权方式（二选一，严禁将长效令牌拼在 URL Query 中防止日志泄露）：
+        1. HTTP 请求头 `Authorization: Bearer <accessToken>`（原生 Android/Dart 推荐，可同时附带 `Sec-WebSocket-Protocol: withyou.v1`）
+        2. WebSocket 子协议头 `Sec-WebSocket-Protocol: withyou.v1, bearer.<accessToken>`（受限运行时备选；按 RFC 6455 必须包含 `withyou.v1`，服务端仅回选 `withyou.v1` 且永不回显令牌）
+
+        连接与会话保护：
+        - 每个 `deviceId` 仅允许保留 1 条活跃连接（新连自动以 `4409 REPLACED` 关闭旧连接）；单空间上限 10 条连接；
+        - 每条上行帧入口强复核空间解绑状态（`4410 SPACE_UNBOUND`）、设备激活态（`4401 DEVICE_REVOKED`）与 Access Token 有效期（`4401 TOKEN_EXPIRED`）；
+        - 帧限流按 `deviceId` 聚合计数（默认 `30 frames/s`）；WS `op_push` 额外受 OpLog 限流与容量上限约束。
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: Upgrade
+          in: header
+          required: true
+          schema:
+            type: string
+            const: websocket
+        - name: Connection
+          in: header
+          required: true
+          schema:
+            type: string
+            const: Upgrade
+      responses:
+        '101':
+          description: Switching Protocols — WebSocket 实时房间已建连
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '410':
+          $ref: '#/components/responses/SpaceUnbound'
+        '426':
+          description: '缺少 `Upgrade: websocket` 请求头'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /v1/spaces/{spaceId}/blobs/presign:
+    parameters:
+      - $ref: '#/components/parameters/SpaceId'
+    post:
+      operationId: presignEncryptedBlob
+      tags: [Blobs]
+      summary: R2 密文块预签名上传/下载 URL 签发
+      description: |
+        基于内容寻址（CAS：`spaces/{spaceId}/blobs/{sha256}.enc`）签发短期直传/下载 URL（TTL 夹紧在 `30..900` 秒）：
+        - 严格门禁顺序：解绑墓碑校验（410）→ 设备激活校验（403）→ 按 `deviceId` 隔离限流（默认 `120 req/min`）→ R2 实存检查；
+        - `operation = "put"`：若 R2 已存在相同 `sha256` 密文块，立即记账 `committed` 并返回 `alreadyExists = true` 实现免传去重（不受满额拦截）；
+          否则通过 `BLOB_BUCKET.head` 对账到期预留后校验剩余配额与 `contentType == "application/octet-stream"`，
+          写入 `reserved` 配额预留并调度 `CoupleRoomDO` Alarm 到期自动对账（R2 实存则转正 `committed`，未传才回收）。
+        - 原生 R2 SigV4 模式下，`PUT` 签名头（`X-Amz-SignedHeaders: content-length;content-type;host;if-none-match;x-amz-checksum-sha256`）
+          与 `requiredHeaders` 强制包含 `Content-Type`、`Content-Length`、
+          `x-amz-checksum-sha256`（`sha256` hex 转标准 Base64）与 `If-None-Match: *`，由 R2 边缘强制校验 CAS 完整性与不可变写；
+        - 未配置 R2 S3 API Token 时，自动降级签发经 HKDF 独立子密钥签名的 Worker 中转 URL（`/v1/spaces/{spaceId}/blobs/{sha256}`）。
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BlobPresignRequest'
+      responses:
+        '200':
+          description: 签发成功（或 CAS 去重命中）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BlobPresignResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '410':
+          $ref: '#/components/responses/SpaceUnbound'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /v1/spaces/{spaceId}/blobs/commit:
+    parameters:
+      - $ref: '#/components/parameters/SpaceId'
+    post:
+      operationId: commitEncryptedBlob
+      tags: [Blobs]
+      summary: 原生 R2 直传完成后显式将预留配额转正为 committed
+      description: |
+        供客户端在使用原生 R2 SigV4 直传完成后立即触发服务端核销转正（即使客户端不调用本接口，
+        `CoupleRoomDO.alarm()` 也会在预留到期时通过 `BLOB_BUCKET.head` 自动对账转正）。
+        服务端验证空间未解绑、设备未吊销，并执行 `BLOB_BUCKET.head` 确认 R2 实存后，将对应 `sha256` 记为 `committed` 并记账真实体积。
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BlobCommitRequest'
+      responses:
+        '200':
+          description: 密文块已在 R2 核实并记账为 committed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BlobCommitResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '410':
+          $ref: '#/components/responses/SpaceUnbound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /v1/spaces/{spaceId}/blobs/{sha256}:
+    parameters:
+      - $ref: '#/components/parameters/SpaceId'
+      - name: sha256
+        in: path
+        required: true
+        description: 密文块 SHA-256 十六进制小写摘要
+        schema:
+          type: string
+          pattern: '^[a-f0-9]{64}$'
+      - name: op
+        in: query
+        required: true
+        schema:
+          type: string
+          enum: [put, get]
+      - name: exp
+        in: query
+        required: true
+        schema:
+          type: integer
+          format: int64
+      - name: size
+        in: query
+        required: true
+        schema:
+          type: integer
+          minimum: 0
+      - name: tier
+        in: query
+        required: true
+        schema:
+          type: string
+          enum: [thumb, preview, original, voice]
+      - name: mid
+        in: query
+        required: true
+        schema:
+          type: string
+          pattern: '^[a-zA-Z0-9_-]{4,64}$'
+      - name: did
+        in: query
+        required: true
+        schema:
+          type: string
+          pattern: '^[a-zA-Z0-9_-]{4,64}$'
+      - name: sig
+        in: query
+        required: true
+        description: 使用 HKDF 领域分离 Blob URL 子密钥生成的 HMAC-SHA256 签名（Base64Url）
+        schema:
+          type: string
+    put:
+      operationId: relayUploadEncryptedBlob
+      tags: [Blobs]
+      summary: Worker HMAC 签名兜底密文上传端点（未配置 R2 S3 Key 时使用）
+      description: |
+        - 验签并核查空间未解绑（410）及绑定 `deviceId` 处于激活态（403）；
+        - 基于 ReadableStream 流式限长读取防 OOM，强制 `Content-Type: application/octet-stream`；
+        - 计算真实 SHA-256 与路径 `:sha256` 严格比对（不匹配返 `400`），写入 R2 强制 `onlyIf: { etagDoesNotMatch: '*' }` 不可变写。
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '200':
+          description: 密文块校验通过并写入 R2
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BlobRelayPutResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '410':
+          $ref: '#/components/responses/SpaceUnbound'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+    get:
+      operationId: relayDownloadEncryptedBlob
+      tags: [Blobs]
+      summary: Worker HMAC 签名兜底密文下载端点（未配置 R2 S3 Key 时使用）
+      description: 验签并核查空间未解绑（410）及绑定 `deviceId` 处于激活态（403）后流式返回 `application/octet-stream` 密文块。
+      responses:
+        '200':
+          description: 密文二进制流
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '410':
+          $ref: '#/components/responses/SpaceUnbound'
+
+  /v1/spaces/{spaceId}/quota:
+    parameters:
+      - $ref: '#/components/parameters/SpaceId'
+    get:
+      operationId: getSpaceQuota
+      tags: [Quota]
+      summary: 查询情侣空间配额、游标水位与在线设备状态
+      description: 按 `deviceId` 隔离固定时间窗口限流（`60 req/min`）。查询前通过 R2 `head` 对账到期预留，绝不盲删已落盘对象记账。
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: 空间配额与健康指标
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SpaceQuotaResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '410':
+          $ref: '#/components/responses/SpaceUnbound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /v1/spaces/{spaceId}/unbind:
+    parameters:
+      - $ref: '#/components/parameters/SpaceId'
+    post:
+      operationId: unbindCoupleSpace
+      tags: [Pairing]
+      summary: 单方面体面解除双人空间绑定并写入 410 墓碑
+      description: |
+        由本空间活跃授权设备发起（按 `deviceId` 隔离固定时间窗口限流 `10 req/min`，请求体流式限长 4 KiB 且严禁未知字段）：
+        - 在 `CoupleRoomDO` 事务写入空间 `unbound` 状态（记录 `unboundByMemberId`、`unboundByDeviceId`、`unboundAtMs`）并吊销全部设备；
+        - 立即向同空间在线 WebSocket 连接广播 `space_unbound` 实时通知并以 `4410 SPACE_UNBOUND` 关闭旧会话；
+        - 调度 DO Alarm 在宽限期（默认 7 天）到期后自动分页物理清理 R2 `spaces/<spaceId>/blobs/*` 与 `ops` 表，仅保留极简 410 墓碑。
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SpaceUnbindRequest'
+      responses:
+        '200':
+          description: 空间已标记解绑并广播通知
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SpaceUnbindResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+x-websocket-protocol:
+  endpoint: wss://{host}/v1/spaces/{spaceId}/ws
+  subprotocol: withyou.v1
+  maxFrameBytes: 262144
+  maxConnectionsPerDevice: 1
+  maxConnectionsPerSpace: 10
+  heartbeatIntervalMs: 25000
+  rateLimitFramesPerSecond: 30
+  closeCodes:
+    4401: DEVICE_REVOKED 或 TOKEN_EXPIRED（需换签或重新配对）
+    4409: REPLACED（同 deviceId 建立新连接，旧连接被替换关闭）
+    4410: SPACE_UNBOUND（空间已被解除绑定）
+  zeroKnowledgeRule: 所有业务帧（op_push / op_broadcast / co_view_signal）仅允许传输经严格字节数核验的 AES-256-GCM 密文、12B Nonce 与 16B 认证标签，严禁明文坐标或相册内容。
+  clientToServerMessages:
+    - type: ping
+      fields: [clientTimeMs]
+      description: 心跳保活与往返时延探测
+    - type: op_push
+      fields: [requestId, envelopes]
+      description: 实时推送 1..50 条密文 OpLog（受按设备 OpLog 固定窗口限流与容量上限约束），DO 事务落盘后回复 op_ack 并广播 op_broadcast
+    - type: co_view_signal
+      fields: [signalId, senderMemberId, senderDeviceId, keyVersion, nonceB64, ciphertextB64, authTagB64, aadB64, ttlMs]
+      description: 跨手机/平板归一化坐标同屏翻相册与指尖涟漪标准 AES-256-GCM 密文信令（signalId 4..128 字符，强制 12B nonceB64 与非空 16B authTagB64，ttlMs 100..60000 毫秒，瞬态转发不写磁盘）
+  serverToClientMessages:
+    - type: pong
+      fields: [clientTimeMs, serverTimeMs]
+      description: 心跳响应
+    - type: op_ack
+      fields: [requestId, acceptedOpIds, duplicateOpIds, latestCursor, serverTimeMs]
+      description: 密文 OpLog 落盘确认
+    - type: op_broadcast
+      fields: [items, latestCursor, serverTimeMs]
+      description: 向同空间其余在线设备推送新落盘的密文 OpLog
+    - type: co_view_signal
+      fields: [signalId, senderMemberId, senderDeviceId, keyVersion, nonceB64, ciphertextB64, authTagB64, aadB64, ttlMs, serverTimeMs]
+      description: 同屏加密信令广播（强制附带鉴权 senderMemberId、authTagB64 与透传 ttlMs）
+    - type: presence
+      fields: [event, memberId, deviceId, onlineDeviceCount, serverTimeMs]
+      description: 在线设备状态变更（connected / disconnected，onlineDeviceCount 按 deviceId 去重统计）
+    - type: pairing_joined
+      fields: [roomCode, guestMemberId, guestDeviceId, guestIdentityPublicKeyB64, guestHandshakeCiphertextB64, serverTimeMs]
+      description: 伴侣加入火漆配对房间后的即时唤醒通知
+    - type: device_registered
+      fields: [spaceId, memberId, deviceId, mode, memberDeviceCount, serverTimeMs]
+      description: 空间内新设备注册的透明审计广播
+    - type: space_unbound
+      fields: [spaceId, unboundByMemberId, unboundByDeviceId, unboundAtMs, serverTimeMs]
+      description: 一方体面解除双人绑定后的实时广播通知（广播后以 4410 关闭旧空间实时房间）
+    - type: error
+      fields: [code, message, retryAfterMs]
+      description: 帧级结构化错误提示
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: HS256-CompactToken
+      description: 由 `/v1/pairing/rooms` 或 `/v1/sessions/refresh` 签发的短期设备访问令牌（最大长度 2048 字符，使用 HKDF 领域分离 JWT 子密钥签名）
+
+  parameters:
+    SpaceId:
+      name: spaceId
+      in: path
+      required: true
+      description: 情侣空间唯一标识（禁止包含路径字符、`vault`、`decoy` 与 `.wyv`）
+      schema:
+        type: string
+        pattern: '^[a-zA-Z0-9_-]{8,64}$'
+
+  schemas:
+    HealthResponse:
+      type: object
+      required: [status, service, apiVersion, protocolVersion, e2eeRequired, zeroKnowledge, r2DirectPresignEnabled, serverTimeMs]
+      properties:
+        status:
+          type: string
+          enum: [ok]
+        service:
+          type: string
+          example: withyou-couple-sync
+        apiVersion:
+          type: integer
+          example: 1
+        protocolVersion:
+          type: integer
+          example: 1
+        e2eeRequired:
+          type: boolean
+          const: true
+        zeroKnowledge:
+          type: boolean
+          const: true
+        r2DirectPresignEnabled:
+          type: boolean
+        serverTimeMs:
+          type: integer
+          format: int64
+
+    PairingCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [action, spaceId, memberId, deviceId, identityPublicKeyB64, handshakeCiphertextB64, securityEmblemHash]
+      properties:
+        action:
+          type: string
+          const: create
+        spaceId:
+          type: string
+          pattern: '^[a-zA-Z0-9_-]{8,64}$'
+        memberId:
+          type: string
+          pattern: '^[a-zA-Z0-9_-]{4,64}$'
+        deviceId:
+          type: string
+          pattern: '^[a-zA-Z0-9_-]{4,64}$'
+        identityPublicKeyB64:
+          type: string
+          minLength: 40
+          maxLength: 128
+          description: RFC 7748 X25519 公钥（严格解码为 32 字节 Base64）
+        handshakeCiphertextB64:
+          type: string
+          minLength: 32
+          maxLength: 8192
+          description: 经临时密钥 AEAD 加密的配对握手包（真实解码 24..6144 字节）
+        securityEmblemHash:
+          type: string
+          pattern: '^[a-f0-9]{64}$'
+          description: 4 枚安全纹章防中间人指纹（SHA-256 hex）
+        ttlSeconds:
+          type: integer
+          minimum: 60
+          maximum: 600
+          default: 600
+
+    PairingJoinRequest:
+      type: object
+      additionalProperties: false
+      required: [action, roomCode, memberId, deviceId, identityPublicKeyB64, handshakeCiphertextB64, securityEmblemHash]
+      properties:
+        action:
+          type: string
+          const: join
+        roomCode:
+          type: string
+          pattern: '^[A-Z0-9]{6,12}$'
+        memberId:
+          type: string
+          pattern: '^[a-zA-Z0-9_-]{4,64}$'
+        deviceId:
+          type: string
+          pattern: '^[a-zA-Z0-9_-]{4,64}$'
+        identityPublicKeyB64:
+          type: string
+          minLength: 40
+          maxLength: 128
+          description: RFC 7748 X25519 公钥（严格解码为 32 字节 Base64）
+        handshakeCiphertextB64:
+          type: string
+          minLength: 32
+          maxLength: 8192
+          description: 经临时密钥 AEAD 加密的配对握手包（真实解码 24..6144 字节）
+        securityEmblemHash:
+          type: string
+          pattern: '^[a-f0-9]{64}$'
+        joinMode:
+          type: string
+          enum: [partner, same_member_device]
+          default: partner
+          description: 默认 partner 要求不同 memberId；same_member_device 用于同成员添置新设备且必须携带原成员 Bearer Token
+
+    PairingPollRequest:
+      type: object
+      additionalProperties: false
+      required: [action, roomCode]
+      properties:
+        action:
+          type: string
+          const: poll
+        roomCode:
+          type: string
+          pattern: '^[A-Z0-9]{6,12}$'
+
+    SessionTokenPair:
+      type: object
+      required: [spaceId, memberId, deviceId, accessToken, refreshToken, accessTokenExpiresAtMs, refreshTokenExpiresAtMs]
+      properties:
+        spaceId:
+          type: string
+        memberId:
+          type: string
+        deviceId:
+          type: string
+        accessToken:
+          type: string
+        refreshToken:
+          type: string
+        accessTokenExpiresAtMs:
+          type: integer
+          format: int64
+        refreshTokenExpiresAtMs:
+          type: integer
+          format: int64
+
+    PairingCreateResponse:
+      allOf:
+        - $ref: '#/components/schemas/SessionTokenPair'
+        - type: object
+          required: [roomCode, expiresAtMs]
+          properties:
+            roomCode:
+              type: string
+              example: WY7K9M2P
+            expiresAtMs:
+              type: integer
+              format: int64
+
+    PairingJoinResponse:
+      allOf:
+        - $ref: '#/components/schemas/SessionTokenPair'
+        - type: object
+          required: [roomCode, hostMemberId, hostDeviceId, hostIdentityPublicKeyB64, hostHandshakeCiphertextB64, securityEmblemHash, pairedAtMs]
+          properties:
+            roomCode:
+              type: string
+            hostMemberId:
+              type: string
+            hostDeviceId:
+              type: string
+            hostIdentityPublicKeyB64:
+              type: string
+            hostHandshakeCiphertextB64:
+              type: string
+            securityEmblemHash:
+              type: string
+            pairedAtMs:
+              type: integer
+              format: int64
+
+    PairingPollResponse:
+      type: object
+      required: [roomCode, spaceId, status, expiresAtMs]
+      properties:
+        roomCode:
+          type: string
+        spaceId:
+          type: string
+        status:
+          type: string
+          enum: [waiting, joined]
+        expiresAtMs:
+          type: integer
+          format: int64
+        guestMemberId:
+          type: string
+        guestDeviceId:
+          type: string
+        guestIdentityPublicKeyB64:
+          type: string
+        guestHandshakeCiphertextB64:
+          type: string
+        guestSecurityEmblemHash:
+          type: string
+        pairedAtMs:
+          type: integer
+          format: int64
+
+    SessionRefreshRequest:
+      type: object
+      additionalProperties: false
+      required: [spaceId, memberId, deviceId, refreshToken]
+      properties:
+        spaceId:
+          type: string
+          pattern: '^[a-zA-Z0-9_-]{8,64}$'
+        memberId:
+          type: string
+          pattern: '^[a-zA-Z0-9_-]{4,64}$'
+        deviceId:
+          type: string
+          pattern: '^[a-zA-Z0-9_-]{4,64}$'
+        refreshToken:
+          type: string
+          minLength: 32
+          maxLength: 2048
+
+    EncryptedOpEnvelope:
+      type: object
+      required: [protocolVersion, opId, hlc, senderMemberId, senderDeviceId, keyVersion, nonceB64, ciphertextB64]
+      additionalProperties: false
+      properties:
+        protocolVersion:
+          type: integer
+          const: 1
+        opId:
+          type: string
+          pattern: '^[a-zA-Z0-9_.:-]{8,128}$'
+        hlc:
+          type: string
+          pattern: '^\d{15}:\d{6}:[a-zA-Z0-9_-]{4,64}$'
+          description: Hybrid Logical Clock 字典序全序时间戳（15位毫秒:6位计数:deviceId）
+        senderMemberId:
+          type: string
+          pattern: '^[a-zA-Z0-9_-]{4,64}$'
+        senderDeviceId:
+          type: string
+          pattern: '^[a-zA-Z0-9_-]{4,64}$'
+        keyVersion:
+          type: integer
+          minimum: 1
+        nonceB64:
+          type: string
+          minLength: 16
+          maxLength: 32
+          description: 严格解码为 12 字节的 AES-256-GCM Nonce（Base64）
+        ciphertextB64:
+          type: string
+          minLength: 24
+          maxLength: 175000
+          description: AES-256-GCM 密文（真实解码至少 16 字节，Base64）
+        aadB64:
+          type: string
+          maxLength: 1024
+          description: 可选附加认证数据摘要（合法 Base64，不含业务明文）
+        authTagB64:
+          type: string
+          maxLength: 128
+          description: 可选独立认证标签（若非空则严格解码为 16 字节 Base64）
+        sentAtMs:
+          type: integer
+          format: int64
+          minimum: 0
+          description: 客户端封装时间戳（毫秒）
+        opCount:
+          type: integer
+          minimum: 0
+          maximum: 500
+          description: 信封内加密操作条数统计（不含任何明文内容）
+        contentDigest:
+          type: string
+          pattern: '^[a-f0-9]{64}$'
+          description: 可选密文完整性摘要（省略或提供 64 位小写 SHA-256 hex）
+
+    OpPushRequest:
+      type: object
+      additionalProperties: false
+      required: [protocolVersion, deviceId, envelopes]
+      properties:
+        protocolVersion:
+          type: integer
+          const: 1
+        deviceId:
+          type: string
+          pattern: '^[a-zA-Z0-9_-]{4,64}$'
+        clientCursor:
+          type: integer
+          minimum: 0
+        envelopes:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/EncryptedOpEnvelope'
+
+    OpPushResponse:
+      type: object
+      required: [spaceId, acceptedOpIds, duplicateOpIds, latestCursor, serverTimeMs]
+      properties:
+        spaceId:
+          type: string
+        acceptedOpIds:
+          type: array
+          items:
+            type: string
+        duplicateOpIds:
+          type: array
+          items:
+            type: string
+        latestCursor:
+          type: integer
+          format: int64
+        serverTimeMs:
+          type: integer
+          format: int64
+
+    OpPullItem:
+      type: object
+      required: [serverCursor, receivedAtMs, envelope]
+      properties:
+        serverCursor:
+          type: integer
+          format: int64
+        receivedAtMs:
+          type: integer
+          format: int64
+        envelope:
+          $ref: '#/components/schemas/EncryptedOpEnvelope'
+
+    OpPullResponse:
+      type: object
+      required: [spaceId, sinceCursor, nextCursor, latestCursor, hasMore, items, serverTimeMs]
+      properties:
+        spaceId:
+          type: string
+        sinceCursor:
+          type: integer
+          format: int64
+        nextCursor:
+          type: integer
+          format: int64
+        latestCursor:
+          type: integer
+          format: int64
+        hasMore:
+          type: boolean
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/OpPullItem'
+        serverTimeMs:
+          type: integer
+          format: int64
+
+    BlobPresignRequest:
+      type: object
+      additionalProperties: false
+      required: [operation, sha256, contentType]
+      properties:
+        operation:
+          type: string
+          enum: [put, get]
+        sha256:
+          type: string
+          pattern: '^[a-f0-9]{64}$'
+          description: 密文块 SHA-256 十六进制小写摘要（客户端加密后计算，防止已知明文哈希关联）
+        contentLength:
+          type: integer
+          minimum: 28
+          maximum: 52428800
+          description: 密文块字节数（operation = put 时必填，至少包含 12B Nonce + 16B GCM Tag）
+        contentType:
+          type: string
+          const: application/octet-stream
+          description: 严格限定密文二进制流，拒绝明文图片/音视频 MIME
+        tier:
+          type: string
+          enum: [thumb, preview, original, voice]
+          default: thumb
+
+    BlobPresignResponse:
+      type: object
+      required: [spaceId, sha256, objectKey, operation, alreadyExists, method, requiredHeaders, expiresAtMs, mode]
+      properties:
+        spaceId:
+          type: string
+        sha256:
+          type: string
+        objectKey:
+          type: string
+          example: spaces/sp_demo0001/blobs/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855.enc
+        operation:
+          type: string
+          enum: [put, get]
+        alreadyExists:
+          type: boolean
+        url:
+          type: ['string', 'null']
+          format: uri
+        method:
+          type: string
+          enum: [PUT, GET]
+        requiredHeaders:
+          type: object
+          description: 原生 R2 SigV4 PUT 时包含 Content-Type、Content-Length、If-None-Match(*) 与 x-amz-checksum-sha256(Base64)
+          additionalProperties:
+            type: string
+        expiresAtMs:
+          type: integer
+          format: int64
+        mode:
+          type: string
+          enum: [r2_sigv4, worker_signed_relay, cas_dedup_hit]
+
+    BlobCommitRequest:
+      type: object
+      additionalProperties: false
+      required: [sha256]
+      properties:
+        sha256:
+          type: string
+          pattern: '^[a-f0-9]{64}$'
+        tier:
+          type: string
+          enum: [thumb, preview, original, voice]
+
+    BlobCommitResponse:
+      type: object
+      required: [spaceId, sha256, objectKey, sizeBytes, status, serverTimeMs]
+      properties:
+        spaceId:
+          type: string
+        sha256:
+          type: string
+        objectKey:
+          type: string
+        sizeBytes:
+          type: integer
+          format: int64
+        status:
+          type: string
+          const: committed
+        serverTimeMs:
+          type: integer
+          format: int64
+
+    BlobRelayPutResponse:
+      type: object
+      required: [ok, objectKey, sizeBytes]
+      properties:
+        ok:
+          type: boolean
+          const: true
+        objectKey:
+          type: string
+        sizeBytes:
+          type: integer
+          format: int64
+
+    SpaceQuotaResponse:
+      type: object
+      required: [spaceId, usedBytes, quotaBytes, remainingBytes, blobCount, latestCursor, memberCount, activeDeviceCount, onlineWsCount, maxMembers, e2eeZeroKnowledge, serverTimeMs]
+      properties:
+        spaceId:
+          type: string
+        usedBytes:
+          type: integer
+          format: int64
+        quotaBytes:
+          type: integer
+          format: int64
+        remainingBytes:
+          type: integer
+          format: int64
+        blobCount:
+          type: integer
+        latestCursor:
+          type: integer
+          format: int64
+        memberCount:
+          type: integer
+          maximum: 2
+        activeDeviceCount:
+          type: integer
+        onlineWsCount:
+          type: integer
+          description: 当前在线唯一设备数（按 deviceId 去重）
+        maxMembers:
+          type: integer
+          const: 2
+        e2eeZeroKnowledge:
+          type: boolean
+          const: true
+        serverTimeMs:
+          type: integer
+          format: int64
+
+    SpaceUnbindRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        keepCompleteLocalCopy:
+          type: boolean
+          default: true
+        reason:
+          type: string
+          maxLength: 120
+          description: 可选脱敏解绑原因短码（严禁夹带明文内容或暗室标识）
+
+    SpaceUnbindResponse:
+      type: object
+      required: [spaceId, unbound, unboundByMemberId, unboundByDeviceId, unboundAtMs, serverTimeMs]
+      properties:
+        spaceId:
+          type: string
+        unbound:
+          type: boolean
+          const: true
+        unboundByMemberId:
+          type: string
+        unboundByDeviceId:
+          type: string
+        unboundAtMs:
+          type: integer
+          format: int64
+        serverTimeMs:
+          type: integer
+          format: int64
+
+    ErrorResponse:
+      type: object
+      required: [error, message]
+      properties:
+        error:
+          type: string
+          enum:
+            - BAD_REQUEST
+            - E2EE_PLAINTEXT_REJECTED
+            - VAULT_ISOLATION_VIOLATION
+            - UNAUTHORIZED
+            - TOKEN_EXPIRED
+            - TOKEN_REUSE_DETECTED
+            - FORBIDDEN
+            - DEVICE_REVOKED
+            - DEVICE_OWNERSHIP_CONFLICT
+            - DEVICE_ALREADY_EXISTS
+            - SELF_PAIRING_FORBIDDEN
+            - NOT_FOUND
+            - METHOD_NOT_ALLOWED
+            - CONFLICT
+            - SPACE_ALREADY_EXISTS
+            - SPACE_UNBOUND
+            - ROOM_ALREADY_JOINED
+            - ROOM_CODE_COLLISION
+            - SPACE_MEMBER_LIMIT_REACHED
+            - QUOTA_EXCEEDED
+            - PAYLOAD_TOO_LARGE
+            - RATE_LIMITED
+            - UPGRADE_REQUIRED
+            - INTERNAL_ERROR
+        message:
+          type: string
+        retryAfterSeconds:
+          type: integer
+        spaceId:
+          type: string
+        unboundByMemberId:
+          type: string
+        unboundAtMs:
+          type: integer
+          format: int64
+
+  responses:
+    BadRequest:
+      description: 参数非法、JSON 嵌套超深、违反 E2EE 零明文约束或触及暗室隔离红线
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Unauthorized:
+      description: 令牌缺失、Header/签名无效、已过期或检测到重放
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Forbidden:
+      description: 令牌空间越权、请求者身份不匹配或设备已吊销
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    NotFound:
+      description: 配对房间已过期/不存在，或密文块不存在
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    MethodNotAllowed:
+      description: 目标路径存在但不支持当前 HTTP 方法（响应附带 Allow 头）
+      headers:
+        Allow:
+          schema:
+            type: string
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    SpaceUnbound:
+      description: 双人空间已被一方解除绑定（HTTP 410 Gone 墓碑回告，附解除发起方与时间戳）
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Conflict:
+      description: 配对房间已被核销、设备归属冲突、房码碰撞或空间成员/设备数已达上限
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    PayloadTooLarge:
+      description: 请求体超出流式字节上限或空间存储 / OpLog 配额不足
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    RateLimited:
+      description: 触发按设备、房间码或加盐哈希 IP 隔离的固定时间窗口限流
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'

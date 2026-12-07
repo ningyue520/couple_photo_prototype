@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../theme/app_motion.dart';
 import '../../theme/app_theme.dart';
+import '../../theme/app_window_spec.dart';
 import '../../theme/theme_typography.dart';
 import '../../widgets/spring_pressable.dart';
 
@@ -23,6 +24,8 @@ class HomeMagazineHeader extends StatelessWidget {
     this.onVaultSecretTrigger,
     this.onTitleLongPress,
     this.onHeaderTap,
+    this.compactLandscape,
+    this.isCouplePaired = false,
   });
 
   final AdaptivePhotoTheme theme;
@@ -41,13 +44,31 @@ class HomeMagazineHeader extends StatelessWidget {
   /// 轻点顶栏标题时触发（平滑回顶）。
   final VoidCallback? onHeaderTap;
 
+  /// 平板横屏 `48dp` 轻顶栏模式（默认自动跟随 `AppWindowSpec.useLeftNavRail`）。
+  final bool? compactLandscape;
+
+  /// 是否已配对双人空间（单人态展示极简画册图标，双人态点亮爱心徽标）。
+  final bool isCouplePaired;
+
   @override
   Widget build(BuildContext context) {
     final pack = theme.pack;
+    final AppWindowSpec windowSpec = AppWindowSpec.of(context);
+    final bool isCompactLandscape =
+        compactLandscape ?? windowSpec.useLeftNavRail;
     final Duration switchDuration = pack.effectiveSwitchDuration(context);
     final double toolRadius = pack.dockRadius;
     final double actionRadius = pack.controlPillRadius;
     final Color shadowInk = pack.opticalShadowInk;
+
+    if (isCompactLandscape) {
+      return _buildCompactLandscapeBar(
+        context: context,
+        windowSpec: windowSpec,
+        switchDuration: switchDuration,
+        actionRadius: actionRadius,
+      );
+    }
 
     final List<BoxShadow> toolShadows = pack.shadowStrength <= 0.01
         ? const <BoxShadow>[]
@@ -61,206 +82,379 @@ class HomeMagazineHeader extends StatelessWidget {
             ),
           ];
 
+    final double hPad = windowSpec.isTabletDevice
+        ? windowSpec.horizontalPadding
+        : 20.0;
+
+    final Widget headerContent = Padding(
+      padding: EdgeInsets.fromLTRB(
+        hPad,
+        windowSpec.isCompactHeight ? 4 : 10,
+        hPad,
+        windowSpec.isCompactHeight ? 2 : 6,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: <Widget>[
+              Expanded(
+                child: Semantics(
+                  header: true,
+                  button: onHeaderTap != null,
+                  label: '与你同框，轻点返回顶部',
+                  child: GestureDetector(
+                    key: const Key('home_vault_secret_title'),
+                    behavior: HitTestBehavior.opaque,
+                    onTap: onHeaderTap == null
+                        ? null
+                        : () {
+                            V3HapticsBridge.trigger('light_tap');
+                            onHeaderTap!();
+                          },
+                    onLongPress:
+                        (onVaultSecretTrigger ?? onTitleLongPress) == null
+                        ? null
+                        : () {
+                            V3HapticsBridge.trigger('glass_switch');
+                            (onVaultSecretTrigger ?? onTitleLongPress)!();
+                          },
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          '与你同框',
+                          maxLines: 1,
+                          softWrap: false,
+                          style: ThemeTypography.titleStyle(
+                            fontSize: 27,
+                            letterSpacing: pack.titleLetterSpacing,
+                            fontWeight: FontWeight.w600,
+                            color: theme.textPrimary,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              AnimatedContainer(
+                duration: switchDuration,
+                curve: pack.switchCurve,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 2,
+                  vertical: 1,
+                ),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(toolRadius),
+                  color: theme.glassFillElevated,
+                  border: Border.all(
+                    color: theme.cardBorderColor,
+                    width: pack.cardBorderWidth,
+                  ),
+                  boxShadow: toolShadows,
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    _HeaderCapsuleAction(
+                      icon: Icons.search_rounded,
+                      semanticLabel: '搜索回忆',
+                      theme: theme,
+                      actionRadius: actionRadius,
+                      onTap: onSearchTap,
+                    ),
+                    Container(
+                      width: 0.65,
+                      height: 14,
+                      color: theme.dividerColor,
+                    ),
+                    _HeaderCapsuleAction(
+                      icon: Icons.palette_outlined,
+                      semanticLabel: '切换主题氛围',
+                      theme: theme,
+                      actionRadius: actionRadius,
+                      accentTint: true,
+                      onTap: onAtmosphereTap,
+                    ),
+                    if (onSettingsTap != null) ...<Widget>[
+                      Container(
+                        width: 0.65,
+                        height: 14,
+                        color: theme.dividerColor,
+                      ),
+                      _HeaderCapsuleAction(
+                        buttonKey: const Key('home_settings_btn'),
+                        icon: Icons.tune_rounded,
+                        semanticLabel: '画廊设置与备份',
+                        theme: theme,
+                        actionRadius: actionRadius,
+                        onTap: onSettingsTap!,
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 1),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: <Widget>[
+              Flexible(
+                child: SpringPressable(
+                  onTap: onCoupleProfileTap,
+                  borderRadius: actionRadius,
+                  rippleColor: theme.accent,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 40),
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      widthFactor: 1.0,
+                      child: AnimatedContainer(
+                        duration: switchDuration,
+                        curve: pack.switchCurve,
+                        padding: const EdgeInsets.symmetric(
+                          vertical: 3.5,
+                          horizontal: 9,
+                        ),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(actionRadius),
+                          color: theme.surfaceSecondary.withValues(
+                            alpha: theme.isLight ? 0.72 : 0.85,
+                          ),
+                          border: Border.all(
+                            color: theme.cardBorderColor,
+                            width: pack.cardBorderWidth,
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            Icon(
+                              isCouplePaired
+                                  ? Icons.favorite_rounded
+                                  : Icons.auto_stories_outlined,
+                              size: 11.5,
+                              color: theme.accent,
+                            ),
+                            const SizedBox(width: 5),
+                            Flexible(
+                              child: Text(
+                                togetherDays != null
+                                    ? '$coupleLabel · 相伴 $togetherDays 天'
+                                    : coupleLabel,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ThemeTypography.metaStyle(
+                                  fontSize: 12.0,
+                                  color: theme.textPrimary,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 4),
+                            Icon(
+                              Icons.edit_outlined,
+                              size: 11,
+                              color: theme.textSecondary,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                '$albumCount 本 · $totalPhotoCount 帧',
+                maxLines: 1,
+                softWrap: false,
+                style: ThemeTypography.monoMetaStyle(
+                  fontSize: 11.5,
+                  letterSpacing: 0.22,
+                  fontWeight: FontWeight.w500,
+                  color: theme.textSecondary,
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+
     return SafeArea(
       bottom: false,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
-          Padding(
-            padding: const EdgeInsets.fromLTRB(20, 10, 20, 6),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: <Widget>[
-                    Expanded(
-                      child: Semantics(
-                        header: true,
-                        button: onHeaderTap != null,
-                        label: '与你同框，轻点返回顶部',
-                        child: GestureDetector(
-                          key: const Key('home_vault_secret_title'),
-                          behavior: HitTestBehavior.opaque,
-                          onTap: onHeaderTap == null
-                              ? null
-                              : () {
-                                  V3HapticsBridge.trigger('light_tap');
-                                  onHeaderTap!();
-                                },
-                          onLongPress:
-                              (onVaultSecretTrigger ?? onTitleLongPress) == null
-                              ? null
-                              : () {
-                                  V3HapticsBridge.trigger('glass_switch');
-                                  (onVaultSecretTrigger ?? onTitleLongPress)!();
-                                },
-                          child: Align(
-                            alignment: Alignment.centerLeft,
-                            child: FittedBox(
-                              fit: BoxFit.scaleDown,
-                              alignment: Alignment.centerLeft,
-                              child: Text(
-                                '与你同框',
-                                maxLines: 1,
-                                softWrap: false,
-                                style: ThemeTypography.titleStyle(
-                                  fontSize: 27,
-                                  letterSpacing: pack.titleLetterSpacing,
-                                  fontWeight: FontWeight.w600,
-                                  color: theme.textPrimary,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    AnimatedContainer(
-                      duration: switchDuration,
-                      curve: pack.switchCurve,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 2,
-                        vertical: 1,
-                      ),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(toolRadius),
-                        color: theme.glassFillElevated,
-                        border: Border.all(
-                          color: theme.cardBorderColor,
-                          width: pack.cardBorderWidth,
-                        ),
-                        boxShadow: toolShadows,
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          _HeaderCapsuleAction(
-                            icon: Icons.search_rounded,
-                            semanticLabel: '搜索回忆',
-                            theme: theme,
-                            actionRadius: actionRadius,
-                            onTap: onSearchTap,
-                          ),
-                          Container(
-                            width: 0.65,
-                            height: 14,
-                            color: theme.dividerColor,
-                          ),
-                          _HeaderCapsuleAction(
-                            icon: Icons.palette_outlined,
-                            semanticLabel: '切换主题氛围',
-                            theme: theme,
-                            actionRadius: actionRadius,
-                            accentTint: true,
-                            onTap: onAtmosphereTap,
-                          ),
-                          if (onSettingsTap != null) ...<Widget>[
-                            Container(
-                              width: 0.65,
-                              height: 14,
-                              color: theme.dividerColor,
-                            ),
-                            _HeaderCapsuleAction(
-                              buttonKey: const Key('home_settings_btn'),
-                              icon: Icons.tune_rounded,
-                              semanticLabel: '画廊设置与备份',
-                              theme: theme,
-                              actionRadius: actionRadius,
-                              onTap: onSettingsTap!,
-                            ),
-                          ],
-                        ],
-                      ),
-                    ),
-                  ],
+          if (windowSpec.isTabletDevice &&
+              windowSpec.contentMaxWidth.isFinite)
+            Center(
+              child: ConstrainedBox(
+                key: const Key('home_header_tablet_bounds'),
+                constraints: BoxConstraints(
+                  maxWidth: windowSpec.contentMaxWidth,
                 ),
-                const SizedBox(height: 1),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: <Widget>[
-                    Flexible(
-                      child: SpringPressable(
-                        onTap: onCoupleProfileTap,
-                        borderRadius: actionRadius,
-                        rippleColor: theme.accent,
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(minHeight: 40),
-                          child: Align(
-                            alignment: Alignment.centerLeft,
-                            widthFactor: 1.0,
-                            child: AnimatedContainer(
-                              duration: switchDuration,
-                              curve: pack.switchCurve,
-                              padding: const EdgeInsets.symmetric(
-                                vertical: 3.5,
-                                horizontal: 9,
+                child: headerContent,
+              ),
+            )
+          else
+            headerContent,
+        ],
+      ),
+    );
+  }
+
+  /// 平板横屏 `48dp` 极净单行轻顶栏（品牌印章与快捷工具已归位左侧悬浮导航轨）。
+  Widget _buildCompactLandscapeBar({
+    required BuildContext context,
+    required AppWindowSpec windowSpec,
+    required Duration switchDuration,
+    required double actionRadius,
+  }) {
+    final pack = theme.pack;
+    final double hPad = windowSpec.horizontalPadding;
+    return SafeArea(
+      bottom: false,
+      left: false,
+      child: MediaQuery.withClampedTextScaling(
+        maxScaleFactor: 1.2,
+        child: Padding(
+          key: const Key('home_compact_landscape_header'),
+          padding: EdgeInsets.fromLTRB(hPad, 12.0, hPad, 0.0),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 40.0),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: <Widget>[
+                Semantics(
+                  header: true,
+                  button: onHeaderTap != null,
+                  label: '与你同框，轻点返回顶部',
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: onHeaderTap == null
+                        ? null
+                        : () {
+                            V3HapticsBridge.trigger('light_tap');
+                            onHeaderTap!();
+                          },
+                    onLongPress:
+                        (onVaultSecretTrigger ?? onTitleLongPress) == null
+                        ? null
+                        : () {
+                            V3HapticsBridge.trigger('glass_switch');
+                            (onVaultSecretTrigger ?? onTitleLongPress)!();
+                          },
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 6.0),
+                      child: Text(
+                        '与你同框',
+                        maxLines: 1,
+                        softWrap: false,
+                        style: ThemeTypography.titleStyle(
+                          fontSize: 19.5,
+                          letterSpacing: pack.titleLetterSpacing,
+                          fontWeight: FontWeight.w600,
+                          color: theme.textPrimary,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 14),
+                Flexible(
+                  child: Semantics(
+                    button: true,
+                    label: togetherDays != null
+                        ? '$coupleLabel，相伴 $togetherDays 天，点按编辑纪念档案'
+                        : '$coupleLabel，点按编辑纪念档案',
+                    child: SpringPressable(
+                      onTap: onCoupleProfileTap,
+                      borderRadius: actionRadius,
+                      rippleColor: theme.accent,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(minHeight: 40.0),
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          widthFactor: 1.0,
+                          child: AnimatedContainer(
+                            duration: switchDuration,
+                            curve: pack.switchCurve,
+                            padding: const EdgeInsets.symmetric(
+                              vertical: 4.0,
+                              horizontal: 10,
+                            ),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(actionRadius),
+                              color: theme.surfaceSecondary.withValues(
+                                alpha: theme.isLight ? 0.72 : 0.85,
                               ),
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(actionRadius),
-                                color: theme.surfaceSecondary.withValues(
-                                  alpha: theme.isLight ? 0.72 : 0.85,
-                                ),
-                                border: Border.all(
-                                  color: theme.cardBorderColor,
-                                  width: pack.cardBorderWidth,
-                                ),
+                              border: Border.all(
+                                color: theme.cardBorderColor,
+                                width: pack.cardBorderWidth,
                               ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: <Widget>[
-                                  Icon(
-                                    Icons.favorite_rounded,
-                                    size: 11.5,
-                                    color: theme.accent,
-                                  ),
-                                  const SizedBox(width: 5),
-                                  Flexible(
-                                    child: Text(
-                                      togetherDays != null
-                                          ? '$coupleLabel · 相伴 $togetherDays 天'
-                                          : coupleLabel,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: ThemeTypography.metaStyle(
-                                        fontSize: 12.0,
-                                        color: theme.textPrimary,
-                                      ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                Icon(
+                                  isCouplePaired
+                                      ? Icons.favorite_rounded
+                                      : Icons.auto_stories_outlined,
+                                  size: 11.5,
+                                  color: theme.accent,
+                                ),
+                                const SizedBox(width: 5),
+                                Flexible(
+                                  child: Text(
+                                    togetherDays != null
+                                        ? '$coupleLabel · 相伴 $togetherDays 天'
+                                        : coupleLabel,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: ThemeTypography.metaStyle(
+                                      fontSize: 12.0,
+                                      color: theme.textPrimary,
                                     ),
                                   ),
-                                  const SizedBox(width: 4),
-                                  Icon(
-                                    Icons.edit_outlined,
-                                    size: 11,
-                                    color: theme.textSecondary,
-                                  ),
-                                ],
-                              ),
+                                ),
+                                const SizedBox(width: 4),
+                                Icon(
+                                  Icons.edit_outlined,
+                                  size: 11,
+                                  color: theme.textSecondary,
+                                ),
+                              ],
                             ),
                           ),
                         ),
                       ),
                     ),
-                    const SizedBox(width: 8),
-                    Text(
-                      '$albumCount 本 · $totalPhotoCount 帧',
-                      maxLines: 1,
-                      softWrap: false,
-                      style: ThemeTypography.monoMetaStyle(
-                        fontSize: 11.5,
-                        letterSpacing: 0.22,
-                        fontWeight: FontWeight.w500,
-                        color: theme.textSecondary,
-                      ),
-                    ),
-                  ],
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Text(
+                  '$albumCount 本 · $totalPhotoCount 帧',
+                  maxLines: 1,
+                  softWrap: false,
+                  style: ThemeTypography.monoMetaStyle(
+                    fontSize: 11.8,
+                    letterSpacing: 0.22,
+                    fontWeight: FontWeight.w500,
+                    color: theme.textSecondary,
+                  ),
                 ),
               ],
             ),
           ),
-        ],
+        ),
       ),
     );
   }
@@ -377,18 +571,23 @@ class _HomeCategoryTabBarState extends State<HomeCategoryTabBar> {
   @override
   Widget build(BuildContext context) {
     final keys = _effectiveKeys;
+    final AppWindowSpec windowSpec = AppWindowSpec.of(context);
     final double textScale = MediaQuery.textScalerOf(
       context,
     ).scale(1.0).clamp(1.0, 1.5);
     final double barHeight = 44.0 + (textScale - 1.0) * 16.0;
     final double manageRadius = widget.theme.controlPillRadius;
+    final double hPad = windowSpec.isTabletDevice
+        ? windowSpec.horizontalPadding
+        : 20.0;
 
-    return SizedBox(
+    final Widget tabList = SizedBox(
       height: barHeight,
       child: ListView(
+        key: const PageStorageKey<String>('home_category_tab_bar_scroll'),
         scrollDirection: Axis.horizontal,
         physics: const BouncingScrollPhysics(),
-        padding: const EdgeInsets.symmetric(horizontal: 20),
+        padding: EdgeInsets.symmetric(horizontal: hPad),
         children: <Widget>[
           for (int i = 0; i < widget.tabs.length; i++)
             _CategoryTabItem(
@@ -460,6 +659,18 @@ class _HomeCategoryTabBarState extends State<HomeCategoryTabBar> {
         ],
       ),
     );
+
+    if (windowSpec.isTabletDevice &&
+        !windowSpec.useLeftNavRail &&
+        windowSpec.contentMaxWidth.isFinite) {
+      return Center(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxWidth: windowSpec.contentMaxWidth),
+          child: tabList,
+        ),
+      );
+    }
+    return tabList;
   }
 }
 

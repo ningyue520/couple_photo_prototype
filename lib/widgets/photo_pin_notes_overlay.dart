@@ -1,0 +1,808 @@
+import 'dart:async';
+import 'dart:math' as math;
+
+import 'package:material_ui/material_ui.dart';
+
+import '../models/couple_space_model.dart';
+import '../services/haptics_service.dart';
+import '../services/sync/couple_space_store.dart';
+import '../theme/app_theme.dart';
+import '../theme/theme_typography.dart';
+import 'gallery_modal_sheet.dart';
+import 'glass_toast.dart';
+import 'spring_pressable.dart';
+
+/// V11.0 照片角落微光批注（Pin Note）浮层：
+/// - 纯净赏图态（`isChromeVisible == false`）100% 隐藏，零噪点、零拦截；
+/// - 展开态按跨手机/平板归一化坐标 `(0..1, 0..1)` 呈现半透明微光点与 `<= 20` 字贴身彩蛋批注气泡；
+/// - 支持长按照片任意角落落点写新批注。
+class PhotoPinNotesOverlay extends StatefulWidget {
+  const PhotoPinNotesOverlay({
+    super.key,
+    required this.store,
+    required this.theme,
+    required this.photoId,
+    required this.isChromeVisible,
+    this.contentRect,
+    this.allowCreateByLongPress = true,
+    this.expandBubblesByDefault = true,
+    this.requireExplicitPinMode = false,
+    this.bottomInset = 0,
+    this.themeListenable,
+    this.themeResolver,
+    this.child,
+  });
+
+  static const int maxNoteLength = 20;
+
+  final CoupleSpaceStore store;
+  final AdaptivePhotoTheme theme;
+  final String photoId;
+  final bool isChromeVisible;
+  final Rect? contentRect;
+  final bool allowCreateByLongPress;
+  final bool expandBubblesByDefault;
+  final bool requireExplicitPinMode;
+  final double bottomInset;
+  final Listenable? themeListenable;
+  final AdaptivePhotoTheme Function()? themeResolver;
+  final Widget? child;
+
+  @override
+  State<PhotoPinNotesOverlay> createState() => _PhotoPinNotesOverlayState();
+}
+
+class _PinGlowOption {
+  const _PinGlowOption({
+    required this.tag,
+    required this.label,
+    required this.color,
+  });
+
+  final String tag;
+  final String label;
+  final Color color;
+}
+
+class _PhotoPinNotesOverlayState extends State<PhotoPinNotesOverlay> {
+  final Set<String> _toggledNoteIds = <String>{};
+  final Set<String> _deletingNoteIds = <String>{};
+  bool _pinModeActive = false;
+  bool _editorOpen = false;
+
+  List<_PinGlowOption> _glowOptionsFor(AdaptivePhotoTheme theme) =>
+      <_PinGlowOption>[
+        _PinGlowOption(
+          tag: 'warm_gold',
+          label: '暖金',
+          color: theme.warmGoldInk,
+        ),
+        _PinGlowOption(tag: 'rose_mist', label: '玫雾', color: theme.roseInk),
+        _PinGlowOption(
+          tag: 'pine_sage',
+          label: '松青',
+          color: theme.successColor,
+        ),
+        _PinGlowOption(tag: 'sea_salt', label: '海盐', color: theme.accent),
+      ];
+
+  @override
+  void didUpdateWidget(covariant PhotoPinNotesOverlay oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.photoId != widget.photoId) {
+      _toggledNoteIds.clear();
+      _deletingNoteIds.clear();
+    }
+    if (oldWidget.photoId != widget.photoId ||
+        !widget.isChromeVisible ||
+        !widget.requireExplicitPinMode) {
+      if (_pinModeActive) {
+        _pinModeActive = false;
+      }
+    }
+  }
+
+  Color _colorForTag(String tag, AdaptivePhotoTheme theme) {
+    for (final item in _glowOptionsFor(theme)) {
+      if (item.tag == tag) return item.color;
+    }
+    return theme.warmGoldInk;
+  }
+
+  bool _isBubbleExpanded(String noteId) {
+    if (widget.expandBubblesByDefault) {
+      return !_toggledNoteIds.contains(noteId);
+    }
+    return _toggledNoteIds.contains(noteId);
+  }
+
+  String _authorLabel(String memberId) {
+    if (memberId == widget.store.myMemberId) {
+      return widget.store.space.me?.displayName ?? '我';
+    }
+    return widget.store.space.findMember(memberId)?.displayName ??
+        widget.store.space.partner?.displayName ??
+        'Ta';
+  }
+
+  Future<void> _openCreatePinNoteSheet({
+    required double nx,
+    required double ny,
+  }) async {
+    if (_editorOpen) return;
+    _editorOpen = true;
+    try {
+      await showGalleryModalSheet<void>(
+        context: context,
+        theme: widget.theme,
+        themeListenable: widget.themeListenable,
+        themeResolver: widget.themeResolver,
+        title: '贴一条角落微光批注',
+        subtitle: '限 20 字以内的贴身彩蛋，仅在展开态温柔浮现',
+        sheetKey: const Key('pin_note_create_sheet'),
+        builder: (sheetCtx) => _PinNoteEditorSheetBody(
+          store: widget.store,
+          theme: GalleryModalSheetScope.themeOf(sheetCtx) ?? widget.theme,
+          photoId: widget.photoId,
+          nx: nx,
+          ny: ny,
+          glowOptionsBuilder: _glowOptionsFor,
+          hostContext: context,
+        ),
+      );
+    } finally {
+      _editorOpen = false;
+      if (mounted && _pinModeActive) {
+        setState(() => _pinModeActive = false);
+      }
+    }
+  }
+
+  Future<void> _handleDeleteNote(String noteId) async {
+    if (_deletingNoteIds.contains(noteId)) return;
+    setState(() => _deletingNoteIds.add(noteId));
+    unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
+    try {
+      await widget.store.deletePinNote(
+        noteId: noteId,
+        photoId: widget.photoId,
+      );
+    } catch (_) {
+      if (mounted) {
+        GlassToast.show(
+          context,
+          '删除批注暂未成功，请稍后重试',
+          theme: widget.theme,
+          icon: Icons.error_outline_rounded,
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _deletingNoteIds.remove(noteId));
+      }
+    }
+  }
+
+  void _triggerPinAt(Offset localPosition, Rect contentRect) {
+    if (_editorOpen) return;
+    unawaited(HapticsService.instance.trigger(HapticCue.magneticSnap));
+    final norm = CoViewState.screenToNormalized(
+      localX: localPosition.dx,
+      localY: localPosition.dy,
+      contentLeft: contentRect.left,
+      contentTop: contentRect.top,
+      contentWidth: contentRect.width,
+      contentHeight: contentRect.height,
+    );
+    unawaited(_openCreatePinNoteSheet(nx: norm.nx, ny: norm.ny));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // 纯净赏图态：100% 隐藏，绝不渲染微光点或气泡，也不拦截手势。
+    if (!widget.isChromeVisible) {
+      return widget.child ?? const SizedBox.shrink();
+    }
+
+    return AnimatedBuilder(
+      animation: widget.store,
+      builder: (context, _) {
+        final notes = widget.store.mergeEngine.pinNotesForPhoto(widget.photoId);
+
+        return LayoutBuilder(
+          builder: (context, constraints) {
+            final fullSize = constraints.biggest;
+            final contentRect =
+                widget.contentRect ??
+                Rect.fromLTWH(0, 0, fullSize.width, fullSize.height);
+
+            return Stack(
+              key: const Key('pin_notes_overlay_active'),
+              fit: StackFit.expand,
+              children: <Widget>[
+                if (widget.child != null) widget.child!,
+                if (!widget.requireExplicitPinMode &&
+                    widget.allowCreateByLongPress)
+                  Positioned.fill(
+                    child: GestureDetector(
+                      key: const Key('pin_notes_long_press_canvas'),
+                      behavior: HitTestBehavior.translucent,
+                      onLongPressStart: (details) =>
+                          _triggerPinAt(details.localPosition, contentRect),
+                      child: const SizedBox.expand(),
+                    ),
+                  ),
+                if (widget.requireExplicitPinMode && _pinModeActive)
+                  Positioned.fill(
+                    child: GestureDetector(
+                      key: const Key('pin_notes_explicit_capture_canvas'),
+                      behavior: HitTestBehavior.translucent,
+                      onTapUp: (details) =>
+                          _triggerPinAt(details.localPosition, contentRect),
+                      onLongPressStart: (details) =>
+                          _triggerPinAt(details.localPosition, contentRect),
+                      child: const SizedBox.expand(),
+                    ),
+                  ),
+                for (final note in notes)
+                  ..._buildProjectedPinNote(note, contentRect, fullSize),
+                if (widget.requireExplicitPinMode)
+                  Positioned(
+                    left: 14,
+                    right: 14,
+                    bottom: widget.bottomInset > 0 ? widget.bottomInset : 16,
+                    child: SafeArea(
+                      top: false,
+                      bottom: widget.bottomInset <= 0,
+                      child: Align(
+                        alignment: Alignment.bottomRight,
+                        child: _buildPinModeTogglePill(),
+                      ),
+                    ),
+                  ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Widget _buildPinModeTogglePill() {
+    final bool active = _pinModeActive;
+    final bg = active
+        ? widget.theme.controlActiveBg
+        : widget.theme.cardSurfaceBg.withValues(
+            alpha: widget.theme.isLight ? 0.90 : 0.84,
+          );
+    final fg = active ? widget.theme.controlActiveFg : widget.theme.textPrimary;
+
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        if (active) ...<Widget>[
+          Flexible(
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+              decoration: BoxDecoration(
+                color: widget.theme.cardSurfaceBg.withValues(
+                  alpha: widget.theme.isLight ? 0.92 : 0.88,
+                ),
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(
+                  color: widget.theme.accent.withValues(alpha: 0.45),
+                  width: 0.65,
+                ),
+                boxShadow: widget.theme.opticalCardShadows(compact: true),
+              ),
+              child: Text(
+                '轻点照片落点贴批注',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: ThemeTypography.editorialCaptionStyle(
+                  color: widget.theme.textPrimary,
+                  fontSize: 11.2,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 6),
+        ],
+        Semantics(
+          button: true,
+          toggled: active,
+          label: active ? '退出贴批注模式' : '开启贴批注模式',
+          child: SpringPressable(
+            key: const Key('pin_note_mode_toggle_btn'),
+            onTap: () {
+              unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
+              setState(() => _pinModeActive = !_pinModeActive);
+            },
+            borderRadius: 999,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+              child: Center(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 9,
+                  ),
+                  decoration: BoxDecoration(
+                    color: bg,
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(
+                      color: active
+                          ? Colors.transparent
+                          : widget.theme.cardBorderColor,
+                      width: 0.65,
+                    ),
+                    boxShadow: widget.theme.opticalCardShadows(compact: true),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Icon(
+                        active ? Icons.close_rounded : Icons.push_pin_outlined,
+                        size: 14,
+                        color: active ? fg : widget.theme.accent,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        active ? '取消批注' : '贴批注',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: ThemeTypography.editorialCaptionStyle(
+                          color: fg,
+                          fontSize: 11.6,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  List<Widget> _buildProjectedPinNote(
+    PhotoPinNote note,
+    Rect contentRect,
+    Size viewport,
+  ) {
+    final pos = CoViewState.normalizedToScreen(
+      nx: note.clampedX,
+      ny: note.clampedY,
+      contentLeft: contentRect.left,
+      contentTop: contentRect.top,
+      contentWidth: contentRect.width,
+      contentHeight: contentRect.height,
+    );
+    final dotColor = _colorForTag(note.colorTag, widget.theme);
+    final expanded = _isBubbleExpanded(note.noteId);
+    final canDelete = note.authorMemberId == widget.store.myMemberId;
+    final bool isDeleting = _deletingNoteIds.contains(note.noteId);
+    final clippedText = String.fromCharCodes(
+      note.text.runes.take(PhotoPinNotesOverlay.maxNoteLength),
+    );
+
+    final dotX = pos.x.clamp(22.0, math.max(22.0, viewport.width - 22.0));
+    final dotY = pos.y.clamp(22.0, math.max(22.0, viewport.height - 22.0));
+
+    final double bubbleMaxWidth = math.min(
+      224.0,
+      math.max(160.0, viewport.width - 24.0),
+    );
+    final double bubbleLeft = (dotX - bubbleMaxWidth * 0.42).clamp(
+      12.0,
+      math.max(12.0, viewport.width - bubbleMaxWidth - 12.0),
+    );
+    final bool placeAbove = dotY > 78.0;
+    final double bubbleTop = placeAbove
+        ? math.max(10.0, dotY - 58.0)
+        : math.min(math.max(10.0, viewport.height - 62.0), dotY + 20.0);
+
+    return <Widget>[
+      Positioned(
+        left: dotX - 22,
+        top: dotY - 22,
+        child: Semantics(
+          button: true,
+          toggled: expanded,
+          label: '微光批注：$clippedText',
+          child: GestureDetector(
+            key: Key('pin_note_dot_${note.noteId}'),
+            behavior: HitTestBehavior.opaque,
+            onTap: () {
+              unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
+              setState(() {
+                if (!_toggledNoteIds.remove(note.noteId)) {
+                  _toggledNoteIds.add(note.noteId);
+                }
+              });
+            },
+            child: SizedBox(
+              width: 44,
+              height: 44,
+              child: Center(
+                child: Container(
+                  width: 20,
+                  height: 20,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: dotColor.withValues(alpha: 0.24),
+                    border: Border.all(
+                      color: dotColor.withValues(alpha: 0.72),
+                      width: 0.8,
+                    ),
+                  ),
+                  child: Container(
+                    width: 7,
+                    height: 7,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: dotColor,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+      if (expanded)
+        Positioned(
+          left: bubbleLeft,
+          top: bubbleTop,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: bubbleMaxWidth),
+            child: Container(
+              key: Key('pin_note_bubble_${note.noteId}'),
+              padding: EdgeInsets.fromLTRB(10, 4, canDelete ? 2 : 10, 4),
+              decoration: BoxDecoration(
+                color: widget.theme.cardSurfaceBg.withValues(
+                  alpha: widget.theme.isLight ? 0.94 : 0.90,
+                ),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: dotColor.withValues(alpha: 0.55),
+                  width: 0.65,
+                ),
+                boxShadow: widget.theme.opticalCardShadows(compact: true),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Container(
+                    width: 6,
+                    height: 6,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: dotColor,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Flexible(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 2),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Text(
+                            _authorLabel(note.authorMemberId),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.editorialCaptionStyle(
+                              color: widget.theme.textSecondary,
+                              fontSize: 10,
+                            ),
+                          ),
+                          Text(
+                            clippedText,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.bodyStyle(
+                              color: widget.theme.textPrimary,
+                              fontSize: 12.2,
+                              height: 1.3,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  if (canDelete)
+                    Semantics(
+                      button: true,
+                      enabled: !isDeleting,
+                      label: '删除微光批注',
+                      child: GestureDetector(
+                        key: Key('pin_note_delete_${note.noteId}'),
+                        behavior: HitTestBehavior.opaque,
+                        onTap: isDeleting
+                            ? null
+                            : () => _handleDeleteNote(note.noteId),
+                        child: SizedBox(
+                          width: 44,
+                          height: 44,
+                          child: Center(
+                            child: Icon(
+                              Icons.close_rounded,
+                              size: 15,
+                              color: widget.theme.textSecondary.withValues(
+                                alpha: isDeleting ? 0.4 : 1.0,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ),
+    ];
+  }
+}
+
+class _PinNoteEditorSheetBody extends StatefulWidget {
+  const _PinNoteEditorSheetBody({
+    required this.store,
+    required this.theme,
+    required this.photoId,
+    required this.nx,
+    required this.ny,
+    required this.glowOptionsBuilder,
+    required this.hostContext,
+  });
+
+  final CoupleSpaceStore store;
+  final AdaptivePhotoTheme theme;
+  final String photoId;
+  final double nx;
+  final double ny;
+  final List<_PinGlowOption> Function(AdaptivePhotoTheme) glowOptionsBuilder;
+  final BuildContext hostContext;
+
+  @override
+  State<_PinNoteEditorSheetBody> createState() =>
+      _PinNoteEditorSheetBodyState();
+}
+
+class _PinNoteEditorSheetBodyState extends State<_PinNoteEditorSheetBody> {
+  static int _noteIdSeq = 0;
+
+  final TextEditingController _textCtrl = TextEditingController();
+  late String _selectedTag;
+  bool _submitting = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _selectedTag = widget.glowOptionsBuilder(widget.theme).first.tag;
+  }
+
+  @override
+  void dispose() {
+    _textCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit(AdaptivePhotoTheme activeTheme) async {
+    if (_submitting) return;
+    final trimmed = _textCtrl.text.trim();
+    if (trimmed.isEmpty) {
+      GlassToast.show(
+        context,
+        '请先写一句简短的微光批注',
+        theme: activeTheme,
+        icon: Icons.edit_outlined,
+      );
+      return;
+    }
+    setState(() => _submitting = true);
+    final clipped = String.fromCharCodes(
+      trimmed.runes.take(PhotoPinNotesOverlay.maxNoteLength),
+    );
+    _noteIdSeq += 1;
+    final noteId =
+        'pin_${DateTime.now().millisecondsSinceEpoch}_${_noteIdSeq}_${(widget.nx * 100).round()}';
+    unawaited(HapticsService.instance.trigger(HapticCue.sparkleCharge));
+    try {
+      await widget.store.upsertPinNote(
+        noteId: noteId,
+        photoId: widget.photoId,
+        normalizedX: widget.nx,
+        normalizedY: widget.ny,
+        text: clipped,
+        colorTag: _selectedTag,
+      );
+      if (mounted && ModalRoute.of(context)?.isCurrent == true) {
+        Navigator.of(context).pop();
+      }
+      if (widget.hostContext.mounted) {
+        GlassToast.show(
+          widget.hostContext,
+          '微光批注已落点保存',
+          theme: activeTheme,
+          icon: Icons.auto_awesome_outlined,
+        );
+      }
+    } catch (_) {
+      if (mounted) {
+        GlassToast.show(
+          context,
+          '批注包含受限字符或暂不可保存，请修改后重试',
+          theme: activeTheme,
+          icon: Icons.error_outline_rounded,
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _submitting = false);
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final activeTheme = GalleryModalSheetScope.themeOf(context) ?? widget.theme;
+    final glowOptions = widget.glowOptionsBuilder(activeTheme);
+    final currentLen = _textCtrl.text.runes.length;
+    return SingleChildScrollView(
+      child: KeyboardAwareSheetWrapper(
+        theme: activeTheme,
+        maxLength: PhotoPinNotesOverlay.maxNoteLength,
+        currentLength: currentLen,
+        counterHint:
+            '落点 (${widget.nx.toStringAsFixed(2)}, ${widget.ny.toStringAsFixed(2)})',
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            TextField(
+              key: const Key('pin_note_text_field'),
+              controller: _textCtrl,
+              maxLength: PhotoPinNotesOverlay.maxNoteLength,
+              autofocus: true,
+              textInputAction: TextInputAction.done,
+              onSubmitted: (_) => _submit(activeTheme),
+              onChanged: (_) => setState(() {}),
+              style: ThemeTypography.bodyStyle(color: activeTheme.textPrimary),
+              decoration: InputDecoration(
+                counterText: '',
+                hintText: '比如：你偷笑被抓拍啦',
+                filled: true,
+                fillColor: activeTheme.surfaceSecondary.withValues(alpha: 0.48),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  borderSide: BorderSide(
+                    color: activeTheme.cardBorderColor,
+                    width: 0.6,
+                  ),
+                ),
+                enabledBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  borderSide: BorderSide(
+                    color: activeTheme.cardBorderColor,
+                    width: 0.6,
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: glowOptions.map((opt) {
+                final selected = opt.tag == _selectedTag;
+                return Semantics(
+                  button: true,
+                  selected: selected,
+                  label: '批注微光颜色：${opt.label}',
+                  child: SpringPressable(
+                    onTap: _submitting
+                        ? null
+                        : () => setState(() => _selectedTag = opt.tag),
+                    borderRadius: 999,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(
+                        minWidth: 44,
+                        minHeight: 44,
+                      ),
+                      child: Center(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 8,
+                          ),
+                          decoration: BoxDecoration(
+                            color: selected
+                                ? opt.color.withValues(alpha: 0.18)
+                                : activeTheme.surfaceSecondary.withValues(
+                                    alpha: 0.45,
+                                  ),
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(
+                              color: selected
+                                  ? opt.color
+                                  : activeTheme.cardBorderColor,
+                              width: selected ? 1.0 : 0.6,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              Container(
+                                width: 10,
+                                height: 10,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: opt.color,
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              Text(
+                                opt.label,
+                                style: ThemeTypography.editorialCaptionStyle(
+                                  color: activeTheme.textPrimary,
+                                  fontSize: 11.8,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              }).toList(growable: false),
+            ),
+            const SizedBox(height: 14),
+            Semantics(
+              button: true,
+              enabled: !_submitting,
+              label: '贴上微光批注',
+              child: SpringPressable(
+                key: const Key('pin_note_submit_btn'),
+                onTap: _submitting ? null : () => _submit(activeTheme),
+                borderRadius: 14,
+                child: Container(
+                  constraints: const BoxConstraints(minHeight: 46),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 10,
+                  ),
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: activeTheme.controlActiveBg.withValues(
+                      alpha: _submitting ? 0.55 : 1.0,
+                    ),
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: Text(
+                    _submitting ? '正在保存…' : '贴上微光批注',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.bodyStyle(
+                      color: activeTheme.controlActiveFg,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

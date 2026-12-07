@@ -6,9 +6,13 @@ $errorClassifierSource = Join-Path $kotlinDir 'ErrorClassifier.kt'
 $storageGateSource = Join-Path $kotlinDir 'StorageMaintenanceGate.kt'
 $vaultDataSource = Join-Path $kotlinDir 'VaultMediaDataSource.kt'
 $vaultPrimitivesSource = Join-Path $kotlinDir 'VaultCryptoPrimitives.kt'
+$vaultCryptoEngineSource = Join-Path $kotlinDir 'VaultCryptoEngine.kt'
+$vaultJournalEngineSource = Join-Path $kotlinDir 'VaultTransferJournalEngine.kt'
 $vaultControllerSource = Join-Path $kotlinDir 'VaultSecurityController.kt'
 $motionParserSource = Join-Path $kotlinDir 'MotionPhotoParser.kt'
 $backupPolicySource = Join-Path $kotlinDir 'BackupArchivePolicy.kt'
+$wye1CryptoSource = Join-Path $kotlinDir 'Wye1CryptoStream.kt'
+$backupEngineSource = Join-Path $kotlinDir 'BackupArchiveEngine.kt'
 $backupSource = Join-Path $kotlinDir 'BackupArchiveController.kt'
 $fingerprintSource = Join-Path $kotlinDir 'MediaFingerprintAndThumbEngine.kt'
 $mainActivitySource = Join-Path $kotlinDir 'MainActivity.kt'
@@ -1424,20 +1428,28 @@ object V70VaultAndTxTest {
                     VaultCryptoEngine.decryptVaultState(encryptedDecoyState, newDecoyUnlock.dek, VaultMode.DECOY) == decoyStateJson,
             )
 
-            // P1-1: 伪装模式下调用 changeDecoyPinInDecoyMode 修改当前密码：
-            // 1) 新伪装密码撞主密码必须拒绝（泛化 invalid_pin）；2) 正常修改仅重封 decoy DEK，不动主密码，旧伪装密文继续可读
-            expectVaultError("P1-1: Decoy pin change colliding with primary PIN rejected with generic invalid_pin", VaultCryptoEngine.ERR_INVALID_PIN) {
-                VaultCryptoEngine.changeDecoyPinInDecoyMode(
-                    header = currentHeader,
-                    currentDecoyPin = "112233",
-                    newDecoyPin = "998877",
-                    signer = signer,
-                    nowMs = fakeNowMs,
-                ) { currentHeader = it }
-            }
-            val (_, updatedDecoyDek) = VaultCryptoEngine.changeDecoyPinInDecoyMode(
+            // P1-1 + P0-N15: 伪装模式下调用 changeDecoyPinInDecoyMode 修改当前密码：
+            // 1) 严禁在伪装路径探测 header.primary（防无冷却主密码碰撞预言机），即使输入值恰等于主密码也仅静默重封 decoy DEK 且 verifyPinAndUnlock 仍优先进入 PRIMARY；
+            // 2) 正常修改仅重封 decoy DEK，不动主密码，旧伪装密文继续可读
+            val (_, oracleFreeDecoyDek) = VaultCryptoEngine.changeDecoyPinInDecoyMode(
                 header = currentHeader,
                 currentDecoyPin = "112233",
+                newDecoyPin = "998877",
+                signer = signer,
+                nowMs = fakeNowMs,
+            ) { currentHeader = it }
+            val primaryPrecedenceUnlock = VaultCryptoEngine.verifyPinAndUnlock(currentHeader, "998877", signer, fakeNowMs) {
+                currentHeader = it
+            }
+            assertTrue(
+                "P0-N15: Decoy pin change does not probe primary PIN (oracle-free) while primary unlock keeps strict precedence",
+                oracleFreeDecoyDek.contentEquals(decoyUnlock.dek) &&
+                    primaryPrecedenceUnlock.mode == VaultMode.PRIMARY &&
+                    primaryPrecedenceUnlock.dek.contentEquals(initialPrimaryDek),
+            )
+            val (_, updatedDecoyDek) = VaultCryptoEngine.changeDecoyPinInDecoyMode(
+                header = currentHeader,
+                currentDecoyPin = "998877",
                 newDecoyPin = "556677",
                 signer = signer,
                 nowMs = fakeNowMs,
@@ -2804,6 +2816,7 @@ object V70VaultAndTxTest {
 
             // 重放 stageEncryptFile 幂等，不产生孤儿文件
             val opMoveInStagingDir = File(File(transferRoot, "vault_staging"), opMoveIn)
+            val stagingCountBeforeReplay = opMoveInStagingDir.listFiles()?.size ?: -1
             val stagedPhotoReplay = VaultTransferJournalEngine.stageEncryptFile(
                 filesDir = transferRoot,
                 opId = opMoveIn,
@@ -2813,10 +2826,12 @@ object V70VaultAndTxTest {
                 dek = primaryDek,
                 mode = VaultMode.PRIMARY,
             )
+            val wyvmCountAfterReplay = opMoveInStagingDir.listFiles()?.count { it.name.endsWith(".wyvm") } ?: -1
             assertTrue(
                 "Rem4-10c: Replay stageEncryptFile is idempotent and produces zero orphan files",
                 stagedPhotoReplay == stagedPhoto1 &&
-                    opMoveInStagingDir.listFiles()?.size == 3,
+                    wyvmCountAfterReplay == 3 &&
+                    opMoveInStagingDir.listFiles()?.size == stagingCountBeforeReplay,
             )
 
             // 模拟暂存密文损坏（半截残骸）：重放自动清理并重新加密成功
@@ -3471,9 +3486,13 @@ object V70VaultAndTxTest {
         $storageGateSource,
         $vaultDataSource,
         $vaultPrimitivesSource,
+        $vaultCryptoEngineSource,
+        $vaultJournalEngineSource,
         $vaultControllerSource,
         $motionParserSource,
         $backupPolicySource,
+        $wye1CryptoSource,
+        $backupEngineSource,
         $backupSource,
         $fingerprintSource,
         $testKt

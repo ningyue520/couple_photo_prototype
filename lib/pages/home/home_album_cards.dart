@@ -6,6 +6,7 @@ import '../../models/album_model.dart';
 import '../../services/tilt_sensor_service.dart';
 import '../../theme/app_motion.dart';
 import '../../theme/app_theme.dart';
+import '../../theme/app_window_spec.dart';
 import '../../theme/theme_typography.dart';
 import '../../utils/image_providers.dart';
 import '../../widgets/album_cover_crop_sheet.dart';
@@ -35,9 +36,13 @@ class HomeEmptyCategoryState extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final AppWindowSpec windowSpec = AppWindowSpec.of(context);
+    final double bottomPad = windowSpec.useLeftNavRail
+        ? safeBottom + 24.0
+        : (windowSpec.isCompactHeight ? safeBottom + 16.0 : safeBottom + 104.0);
     final Widget content = customBody ??
         Padding(
-          padding: EdgeInsets.fromLTRB(24, 8, 24, safeBottom + 104),
+          padding: EdgeInsets.fromLTRB(24, 8, 24, bottomPad),
           child: Center(
             child: HomeEmptyGalleryCard(
               category: category,
@@ -59,8 +64,10 @@ class HomeEmptyCategoryState extends StatelessWidget {
   }
 }
 
-/// V7.2 极净纯色空白浮卡引导：
-/// 统一为 Apple/Muji 纯白（或暖炭）圆角浮卡 + 0.6px 发丝描边 + 双层柔弥散影（零齿孔/邮戳/插角/回纹/展签）。
+/// V11.2 极净纯色空白浮卡引导（图 3 深色空态精修）：
+/// - 统一为温润纸感 / 暖炭圆角浮卡 + OpticalRimOverlay 微距受光边 + 双层柔弥散影；
+/// - 平板扩宽至 420dp，空态画窗升级至 116–132dp 配主色径向柔光晕与极细双相框重叠矢量徽章；
+/// - CTA 升级标准柔和圆胶囊。
 class HomeEmptyGalleryCard extends StatelessWidget {
   const HomeEmptyGalleryCard({
     super.key,
@@ -75,126 +82,273 @@ class HomeEmptyGalleryCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final AppWindowSpec windowSpec = AppWindowSpec.of(context);
     final pack = theme.pack;
-    final double ctaRadius = pack.controlPillRadius;
     final Duration switchDuration = pack.effectiveSwitchDuration(context);
     final Color shadowInk = pack.opticalShadowInk;
+    final double cardMaxWidth = windowSpec.isTabletDevice
+        ? 420.0
+        : (windowSpec.isPhoneLandscape ? 380.0 : 320.0);
+    final double showcaseHeight = windowSpec.isCompactHeight
+        ? 98.0
+        : (windowSpec.isTabletDevice ? 132.0 : 118.0);
+    final double outerPad = windowSpec.isTabletDevice ? 22.0 : 18.0;
 
     final List<BoxShadow> shadows = pack.shadowStrength <= 0.01
         ? const <BoxShadow>[]
         : <BoxShadow>[
             BoxShadow(
               color: shadowInk.withValues(
-                alpha: (theme.isLight ? 0.055 : 0.24) * pack.shadowStrength,
+                alpha: (theme.isLight ? 0.055 : 0.28) * pack.shadowStrength,
               ),
-              blurRadius: 8,
-              offset: const Offset(0, 2.5),
+              blurRadius: 10,
+              offset: const Offset(0, 3),
             ),
             BoxShadow(
               color: shadowInk.withValues(
-                alpha: (theme.isLight ? 0.055 : 0.18) * pack.shadowStrength,
+                alpha: (theme.isLight ? 0.06 : 0.22) * pack.shadowStrength,
               ),
-              blurRadius: 22,
-              offset: const Offset(0, 10),
+              blurRadius: 24,
+              offset: const Offset(0, 12),
             ),
           ];
 
     return ConstrainedBox(
-      constraints: const BoxConstraints(maxWidth: 320),
-      child: AnimatedContainer(
-        duration: switchDuration,
-        curve: pack.switchCurve,
-        padding: const EdgeInsets.fromLTRB(18, 18, 18, 20),
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(pack.cardRadius),
-          color: theme.paperFrameBg,
-          border: Border.all(
-            color: theme.cardBorderColor,
-            width: pack.cardBorderWidth,
+      constraints: BoxConstraints(maxWidth: cardMaxWidth),
+      child: OpticalRimOverlay(
+        theme: theme,
+        borderRadius: pack.cardRadius,
+        inset: 0.6,
+        child: AnimatedContainer(
+          duration: switchDuration,
+          curve: pack.switchCurve,
+          padding: EdgeInsets.fromLTRB(outerPad, outerPad, outerPad, outerPad + 2),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(pack.cardRadius),
+            color: theme.paperFrameBg,
+            border: Border.all(
+              color: theme.cardBorderColor,
+              width: pack.cardBorderWidth,
+            ),
+            boxShadow: shadows,
           ),
-          boxShadow: shadows,
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            Container(
-              width: double.infinity,
-              height: 86,
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(pack.photoRadius),
-                color: theme.surfaceSecondary.withValues(
-                  alpha: theme.isLight ? 0.55 : 0.72,
-                ),
-              ),
-              child: Container(
-                width: 44,
-                height: 44,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Container(
+                width: double.infinity,
+                height: showcaseHeight,
+                alignment: Alignment.center,
                 decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(99),
-                  color: theme.paperFrameBg.withValues(
-                    alpha: theme.isLight ? 0.90 : 0.65,
+                  borderRadius: BorderRadius.circular(pack.photoRadius),
+                  color: theme.isLight
+                      ? theme.surfaceSecondary.withValues(alpha: 0.58)
+                      : Color.lerp(
+                          theme.surfaceSecondary,
+                          theme.paperFrameBg,
+                          0.35,
+                        ),
+                  border: Border.all(
+                    color: theme.isLight
+                        ? theme.cardBorderColor.withValues(alpha: 0.55)
+                        : theme.accent.withValues(alpha: 0.16),
+                    width: 0.6,
                   ),
                 ),
-                child: Icon(
-                  Icons.photo_album_outlined,
-                  size: 22,
-                  color: theme.accent,
+                child: Stack(
+                  alignment: Alignment.center,
+                  children: <Widget>[
+                    // 柔光主色径向光晕，彻底告别深色空态灰炭糊成一片
+                    Positioned.fill(
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(pack.photoRadius),
+                          gradient: RadialGradient(
+                            center: Alignment.center,
+                            radius: 0.78,
+                            colors: <Color>[
+                              theme.accent.withValues(
+                                alpha: theme.isLight ? 0.16 : 0.24,
+                              ),
+                              theme.accent.withValues(
+                                alpha: theme.isLight ? 0.04 : 0.07,
+                              ),
+                              Colors.transparent,
+                            ],
+                            stops: const <double>[0.0, 0.52, 1.0],
+                          ),
+                        ),
+                      ),
+                    ),
+                    // 极细双相框重叠矢量徽章
+                    Container(
+                      width: windowSpec.isTabletDevice ? 64 : 58,
+                      height: windowSpec.isTabletDevice ? 64 : 58,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: theme.isLight
+                            ? theme.paperFrameBg.withValues(alpha: 0.92)
+                            : theme.paperFrameBg.withValues(alpha: 0.82),
+                        border: Border.all(
+                          color: theme.accent.withValues(
+                            alpha: theme.isLight ? 0.24 : 0.34,
+                          ),
+                          width: 0.75,
+                        ),
+                        boxShadow: <BoxShadow>[
+                          BoxShadow(
+                            color: theme.accent.withValues(
+                              alpha: theme.isLight ? 0.10 : 0.18,
+                            ),
+                            blurRadius: 16,
+                            spreadRadius: 1,
+                          ),
+                        ],
+                      ),
+                      child: CustomPaint(
+                        painter: _EmptyDoubleFrameBadgePainter(
+                          strokeColor: theme.isLight
+                              ? theme.textPrimary.withValues(alpha: 0.78)
+                              : theme.textPrimary.withValues(alpha: 0.88),
+                          accentColor: theme.accent,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
-            ),
-            const SizedBox(height: 15),
-            Text(
-              category == '全部' ? '私人画廊还是空的' : '「$category」里还没有相册',
-              textAlign: TextAlign.center,
-              style: ThemeTypography.sectionHeadingStyle(
-                color: theme.textPrimary,
-                fontSize: 16,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-            const SizedBox(height: 5),
-            Text(
-              category == '全部'
-                  ? '新建第一本专属影集，把合照与日常装裱进相纸'
-                  : '新建一本专属影集，把合照与风景按主题收进画廊',
-              textAlign: TextAlign.center,
-              style: ThemeTypography.metaStyle(
-                color: theme.textSecondary,
-                fontSize: 12.2,
-              ),
-            ),
-            const SizedBox(height: 15),
-            SpringPressable(
-              onTap: onCreateAlbum,
-              borderRadius: ctaRadius,
-              rippleColor: theme.accent,
-              child: AnimatedContainer(
-                duration: switchDuration,
-                curve: pack.switchCurve,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 18,
-                  vertical: 9.5,
+              SizedBox(height: windowSpec.isCompactHeight ? 12 : 16),
+              Text(
+                category == '全部' ? '私人画廊还是空的' : '「$category」里还没有相册',
+                textAlign: TextAlign.center,
+                style: ThemeTypography.sectionHeadingStyle(
+                  color: theme.textPrimary,
+                  fontSize: windowSpec.isTabletDevice ? 17.0 : 16.0,
+                  fontWeight: FontWeight.w600,
                 ),
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(ctaRadius),
-                  color: theme.controlActiveBg,
+              ),
+              const SizedBox(height: 6),
+              Text(
+                category == '全部'
+                    ? '新建第一本专属影集，把合照与日常装裱进相纸'
+                    : '新建一本专属影集，把合照与风景按主题收进画廊',
+                textAlign: TextAlign.center,
+                style: ThemeTypography.metaStyle(
+                  color: theme.textSecondary,
+                  fontSize: windowSpec.isTabletDevice ? 12.8 : 12.2,
+                  height: 1.48,
                 ),
-                child: Text(
-                  category == '全部' ? '创建第一本相册' : '创建「$category」相册',
-                  textAlign: TextAlign.center,
-                  style: ThemeTypography.bodyStyle(
-                    color: theme.controlActiveFg,
-                    fontSize: 13,
-                    fontWeight: FontWeight.w500,
+              ),
+              SizedBox(height: windowSpec.isCompactHeight ? 14 : 18),
+              SpringPressable(
+                onTap: onCreateAlbum,
+                borderRadius: 999,
+                rippleColor: theme.accent,
+                child: AnimatedContainer(
+                  duration: switchDuration,
+                  curve: pack.switchCurve,
+                  constraints: const BoxConstraints(minHeight: 40),
+                  padding: EdgeInsets.symmetric(
+                    horizontal: windowSpec.isTabletDevice ? 26 : 22,
+                    vertical: 10.5,
+                  ),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(999),
+                    color: theme.controlActiveBg,
+                  ),
+                  child: Text(
+                    category == '全部' ? '创建第一本相册' : '创建「$category」相册',
+                    textAlign: TextAlign.center,
+                    style: ThemeTypography.bodyStyle(
+                      color: theme.controlActiveFg,
+                      fontSize: 13.4,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
+  }
+}
+
+/// 定制极细双相框重叠矢量徽章画师（呼应「与你同框」双相框重叠意象）。
+class _EmptyDoubleFrameBadgePainter extends CustomPainter {
+  const _EmptyDoubleFrameBadgePainter({
+    required this.strokeColor,
+    required this.accentColor,
+  });
+
+  final Color strokeColor;
+  final Color accentColor;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final double cx = size.width * 0.5;
+    final double cy = size.height * 0.5;
+
+    final Paint backFrame = Paint()
+      ..color = strokeColor.withValues(alpha: 0.42)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.1
+      ..isAntiAlias = true;
+    final Paint frontFrame = Paint()
+      ..color = strokeColor
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.25
+      ..isAntiAlias = true;
+    final Paint accentPaint = Paint()
+      ..color = accentColor
+      ..style = PaintingStyle.fill
+      ..isAntiAlias = true;
+    final Paint horizonPaint = Paint()
+      ..color = accentColor.withValues(alpha: 0.65)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.05
+      ..strokeCap = StrokeCap.round
+      ..isAntiAlias = true;
+
+    // 后置微倾相框
+    canvas.save();
+    canvas.translate(cx + 4.2, cy - 2.6);
+    canvas.rotate(0.14);
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromCenter(center: Offset.zero, width: 19.0, height: 22.0),
+        const Radius.circular(3.8),
+      ),
+      backFrame,
+    );
+    canvas.restore();
+
+    // 前置主相框
+    canvas.save();
+    canvas.translate(cx - 3.6, cy + 2.2);
+    canvas.rotate(-0.08);
+    final RRect frontRRect = RRect.fromRectAndRadius(
+      Rect.fromCenter(center: Offset.zero, width: 20.0, height: 23.0),
+      const Radius.circular(4.0),
+    );
+    canvas.drawRRect(frontRRect, frontFrame);
+    // 框内暖金太阳微点与极简山脊线
+    canvas.drawCircle(const Offset(-3.2, -3.8), 2.0, accentPaint);
+    final Path ridge = Path()
+      ..moveTo(-5.8, 4.6)
+      ..lineTo(-1.2, 0.2)
+      ..lineTo(2.0, 3.0)
+      ..lineTo(4.2, 1.2)
+      ..lineTo(6.0, 4.6);
+    canvas.drawPath(ridge, horizonPaint);
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(covariant _EmptyDoubleFrameBadgePainter oldDelegate) {
+    return oldDelegate.strokeColor != strokeColor ||
+        oldDelegate.accentColor != accentColor;
   }
 }
 

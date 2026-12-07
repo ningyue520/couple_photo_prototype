@@ -3,6 +3,7 @@ import 'dart:ui';
 
 import 'package:material_ui/material_ui.dart';
 
+import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import 'spring_pressable.dart';
 
@@ -20,7 +21,7 @@ class LiquidGlassContainer extends StatelessWidget {
     this.fillColor,
     this.padding,
     this.tilt = Offset.zero,
-    this.enableBlur = true,
+    this.enableBlur = false,
   });
 
   final Widget child;
@@ -54,7 +55,9 @@ class LiquidGlassContainer extends StatelessWidget {
       ),
     );
 
-    if (enableBlur && blurSigma > 0) {
+    // 仅在真正半透明且未开启减弱动效时启用离屏模糊；高不透明面板（alpha >= 0.94）跳过无效 GPU 模糊开销。
+    final bool reduceMotion = AppMotion.reduceMotionOf(context);
+    if (enableBlur && blurSigma > 0 && !reduceMotion && baseFill.a < 0.94) {
       final double sigma = blurSigma.clamp(0.0, 14.0);
       body = BackdropFilter(
         filter: ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
@@ -133,16 +136,16 @@ class _PrismaticRimPainter extends CustomPainter {
 
     final rimPaint = Paint()
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.0
+      ..strokeWidth = isDark ? 0.65 : 1.0
       ..shader = LinearGradient(
         begin: Alignment(-dx, -dy),
         end: Alignment(dx, dy),
         colors: isDark
             ? <Color>[
-                Colors.white.withValues(alpha: 0.52),
-                accent.withValues(alpha: 0.42),
-                Colors.white.withValues(alpha: 0.08),
-                accent.withValues(alpha: 0.34),
+                Colors.white.withValues(alpha: 0.18),
+                accent.withValues(alpha: 0.24),
+                Colors.white.withValues(alpha: 0.05),
+                accent.withValues(alpha: 0.18),
               ]
             : <Color>[
                 Colors.white.withValues(alpha: 0.78),
@@ -153,7 +156,7 @@ class _PrismaticRimPainter extends CustomPainter {
         stops: const <double>[0.0, 0.34, 0.68, 1.0],
       ).createShader(rect);
 
-    canvas.drawRRect(rrect.deflate(0.5), rimPaint);
+    canvas.drawRRect(rrect.deflate(isDark ? 0.325 : 0.5), rimPaint);
   }
 
   @override
@@ -260,6 +263,7 @@ class _ShimmerSweepState extends State<ShimmerSweep>
   late final AnimationController _controller;
   int _completedLoops = 0;
   bool _finishedFiniteLoops = false;
+  bool _didInitPlayback = false;
 
   @override
   void initState() {
@@ -268,7 +272,14 @@ class _ShimmerSweepState extends State<ShimmerSweep>
       vsync: this,
       duration: const Duration(milliseconds: 3400),
     )..addStatusListener(_onAnimationStatus);
-    _startIfEnabled();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final bool firstInit = !_didInitPlayback;
+    _didInitPlayback = true;
+    _syncPlayback(resetLoops: firstInit);
   }
 
   void _onAnimationStatus(AnimationStatus status) {
@@ -283,23 +294,32 @@ class _ShimmerSweepState extends State<ShimmerSweep>
       }
       return;
     }
-    if (widget.enabled && mounted) {
+    if (widget.enabled && mounted && !MediaQuery.disableAnimationsOf(context)) {
       _controller.forward(from: 0.0);
     }
   }
 
-  void _startIfEnabled() {
+  void _syncPlayback({required bool resetLoops}) {
+    final bool reduceMotion = MediaQuery.disableAnimationsOf(context);
     final maxLoops = widget.repeatCount;
-    if (!widget.enabled || (maxLoops != null && maxLoops <= 0)) {
+    if (resetLoops) {
+      _completedLoops = 0;
       _finishedFiniteLoops = maxLoops != null && maxLoops <= 0;
-      _controller.stop();
+    }
+    if (reduceMotion ||
+        !widget.enabled ||
+        _finishedFiniteLoops ||
+        (maxLoops != null && maxLoops <= 0)) {
+      if (_controller.isAnimating) {
+        _controller.stop();
+      }
       return;
     }
-    _completedLoops = 0;
-    _finishedFiniteLoops = false;
     if (maxLoops == null) {
-      _controller.repeat();
-    } else {
+      if (!_controller.isAnimating) {
+        _controller.repeat();
+      }
+    } else if (!_controller.isAnimating) {
       _controller.forward(from: 0.0);
     }
   }
@@ -309,7 +329,7 @@ class _ShimmerSweepState extends State<ShimmerSweep>
     super.didUpdateWidget(oldWidget);
     if (widget.enabled != oldWidget.enabled ||
         widget.repeatCount != oldWidget.repeatCount) {
-      _startIfEnabled();
+      _syncPlayback(resetLoops: true);
     }
   }
 

@@ -32,6 +32,8 @@ internal class PostcardExportController(private val activity: MainActivity) {
         private const val MAX_BYTES = 20 * 1024 * 1024
         private const val COPY_BUFFER_SIZE = 32 * 1024
         private const val SHARE_GRACE_MS = 24 * 60 * 60 * 1000L
+        private const val MAX_SHARE_CACHE_BYTES = 100L * 1024L * 1024L
+        private const val SHARE_SPACE_MARGIN_BYTES = 4L * 1024L * 1024L
         private val worker = ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, ArrayBlockingQueue(6))
         private val mainHandler = Handler(Looper.getMainLooper())
         private val pngSignature = byteArrayOf(-119, 80, 78, 71, 13, 10, 26, 10)
@@ -48,17 +50,36 @@ internal class PostcardExportController(private val activity: MainActivity) {
 
     private var pendingSave: PendingSave? = null
     private var pendingResumeCheck: Runnable? = null
+    @Volatile
+    private var disposed = false
+
+    init {
+        scheduleColdShareCacheCleanup()
+    }
+
+    private fun isFullscreenHostFocused(): Boolean {
+        val inMultiWindow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+            activity.isInMultiWindowMode
+        return !inMultiWindow && activity.hasWindowFocus()
+    }
 
     fun onHostPaused() {
         pendingResumeCheck?.let { mainHandler.removeCallbacks(it) }
         pendingResumeCheck = null
     }
 
-    fun onHostResumed() {
+    fun onHostResumed() = scheduleResumeRecoveryIfEligible()
+
+    fun onHostWindowFocusGained() = scheduleResumeRecoveryIfEligible()
+
+    private fun scheduleResumeRecoveryIfEligible() {
+        if (disposed) return
         val current = pendingSave ?: return
+        if (!isFullscreenHostFocused()) return
         pendingResumeCheck?.let { mainHandler.removeCallbacks(it) }
         val check = Runnable {
             pendingResumeCheck = null
+            if (disposed || !isFullscreenHostFocused()) return@Runnable
             if (pendingSave === current) {
                 pendingSave = null
                 fail(current.result, ErrorClassifier.CODE_PERMISSION_DENIED)
@@ -66,6 +87,71 @@ internal class PostcardExportController(private val activity: MainActivity) {
         }
         pendingResumeCheck = check
         mainHandler.postDelayed(check, 700L)
+    }
+
+    private fun scheduleColdShareCacheCleanup() {
+        val appCacheDir = activity.applicationContext.cacheDir
+        try {
+            worker.execute {
+                cleanupShareCacheDir(File(appCacheDir, "shared_postcards"), protectedFile = null)
+                cleanupShareCacheDir(File(appCacheDir, "shared_exports"), protectedFile = null)
+                cleanupShareCacheDir(File(appCacheDir, "export_cache"), protectedFile = null)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun cleanupShareCacheDir(dir: File, protectedFile: File?) {
+        if (!dir.isDirectory) return
+        val protectedCanonical = try {
+            protectedFile?.canonicalFile
+        } catch (_: Exception) {
+            null
+        }
+        val now = System.currentTimeMillis()
+        val cutoff = now - SHARE_GRACE_MS
+        val remaining = mutableListOf<File>()
+        dir.listFiles()?.forEach { file ->
+            if (!file.isFile) return@forEach
+            val isProtected = protectedCanonical != null && try {
+                file.canonicalFile == protectedCanonical
+            } catch (_: Exception) {
+                false
+            }
+            if (isProtected) {
+                remaining.add(file)
+                return@forEach
+            }
+            if (file.lastModified() in 1 until cutoff) {
+                file.delete()
+            } else {
+                remaining.add(file)
+            }
+        }
+        var totalBytes = remaining.sumOf { it.length() }
+        if (totalBytes <= MAX_SHARE_CACHE_BYTES) return
+        val targetBytes = (MAX_SHARE_CACHE_BYTES * 80L) / 100L
+        val oldestFirst = remaining.sortedBy { it.lastModified() }
+        for (file in oldestFirst) {
+            if (totalBytes <= targetBytes) break
+            val isProtected = protectedCanonical != null && try {
+                file.canonicalFile == protectedCanonical
+            } catch (_: Exception) {
+                false
+            }
+            if (isProtected) continue
+            val len = file.length()
+            if (file.delete()) {
+                totalBytes -= len
+            }
+        }
+    }
+
+    private fun safeSuccess(result: MethodChannel.Result, payload: Any?) {
+        try {
+            result.success(payload)
+        } catch (_: Throwable) {
+        }
     }
 
     private fun validPng(bytes: ByteArray?): Boolean = bytes != null &&
@@ -114,27 +200,47 @@ internal class PostcardExportController(private val activity: MainActivity) {
             if (!target.isFile || !target.canRead() || target.length() <= 0L) return null
             val path = target.path
             val normalizedLower = path.replace('\\', '/').lowercase()
-            // 显式纵深拦截暗室、状态库、恢复事务、备份暂存及明文缩略图缓存
-            if (normalizedLower.contains("/vault_media/") ||
+            // 显式纵深拦截暗室、状态库、关系库、同步块、恢复事务、备份暂存及明文缩略图缓存
+            if (normalizedLower.contains("/private_vault/") ||
+                normalizedLower.contains("/vault_media/") ||
+                normalizedLower.contains("/vault_thumbs/") ||
+                normalizedLower.contains("/vault_staging/") ||
+                normalizedLower.contains("/vault_voice_tmp/") ||
                 normalizedLower.contains("/vault_header") ||
                 normalizedLower.contains("/vault_state") ||
+                normalizedLower.contains("/vault_transfer_journal") ||
+                normalizedLower.contains("/.vault_hmac_fallback") ||
                 normalizedLower.contains("/library_state") ||
                 normalizedLower.contains("/memories_state") ||
                 normalizedLower.contains("/rituals_state") ||
+                normalizedLower.contains("/withyou_state_wal") ||
+                normalizedLower.contains("/withyou_library_v11") ||
+                normalizedLower.contains("/sync_blobs/") ||
+                normalizedLower.contains("/.withyou_space_key_seed") ||
+                normalizedLower.contains("/.withyou_webdav_seed") ||
                 normalizedLower.contains("/restore_tx") ||
                 normalizedLower.contains("/backup_staging/") ||
-                normalizedLower.contains("/thumb_cache/")
+                normalizedLower.contains("/thumb_cache/") ||
+                normalizedLower.contains("/thumb_pyramid_v11/") ||
+                normalizedLower.contains("/envelope_work/") ||
+                normalizedLower.contains("/envelope_sessions/") ||
+                normalizedLower.contains("/shared_envelopes/") ||
+                normalizedLower.contains("/sessions_cache/") ||
+                normalizedLower.endsWith(".wyv") ||
+                normalizedLower.endsWith(".wyvm") ||
+                normalizedLower.endsWith(".enc")
             ) {
                 return null
             }
             val allowedCacheDirs = listOf(
                 File(activity.cacheDir, "shared_postcards").canonicalFile,
                 File(activity.cacheDir, "shared_exports").canonicalFile,
+                File(activity.cacheDir, "export_cache").canonicalFile,
                 File(activity.cacheDir, "camera_cache").canonicalFile,
+                File(activity.cacheDir, "overlay_camera_cache").canonicalFile,
             )
             for (dir in allowedCacheDirs) {
-                val prefix = dir.path + File.separator
-                if (path.startsWith(prefix)) {
+                if (target.parentFile == dir && !target.name.endsWith(".tmp") && !target.name.endsWith(".part")) {
                     return target
                 }
             }
@@ -152,7 +258,7 @@ internal class PostcardExportController(private val activity: MainActivity) {
 
     private fun fail(result: MethodChannel.Result, code: String, action: String = "save") {
         ErrorClassifier.DiagnosticRing.record("postcard", action, code)
-        result.success(mapOf("ok" to false, "errorCode" to code))
+        safeSuccess(result, mapOf("ok" to false, "errorCode" to code))
     }
 
     fun save(bytes: ByteArray?, rawName: String?, result: MethodChannel.Result) {
@@ -220,12 +326,17 @@ internal class PostcardExportController(private val activity: MainActivity) {
     }
 
     fun dispose() {
+        disposed = true
         onHostPaused()
         pendingSave?.let { fail(it.result, "permission_unavailable") }
         pendingSave = null
     }
 
     private fun enqueueSave(save: PendingSave) {
+        if (disposed) {
+            fail(save.result, "permission_unavailable")
+            return
+        }
         try {
             worker.execute {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) saveModern(save) else saveLegacy(save)
@@ -243,8 +354,9 @@ internal class PostcardExportController(private val activity: MainActivity) {
         label: String = "Pictures/WithYou",
         errorCode: String = "save_failed",
     ) {
-        activity.runOnUiThread {
-            if (ok) result.success(mapOf("ok" to true, "label" to label))
+        mainHandler.post {
+            if (disposed) return@post
+            if (ok) safeSuccess(result, mapOf("ok" to true, "label" to label))
             else fail(result, errorCode)
         }
     }
@@ -364,12 +476,16 @@ internal class PostcardExportController(private val activity: MainActivity) {
             ) { _, uri ->
                 mainHandler.removeCallbacks(fallbackRunnable)
                 if (completed.compareAndSet(false, true)) {
-                    if (uri == null) target.delete()
+                    val fileIntact = target.isFile && target.length() > 0L
+                    val succeeded = uri != null || fileIntact
+                    if (!succeeded) {
+                        target.delete()
+                    }
                     complete(
                         save.result,
-                        ok = uri != null,
+                        ok = succeeded,
                         label = label,
-                        errorCode = if (uri != null) "ok" else "save_failed",
+                        errorCode = if (succeeded) "ok" else "save_failed",
                     )
                 }
             }
@@ -382,8 +498,8 @@ internal class PostcardExportController(private val activity: MainActivity) {
     }
 
     fun share(bytes: ByteArray?, rawName: String?, shareText: String?, result: MethodChannel.Result) {
-        if (bytes == null || !validPng(bytes)) {
-            result.success(false)
+        if (disposed || bytes == null || !validPng(bytes)) {
+            safeSuccess(result, false)
             return
         }
         try {
@@ -392,12 +508,23 @@ internal class PostcardExportController(private val activity: MainActivity) {
                 try {
                     val dir = File(activity.cacheDir, "shared_postcards")
                     if (!dir.isDirectory && !dir.mkdirs()) throw IOException("Unavailable")
-                    val cutoff = System.currentTimeMillis() - SHARE_GRACE_MS
-                    dir.listFiles()?.filter { it.isFile && it.lastModified() in 1 until cutoff }?.forEach { it.delete() }
+                    cleanupShareCacheDir(dir, protectedFile = null)
+                    if (dir.usableSpace < bytes.size.toLong() + SHARE_SPACE_MARGIN_BYTES) {
+                        throw IOException("ENOSPC: No space left on device")
+                    }
                     val target = File(dir, pngFileName(rawName))
                     file = target
-                    target.outputStream().use { it.write(bytes); it.flush() }
-                    activity.runOnUiThread {
+                    target.outputStream().use {
+                        it.write(bytes)
+                        it.flush()
+                        try { it.fd.sync() } catch (_: Exception) {}
+                    }
+                    cleanupShareCacheDir(dir, protectedFile = target)
+                    mainHandler.post {
+                        if (disposed || activity.isFinishing || activity.isDestroyed) {
+                            target.delete()
+                            return@post
+                        }
                         val launched = try {
                             val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", target)
                             val intent = Intent(Intent.ACTION_SEND).apply {
@@ -413,25 +540,28 @@ internal class PostcardExportController(private val activity: MainActivity) {
                             target.delete()
                             false
                         }
-                        result.success(launched)
+                        safeSuccess(result, launched)
                     }
                 } catch (t: Throwable) {
                     ErrorClassifier.DiagnosticRing.record("postcard", "share", ErrorClassifier.classify(t))
                     file?.delete()
-                    activity.runOnUiThread { result.success(false) }
+                    mainHandler.post {
+                        if (!disposed) safeSuccess(result, false)
+                    }
                 }
             }
         } catch (_: RejectedExecutionException) {
             ErrorClassifier.DiagnosticRing.record("postcard", "share", ErrorClassifier.CODE_BUSY)
-            result.success(false)
+            safeSuccess(result, false)
         } catch (t: Throwable) {
             ErrorClassifier.DiagnosticRing.record("postcard", "share_submit", ErrorClassifier.classify(t))
-            result.success(false)
+            safeSuccess(result, false)
         }
     }
 
     /**
-     * 文件路径级流式分享：将应用私有文件安全拷贝至 `cacheDir/shared_exports/` 后通过 FileProvider 分享。
+     * 文件路径级流式分享：若源文件已在 `cacheDir/shared_exports/` 内则直接复用，
+     * 否则安全拷贝至 `cacheDir/shared_exports/` 后通过 FileProvider 分享。
      */
     fun shareFile(
         tempFilePath: String?,
@@ -440,6 +570,9 @@ internal class PostcardExportController(private val activity: MainActivity) {
         shareText: String?,
         result: MethodChannel.Result,
     ) {
+        if (disposed) {
+            return fail(result, ErrorClassifier.CODE_CANCELLED, "share_file")
+        }
         val sourceFile = validateAppOwnedSourceFile(tempFilePath)
         if (sourceFile == null) {
             return fail(result, ErrorClassifier.CODE_PERMISSION_DENIED, "share_file")
@@ -448,26 +581,46 @@ internal class PostcardExportController(private val activity: MainActivity) {
         val exportName = sanitizeExportFileName(rawName ?: sourceFile.nameWithoutExtension, ext)
         try {
             worker.execute {
-                var targetFile: File? = null
+                var createdCopy: File? = null
                 try {
                     val dir = File(activity.cacheDir, "shared_exports")
                     if (!dir.isDirectory && !dir.mkdirs()) throw IOException("Could not create shared_exports directory")
-                    val cutoff = System.currentTimeMillis() - SHARE_GRACE_MS
-                    dir.listFiles()?.filter { it.isFile && it.lastModified() in 1 until cutoff }?.forEach { it.delete() }
-                    val target = File(dir, exportName)
-                    targetFile = target
-                    val buffer = ByteArray(COPY_BUFFER_SIZE)
-                    BufferedInputStream(FileInputStream(sourceFile), COPY_BUFFER_SIZE).use { input ->
-                        target.outputStream().use { out ->
-                            while (true) {
-                                val read = input.read(buffer)
-                                if (read <= 0) break
-                                out.write(buffer, 0, read)
-                            }
-                            out.flush()
+                    val canonicalShareDir = dir.canonicalFile
+                    val reusedInPlace = sourceFile.parentFile == canonicalShareDir &&
+                        sourceFile.isFile &&
+                        sourceFile.canRead()
+                    cleanupShareCacheDir(dir, protectedFile = if (reusedInPlace) sourceFile else null)
+
+                    val target: File = if (reusedInPlace) {
+                        sourceFile
+                    } else {
+                        val neededBytes = sourceFile.length().coerceAtLeast(0L) + SHARE_SPACE_MARGIN_BYTES
+                        if (dir.usableSpace < neededBytes) {
+                            throw IOException("ENOSPC: No space left on device")
                         }
+                        val copyTarget = File(dir, exportName)
+                        createdCopy = copyTarget
+                        val buffer = ByteArray(COPY_BUFFER_SIZE)
+                        BufferedInputStream(FileInputStream(sourceFile), COPY_BUFFER_SIZE).use { input ->
+                            copyTarget.outputStream().use { out ->
+                                while (true) {
+                                    val read = input.read(buffer)
+                                    if (read <= 0) break
+                                    out.write(buffer, 0, read)
+                                }
+                                out.flush()
+                                try { out.fd.sync() } catch (_: Exception) {}
+                            }
+                        }
+                        cleanupShareCacheDir(dir, protectedFile = copyTarget)
+                        copyTarget
                     }
-                    activity.runOnUiThread {
+
+                    mainHandler.post {
+                        if (disposed || activity.isFinishing || activity.isDestroyed) {
+                            createdCopy?.delete()
+                            return@post
+                        }
                         try {
                             val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", target)
                             val intent = Intent(Intent.ACTION_SEND).apply {
@@ -478,9 +631,9 @@ internal class PostcardExportController(private val activity: MainActivity) {
                                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                             }
                             activity.startActivity(Intent.createChooser(intent, "分享回忆"))
-                            result.success(mapOf("ok" to true))
+                            safeSuccess(result, mapOf("ok" to true))
                         } catch (t: Throwable) {
-                            target.delete()
+                            createdCopy?.delete()
                             val code = ErrorClassifier.classify(t, ErrorClassifier.CODE_IO_ERROR)
                             fail(result, code, "share_file")
                         }
@@ -488,9 +641,11 @@ internal class PostcardExportController(private val activity: MainActivity) {
                 } catch (t: Throwable) {
                     val code = ErrorClassifier.classify(t, ErrorClassifier.CODE_IO_ERROR)
                     ErrorClassifier.DiagnosticRing.record("postcard", "share_file", code)
-                    targetFile?.delete()
-                    activity.runOnUiThread {
-                        result.success(mapOf("ok" to false, "errorCode" to code))
+                    createdCopy?.delete()
+                    mainHandler.post {
+                        if (!disposed) {
+                            safeSuccess(result, mapOf("ok" to false, "errorCode" to code))
+                        }
                     }
                 }
             }

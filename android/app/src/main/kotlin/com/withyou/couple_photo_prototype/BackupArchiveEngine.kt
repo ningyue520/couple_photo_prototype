@@ -1,0 +1,3071 @@
+package com.withyou.couple_photo_prototype
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileNotFoundException
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.lang.reflect.Method
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.UUID
+import java.util.zip.Deflater
+import java.util.zip.ZipEntry
+import java.util.zip.ZipException
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
+
+/**
+ * 离线整库 `.withyou` 备份与预览原子恢复引擎（纯 JVM 逻辑层，便于独立单测验证）。
+ */
+internal object BackupArchiveEngine {
+    const val SCHEMA_VERSION = BackupArchivePolicy.SCHEMA_VERSION
+    const val SPACE_SAFETY_MARGIN_BYTES = BackupArchivePolicy.SPACE_SAFETY_MARGIN_BYTES
+    const val ENTRY_MANIFEST = BackupArchivePolicy.ENTRY_MANIFEST
+    const val ENTRY_LIBRARY = BackupArchivePolicy.ENTRY_LIBRARY
+    const val ENTRY_MEMORIES = BackupArchivePolicy.ENTRY_MEMORIES
+    const val ENTRY_RITUALS = BackupArchivePolicy.ENTRY_RITUALS
+    const val ENTRY_VAULT_HEADER = BackupArchivePolicy.ENTRY_VAULT_HEADER
+    const val ENTRY_VAULT_STATE_PRIMARY = BackupArchivePolicy.ENTRY_VAULT_STATE_PRIMARY
+    const val ENTRY_VAULT_STATE_DECOY = BackupArchivePolicy.ENTRY_VAULT_STATE_DECOY
+    const val ENTRY_VAULT_TRANSFER_JOURNAL = "vault_transfer_journal.json"
+    const val VAULT_STAGING_DIR_NAME = "vault_staging"
+    const val USER_PHOTOS_PREFIX = BackupArchivePolicy.USER_PHOTOS_PREFIX
+    const val USER_AUDIO_PREFIX = BackupArchivePolicy.USER_AUDIO_PREFIX
+    const val USER_VOICE_PREFIX = BackupArchivePolicy.USER_VOICE_PREFIX
+    const val MAX_VOICE_FILE_BYTES = BackupArchivePolicy.MAX_VOICE_FILE_BYTES
+    const val VAULT_MEDIA_PREFIX = BackupArchivePolicy.VAULT_MEDIA_PREFIX
+    const val VAULT_MEDIA_PRIMARY_PREFIX = BackupArchivePolicy.VAULT_MEDIA_PRIMARY_PREFIX
+    const val VAULT_MEDIA_DECOY_PREFIX = BackupArchivePolicy.VAULT_MEDIA_DECOY_PREFIX
+    const val RESTORE_TX_FILE_NAME = "restore_tx.json"
+    const val RESTORE_RB_TMP_DIR_NAME = ".restore_rb_tmp"
+
+    const val TX_PHASE_PREPARE = "PREPARE"
+    const val TX_PHASE_SWAP_FILES = "SWAP_FILES"
+    const val TX_PHASE_COMMITTED = "COMMITTED"
+    const val TX_PHASE_ROLLED_BACK = "ROLLED_BACK"
+
+    enum class TxRecoveryStatus {
+        NO_TX,
+        CLEANED_COMMITTED,
+        ROLLED_BACK,
+        ROLLBACK_INCOMPLETE,
+    }
+
+    data class TxRecoveryResult(
+        val status: TxRecoveryStatus,
+        val errorCode: String? = null,
+        val failedItems: List<String> = emptyList(),
+        val missingRollbackItems: List<String> = emptyList(),
+        val replacedVault: Boolean = false,
+    ) {
+        val handled: Boolean get() = status != TxRecoveryStatus.NO_TX
+        val completedCleanly: Boolean
+            get() = status == TxRecoveryStatus.CLEANED_COMMITTED || status == TxRecoveryStatus.ROLLED_BACK
+    }
+
+    private const val IO_BUFFER_SIZE = 32 * 1024
+    private const val MAX_ARCHIVE_ENTRIES = 50_000
+    private const val MAX_VAULT_HEADER_BYTES = 1L * 1024L * 1024L
+    private const val MAX_VAULT_STATE_BYTES = 32L * 1024L * 1024L
+    private const val MIN_VAULT_STATE_BYTES = 36L
+    private val WYVM_MAGIC = byteArrayOf('W'.code.toByte(), 'Y'.code.toByte(), 'V'.code.toByte(), 'M'.code.toByte())
+    private val WYVS_MAGIC = byteArrayOf('W'.code.toByte(), 'Y'.code.toByte(), 'V'.code.toByte(), 'S'.code.toByte())
+    private val SHA256_HEX_REGEX = Regex("""^[0-9a-fA-F]{64}$""")
+    private val ALLOWED_VOICE_M4A_BRANDS = setOf(
+        "m4a ", "m4b ", "m4p ", "m4v ", "mp4a", "mp41", "mp42",
+        "isom", "iso2", "iso5", "iso6", "dash", "3gp4", "3gp5", "3gp6", "3g2a", "qt  ",
+    )
+
+    private val osRenameMethod: Method? by lazy {
+        try {
+            Class.forName("android.system.Os")
+                .getMethod("rename", String::class.java, String::class.java)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private val osLinkMethod: Method? by lazy {
+        try {
+            Class.forName("android.system.Os")
+                .getMethod("link", String::class.java, String::class.java)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    class BackupException(override val errorCode: String, message: String) : Exception(message), CodedError
+
+    data class VaultExportFiles(
+        val headerBytes: ByteArray? = null,
+        val primaryStateBytes: ByteArray? = null,
+        val decoyStateBytes: ByteArray? = null,
+        val primaryMediaFiles: List<File> = emptyList(),
+        val decoyMediaFiles: List<File> = emptyList(),
+        val vaultAlbumCount: Int = 0,
+    ) {
+        val hasAnyVaultData: Boolean
+            get() = headerBytes != null ||
+                primaryStateBytes != null ||
+                decoyStateBytes != null ||
+                primaryMediaFiles.isNotEmpty() ||
+                decoyMediaFiles.isNotEmpty()
+    }
+
+    data class ExportSummary(
+        val albumCount: Int,
+        val photoCount: Int,
+        val motionPhotoCount: Int,
+        val whisperCount: Int,
+        val customAudioCount: Int = 0,
+        val customAudioBytes: Long = 0L,
+        val trashCount: Int = 0,
+        val hasVault: Boolean = false,
+        val vaultItemCount: Int = 0,
+        val vaultAlbumCount: Int = 0,
+        val voiceNoteCount: Int = 0,
+        val voiceNoteBytes: Long = 0L,
+    )
+
+    data class InspectSummary(
+        val albumCount: Int,
+        val photoCount: Int,
+        val motionPhotoCount: Int,
+        val whisperCount: Int,
+        val exportedAtMs: Long,
+        val estimatedBytes: Long,
+        val customAudioCount: Int = 0,
+        val customAudioBytes: Long = 0L,
+        val trashCount: Int = 0,
+        val hasVault: Boolean = false,
+        val vaultItemCount: Int = 0,
+        val vaultAlbumCount: Int = 0,
+        val schemaVersion: Int = SCHEMA_VERSION,
+        val voiceNoteCount: Int = 0,
+        val voiceNoteBytes: Long = 0L,
+    )
+
+    private data class RecordedFile(
+        val path: String,
+        val size: Long,
+        val sha256: String,
+    )
+
+    private data class ExpectedFile(
+        val path: String,
+        val size: Long?,
+        val sha256: String?,
+    )
+
+    private data class StateStats(
+        val albumCount: Int,
+        val photoCount: Int,
+        val motionPhotoCount: Int,
+        val whisperCount: Int,
+        val trashCount: Int,
+    )
+
+    fun isAllowedMediaFileName(name: String): Boolean = BackupArchivePolicy.isAllowedMediaFileName(name)
+
+    fun isAllowedAudioFileName(name: String): Boolean = BackupArchivePolicy.isAllowedAudioFileName(name)
+
+    fun isAllowedVaultMediaFileName(name: String): Boolean = BackupArchivePolicy.isAllowedVaultMediaFileName(name)
+
+    fun isAllowedVoiceFileName(name: String): Boolean = BackupArchivePolicy.isAllowedVoiceFileName(name)
+
+    /**
+     * 严防 Zip Slip 路径穿越与非法条目：仅放行白名单状态文件、`user_photos/`、`user_audio/`、`user_voice/` 与暗室密文条目。
+     */
+    fun isSafeArchiveEntryPath(entryName: String): Boolean = BackupArchivePolicy.isSafeArchiveEntryPath(entryName)
+
+    fun isSafeArchiveDirectoryPath(entryName: String): Boolean =
+        BackupArchivePolicy.isSafeArchiveDirectoryPath(entryName)
+
+    /**
+     * 严格读取状态 JSON：
+     * - 主备均不存在 -> 返回 `null`；
+     * - 至少存在其一但主备均损坏 -> 抛出 `BackupException("corrupt_state")`，绝不静默导出空库。
+     */
+    fun readHealthyStateBytesStrict(filesDir: File, fileName: String): ByteArray? {
+        val primary = File(filesDir, fileName)
+        val backup = File(filesDir, "$fileName.bak")
+        val primaryExists = primary.exists()
+        val backupExists = backup.exists()
+        if (!primaryExists && !backupExists) return null
+
+        if (primary.isFile) {
+            try {
+                val text = primary.readText(StandardCharsets.UTF_8)
+                JSONObject(text)
+                return text.toByteArray(StandardCharsets.UTF_8)
+            } catch (_: Exception) {
+            }
+        }
+        if (backup.isFile) {
+            try {
+                val text = backup.readText(StandardCharsets.UTF_8)
+                JSONObject(text)
+                return text.toByteArray(StandardCharsets.UTF_8)
+            } catch (_: Exception) {
+            }
+        }
+        throw BackupException(
+            ErrorClassifier.CODE_CORRUPT_STATE,
+            "State file $fileName and its backup are unreadable or corrupted",
+        )
+    }
+
+    /**
+     * 从 `library_state.json`（含 `albums` 与 `trashItems`）与可选 `rituals_state.json`（含时光胶囊 `attachedPhotoPaths`）
+     * 提取全部媒体及音频引用文件名（防导出孤儿且不丢回收站与伴侣寄来的时光胶囊附图）。
+     */
+    fun collectReferencedMediaAndAudioNames(
+        libraryBytes: ByteArray?,
+        ritualsBytes: ByteArray? = null,
+    ): Pair<Set<String>, Set<String>>? {
+        if (libraryBytes == null && ritualsBytes == null) return null
+        val photoNames = mutableSetOf<String>()
+        val audioNames = mutableSetOf<String>()
+
+        fun collectMediaPath(raw: String?) {
+            val trimmed = raw?.trim() ?: return
+            if (trimmed.isEmpty() || trimmed.startsWith("assets/")) return
+            val name = trimmed.replace('\\', '/').substringAfterLast('/')
+            if (isAllowedMediaFileName(name)) photoNames.add(name)
+        }
+
+        fun collectPhotoObject(photo: JSONObject?) {
+            if (photo == null) return
+            collectMediaPath(photo.optString("assetPath", ""))
+            collectMediaPath(photo.optString("motionVideoPath", ""))
+        }
+
+        fun collectAudioPath(raw: String?) {
+            val trimmed = raw?.trim() ?: return
+            if (trimmed.isEmpty() || trimmed.startsWith("assets/")) return
+            val name = trimmed.replace('\\', '/').substringAfterLast('/')
+            if (isAllowedAudioFileName(name)) audioNames.add(name)
+        }
+
+        fun collectAlbumObject(album: JSONObject?) {
+            if (album == null) return
+            if (album.has("bgmPath") && !album.isNull("bgmPath")) {
+                collectAudioPath(album.optString("bgmPath", ""))
+            }
+            val photos = album.optJSONArray("photos") ?: return
+            for (i in 0 until photos.length()) {
+                collectPhotoObject(photos.optJSONObject(i))
+            }
+        }
+
+        fun collectRitualsCapsules(ritualsRoot: JSONObject) {
+            for (key in listOf("timeCapsules", "capsules")) {
+                val capsules = ritualsRoot.optJSONArray(key) ?: continue
+                for (i in 0 until capsules.length()) {
+                    val cap = capsules.optJSONObject(i) ?: continue
+                    val attached = cap.optJSONArray("attachedPhotoPaths")
+                    if (attached != null) {
+                        for (j in 0 until attached.length()) {
+                            collectMediaPath(attached.optString(j, ""))
+                        }
+                    }
+                    if (cap.has("photoPathSnapshot") && !cap.isNull("photoPathSnapshot")) {
+                        collectMediaPath(cap.optString("photoPathSnapshot", ""))
+                    }
+                }
+            }
+            val completions = ritualsRoot.optJSONObject("bucketList")?.optJSONObject("completions")
+            if (completions != null) {
+                val keys = completions.keys()
+                while (keys.hasNext()) {
+                    val comp = completions.optJSONObject(keys.next()) ?: continue
+                    if (comp.has("photoPathSnapshot") && !comp.isNull("photoPathSnapshot")) {
+                        collectMediaPath(comp.optString("photoPathSnapshot", ""))
+                    }
+                }
+            }
+            val anniversaries = ritualsRoot.optJSONArray("anniversaries")
+            if (anniversaries != null) {
+                for (i in 0 until anniversaries.length()) {
+                    val anniv = anniversaries.optJSONObject(i) ?: continue
+                    if (anniv.has("photoPathSnapshot") && !anniv.isNull("photoPathSnapshot")) {
+                        collectMediaPath(anniv.optString("photoPathSnapshot", ""))
+                    }
+                }
+            }
+        }
+
+        return try {
+            if (libraryBytes != null) {
+                val root = JSONObject(String(libraryBytes, StandardCharsets.UTF_8))
+                val albums = root.optJSONArray("albums")
+                if (albums != null) {
+                    for (i in 0 until albums.length()) {
+                        collectAlbumObject(albums.optJSONObject(i))
+                    }
+                }
+                val trashItems = root.optJSONArray("trashItems")
+                if (trashItems != null) {
+                    for (i in 0 until trashItems.length()) {
+                        val entry = trashItems.optJSONObject(i) ?: continue
+                        collectPhotoObject(entry.optJSONObject("photo"))
+                        collectAlbumObject(entry.optJSONObject("album"))
+                        if (entry.has("originalBgmPath") && !entry.isNull("originalBgmPath")) {
+                            collectAudioPath(entry.optString("originalBgmPath", ""))
+                        }
+                        collectPhotoObject(entry)
+                    }
+                }
+            }
+            if (ritualsBytes != null) {
+                try {
+                    val ritualsRoot = JSONObject(String(ritualsBytes, StandardCharsets.UTF_8))
+                    collectRitualsCapsules(ritualsRoot)
+                } catch (_: Exception) {
+                    if (libraryBytes == null) return null
+                }
+            }
+            photoNames to audioNames
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * 汇总活跃库（含回收站）、互动记录与时光胶囊引用的全部合法公开语音文件名（不打包孤儿语音）。
+     * 仅依赖基础 JSONObject/JSONArray 接口，兼容轻量 JVM 测试桩。
+     */
+    fun collectReferencedVoiceFileNames(
+        libraryBytes: ByteArray?,
+        memoriesBytes: ByteArray?,
+        ritualsBytes: ByteArray?,
+    ): Set<String> {
+        val result = LinkedHashSet<String>()
+
+        fun extractCandidate(raw: String?): String? {
+            val trimmed = raw?.trim() ?: return null
+            if (trimmed.isEmpty() || trimmed.contains("..") || trimmed.contains('\\') || trimmed.indexOf('\u0000') >= 0) {
+                return null
+            }
+            if (isAllowedVoiceFileName(trimmed)) return trimmed
+            if (trimmed.startsWith(USER_VOICE_PREFIX)) {
+                val leaf = trimmed.removePrefix(USER_VOICE_PREFIX)
+                return if (isAllowedVoiceFileName(leaf)) leaf else null
+            }
+            val marker = "/$USER_VOICE_PREFIX"
+            if (trimmed.contains(marker)) {
+                val leaf = trimmed.substringAfterLast(marker)
+                return if (isAllowedVoiceFileName(leaf)) leaf else null
+            }
+            return null
+        }
+
+        fun addName(raw: String?) {
+            extractCandidate(raw)?.let(result::add)
+        }
+
+        fun collectVoiceAttachmentObj(obj: JSONObject?) {
+            if (obj == null) return
+            if (obj.has("voiceFileName") && !obj.isNull("voiceFileName")) {
+                addName(obj.optString("voiceFileName", ""))
+            }
+            if (obj.has("fileName") && !obj.isNull("fileName")) {
+                addName(obj.optString("fileName", ""))
+            }
+        }
+
+        fun collectVoiceMap(mapObj: JSONObject?) {
+            if (mapObj == null) return
+            val keys = mapObj.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                if (mapObj.isNull(key)) continue
+                val childObj = mapObj.optJSONObject(key)
+                if (childObj != null) {
+                    collectVoiceAttachmentObj(childObj)
+                } else {
+                    addName(mapObj.optString(key, ""))
+                }
+            }
+        }
+
+        fun collectPhotoVoice(photo: JSONObject?) {
+            if (photo == null) return
+            if (photo.has("voiceFileName") && !photo.isNull("voiceFileName")) {
+                addName(photo.optString("voiceFileName", ""))
+            }
+            if (photo.has("voiceNote") && !photo.isNull("voiceNote")) {
+                val vnObj = photo.optJSONObject("voiceNote")
+                if (vnObj != null) {
+                    collectVoiceAttachmentObj(vnObj)
+                } else {
+                    addName(photo.optString("voiceNote", ""))
+                }
+            }
+        }
+
+        fun collectAlbumVoice(album: JSONObject?) {
+            if (album == null) return
+            if (album.has("voiceNote") && !album.isNull("voiceNote")) {
+                collectVoiceAttachmentObj(album.optJSONObject("voiceNote"))
+            }
+            collectVoiceMap(album.optJSONObject("voiceNotes"))
+            val photos = album.optJSONArray("photos") ?: return
+            for (i in 0 until photos.length()) {
+                collectPhotoVoice(photos.optJSONObject(i))
+            }
+        }
+
+        if (libraryBytes != null) {
+            try {
+                val lib = JSONObject(String(libraryBytes, StandardCharsets.UTF_8))
+                val albums = lib.optJSONArray("albums")
+                if (albums != null) {
+                    for (i in 0 until albums.length()) {
+                        collectAlbumVoice(albums.optJSONObject(i))
+                    }
+                }
+                val trashItems = lib.optJSONArray("trashItems")
+                if (trashItems != null) {
+                    for (i in 0 until trashItems.length()) {
+                        val entry = trashItems.optJSONObject(i) ?: continue
+                        collectPhotoVoice(entry.optJSONObject("photo"))
+                        collectAlbumVoice(entry.optJSONObject("album"))
+                        collectPhotoVoice(entry)
+                        collectVoiceMap(entry.optJSONObject("voiceNotes"))
+                        val interactions = entry.optJSONObject("interactions")
+                        if (interactions != null) {
+                            collectVoiceMap(interactions.optJSONObject("voiceNotes"))
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        fun scanNestedVoiceFields(obj: JSONObject?, depth: Int) {
+            if (obj == null || depth > 6) return
+            if (obj.has("voiceFileName") && !obj.isNull("voiceFileName")) {
+                addName(obj.optString("voiceFileName", ""))
+            }
+            if (obj.has("voiceNote") && !obj.isNull("voiceNote")) {
+                val vnObj = obj.optJSONObject("voiceNote")
+                if (vnObj != null) {
+                    collectVoiceAttachmentObj(vnObj)
+                } else {
+                    addName(obj.optString("voiceNote", ""))
+                }
+            }
+            collectVoiceMap(obj.optJSONObject("voiceNotes"))
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                if (key == "voiceFileName" || key == "voiceNote" || key == "voiceNotes" || obj.isNull(key)) {
+                    continue
+                }
+                val childObj = obj.optJSONObject(key)
+                if (childObj != null) {
+                    scanNestedVoiceFields(childObj, depth + 1)
+                    continue
+                }
+                val childArr = obj.optJSONArray(key)
+                if (childArr != null) {
+                    for (i in 0 until childArr.length()) {
+                        val itemObj = childArr.optJSONObject(i)
+                        if (itemObj != null) {
+                            scanNestedVoiceFields(itemObj, depth + 1)
+                        } else {
+                            addName(childArr.optString(i, ""))
+                        }
+                    }
+                }
+            }
+        }
+
+        if (memoriesBytes != null) {
+            try {
+                val mem = JSONObject(String(memoriesBytes, StandardCharsets.UTF_8))
+                scanNestedVoiceFields(mem, depth = 0)
+            } catch (_: Exception) {
+            }
+        }
+
+        if (ritualsBytes != null) {
+            try {
+                val rit = JSONObject(String(ritualsBytes, StandardCharsets.UTF_8))
+                for (arrKey in listOf("timeCapsules", "capsules")) {
+                    val capsules = rit.optJSONArray(arrKey) ?: continue
+                    for (i in 0 until capsules.length()) {
+                        val cap = capsules.optJSONObject(i) ?: continue
+                        collectPhotoVoice(cap)
+                    }
+                }
+                collectVoiceMap(rit.optJSONObject("voiceNotes"))
+            } catch (_: Exception) {
+            }
+        }
+
+        return result
+    }
+
+    fun exportArchive(
+        libraryBytes: ByteArray?,
+        memoriesBytes: ByteArray?,
+        photoFiles: List<File>,
+        outputStream: OutputStream,
+        exportedAtMs: Long = System.currentTimeMillis(),
+        audioFiles: List<File> = emptyList(),
+        onProgress: (processed: Int, total: Int) -> Unit = { _, _ -> },
+        ritualsBytes: ByteArray? = null,
+        vaultFiles: VaultExportFiles? = null,
+        requiredPhotoNames: Set<String>? = null,
+        requiredAudioNames: Set<String>? = null,
+        afterIndexCollectedHook: (() -> Unit)? = null,
+        voiceFiles: List<File> = emptyList(),
+        requiredVoiceNames: Set<String>? = null,
+    ): ExportSummary {
+        val validMedia = photoFiles
+            .filter { it.isFile && it.canRead() && isAllowedMediaFileName(it.name) }
+            .distinctBy { it.name }
+            .sortedBy { it.name }
+        val validAudio = audioFiles
+            .filter { it.isFile && it.canRead() && isAllowedAudioFileName(it.name) }
+            .distinctBy { it.name }
+            .sortedBy { it.name }
+        val validVoice = voiceFiles
+            .filter { it.isFile && it.canRead() && isAllowedVoiceFileName(it.name) && it.length() <= MAX_VOICE_FILE_BYTES.toLong() }
+            .distinctBy { it.name }
+            .sortedBy { it.name }
+        val validVaultPrimary = vaultFiles?.primaryMediaFiles
+            ?.filter { it.isFile && it.canRead() && isAllowedVaultMediaFileName(it.name) }
+            ?.distinctBy { it.name }
+            ?.sortedBy { it.name }
+            ?: emptyList()
+        val validVaultDecoy = vaultFiles?.decoyMediaFiles
+            ?.filter { it.isFile && it.canRead() && isAllowedVaultMediaFileName(it.name) }
+            ?.distinctBy { it.name }
+            ?.sortedBy { it.name }
+            ?: emptyList()
+
+        // 核对必需文件集合（覆盖主图、实况视频、时光胶囊附图、自定义 BGM、留声语音与回收站引用），缺失任一文件立即失败绝不静默略过。
+        val inferredRefs = if (requiredPhotoNames == null && requiredAudioNames == null &&
+            (libraryBytes != null || ritualsBytes != null)
+        ) {
+            collectReferencedMediaAndAudioNames(libraryBytes, ritualsBytes)
+        } else {
+            null
+        }
+        val expectedPhotos = requiredPhotoNames ?: inferredRefs?.first
+        val expectedAudio = requiredAudioNames ?: inferredRefs?.second
+        val expectedVoices = requiredVoiceNames ?: collectReferencedVoiceFileNames(libraryBytes, memoriesBytes, ritualsBytes)
+        if (expectedPhotos != null) {
+            val presentPhotos = validMedia.map { it.name }.toSet()
+            val missingPhoto = expectedPhotos.firstOrNull { it !in presentPhotos }
+            if (missingPhoto != null) {
+                throw BackupException(
+                    ErrorClassifier.CODE_MISSING_MEDIA_FILE,
+                    "Missing required media file referenced by snapshot: $missingPhoto",
+                )
+            }
+        }
+        if (expectedAudio != null) {
+            val presentAudio = validAudio.map { it.name }.toSet()
+            val missingAudio = expectedAudio.firstOrNull { it !in presentAudio }
+            if (missingAudio != null) {
+                throw BackupException(
+                    ErrorClassifier.CODE_MISSING_MEDIA_FILE,
+                    "Missing required audio file referenced by snapshot: $missingAudio",
+                )
+            }
+        }
+        if (expectedVoices.isNotEmpty()) {
+            val presentVoices = validVoice.map { it.name }.toSet()
+            val missingVoice = expectedVoices.firstOrNull { it !in presentVoices }
+            if (missingVoice != null) {
+                throw BackupException(
+                    ErrorClassifier.CODE_MISSING_MEDIA_FILE,
+                    "Missing required voice file referenced by snapshot: $missingVoice",
+                )
+            }
+        }
+
+        // 测试同步点：索引与必需媒体集合采集核对完毕，即将读取媒体写入归档流。
+        afterIndexCollectedHook?.invoke()
+
+        val hasVault = vaultFiles?.hasAnyVaultData == true
+        val vaultItemCount = countLogicalVaultItems(validVaultPrimary)
+        val vaultAlbumCount = if (vaultFiles != null && hasVault) vaultFiles.vaultAlbumCount.coerceAtLeast(0) else 0
+
+        val stats = computeStats(libraryBytes, memoriesBytes, validMedia)
+        val totalUnits = (if (libraryBytes != null) 1 else 0) +
+            (if (memoriesBytes != null) 1 else 0) +
+            (if (ritualsBytes != null) 1 else 0) +
+            (if (vaultFiles?.headerBytes != null) 1 else 0) +
+            (if (vaultFiles?.primaryStateBytes != null) 1 else 0) +
+            (if (vaultFiles?.decoyStateBytes != null) 1 else 0) +
+            validMedia.size + validAudio.size + validVoice.size + validVaultPrimary.size + validVaultDecoy.size + 1
+        var processed = 0
+        var customAudioBytes = 0L
+        var voiceNoteBytes = 0L
+        val recordedFiles = mutableListOf<RecordedFile>()
+
+        onProgress(0, totalUnits)
+
+        val zos = ZipOutputStream(BufferedOutputStream(outputStream, IO_BUFFER_SIZE))
+        try {
+            // JSON 文本条目使用默认压缩，已压缩的媒体/音频/密文条目切 NO_COMPRESSION 节省 CPU 与耗时
+            zos.setLevel(Deflater.DEFAULT_COMPRESSION)
+            if (libraryBytes != null) {
+                recordedFiles.add(writeBytesEntry(zos, ENTRY_LIBRARY, libraryBytes))
+                processed++
+                onProgress(processed, totalUnits)
+            }
+            if (memoriesBytes != null) {
+                recordedFiles.add(writeBytesEntry(zos, ENTRY_MEMORIES, memoriesBytes))
+                processed++
+                onProgress(processed, totalUnits)
+            }
+            if (ritualsBytes != null) {
+                recordedFiles.add(writeBytesEntry(zos, ENTRY_RITUALS, ritualsBytes))
+                processed++
+                onProgress(processed, totalUnits)
+            }
+            if (vaultFiles?.headerBytes != null) {
+                recordedFiles.add(writeBytesEntry(zos, ENTRY_VAULT_HEADER, vaultFiles.headerBytes))
+                processed++
+                onProgress(processed, totalUnits)
+            }
+
+            zos.setLevel(Deflater.NO_COMPRESSION)
+            if (vaultFiles?.primaryStateBytes != null) {
+                recordedFiles.add(writeBytesEntry(zos, ENTRY_VAULT_STATE_PRIMARY, vaultFiles.primaryStateBytes))
+                processed++
+                onProgress(processed, totalUnits)
+            }
+            if (vaultFiles?.decoyStateBytes != null) {
+                recordedFiles.add(writeBytesEntry(zos, ENTRY_VAULT_STATE_DECOY, vaultFiles.decoyStateBytes))
+                processed++
+                onProgress(processed, totalUnits)
+            }
+            for (mediaFile in validMedia) {
+                val entryPath = USER_PHOTOS_PREFIX + mediaFile.name
+                recordedFiles.add(writeFileEntryStreaming(zos, entryPath, mediaFile))
+                processed++
+                onProgress(processed, totalUnits)
+            }
+            for (audioFile in validAudio) {
+                val entryPath = USER_AUDIO_PREFIX + audioFile.name
+                val rec = writeFileEntryStreaming(zos, entryPath, audioFile)
+                recordedFiles.add(rec)
+                customAudioBytes += rec.size
+                processed++
+                onProgress(processed, totalUnits)
+            }
+            for (voiceFile in validVoice) {
+                val entryPath = USER_VOICE_PREFIX + voiceFile.name
+                val rec = writeFileEntryStreaming(zos, entryPath, voiceFile)
+                recordedFiles.add(rec)
+                voiceNoteBytes += rec.size
+                processed++
+                onProgress(processed, totalUnits)
+            }
+            for (vaultFile in validVaultPrimary) {
+                val entryPath = VAULT_MEDIA_PRIMARY_PREFIX + vaultFile.name
+                recordedFiles.add(writeFileEntryStreaming(zos, entryPath, vaultFile))
+                processed++
+                onProgress(processed, totalUnits)
+            }
+            for (vaultFile in validVaultDecoy) {
+                val entryPath = VAULT_MEDIA_DECOY_PREFIX + vaultFile.name
+                recordedFiles.add(writeFileEntryStreaming(zos, entryPath, vaultFile))
+                processed++
+                onProgress(processed, totalUnits)
+            }
+
+            zos.setLevel(Deflater.DEFAULT_COMPRESSION)
+            val manifest = JSONObject().apply {
+                put("schemaVersion", SCHEMA_VERSION)
+                put("exportedAtMs", exportedAtMs)
+                put("albumCount", stats.albumCount)
+                put("photoCount", stats.photoCount)
+                put("motionPhotoCount", stats.motionPhotoCount)
+                put("whisperCount", stats.whisperCount)
+                put("trashCount", stats.trashCount)
+                put("customAudioCount", validAudio.size)
+                put("customAudioBytes", customAudioBytes)
+                put("voiceNoteCount", validVoice.size)
+                put("voiceNoteBytes", voiceNoteBytes)
+                put("hasVault", hasVault)
+                put("vaultItemCount", vaultItemCount)
+                put("vaultAlbumCount", vaultAlbumCount)
+                val filesArray = JSONArray()
+                for (rec in recordedFiles) {
+                    filesArray.put(
+                        JSONObject().apply {
+                            put("path", rec.path)
+                            put("size", rec.size)
+                            put("sha256", rec.sha256)
+                        },
+                    )
+                }
+                put("files", filesArray)
+            }
+            val manifestBytes = manifest.toString().toByteArray(StandardCharsets.UTF_8)
+            writeBytesEntry(zos, ENTRY_MANIFEST, manifestBytes)
+            processed++
+            onProgress(processed, totalUnits)
+            zos.finish()
+            zos.flush()
+        } catch (error: BackupException) {
+            throw error
+        } catch (error: FileNotFoundException) {
+            throw BackupException(
+                ErrorClassifier.CODE_MISSING_MEDIA_FILE,
+                error.message ?: "Required media file disappeared during backup export",
+            )
+        } catch (error: Exception) {
+            throw BackupException("io_error", error.message ?: "Failed to write backup archive")
+        }
+
+        return ExportSummary(
+            albumCount = stats.albumCount,
+            photoCount = stats.photoCount,
+            motionPhotoCount = stats.motionPhotoCount,
+            whisperCount = stats.whisperCount,
+            customAudioCount = validAudio.size,
+            customAudioBytes = customAudioBytes,
+            trashCount = stats.trashCount,
+            hasVault = hasVault,
+            vaultItemCount = vaultItemCount,
+            vaultAlbumCount = vaultAlbumCount,
+            voiceNoteCount = validVoice.size,
+            voiceNoteBytes = voiceNoteBytes,
+        )
+    }
+
+    /**
+     * 在排他闸门保护下原子采集同一份状态快照与引用媒体/音频/暗室，核对必需文件无缺失后直接打包至应用私有临时归档文件。
+     * 持有闸门期间绝不等待 `storageExecutor`，也不向外部 SAF URI 写流；WYE1 模式直接流式生成加密临时归档。
+     */
+    fun exportLibrarySnapshotToTempFile(
+        filesDir: File,
+        tempArchiveFile: File,
+        passphrase: String? = null,
+        includeVault: Boolean = false,
+        availableSpaceBytes: Long = tempArchiveFile.parentFile?.usableSpace ?: Long.MAX_VALUE,
+        exportedAtMs: Long = System.currentTimeMillis(),
+        onProgress: (processed: Int, total: Int) -> Unit = { _, _ -> },
+        afterIndexCollectedHook: (() -> Unit)? = null,
+        runExclusiveSnapshot: (() -> Unit) -> Unit = { it() },
+        stateReader: ((String) -> ByteArray?)? = null,
+    ): ExportSummary {
+        var summaryRef: ExportSummary? = null
+        var succeeded = false
+        tempArchiveFile.parentFile?.mkdirs()
+        if (tempArchiveFile.exists()) {
+            tempArchiveFile.delete()
+        }
+
+        data class SnapshotExportBundle(
+            val libraryBytes: ByteArray?,
+            val memoriesBytes: ByteArray?,
+            val ritualsBytes: ByteArray?,
+            val mediaFiles: List<File>,
+            val audioFiles: List<File>,
+            val voiceFiles: List<File>,
+            val vaultFiles: VaultExportFiles?,
+            val requiredPhotos: Set<String>?,
+            val requiredAudio: Set<String>?,
+            val referencedVoices: Set<String>,
+            val snapshotTempDir: File?,
+        )
+
+        fun readStateBytesUnified(fileName: String): ByteArray? {
+            if (stateReader != null) {
+                val fromUnified = stateReader.invoke(fileName)
+                if (fromUnified != null) {
+                    try {
+                        JSONObject(String(fromUnified, StandardCharsets.UTF_8))
+                    } catch (_: Exception) {
+                        throw BackupException(
+                            ErrorClassifier.CODE_CORRUPT_STATE,
+                            "Unified state reader returned corrupted JSON for $fileName",
+                        )
+                    }
+                    return fromUnified
+                }
+                val primary = File(filesDir, fileName)
+                val backup = File(filesDir, "$fileName.bak")
+                if (primary.exists() || backup.exists()) {
+                    return readHealthyStateBytesStrict(filesDir, fileName)
+                }
+                return null
+            }
+            return readHealthyStateBytesStrict(filesDir, fileName)
+        }
+
+        fun tryHardLinkSnapshot(
+            mediaFiles: List<File>,
+            audioFiles: List<File>,
+            voiceFiles: List<File>,
+            vaultFiles: VaultExportFiles?,
+        ): Pair<File, Triple<List<File>, List<File>, Pair<List<File>, VaultExportFiles?>>>? {
+            if (osLinkMethod == null) return null
+            val snapRoot = File(filesDir, ".backup_export_snap_${UUID.randomUUID().toString().take(8)}")
+            try {
+                fun linkList(srcList: List<File>, subDirName: String): List<File> {
+                    if (srcList.isEmpty()) return emptyList()
+                    val subDir = File(snapRoot, subDirName)
+                    if (!subDir.isDirectory && !subDir.mkdirs()) {
+                        throw IOException("Cannot create export snapshot subdir")
+                    }
+                    val linked = ArrayList<File>(srcList.size)
+                    for (src in srcList) {
+                        val dst = File(subDir, src.name)
+                        if (!tryHardLinkFile(src, dst)) {
+                            throw IOException("Hardlink unsupported for ${src.name}")
+                        }
+                        linked.add(dst)
+                    }
+                    return linked
+                }
+
+                val snapMedia = linkList(mediaFiles, "user_photos")
+                val snapAudio = linkList(audioFiles, "user_audio")
+                val snapVoice = linkList(voiceFiles, "user_voice")
+                val snapVault = if (vaultFiles != null) {
+                    val snapPrimary = linkList(vaultFiles.primaryMediaFiles, "vault_media/primary")
+                    val snapDecoy = linkList(vaultFiles.decoyMediaFiles, "vault_media/decoy")
+                    vaultFiles.copy(
+                        primaryMediaFiles = snapPrimary,
+                        decoyMediaFiles = snapDecoy,
+                    )
+                } else {
+                    null
+                }
+                return snapRoot to Triple(snapMedia, snapAudio, snapVoice to snapVault)
+            } catch (_: Throwable) {
+                try { snapRoot.deleteRecursively() } catch (_: Exception) {}
+                return null
+            }
+        }
+
+        fun writeSnapshotArchiveToTemp(bundle: SnapshotExportBundle): ExportSummary {
+            val isEncrypted = !passphrase.isNullOrEmpty()
+            var builtSummary: ExportSummary? = null
+            FileOutputStream(tempArchiveFile).use { rawOut ->
+                val targetOut: OutputStream = if (isEncrypted) {
+                    Wye1CryptoStream.openEncryptingOutputStream(
+                        delegate = rawOut,
+                        passphrase = passphrase,
+                        schemaVersion = SCHEMA_VERSION,
+                    )
+                } else {
+                    rawOut
+                }
+                var writeOk = false
+                try {
+                    builtSummary = exportArchive(
+                        libraryBytes = bundle.libraryBytes,
+                        memoriesBytes = bundle.memoriesBytes,
+                        ritualsBytes = bundle.ritualsBytes,
+                        photoFiles = bundle.mediaFiles,
+                        audioFiles = bundle.audioFiles,
+                        voiceFiles = bundle.voiceFiles,
+                        vaultFiles = bundle.vaultFiles,
+                        outputStream = targetOut,
+                        exportedAtMs = exportedAtMs,
+                        onProgress = onProgress,
+                        requiredPhotoNames = bundle.requiredPhotos,
+                        requiredAudioNames = bundle.requiredAudio,
+                        requiredVoiceNames = bundle.referencedVoices,
+                        afterIndexCollectedHook = null,
+                    )
+                    if (isEncrypted) {
+                        Wye1CryptoStream.finishEncryptingStreamWithoutClosingUnderlying(targetOut)
+                        rawOut.flush()
+                    } else {
+                        rawOut.flush()
+                    }
+                    try {
+                        rawOut.fd.sync()
+                    } catch (_: Exception) {
+                    }
+                    writeOk = true
+                } finally {
+                    if (isEncrypted) {
+                        if (writeOk) {
+                            try { targetOut.close() } catch (_: Exception) {}
+                        } else {
+                            Wye1CryptoStream.abortEncryptingStreamQuietly(targetOut)
+                        }
+                    }
+                }
+            }
+            return builtSummary ?: throw BackupException("io_error", "Failed to build snapshot backup archive")
+        }
+
+        var unlockedBundle: SnapshotExportBundle? = null
+        try {
+            runExclusiveSnapshot {
+                val photosDir = File(filesDir, "user_photos")
+                val audioDir = File(filesDir, "user_audio")
+                val voiceDir = File(filesDir, "user_voice")
+
+                val libraryBytes = readStateBytesUnified(ENTRY_LIBRARY)
+                val memoriesBytes = readStateBytesUnified(ENTRY_MEMORIES)
+                val ritualsBytes = readStateBytesUnified(ENTRY_RITUALS)
+
+                val refPair = collectReferencedMediaAndAudioNames(libraryBytes, ritualsBytes)
+                val mediaFiles: List<File>
+                val audioFiles: List<File>
+                val requiredPhotos: Set<String>?
+                val requiredAudio: Set<String>?
+
+                if (refPair != null) {
+                    requiredPhotos = refPair.first
+                    requiredAudio = refPair.second
+                    val resolvedPhotos = mutableListOf<File>()
+                    for (name in refPair.first.sorted()) {
+                        val f = File(photosDir, name)
+                        if (!f.isFile || !f.canRead()) {
+                            throw BackupException(
+                                ErrorClassifier.CODE_MISSING_MEDIA_FILE,
+                                "Missing required media file: $name",
+                            )
+                        }
+                        resolvedPhotos.add(f)
+                    }
+                    val resolvedAudio = mutableListOf<File>()
+                    for (name in refPair.second.sorted()) {
+                        val f = File(audioDir, name)
+                        if (!f.isFile || !f.canRead()) {
+                            throw BackupException(
+                                ErrorClassifier.CODE_MISSING_MEDIA_FILE,
+                                "Missing required audio file: $name",
+                            )
+                        }
+                        resolvedAudio.add(f)
+                    }
+                    mediaFiles = resolvedPhotos
+                    audioFiles = resolvedAudio
+                } else {
+                    // 兼容无 library_state.json 的旧版/极简快照场景
+                    requiredPhotos = null
+                    requiredAudio = null
+                    mediaFiles = photosDir.listFiles()
+                        ?.filter { it.isFile && it.canRead() && isAllowedMediaFileName(it.name) }
+                        ?.sortedBy { it.name }
+                        ?: emptyList()
+                    audioFiles = audioDir.listFiles()
+                        ?.filter { it.isFile && it.canRead() && isAllowedAudioFileName(it.name) }
+                        ?.sortedBy { it.name }
+                        ?: emptyList()
+                }
+
+                // 精确收集被引用的公开语音文件，绝不打包 user_voice/ 下的孤儿语音
+                val referencedVoices = collectReferencedVoiceFileNames(libraryBytes, memoriesBytes, ritualsBytes)
+                val voiceFiles = mutableListOf<File>()
+                for (voiceName in referencedVoices.sorted()) {
+                    val vf = File(voiceDir, voiceName)
+                    if (!vf.isFile || !vf.canRead()) {
+                        throw BackupException(
+                            ErrorClassifier.CODE_MISSING_MEDIA_FILE,
+                            "Missing required voice file: $voiceName",
+                        )
+                    }
+                    voiceFiles.add(vf)
+                }
+
+                val vaultFiles = if (includeVault) collectVaultExportFilesFromDir(filesDir) else null
+                val estimatedPayloadBytes = computeEstimatedExportBytes(
+                    libraryBytes = libraryBytes,
+                    memoriesBytes = memoriesBytes,
+                    ritualsBytes = ritualsBytes,
+                    mediaFiles = mediaFiles,
+                    audioFiles = audioFiles,
+                    voiceFiles = voiceFiles,
+                    vaultFiles = vaultFiles,
+                )
+                if (!BackupArchivePolicy.hasSufficientRestoreSpace(availableSpaceBytes, estimatedPayloadBytes)) {
+                    throw BackupException("insufficient_space", "Insufficient space to stage private export archive")
+                }
+
+                // 测试同步点：索引与必需媒体集合采集核对完毕，仍在排他闸门保护中。
+                afterIndexCollectedHook?.invoke()
+
+                // 优先同分区硬链接快照到隔离临时目录，立即释放排他写锁并在锁外流式打包（消除 GB 级导出阻塞全应用存储读写）
+                val hardLinked = tryHardLinkSnapshot(mediaFiles, audioFiles, voiceFiles, vaultFiles)
+                if (hardLinked != null) {
+                    val (snapRoot, filesTriple) = hardLinked
+                    val (snapMedia, snapAudio, voiceAndVault) = filesTriple
+                    unlockedBundle = SnapshotExportBundle(
+                        libraryBytes = libraryBytes,
+                        memoriesBytes = memoriesBytes,
+                        ritualsBytes = ritualsBytes,
+                        mediaFiles = snapMedia,
+                        audioFiles = snapAudio,
+                        voiceFiles = voiceAndVault.first,
+                        vaultFiles = voiceAndVault.second,
+                        requiredPhotos = requiredPhotos,
+                        requiredAudio = requiredAudio,
+                        referencedVoices = referencedVoices,
+                        snapshotTempDir = snapRoot,
+                    )
+                } else {
+                    val inlineBundle = SnapshotExportBundle(
+                        libraryBytes = libraryBytes,
+                        memoriesBytes = memoriesBytes,
+                        ritualsBytes = ritualsBytes,
+                        mediaFiles = mediaFiles,
+                        audioFiles = audioFiles,
+                        voiceFiles = voiceFiles,
+                        vaultFiles = vaultFiles,
+                        requiredPhotos = requiredPhotos,
+                        requiredAudio = requiredAudio,
+                        referencedVoices = referencedVoices,
+                        snapshotTempDir = null,
+                    )
+                    summaryRef = writeSnapshotArchiveToTemp(inlineBundle)
+                }
+            }
+
+            val offLockBundle = unlockedBundle
+            if (offLockBundle != null) {
+                summaryRef = writeSnapshotArchiveToTemp(offLockBundle)
+            }
+
+            succeeded = true
+            return summaryRef ?: throw BackupException("io_error", "Failed to build snapshot backup archive")
+        } finally {
+            try { unlockedBundle?.snapshotTempDir?.deleteRecursively() } catch (_: Exception) {}
+            if (!succeeded) {
+                try { tempArchiveFile.delete() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    internal fun collectVaultExportFilesFromDir(filesDir: File): VaultExportFiles? {
+        val headerFile = File(filesDir, ENTRY_VAULT_HEADER)
+        val primaryStateFile = File(filesDir, ENTRY_VAULT_STATE_PRIMARY)
+        val decoyStateFile = File(filesDir, ENTRY_VAULT_STATE_DECOY)
+        val primaryMediaDir = File(filesDir, "vault_media/primary")
+        val decoyMediaDir = File(filesDir, "vault_media/decoy")
+
+        val headerBytes = if (headerFile.isFile) {
+            val bytes = readFileBoundedStrict(headerFile, MAX_VAULT_HEADER_BYTES, ErrorClassifier.CODE_CORRUPT_STATE)
+            try {
+                JSONObject(String(bytes, StandardCharsets.UTF_8))
+            } catch (_: Exception) {
+                throw BackupException(ErrorClassifier.CODE_CORRUPT_STATE, "Corrupted vault_header.json")
+            }
+            bytes
+        } else {
+            null
+        }
+        val primaryStateBytes = if (primaryStateFile.isFile) {
+            val bytes = readFileBoundedStrict(primaryStateFile, MAX_VAULT_STATE_BYTES, ErrorClassifier.CODE_CORRUPT_STATE)
+            if (!hasValidWyvsMagic(bytes)) {
+                throw BackupException(ErrorClassifier.CODE_CORRUPT_STATE, "Corrupted vault_state_primary.enc")
+            }
+            bytes
+        } else {
+            null
+        }
+        val decoyStateBytes = if (decoyStateFile.isFile) {
+            val bytes = readFileBoundedStrict(decoyStateFile, MAX_VAULT_STATE_BYTES, ErrorClassifier.CODE_CORRUPT_STATE)
+            if (!hasValidWyvsMagic(bytes)) {
+                throw BackupException(ErrorClassifier.CODE_CORRUPT_STATE, "Corrupted vault_state_decoy.enc")
+            }
+            bytes
+        } else {
+            null
+        }
+        val primaryMedia = primaryMediaDir.listFiles()
+            ?.filter { it.isFile && it.canRead() && isAllowedVaultMediaFileName(it.name) }
+            ?.sortedBy { it.name }
+            ?: emptyList()
+        val decoyMedia = decoyMediaDir.listFiles()
+            ?.filter { it.isFile && it.canRead() && isAllowedVaultMediaFileName(it.name) }
+            ?.sortedBy { it.name }
+            ?: emptyList()
+
+        val bundle = VaultExportFiles(
+            headerBytes = headerBytes,
+            primaryStateBytes = primaryStateBytes,
+            decoyStateBytes = decoyStateBytes,
+            primaryMediaFiles = primaryMedia,
+            decoyMediaFiles = decoyMedia,
+        )
+        return if (bundle.hasAnyVaultData) bundle else null
+    }
+
+    private fun readFileBoundedStrict(file: File, maxBytes: Long, errorCode: String): ByteArray {
+        val len = file.length()
+        if (len <= 0L || len > maxBytes) {
+            throw BackupException(errorCode, "File ${file.name} size out of bounds")
+        }
+        return BufferedInputStream(FileInputStream(file), IO_BUFFER_SIZE).use { input ->
+            val out = ByteArrayOutputStream(minOf(len, 64L * 1024L).toInt())
+            val buf = ByteArray(8192)
+            var total = 0L
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                total += n.toLong()
+                if (total > maxBytes) {
+                    throw BackupException(errorCode, "File ${file.name} exceeds size limit")
+                }
+                out.write(buf, 0, n)
+            }
+            out.toByteArray()
+        }
+    }
+
+    private fun hasValidWyvsMagic(bytes: ByteArray): Boolean =
+        bytes.size >= MIN_VAULT_STATE_BYTES.toInt() &&
+            bytes[0] == WYVS_MAGIC[0] &&
+            bytes[1] == WYVS_MAGIC[1] &&
+            bytes[2] == WYVS_MAGIC[2] &&
+            bytes[3] == WYVS_MAGIC[3]
+
+    fun isReadableVaultStateFile(file: File): Boolean {
+        if (!file.isFile || !file.canRead()) return false
+        val len = file.length()
+        if (len < MIN_VAULT_STATE_BYTES || len > MAX_VAULT_STATE_BYTES) return false
+        return try {
+            FileInputStream(file).use { input ->
+                val magic = ByteArray(4)
+                var read = 0
+                while (read < magic.size) {
+                    val n = input.read(magic, read, magic.size - read)
+                    if (n <= 0) return false
+                    read += n
+                }
+                magic.contentEquals(WYVS_MAGIC)
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun computeEstimatedExportBytes(
+        libraryBytes: ByteArray?,
+        memoriesBytes: ByteArray?,
+        ritualsBytes: ByteArray?,
+        mediaFiles: List<File>,
+        audioFiles: List<File>,
+        voiceFiles: List<File> = emptyList(),
+        vaultFiles: VaultExportFiles?,
+    ): Long {
+        var total = 0L
+        fun addSafe(size: Long) {
+            val s = size.coerceAtLeast(0L)
+            total = if (total > Long.MAX_VALUE - s) Long.MAX_VALUE else total + s
+        }
+        libraryBytes?.let { addSafe(it.size.toLong()) }
+        memoriesBytes?.let { addSafe(it.size.toLong()) }
+        ritualsBytes?.let { addSafe(it.size.toLong()) }
+        mediaFiles.forEach { addSafe(it.length()) }
+        audioFiles.forEach { addSafe(it.length()) }
+        voiceFiles.forEach { addSafe(it.length()) }
+        if (vaultFiles != null) {
+            vaultFiles.headerBytes?.let { addSafe(it.size.toLong()) }
+            vaultFiles.primaryStateBytes?.let { addSafe(it.size.toLong()) }
+            vaultFiles.decoyStateBytes?.let { addSafe(it.size.toLong()) }
+            vaultFiles.primaryMediaFiles.forEach { addSafe(it.length()) }
+            vaultFiles.decoyMediaFiles.forEach { addSafe(it.length()) }
+        }
+        return total
+    }
+
+    fun inspectArchive(
+        archiveFile: File,
+        availableSpaceBytes: Long,
+        onProgress: (processed: Int, total: Int) -> Unit = { _, _ -> },
+    ): InspectSummary {
+        if (!archiveFile.isFile || archiveFile.length() <= 0L) {
+            throw BackupException("corrupt_archive", "Backup archive does not exist or is empty")
+        }
+        val zip = try {
+            ZipFile(archiveFile)
+        } catch (error: ZipException) {
+            throw BackupException("corrupt_archive", "Backup file is not a valid ZIP archive")
+        } catch (error: IOException) {
+            throw BackupException("corrupt_archive", error.message ?: "Could not open backup archive")
+        }
+
+        zip.use { zf ->
+            val entries = mutableMapOf<String, ZipEntry>()
+            val enumeration = zf.entries()
+            var count = 0
+            while (enumeration.hasMoreElements()) {
+                count++
+                if (count > MAX_ARCHIVE_ENTRIES) {
+                    throw BackupException("corrupt_archive", "Backup archive exceeds maximum allowed entries")
+                }
+                val entry = enumeration.nextElement()
+                val name = entry.name
+                if (entry.isDirectory) {
+                    if (!isSafeArchiveDirectoryPath(name)) {
+                        throw BackupException("corrupt_archive", "Unsafe directory entry in archive")
+                    }
+                    continue
+                }
+                if (!isSafeArchiveEntryPath(name)) {
+                    throw BackupException("corrupt_archive", "Unsafe entry path in archive")
+                }
+                if (entries.containsKey(name)) {
+                    throw BackupException("corrupt_archive", "Duplicate entry in archive")
+                }
+                entries[name] = entry
+            }
+
+            val totalSteps = (entries.size + 1).coerceAtLeast(1)
+            onProgress(0, totalSteps)
+
+            val manifestEntry = entries[ENTRY_MANIFEST]
+                ?: throw BackupException("invalid_manifest", "Missing manifest.json")
+            val manifestText = readEntryUtf8(zf, manifestEntry, "invalid_manifest")
+            val manifest = try {
+                JSONObject(manifestText)
+            } catch (_: Exception) {
+                throw BackupException("invalid_manifest", "Malformed manifest.json")
+            }
+
+            val schemaVersion = manifest.optInt("schemaVersion", -1)
+            if (schemaVersion !in 1..SCHEMA_VERSION) {
+                throw BackupException("invalid_manifest", "Unsupported backup schemaVersion: $schemaVersion")
+            }
+
+            if (!entries.containsKey(ENTRY_LIBRARY) && !entries.containsKey(ENTRY_MEMORIES)) {
+                throw BackupException("invalid_manifest", "Backup contains neither library_state.json nor memories_state.json")
+            }
+
+            val expectedFiles = parseExpectedFiles(manifest, schemaVersion)
+            for ((expectedPath, _) in expectedFiles) {
+                if (!entries.containsKey(expectedPath)) {
+                    throw BackupException("corrupt_archive", "Archive is missing declared file: $expectedPath")
+                }
+            }
+            if (schemaVersion >= 2) {
+                val actualDataKeys = entries.keys - ENTRY_MANIFEST
+                if (actualDataKeys != expectedFiles.keys) {
+                    val undeclared = actualDataKeys.firstOrNull { it !in expectedFiles }
+                    throw BackupException(
+                        "corrupt_archive",
+                        if (undeclared != null) {
+                            "Archive contains undeclared entry: $undeclared"
+                        } else {
+                            "Archive entries do not match manifest files"
+                        },
+                    )
+                }
+            }
+
+            var estimatedBytes = 0L
+            var actualAudioCount = 0
+            var actualAudioBytes = 0L
+            var actualVoiceCount = 0
+            var actualVoiceBytes = 0L
+            val vaultPrimaryNames = mutableListOf<String>()
+            var processed = 1
+            onProgress(processed, totalSteps)
+
+            for ((name, entry) in entries) {
+                if (name != ENTRY_MANIFEST) {
+                    val zipDeclaredSize = entry.size
+                    val manifestDeclaredSize = expectedFiles[name]?.size ?: -1L
+                    val effectiveSize = when {
+                        zipDeclaredSize >= 0L && manifestDeclaredSize >= 0L -> maxOf(zipDeclaredSize, manifestDeclaredSize)
+                        zipDeclaredSize >= 0L -> zipDeclaredSize
+                        manifestDeclaredSize >= 0L -> manifestDeclaredSize
+                        entry.compressedSize >= 0L -> entry.compressedSize * 2L
+                        else -> 0L
+                    }
+                    if (effectiveSize < 0L || estimatedBytes > Long.MAX_VALUE - effectiveSize) {
+                        throw BackupException("corrupt_archive", "Archive size overflow")
+                    }
+                    estimatedBytes += effectiveSize
+                    if (name.startsWith(USER_AUDIO_PREFIX)) {
+                        actualAudioCount++
+                        actualAudioBytes += effectiveSize
+                    } else if (name.startsWith(USER_VOICE_PREFIX)) {
+                        actualVoiceCount++
+                        actualVoiceBytes += effectiveSize
+                    } else if (name.startsWith(VAULT_MEDIA_PRIMARY_PREFIX)) {
+                        vaultPrimaryNames.add(name.removePrefix(VAULT_MEDIA_PRIMARY_PREFIX))
+                    }
+                }
+                processed++
+                onProgress(processed, totalSteps)
+            }
+
+            val libraryBytes = entries[ENTRY_LIBRARY]?.let { entry ->
+                val text = readEntryUtf8(zf, entry, "corrupt_archive")
+                try {
+                    JSONObject(text)
+                } catch (_: Exception) {
+                    throw BackupException("corrupt_archive", "Invalid library_state.json")
+                }
+                text.toByteArray(StandardCharsets.UTF_8)
+            }
+            val memoriesBytes = entries[ENTRY_MEMORIES]?.let { entry ->
+                val text = readEntryUtf8(zf, entry, "corrupt_archive")
+                try {
+                    JSONObject(text)
+                } catch (_: Exception) {
+                    throw BackupException("corrupt_archive", "Invalid memories_state.json")
+                }
+                text.toByteArray(StandardCharsets.UTF_8)
+            }
+            entries[ENTRY_RITUALS]?.let { entry ->
+                val text = readEntryUtf8(zf, entry, "corrupt_archive")
+                try {
+                    JSONObject(text)
+                } catch (_: Exception) {
+                    throw BackupException("corrupt_archive", "Invalid rituals_state.json")
+                }
+            }
+            entries[ENTRY_VAULT_HEADER]?.let { entry ->
+                val text = readEntryUtf8(zf, entry, "corrupt_archive")
+                try {
+                    JSONObject(text)
+                } catch (_: Exception) {
+                    throw BackupException("corrupt_archive", "Invalid vault_header.json")
+                }
+            }
+
+            if (!BackupArchivePolicy.hasSufficientRestoreSpace(availableSpaceBytes, estimatedBytes)) {
+                throw BackupException("insufficient_space", "Insufficient storage space to restore backup")
+            }
+
+            val fallbackStats = computeStatsFromEntryNames(libraryBytes, memoriesBytes, entries.keys)
+            val albumCount = manifest.optInt("albumCount", fallbackStats.albumCount).coerceAtLeast(0)
+            val photoCount = manifest.optInt("photoCount", fallbackStats.photoCount).coerceAtLeast(0)
+            val motionPhotoCount = manifest.optInt("motionPhotoCount", fallbackStats.motionPhotoCount).coerceAtLeast(0)
+            val whisperCount = manifest.optInt("whisperCount", fallbackStats.whisperCount).coerceAtLeast(0)
+            val trashCount = manifest.optInt("trashCount", fallbackStats.trashCount).coerceAtLeast(0)
+            val exportedAtMs = manifest.optLong("exportedAtMs", 0L).coerceAtLeast(0L)
+            val customAudioCount = if (manifest.has("customAudioCount") && !manifest.isNull("customAudioCount")) {
+                manifest.optInt("customAudioCount", actualAudioCount).coerceAtLeast(0)
+            } else {
+                actualAudioCount
+            }
+            val customAudioBytes = if (manifest.has("customAudioBytes") && !manifest.isNull("customAudioBytes")) {
+                manifest.optLong("customAudioBytes", actualAudioBytes).coerceAtLeast(0L)
+            } else {
+                actualAudioBytes
+            }
+            val voiceNoteCount = if (manifest.has("voiceNoteCount") && !manifest.isNull("voiceNoteCount")) {
+                manifest.optInt("voiceNoteCount", actualVoiceCount).coerceAtLeast(0)
+            } else {
+                actualVoiceCount
+            }
+            val voiceNoteBytes = if (manifest.has("voiceNoteBytes") && !manifest.isNull("voiceNoteBytes")) {
+                manifest.optLong("voiceNoteBytes", actualVoiceBytes).coerceAtLeast(0L)
+            } else {
+                actualVoiceBytes
+            }
+            val detectedVault = entries.containsKey(ENTRY_VAULT_HEADER) ||
+                entries.containsKey(ENTRY_VAULT_STATE_PRIMARY) ||
+                entries.keys.any { it.startsWith(VAULT_MEDIA_PREFIX) }
+            val hasVault = jsonOptBoolean(manifest, "hasVault", detectedVault) || detectedVault
+            val actualVaultItems = countLogicalVaultItemNames(vaultPrimaryNames)
+            val vaultItemCount = if (manifest.has("vaultItemCount") && !manifest.isNull("vaultItemCount")) {
+                manifest.optInt("vaultItemCount", actualVaultItems).coerceAtLeast(0)
+            } else {
+                actualVaultItems
+            }
+            val vaultAlbumCount = if (manifest.has("vaultAlbumCount") && !manifest.isNull("vaultAlbumCount")) {
+                manifest.optInt("vaultAlbumCount", 0).coerceAtLeast(0)
+            } else {
+                0
+            }
+
+            return InspectSummary(
+                albumCount = albumCount,
+                photoCount = photoCount,
+                motionPhotoCount = motionPhotoCount,
+                whisperCount = whisperCount,
+                exportedAtMs = exportedAtMs,
+                estimatedBytes = estimatedBytes,
+                customAudioCount = customAudioCount,
+                customAudioBytes = customAudioBytes,
+                trashCount = trashCount,
+                hasVault = hasVault,
+                vaultItemCount = vaultItemCount,
+                vaultAlbumCount = vaultAlbumCount,
+                schemaVersion = schemaVersion,
+                voiceNoteCount = voiceNoteCount,
+                voiceNoteBytes = voiceNoteBytes,
+            )
+        }
+    }
+
+    fun commitRestoreArchive(
+        archiveFile: File,
+        filesDir: File,
+        sandboxDir: File,
+        rollbackDir: File,
+        availableSpaceBytes: Long,
+        imageValidator: (File) -> Boolean,
+        videoValidator: (File) -> Boolean = ::isReadableMotionVideoFile,
+        audioValidator: (File) -> Boolean = ::isReadableAudioFile,
+        runExclusiveSwap: (() -> Unit) -> Unit = { it() },
+        onProgress: (processed: Int, total: Int) -> Unit = { _, _ -> },
+        onBeforeFinalizeSwap: (() -> Unit)? = null,
+        replaceLocalVault: Boolean = false,
+        vaultMediaValidator: (File) -> Boolean = ::isReadableVaultMediaFile,
+        sessionId: String = rollbackDir.name.ifEmpty { UUID.randomUUID().toString() },
+        simulateCrashBeforeCommit: Boolean = false,
+        onVaultReplaced: () -> Unit = {},
+        rollbackItemFailureHook: ((String) -> Boolean)? = null,
+        simulateCrashAfterRolledBackMarker: Boolean = false,
+        voiceValidator: (File) -> Boolean = ::isReadableVoiceFile,
+        onInvalidateStateWal: () -> Unit = {},
+    ) {
+        // 先复用全量包体、白名单路径、manifest 与空间校验。
+        inspectArchive(
+            archiveFile = archiveFile,
+            availableSpaceBytes = availableSpaceBytes,
+            onProgress = { p, t ->
+                if (t > 0) {
+                    onProgress((p * 10 / t).coerceIn(0, 10), 100)
+                }
+            },
+        )
+
+        if (sandboxDir.exists()) sandboxDir.deleteRecursively()
+        val sandboxPhotosDir = File(sandboxDir, "user_photos")
+        val sandboxAudioDir = File(sandboxDir, "user_audio")
+        val sandboxVoiceDir = File(sandboxDir, "user_voice")
+        if ((!sandboxPhotosDir.mkdirs() && !sandboxPhotosDir.isDirectory) ||
+            (!sandboxAudioDir.mkdirs() && !sandboxAudioDir.isDirectory) ||
+            (!sandboxVoiceDir.mkdirs() && !sandboxVoiceDir.isDirectory)
+        ) {
+            throw BackupException("io_error", "Could not create restore sandbox directory")
+        }
+
+        try {
+            val sandboxCanonicalPrefix = sandboxDir.canonicalPath + File.separator
+            val zip = try {
+                ZipFile(archiveFile)
+            } catch (_: Exception) {
+                throw BackupException("corrupt_archive", "Could not reopen staged backup archive")
+            }
+
+            zip.use { zf ->
+                val manifestEntry = zf.getEntry(ENTRY_MANIFEST)
+                    ?: throw BackupException("invalid_manifest", "Missing manifest.json")
+                val manifest = try {
+                    JSONObject(readEntryUtf8(zf, manifestEntry, "invalid_manifest"))
+                } catch (_: Exception) {
+                    throw BackupException("invalid_manifest", "Malformed manifest.json")
+                }
+                val schemaVersion = manifest.optInt("schemaVersion", -1)
+                if (schemaVersion !in 1..SCHEMA_VERSION) {
+                    throw BackupException("invalid_manifest", "Unsupported backup schemaVersion: $schemaVersion")
+                }
+                val expectedFiles = parseExpectedFiles(manifest, schemaVersion)
+
+                val dataEntries = mutableListOf<ZipEntry>()
+                val seenDataNames = LinkedHashSet<String>()
+                val enumeration = zf.entries()
+                var entryCount = 0
+                while (enumeration.hasMoreElements()) {
+                    entryCount++
+                    if (entryCount > MAX_ARCHIVE_ENTRIES) {
+                        throw BackupException("corrupt_archive", "Backup archive exceeds maximum allowed entries")
+                    }
+                    val entry = enumeration.nextElement()
+                    if (entry.isDirectory) {
+                        if (!isSafeArchiveDirectoryPath(entry.name)) {
+                            throw BackupException("corrupt_archive", "Unsafe directory entry")
+                        }
+                        continue
+                    }
+                    if (!isSafeArchiveEntryPath(entry.name)) {
+                        throw BackupException("corrupt_archive", "Unsafe archive entry path")
+                    }
+                    if (entry.name != ENTRY_MANIFEST) {
+                        if (!seenDataNames.add(entry.name)) {
+                            throw BackupException("corrupt_archive", "Duplicate entry in archive")
+                        }
+                        dataEntries.add(entry)
+                    }
+                }
+                if (schemaVersion >= 2 && seenDataNames != expectedFiles.keys) {
+                    throw BackupException("corrupt_archive", "Archive entries do not match manifest files")
+                }
+
+                val totalSteps = (dataEntries.size + 2).coerceAtLeast(1)
+                var processed = 0
+                var totalExtractedBytes = 0L
+                val maxExtractableBytes = (availableSpaceBytes - SPACE_SAFETY_MARGIN_BYTES).coerceAtLeast(0L)
+                val emitRestoreStep = { step: Int ->
+                    onProgress((10 + (step * 90 / totalSteps)).coerceIn(10, 100), 100)
+                }
+                emitRestoreStep(0)
+
+                for (entry in dataEntries) {
+                    val outFile = File(sandboxDir, entry.name)
+                    if (!outFile.canonicalPath.startsWith(sandboxCanonicalPrefix)) {
+                        throw BackupException("corrupt_archive", "Zip Slip blocked during extraction")
+                    }
+                    outFile.parentFile?.mkdirs()
+
+                    val (written, actualSha256) = extractEntryAndHash(
+                        zf = zf,
+                        entry = entry,
+                        destFile = outFile,
+                        remainingBudget = maxExtractableBytes - totalExtractedBytes,
+                    )
+                    totalExtractedBytes += written
+
+                    val expected = expectedFiles[entry.name]
+                    if (schemaVersion >= 2 && expected == null) {
+                        throw BackupException("corrupt_archive", "Undeclared archive entry: ${entry.name}")
+                    }
+                    if (expected != null) {
+                        if (expected.size != null && expected.size >= 0L && written != expected.size) {
+                            throw BackupException("checksum_mismatch", "File size mismatch for ${entry.name}")
+                        }
+                        if (!expected.sha256.isNullOrBlank() &&
+                            !actualSha256.equals(expected.sha256, ignoreCase = true)
+                        ) {
+                            throw BackupException("checksum_mismatch", "SHA-256 mismatch for ${entry.name}")
+                        }
+                    }
+
+                    processed++
+                    emitRestoreStep(processed)
+                }
+
+                // 校验所有解压后的 JSON 与媒体文件可读性
+                val sandboxLibrary = File(sandboxDir, ENTRY_LIBRARY)
+                val sandboxMemories = File(sandboxDir, ENTRY_MEMORIES)
+                val sandboxRituals = File(sandboxDir, ENTRY_RITUALS)
+                val sandboxVaultHeader = File(sandboxDir, ENTRY_VAULT_HEADER)
+                val sandboxVaultPrimaryState = File(sandboxDir, ENTRY_VAULT_STATE_PRIMARY)
+                val sandboxVaultDecoyState = File(sandboxDir, ENTRY_VAULT_STATE_DECOY)
+                val sandboxVaultMedia = File(sandboxDir, "vault_media")
+
+                if (sandboxLibrary.isFile) {
+                    val rawLib = sandboxLibrary.readText(StandardCharsets.UTF_8)
+                    val remapped = try {
+                        remapLibraryStateJson(
+                            rawJson = rawLib,
+                            targetPhotosDir = File(filesDir, "user_photos"),
+                            sandboxPhotosDir = sandboxPhotosDir,
+                            targetAudioDir = File(filesDir, "user_audio"),
+                            sandboxAudioDir = sandboxAudioDir,
+                        )
+                    } catch (_: Exception) {
+                        throw BackupException("corrupt_archive", "Invalid library_state.json")
+                    }
+                    writeTextSynced(sandboxLibrary, remapped)
+                    try {
+                        JSONObject(sandboxLibrary.readText(StandardCharsets.UTF_8))
+                    } catch (_: Exception) {
+                        throw BackupException("corrupt_archive", "Remapped library_state.json failed validation")
+                    }
+                }
+                if (sandboxMemories.isFile) {
+                    try {
+                        JSONObject(sandboxMemories.readText(StandardCharsets.UTF_8))
+                    } catch (_: Exception) {
+                        throw BackupException("corrupt_archive", "Invalid memories_state.json")
+                    }
+                }
+                if (sandboxRituals.isFile) {
+                    val rawRituals = sandboxRituals.readText(StandardCharsets.UTF_8)
+                    val remappedRituals = try {
+                        remapRitualsStateJson(
+                            rawJson = rawRituals,
+                            targetPhotosDir = File(filesDir, "user_photos"),
+                            sandboxPhotosDir = sandboxPhotosDir,
+                        )
+                    } catch (_: Exception) {
+                        throw BackupException("corrupt_archive", "Invalid rituals_state.json")
+                    }
+                    writeTextSynced(sandboxRituals, remappedRituals)
+                    try {
+                        JSONObject(sandboxRituals.readText(StandardCharsets.UTF_8))
+                    } catch (_: Exception) {
+                        throw BackupException("corrupt_archive", "Remapped rituals_state.json failed validation")
+                    }
+                }
+                if (sandboxVaultHeader.isFile) {
+                    try {
+                        JSONObject(sandboxVaultHeader.readText(StandardCharsets.UTF_8))
+                    } catch (_: Exception) {
+                        throw BackupException("corrupt_archive", "Invalid vault_header.json")
+                    }
+                }
+
+                val extractedMedia = sandboxPhotosDir.listFiles()?.filter { it.isFile } ?: emptyList()
+                for (media in extractedMedia) {
+                    when {
+                        media.name.endsWith(".photo") -> {
+                            if (!imageValidator(media)) {
+                                throw BackupException("unreadable_media", "Unreadable photo in archive: ${media.name}")
+                            }
+                        }
+                        media.name.endsWith(".motion.mp4") -> {
+                            if (!videoValidator(media)) {
+                                throw BackupException("unreadable_media", "Unreadable motion video in archive: ${media.name}")
+                            }
+                        }
+                        else -> throw BackupException("corrupt_archive", "Unexpected media file: ${media.name}")
+                    }
+                }
+                val extractedAudio = sandboxAudioDir.listFiles()?.filter { it.isFile } ?: emptyList()
+                for (audio in extractedAudio) {
+                    if (!isAllowedAudioFileName(audio.name)) {
+                        throw BackupException("corrupt_archive", "Unexpected audio file: ${audio.name}")
+                    }
+                    if (!audioValidator(audio)) {
+                        throw BackupException("unreadable_media", "Unreadable audio in archive: ${audio.name}")
+                    }
+                }
+                val extractedVoice = sandboxVoiceDir.listFiles()?.filter { it.isFile } ?: emptyList()
+                for (voice in extractedVoice) {
+                    if (!isAllowedVoiceFileName(voice.name)) {
+                        throw BackupException("corrupt_archive", "Unexpected voice file: ${voice.name}")
+                    }
+                    if (!voiceValidator(voice)) {
+                        throw BackupException("unreadable_media", "Unreadable voice note in archive: ${voice.name}")
+                    }
+                }
+
+                val sandboxHasVault = sandboxVaultHeader.isFile ||
+                    sandboxVaultPrimaryState.isFile ||
+                    sandboxVaultDecoyState.isFile ||
+                    (sandboxVaultMedia.isDirectory &&
+                        sandboxVaultMedia.walkTopDown().any { it.isFile })
+                if (sandboxHasVault && replaceLocalVault) {
+                    if (!sandboxVaultHeader.isFile) {
+                        throw BackupException("corrupt_archive", "Vault archive is missing vault_header.json")
+                    }
+                    try {
+                        val headerJson = JSONObject(sandboxVaultHeader.readText(StandardCharsets.UTF_8))
+                        if (headerJson.optInt("version", -1) < 1) {
+                            throw BackupException("corrupt_archive", "Invalid vault_header.json version")
+                        }
+                    } catch (e: BackupException) {
+                        throw e
+                    } catch (_: Exception) {
+                        throw BackupException("corrupt_archive", "Invalid vault_header.json")
+                    }
+                    if (sandboxVaultPrimaryState.isFile && !isReadableVaultStateFile(sandboxVaultPrimaryState)) {
+                        throw BackupException("corrupt_archive", "Invalid WYVS header in vault_state_primary.enc")
+                    }
+                    if (sandboxVaultDecoyState.isFile && !isReadableVaultStateFile(sandboxVaultDecoyState)) {
+                        throw BackupException("corrupt_archive", "Invalid WYVS header in vault_state_decoy.enc")
+                    }
+                    for (subName in listOf("primary", "decoy")) {
+                        val subDir = File(sandboxVaultMedia, subName)
+                        if (subDir.isDirectory) {
+                            subDir.listFiles()?.filter { it.isFile }?.forEach { wyvm ->
+                                if (!isAllowedVaultMediaFileName(wyvm.name)) {
+                                    throw BackupException("corrupt_archive", "Unexpected vault file: ${wyvm.name}")
+                                }
+                                if (!vaultMediaValidator(wyvm)) {
+                                    throw BackupException("unreadable_media", "Unreadable vault media: ${wyvm.name}")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                processed++
+                emitRestoreStep(processed)
+
+                // 仅当调用方显式同意替换且归档确实包含完整合法暗室数据时才覆盖本机暗室，恢复无暗室老包绝不误删本机暗室！
+                val effectiveReplaceVault = replaceLocalVault && sandboxHasVault
+
+                // 最终两阶段事务日志切换：先排空写盘队列再拿独占锁，WAL 失效与暗室重置严格同步在独占写锁内部完成
+                runExclusiveSwap {
+                    performAtomicSwapWithTxLog(
+                        filesDir = filesDir,
+                        sandboxDir = sandboxDir,
+                        rollbackDir = rollbackDir,
+                        sessionId = sessionId,
+                        replaceVault = effectiveReplaceVault,
+                        onBeforeFinalizeSwap = onBeforeFinalizeSwap,
+                        simulateCrashBeforeCommit = simulateCrashBeforeCommit,
+                        rollbackItemFailureHook = rollbackItemFailureHook,
+                        simulateCrashAfterRolledBackMarker = simulateCrashAfterRolledBackMarker,
+                        onVaultReplaced = onVaultReplaced,
+                        onInvalidateStateWal = onInvalidateStateWal,
+                    )
+                }
+
+                processed++
+                emitRestoreStep(processed)
+            }
+        } finally {
+            sandboxDir.deleteRecursively()
+        }
+    }
+
+    /**
+     * 冷启动事务自愈（兼容 Boolean 返回值）：内部直接收敛至 [recoverIncompleteRestoreDetailed]。
+     * 返回 true 表示存在活跃事务并已完整收敛（`CLEANED_COMMITTED` 或 `ROLLED_BACK`）。
+     */
+    fun recoverIncompleteRestoreIfNeeded(filesDir: File): Boolean =
+        recoverIncompleteRestoreDetailed(filesDir).completedCleanly
+
+    /**
+     * 完整版冷启动事务自愈（与即时回滚共享同一套幂等恢复函数 [executeTxRollback]）：
+     * - `COMMITTED` / `ROLLED_BACK`：线上数据已处于最终一致态，仅补做回滚仓、暂存区与事务日志清理；
+     * - `PREPARE`：仅从回滚仓以同分区暂存副本恢复已搬入的项，严禁删除未搬走的线上原文件；
+     * - `SWAP_FILES`：绝不移动消耗回滚源，校验 `backedUpItems` 回滚源完整性后逐项以同分区暂存副本替换线上目标；
+     *   仅删除切换前本来就不存在的线上半成品；全部确认成功后先原子记录 `ROLLED_BACK`，再清理回滚仓与事务日志；
+     * - 旧版 `SWAP_FILES` 日志若缺失预期回滚源，保留现有线上目标与剩余回滚仓，返回 `ROLLBACK_INCOMPLETE`。
+     */
+    fun recoverIncompleteRestoreDetailed(
+        filesDir: File,
+        rollbackItemFailureHook: ((String) -> Boolean)? = null,
+        simulateCrashAfterRolledBackMarker: Boolean = false,
+        onInvalidateStateWal: () -> Unit = {},
+    ): TxRecoveryResult {
+        val txFile = File(filesDir, RESTORE_TX_FILE_NAME)
+        if (!txFile.isFile) {
+            return TxRecoveryResult(TxRecoveryStatus.NO_TX)
+        }
+        val tx = try {
+            JSONObject(txFile.readText(StandardCharsets.UTF_8))
+        } catch (_: Exception) {
+            txFile.delete()
+            return TxRecoveryResult(TxRecoveryStatus.NO_TX)
+        }
+        return executeTxRollback(
+            filesDir = filesDir,
+            txFile = txFile,
+            tx = tx,
+            rollbackItemFailureHook = rollbackItemFailureHook,
+            simulateCrashAfterRolledBackMarker = simulateCrashAfterRolledBackMarker,
+            onInvalidateStateWal = onInvalidateStateWal,
+        )
+    }
+
+    /**
+     * 统一幂等回滚与终态清理引擎（供即时回滚与冷启动自愈共同调用，零分叉）。
+     */
+    private fun executeTxRollback(
+        filesDir: File,
+        txFile: File,
+        tx: JSONObject,
+        rollbackItemFailureHook: ((String) -> Boolean)? = null,
+        simulateCrashAfterRolledBackMarker: Boolean = false,
+        onInvalidateStateWal: () -> Unit = {},
+    ): TxRecoveryResult {
+        val sessionId = tx.optString("sessionId", "").trim()
+        val phase = tx.optString("phase", "").trim()
+        val rollbackPath = tx.optString("rollbackDir", "").trim()
+        val rollbackDir = if (rollbackPath.isNotEmpty()) File(rollbackPath) else null
+        val replaceVault = jsonOptBoolean(tx, "replaceVault", false)
+        val touchedItems = parseStringArray(tx.optJSONArray("touchedItems")).filter(::isAllowedTxManagedItem)
+        val backedUpItems = parseStringArray(tx.optJSONArray("backedUpItems")).filter(::isAllowedTxManagedItem)
+        val stagingTmpRoot = File(filesDir, RESTORE_RB_TMP_DIR_NAME)
+
+        // 终态：COMMITTED 或 ROLLED_BACK 均绝不再修改任何线上数据，只补做 WAL 失效、回滚仓、暂存目录与事务日志清理。
+        if (phase == TX_PHASE_COMMITTED || phase == TX_PHASE_ROLLED_BACK) {
+            var walInvalidated = true
+            try {
+                onInvalidateStateWal()
+            } catch (_: Throwable) {
+                walInvalidated = false
+            }
+            try { stagingTmpRoot.deleteRecursively() } catch (_: Exception) {}
+            val cleanedRollback = rollbackDir == null || !rollbackDir.exists() || rollbackDir.deleteRecursively()
+            if (cleanedRollback && walInvalidated) {
+                txFile.delete()
+            }
+            return TxRecoveryResult(
+                status = if (phase == TX_PHASE_COMMITTED) TxRecoveryStatus.CLEANED_COMMITTED else TxRecoveryStatus.ROLLED_BACK,
+                replacedVault = replaceVault,
+            )
+        }
+
+        val failedItems = mutableListOf<String>()
+
+        if (phase == TX_PHASE_PREPARE) {
+            // PREPARE 阶段中断：尚未写入任何新文件，保护完好线上目录/文件不被覆盖；
+            // 目录仅在 !liveTarget.exists() 时从 rollbackDir 还原；单文件仅在缺失或 JSON 损坏时才还原。
+            if (rollbackDir != null && rollbackDir.isDirectory) {
+                val restoreOrder = LinkedHashSet<String>()
+                backedUpItems.forEach(restoreOrder::add)
+                rollbackDir.listFiles()?.forEach { child ->
+                    if (isAllowedTxManagedItem(child.name)) restoreOrder.add(child.name)
+                }
+                for (itemName in restoreOrder) {
+                    val rbSource = File(rollbackDir, itemName)
+                    if (!rbSource.exists()) continue
+                    val liveTarget = File(filesDir, itemName)
+                    if (liveTarget.exists()) {
+                        if (rbSource.isDirectory || !shouldReplaceCorruptedJsonInPrepare(liveTarget, rbSource)) {
+                            continue
+                        }
+                    }
+                    try {
+                        restoreItemFromRollbackCopy(
+                            rbSource = rbSource,
+                            liveTarget = liveTarget,
+                            stagingTmpRoot = stagingTmpRoot,
+                            itemName = itemName,
+                            rollbackItemFailureHook = rollbackItemFailureHook,
+                        )
+                    } catch (_: Exception) {
+                        failedItems.add(itemName)
+                        break
+                    }
+                }
+            }
+        } else {
+            // SWAP_FILES（或未知非终态）：
+            // 1. 先校验所有预期 backedUpItems 回滚源均完整存在；若旧版日志缺失预期回滚源，保留现有目标与剩余回滚仓并报错。
+            val missingSources = mutableListOf<String>()
+            for (itemName in backedUpItems) {
+                val rbSource = if (rollbackDir != null) File(rollbackDir, itemName) else null
+                if (rbSource == null || !rbSource.exists()) {
+                    missingSources.add(itemName)
+                }
+            }
+            if (missingSources.isNotEmpty()) {
+                try { stagingTmpRoot.deleteRecursively() } catch (_: Exception) {}
+                return TxRecoveryResult(
+                    status = TxRecoveryStatus.ROLLBACK_INCOMPLETE,
+                    errorCode = ErrorClassifier.CODE_ROLLBACK_INCOMPLETE,
+                    missingRollbackItems = missingSources,
+                    replacedVault = replaceVault,
+                )
+            }
+
+            // 2. 逐项从完整的 rollbackDir 以同分区硬链接/暂存副本原子覆盖线上目标（全程绝不移动/删除 rollbackDir 中的源项）。
+            val restoreOrder = LinkedHashSet<String>()
+            backedUpItems.forEach(restoreOrder::add)
+            rollbackDir?.listFiles()?.forEach { child ->
+                if (isAllowedTxManagedItem(child.name)) restoreOrder.add(child.name)
+            }
+            val backedUpSet = restoreOrder.toSet()
+
+            for (itemName in restoreOrder) {
+                val rbSource = if (rollbackDir != null) File(rollbackDir, itemName) else null
+                if (rbSource == null || !rbSource.exists()) continue
+                try {
+                    restoreItemFromRollbackCopy(
+                        rbSource = rbSource,
+                        liveTarget = File(filesDir, itemName),
+                        stagingTmpRoot = stagingTmpRoot,
+                        itemName = itemName,
+                        rollbackItemFailureHook = rollbackItemFailureHook,
+                    )
+                } catch (_: Exception) {
+                    failedItems.add(itemName)
+                    break
+                }
+            }
+
+            // 3. 仅对切换前本来就不存在（在 touchedItems 中但不在 backedUpSet 中）的项，删除其线上半成品。
+            if (failedItems.isEmpty()) {
+                for (itemName in touchedItems) {
+                    if (itemName in backedUpSet) continue
+                    val liveTarget = File(filesDir, itemName)
+                    if (liveTarget.exists()) {
+                        try {
+                            if (liveTarget.isDirectory) liveTarget.deleteRecursively() else liveTarget.delete()
+                        } catch (_: Exception) {
+                            failedItems.add(itemName)
+                        }
+                    }
+                }
+            }
+        }
+
+        try { File(filesDir, "user_photos").mkdirs() } catch (_: Exception) {}
+        try { File(filesDir, "user_audio").mkdirs() } catch (_: Exception) {}
+        try { File(filesDir, "user_voice").mkdirs() } catch (_: Exception) {}
+        try { stagingTmpRoot.deleteRecursively() } catch (_: Exception) {}
+
+        if (failedItems.isNotEmpty()) {
+            return TxRecoveryResult(
+                status = TxRecoveryStatus.ROLLBACK_INCOMPLETE,
+                errorCode = ErrorClassifier.CODE_ROLLBACK_INCOMPLETE,
+                failedItems = failedItems,
+                replacedVault = replaceVault,
+            )
+        }
+
+        // 全部回滚项 100% 确认成功：先原子落盘 ROLLED_BACK 标记，同步失效 WAL，再清理回滚仓与事务日志。
+        if (rollbackDir != null) {
+            try {
+                writeTxLogAtomic(
+                    txFile = txFile,
+                    sessionId = sessionId,
+                    phase = TX_PHASE_ROLLED_BACK,
+                    rollbackDir = rollbackDir,
+                    replaceVault = replaceVault,
+                    touchedItems = touchedItems,
+                    backedUpItems = backedUpItems,
+                )
+            } catch (_: Exception) {
+                return TxRecoveryResult(
+                    status = TxRecoveryStatus.ROLLBACK_INCOMPLETE,
+                    errorCode = ErrorClassifier.CODE_ROLLBACK_INCOMPLETE,
+                    failedItems = listOf(RESTORE_TX_FILE_NAME),
+                    replacedVault = replaceVault,
+                )
+            }
+        }
+
+        // 测试断点钩子：模拟 ROLLED_BACK 落盘后、清理完成前进程退出。
+        if (simulateCrashAfterRolledBackMarker) {
+            return TxRecoveryResult(status = TxRecoveryStatus.ROLLED_BACK, replacedVault = replaceVault)
+        }
+
+        var walInvalidated = true
+        try {
+            onInvalidateStateWal()
+        } catch (_: Throwable) {
+            walInvalidated = false
+        }
+
+        val cleanedRollback = rollbackDir == null || !rollbackDir.exists() || rollbackDir.deleteRecursively()
+        if (cleanedRollback && walInvalidated) {
+            txFile.delete()
+        }
+        return TxRecoveryResult(status = TxRecoveryStatus.ROLLED_BACK, replacedVault = replaceVault)
+    }
+
+    private fun shouldReplaceCorruptedJsonInPrepare(liveTarget: File, rbSource: File): Boolean {
+        if (!liveTarget.isFile || !rbSource.isFile) return false
+        if (!liveTarget.name.endsWith(".json")) return false
+        val liveValid = try {
+            JSONObject(liveTarget.readText(StandardCharsets.UTF_8))
+            true
+        } catch (_: Exception) {
+            false
+        }
+        if (liveValid) return false
+        return try {
+            JSONObject(rbSource.readText(StandardCharsets.UTF_8))
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * 非破坏性回滚恢复单项：保持 `rbSource` 完整不消耗，同分区优先 `Os.link` 硬链接零空间构筑暂存副本，
+     * 跨分区/不支持硬链接时降级物理拷贝并 `fsync` 后原子替换 `liveTarget`。
+     */
+    private fun restoreItemFromRollbackCopy(
+        rbSource: File,
+        liveTarget: File,
+        stagingTmpRoot: File,
+        itemName: String,
+        rollbackItemFailureHook: ((String) -> Boolean)?,
+    ) {
+        if (rollbackItemFailureHook?.invoke(itemName) == true) {
+            throw IOException("Injected rollback failure on $itemName")
+        }
+        if (!stagingTmpRoot.isDirectory && !stagingTmpRoot.mkdirs()) {
+            throw IOException("Could not create rollback staging directory")
+        }
+
+        if (rbSource.isDirectory) {
+            val tmpDir = File(stagingTmpRoot, "$itemName.dir.tmp")
+            val oldSwapDir = File(stagingTmpRoot, "$itemName.old.tmp")
+            if (tmpDir.exists()) tmpDir.deleteRecursively()
+            if (oldSwapDir.exists()) oldSwapDir.deleteRecursively()
+            var movedOld = false
+            try {
+                copyDirectoryTreeSynced(rbSource, tmpDir, preferHardLink = true)
+                if (liveTarget.exists()) {
+                    moveReplace(liveTarget, oldSwapDir)
+                    movedOld = true
+                }
+                moveReplace(tmpDir, liveTarget)
+                if (movedOld && oldSwapDir.exists()) {
+                    try { oldSwapDir.deleteRecursively() } catch (_: Exception) {}
+                }
+            } catch (error: Throwable) {
+                try { tmpDir.deleteRecursively() } catch (_: Exception) {}
+                if (movedOld && !liveTarget.exists() && oldSwapDir.exists()) {
+                    try { moveReplace(oldSwapDir, liveTarget) } catch (_: Exception) {}
+                }
+                throw error
+            }
+        } else {
+            val tmpFile = File(stagingTmpRoot, "$itemName.rb.tmp")
+            if (tmpFile.exists()) tmpFile.delete()
+            try {
+                copyFileSynced(rbSource, tmpFile, preferHardLink = true)
+                liveTarget.parentFile?.mkdirs()
+                if (!atomicRenameFile(tmpFile, liveTarget)) {
+                    throw IOException("Failed to atomically replace $itemName from rollback copy")
+                }
+            } catch (error: Throwable) {
+                try { tmpFile.delete() } catch (_: Exception) {}
+                throw error
+            }
+        }
+    }
+
+    private fun tryHardLinkFile(source: File, dest: File): Boolean {
+        val linkMethod = osLinkMethod ?: return false
+        return try {
+            dest.parentFile?.mkdirs()
+            if (dest.exists()) dest.delete()
+            linkMethod.invoke(null, source.absolutePath, dest.absolutePath)
+            dest.isFile && dest.length() == source.length()
+        } catch (_: Throwable) {
+            try { dest.delete() } catch (_: Exception) {}
+            false
+        }
+    }
+
+    private fun copyFileSynced(source: File, dest: File, preferHardLink: Boolean = false) {
+        if (preferHardLink && tryHardLinkFile(source, dest)) {
+            return
+        }
+        dest.parentFile?.mkdirs()
+        val buffer = ByteArray(IO_BUFFER_SIZE)
+        BufferedInputStream(FileInputStream(source), IO_BUFFER_SIZE).use { input ->
+            FileOutputStream(dest).use { out ->
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    out.write(buffer, 0, read)
+                }
+                out.flush()
+                try {
+                    out.fd.sync()
+                } catch (_: Exception) {
+                }
+            }
+        }
+        if (dest.length() != source.length()) {
+            throw IOException("Rollback copy size mismatch for ${source.name}")
+        }
+    }
+
+    private fun copyDirectoryTreeSynced(sourceDir: File, destDir: File, preferHardLink: Boolean = false) {
+        if (!destDir.mkdirs() && !destDir.isDirectory) {
+            throw IOException("Could not create staging directory ${destDir.name}")
+        }
+        val children = sourceDir.listFiles() ?: return
+        for (child in children) {
+            val target = File(destDir, child.name)
+            if (child.isDirectory) {
+                copyDirectoryTreeSynced(child, target, preferHardLink = preferHardLink)
+            } else if (child.isFile) {
+                copyFileSynced(child, target, preferHardLink = preferHardLink)
+            }
+        }
+    }
+
+    internal fun activeTxSessionId(filesDir: File): String? {
+        val txFile = File(filesDir, RESTORE_TX_FILE_NAME)
+        if (!txFile.isFile) return null
+        return try {
+            JSONObject(txFile.readText(StandardCharsets.UTF_8)).optString("sessionId", "").trim().takeIf { it.isNotEmpty() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * 将 `rituals_state.json` 中时光胶囊的 `attachedPhotoPaths` 与 `photoPathSnapshot`（含恋爱百事志打卡照片快照）
+     * 内指向私有 `user_photos/` 的路径前缀重映射为当前设备的 `targetPhotosDir`，确保换机/重装后胶囊附图不失效。
+     */
+    fun remapRitualsStateJson(
+        rawJson: String,
+        targetPhotosDir: File,
+        sandboxPhotosDir: File? = null,
+    ): String {
+        val root = JSONObject(rawJson)
+
+        fun remapSnapshotField(obj: JSONObject?, key: String) {
+            if (obj == null || !obj.has(key) || obj.isNull(key)) return
+            val rawPath = obj.optString(key, "")
+            if (rawPath.isEmpty()) return
+            val remapped = remapPrivateMediaPath(rawPath, targetPhotosDir, sandboxPhotosDir)
+            if (remapped != rawPath) {
+                obj.put(key, remapped)
+            }
+        }
+
+        for (capsuleKey in listOf("timeCapsules", "capsules")) {
+            val capsules = root.optJSONArray(capsuleKey) ?: continue
+            for (i in 0 until capsules.length()) {
+                val cap = capsules.optJSONObject(i) ?: continue
+                val attached = cap.optJSONArray("attachedPhotoPaths")
+                if (attached != null) {
+                    val remappedArr = JSONArray()
+                    for (j in 0 until attached.length()) {
+                        val rawPath = attached.optString(j, "")
+                        if (rawPath.isEmpty()) continue
+                        remappedArr.put(remapPrivateMediaPath(rawPath, targetPhotosDir, sandboxPhotosDir))
+                    }
+                    cap.put("attachedPhotoPaths", remappedArr)
+                }
+                remapSnapshotField(cap, "photoPathSnapshot")
+            }
+        }
+
+        val bucketList = root.optJSONObject("bucketList")
+        val completions = bucketList?.optJSONObject("completions")
+        if (completions != null) {
+            val keys = completions.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                remapSnapshotField(completions.optJSONObject(key), "photoPathSnapshot")
+            }
+        }
+
+        val anniversaries = root.optJSONArray("anniversaries")
+        if (anniversaries != null) {
+            for (i in 0 until anniversaries.length()) {
+                remapSnapshotField(anniversaries.optJSONObject(i), "photoPathSnapshot")
+            }
+        }
+
+        return root.toString()
+    }
+
+    /**
+     * 将 `library_state.json` 中指向私有 `user_photos/` 与 `user_audio/` 的路径前缀
+     * 重映射为当前设备的 `targetPhotosDir` 与 `targetAudioDir`（同时覆盖 `albums` 与 `trashItems`）。
+     */
+    fun remapLibraryStateJson(
+        rawJson: String,
+        targetPhotosDir: File,
+        sandboxPhotosDir: File? = null,
+        targetAudioDir: File = File(targetPhotosDir.parentFile ?: targetPhotosDir, "user_audio"),
+        sandboxAudioDir: File? = null,
+    ): String {
+        val root = JSONObject(rawJson)
+
+        fun remapPhotoObj(photo: JSONObject?) {
+            if (photo == null) return
+            val assetPath = photo.optString("assetPath", "")
+            if (assetPath.isNotEmpty()) {
+                val remappedAsset = remapPrivateMediaPath(assetPath, targetPhotosDir, sandboxPhotosDir)
+                if (remappedAsset != assetPath) {
+                    photo.put("assetPath", remappedAsset)
+                }
+            }
+            if (photo.has("motionVideoPath") && !photo.isNull("motionVideoPath")) {
+                val motionPath = photo.optString("motionVideoPath", "")
+                if (motionPath.isNotEmpty()) {
+                    val remappedVideo = remapPrivateMediaPath(motionPath, targetPhotosDir, sandboxPhotosDir)
+                    if (remappedVideo != motionPath) {
+                        photo.put("motionVideoPath", remappedVideo)
+                    }
+                }
+            }
+        }
+
+        fun remapAlbumObj(album: JSONObject?) {
+            if (album == null) return
+            if (album.has("bgmPath") && !album.isNull("bgmPath")) {
+                val bgmPath = album.optString("bgmPath", "")
+                if (bgmPath.isNotEmpty()) {
+                    val remappedBgm = remapPrivateAudioPath(bgmPath, targetAudioDir, sandboxAudioDir)
+                    if (remappedBgm != bgmPath) {
+                        album.put("bgmPath", remappedBgm)
+                    }
+                }
+            }
+            val photos = album.optJSONArray("photos") ?: return
+            for (j in 0 until photos.length()) {
+                remapPhotoObj(photos.optJSONObject(j))
+            }
+        }
+
+        val albums = root.optJSONArray("albums")
+        if (albums != null) {
+            for (i in 0 until albums.length()) {
+                remapAlbumObj(albums.optJSONObject(i))
+            }
+        }
+
+        val trashItems = root.optJSONArray("trashItems")
+        if (trashItems != null) {
+            for (i in 0 until trashItems.length()) {
+                val item = trashItems.optJSONObject(i) ?: continue
+                remapPhotoObj(item.optJSONObject("photo"))
+                remapAlbumObj(item.optJSONObject("album"))
+                if (item.has("originalBgmPath") && !item.isNull("originalBgmPath")) {
+                    val origBgm = item.optString("originalBgmPath", "")
+                    if (origBgm.isNotEmpty()) {
+                        val remapped = remapPrivateAudioPath(origBgm, targetAudioDir, sandboxAudioDir)
+                        if (remapped != origBgm) {
+                            item.put("originalBgmPath", remapped)
+                        }
+                    }
+                }
+                remapPhotoObj(item)
+            }
+        }
+
+        val pendingDeletions = root.optJSONArray("pendingFileDeletions")
+        if (pendingDeletions != null) {
+            val remapped = JSONArray()
+            for (i in 0 until pendingDeletions.length()) {
+                val item = pendingDeletions.optString(i, "")
+                if (item.isNotEmpty()) {
+                    val remappedPath = remapAnyPrivatePath(
+                        rawPath = item,
+                        targetPhotosDir = targetPhotosDir,
+                        sandboxPhotosDir = sandboxPhotosDir,
+                        targetAudioDir = targetAudioDir,
+                        sandboxAudioDir = sandboxAudioDir,
+                    )
+                    remapped.put(remappedPath)
+                }
+            }
+            root.put("pendingFileDeletions", remapped)
+        }
+
+        val pendingCleanups = root.optJSONArray("pendingInteractionCleanups")
+        if (pendingCleanups != null) {
+            for (i in 0 until pendingCleanups.length()) {
+                val entry = pendingCleanups.optJSONObject(i) ?: continue
+                val path = entry.optString("path", "")
+                if (path.isNotEmpty()) {
+                    entry.put(
+                        "path",
+                        remapAnyPrivatePath(
+                            rawPath = path,
+                            targetPhotosDir = targetPhotosDir,
+                            sandboxPhotosDir = sandboxPhotosDir,
+                            targetAudioDir = targetAudioDir,
+                            sandboxAudioDir = sandboxAudioDir,
+                        ),
+                    )
+                }
+            }
+        }
+
+        return root.toString()
+    }
+
+    private fun remapAnyPrivatePath(
+        rawPath: String,
+        targetPhotosDir: File,
+        sandboxPhotosDir: File?,
+        targetAudioDir: File,
+        sandboxAudioDir: File?,
+    ): String {
+        val audioMapped = remapPrivateAudioPath(rawPath, targetAudioDir, sandboxAudioDir)
+        if (audioMapped != rawPath) return audioMapped
+        return remapPrivateMediaPath(rawPath, targetPhotosDir, sandboxPhotosDir)
+    }
+
+    fun remapPrivateAudioPath(
+        rawPath: String,
+        targetAudioDir: File,
+        sandboxAudioDir: File? = null,
+    ): String {
+        val trimmed = rawPath.trim()
+        if (trimmed.isEmpty() || trimmed.startsWith("assets/")) return rawPath
+        val normalized = trimmed.replace('\\', '/')
+        val marker = "/$USER_AUDIO_PREFIX"
+        val fileName = when {
+            normalized.contains(marker) -> normalized.substringAfterLast(marker)
+            normalized.startsWith(USER_AUDIO_PREFIX) -> normalized.removePrefix(USER_AUDIO_PREFIX)
+            else -> {
+                val tail = normalized.substringAfterLast('/')
+                if (sandboxAudioDir != null && isAllowedAudioFileName(tail) && File(sandboxAudioDir, tail).isFile) {
+                    tail
+                } else {
+                    return rawPath
+                }
+            }
+        }
+        if (!isAllowedAudioFileName(fileName)) return rawPath
+        return File(targetAudioDir, fileName).absolutePath
+    }
+
+    fun isReadableAudioFile(file: File): Boolean =
+        file.isFile && file.length() > 0L && file.canRead()
+
+    fun isReadableVoiceFile(file: File): Boolean {
+        if (!file.isFile || !file.canRead()) return false
+        val len = file.length()
+        if (len < 12L || len > MAX_VOICE_FILE_BYTES.toLong()) return false
+        return try {
+            val probeLen = minOf(len, 64L).toInt()
+            val header = ByteArray(probeLen)
+            FileInputStream(file).use { input ->
+                var read = 0
+                while (read < probeLen) {
+                    val n = input.read(header, read, probeLen - read)
+                    if (n <= 0) return false
+                    read += n
+                }
+            }
+            if (header[4] != 'f'.code.toByte() ||
+                header[5] != 't'.code.toByte() ||
+                header[6] != 'y'.code.toByte() ||
+                header[7] != 'p'.code.toByte()
+            ) {
+                return false
+            }
+            val boxSize = ((header[0].toInt() and 0xFF) shl 24) or
+                ((header[1].toInt() and 0xFF) shl 16) or
+                ((header[2].toInt() and 0xFF) shl 8) or
+                (header[3].toInt() and 0xFF)
+            if (boxSize != 0 && (boxSize < 12 || boxSize > 4096)) return false
+            fun fourCc(off: Int): String? {
+                if (off < 0 || off + 4 > header.size) return null
+                val cs = CharArray(4)
+                for (i in 0 until 4) {
+                    val c = header[off + i].toInt() and 0xFF
+                    if (c < 0x20 || c > 0x7E) return null
+                    cs[i] = c.toChar().lowercaseChar()
+                }
+                return String(cs)
+            }
+            val major = fourCc(8) ?: return false
+            if (major in ALLOWED_VOICE_M4A_BRANDS) return true
+            val scanEnd = minOf(header.size, if (boxSize > 0) boxSize else header.size)
+            var off = 16
+            while (off + 4 <= scanEnd) {
+                val brand = fourCc(off)
+                if (brand != null && brand in ALLOWED_VOICE_M4A_BRANDS) return true
+                off += 4
+            }
+            false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun isReadableVaultMediaFile(file: File): Boolean {
+        if (!file.isFile || file.length() < 48L || !file.canRead()) return false
+        return try {
+            FileInputStream(file).use { input ->
+                val magic = ByteArray(4)
+                var read = 0
+                while (read < magic.size) {
+                    val n = input.read(magic, read, magic.size - read)
+                    if (n <= 0) return false
+                    read += n
+                }
+                magic.contentEquals(WYVM_MAGIC)
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun remapPrivateMediaPath(
+        rawPath: String,
+        targetPhotosDir: File,
+        sandboxPhotosDir: File? = null,
+    ): String {
+        val trimmed = rawPath.trim()
+        if (trimmed.isEmpty() || trimmed.startsWith("assets/")) return rawPath
+        val normalized = trimmed.replace('\\', '/')
+        val marker = "/$USER_PHOTOS_PREFIX"
+        val fileName = when {
+            normalized.contains(marker) -> normalized.substringAfterLast(marker)
+            normalized.startsWith(USER_PHOTOS_PREFIX) -> normalized.removePrefix(USER_PHOTOS_PREFIX)
+            else -> {
+                val tail = normalized.substringAfterLast('/')
+                if (sandboxPhotosDir != null && isAllowedMediaFileName(tail) && File(sandboxPhotosDir, tail).isFile) {
+                    tail
+                } else {
+                    return rawPath
+                }
+            }
+        }
+        if (!isAllowedMediaFileName(fileName)) return rawPath
+        return File(targetPhotosDir, fileName).absolutePath
+    }
+
+    fun copyStreamWithBudget(
+        source: InputStream,
+        destFile: File,
+        maxBytes: Long,
+        onBytesCopied: (copiedBytes: Long) -> Unit = {},
+    ): Long {
+        if (maxBytes <= 0L) {
+            throw BackupException("insufficient_space", "Not enough cache space to stage archive")
+        }
+        var copiedBytes = 0L
+        var lastReportedBytes = 0L
+        FileOutputStream(destFile).use { out ->
+            val buffer = ByteArray(IO_BUFFER_SIZE)
+            while (true) {
+                val read = source.read(buffer)
+                if (read <= 0) break
+                copiedBytes += read.toLong()
+                if (copiedBytes > maxBytes) {
+                    throw BackupException("insufficient_space", "Backup archive exceeded available staging space budget")
+                }
+                out.write(buffer, 0, read)
+                if (copiedBytes - lastReportedBytes >= 128L * 1024L) {
+                    lastReportedBytes = copiedBytes
+                    onBytesCopied(copiedBytes)
+                }
+            }
+            out.flush()
+        }
+        if (copiedBytes != lastReportedBytes) {
+            onBytesCopied(copiedBytes)
+        }
+        return copiedBytes
+    }
+
+    fun isReadableMotionVideoFile(file: File): Boolean {
+        if (!file.isFile || file.length() < 32L || !file.canRead()) return false
+        return try {
+            FileInputStream(file).use { input ->
+                val header = ByteArray(12)
+                var read = 0
+                while (read < header.size) {
+                    val n = input.read(header, read, header.size - read)
+                    if (n <= 0) return false
+                    read += n
+                }
+                header[4] == 'f'.code.toByte() &&
+                    header[5] == 't'.code.toByte() &&
+                    header[6] == 'y'.code.toByte() &&
+                    header[7] == 'p'.code.toByte()
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun isAllowedTxManagedItem(name: String): Boolean = name in setOf(
+        ENTRY_LIBRARY,
+        "$ENTRY_LIBRARY.bak",
+        ENTRY_MEMORIES,
+        "$ENTRY_MEMORIES.bak",
+        ENTRY_RITUALS,
+        "$ENTRY_RITUALS.bak",
+        "user_photos",
+        "user_audio",
+        "user_voice",
+        ENTRY_VAULT_HEADER,
+        ENTRY_VAULT_STATE_PRIMARY,
+        ENTRY_VAULT_STATE_DECOY,
+        "vault_media",
+        ENTRY_VAULT_TRANSFER_JOURNAL,
+        VAULT_STAGING_DIR_NAME,
+    )
+
+    private fun performAtomicSwapWithTxLog(
+        filesDir: File,
+        sandboxDir: File,
+        rollbackDir: File,
+        sessionId: String,
+        replaceVault: Boolean,
+        onBeforeFinalizeSwap: (() -> Unit)?,
+        simulateCrashBeforeCommit: Boolean,
+        rollbackItemFailureHook: ((String) -> Boolean)? = null,
+        simulateCrashAfterRolledBackMarker: Boolean = false,
+        onVaultReplaced: () -> Unit = {},
+        onInvalidateStateWal: () -> Unit = {},
+    ) {
+        if (rollbackDir.exists()) rollbackDir.deleteRecursively()
+        if (!rollbackDir.mkdirs() && !rollbackDir.isDirectory) {
+            throw BackupException("io_error", "Could not create rollback directory")
+        }
+
+        val managedItems = mutableListOf(
+            ENTRY_LIBRARY,
+            "$ENTRY_LIBRARY.bak",
+            ENTRY_MEMORIES,
+            "$ENTRY_MEMORIES.bak",
+            ENTRY_RITUALS,
+            "$ENTRY_RITUALS.bak",
+            "user_photos",
+            "user_audio",
+            "user_voice",
+        )
+        if (replaceVault) {
+            managedItems.add(ENTRY_VAULT_HEADER)
+            managedItems.add(ENTRY_VAULT_STATE_PRIMARY)
+            managedItems.add(ENTRY_VAULT_STATE_DECOY)
+            managedItems.add("vault_media")
+            managedItems.add(ENTRY_VAULT_TRANSFER_JOURNAL)
+            managedItems.add(VAULT_STAGING_DIR_NAME)
+        }
+
+        val backedUpItems = mutableListOf<String>()
+        val plannedBackupItems = managedItems.filter { File(filesDir, it).exists() }
+        val txFile = File(filesDir, RESTORE_TX_FILE_NAME)
+        var currentPhase = TX_PHASE_PREPARE
+
+        try {
+            // 阶段 1 (PREPARE)：在搬动第 1 个线上文件前先原子落盘事务日志，保证任意点强杀均可冷启自愈
+            writeTxLogAtomic(
+                txFile = txFile,
+                sessionId = sessionId,
+                phase = TX_PHASE_PREPARE,
+                rollbackDir = rollbackDir,
+                replaceVault = replaceVault,
+                touchedItems = managedItems,
+                backedUpItems = plannedBackupItems,
+            )
+
+            for (itemName in managedItems) {
+                val live = File(filesDir, itemName)
+                if (live.exists()) {
+                    moveReplace(live, File(rollbackDir, itemName))
+                    backedUpItems.add(itemName)
+                }
+            }
+
+            // 阶段 2 (SWAP_FILES)：全部旧文件已安全移入回滚仓，落盘 SWAP_FILES 后再移入新文件
+            writeTxLogAtomic(
+                txFile = txFile,
+                sessionId = sessionId,
+                phase = TX_PHASE_SWAP_FILES,
+                rollbackDir = rollbackDir,
+                replaceVault = replaceVault,
+                touchedItems = managedItems,
+                backedUpItems = backedUpItems,
+            )
+            currentPhase = TX_PHASE_SWAP_FILES
+
+            for (stateName in listOf(ENTRY_LIBRARY, ENTRY_MEMORIES, ENTRY_RITUALS)) {
+                val newState = File(sandboxDir, stateName)
+                if (newState.isFile) {
+                    moveReplace(newState, File(filesDir, stateName))
+                }
+            }
+
+            // 测试钩子：允许单测在切换中途注入异常以验证可重复幂等回滚
+            onBeforeFinalizeSwap?.invoke()
+
+            val newPhotos = File(sandboxDir, "user_photos")
+            val livePhotos = File(filesDir, "user_photos")
+            if (newPhotos.isDirectory) {
+                moveReplace(newPhotos, livePhotos)
+            } else {
+                livePhotos.mkdirs()
+            }
+
+            val newAudio = File(sandboxDir, "user_audio")
+            val liveAudio = File(filesDir, "user_audio")
+            if (newAudio.isDirectory) {
+                moveReplace(newAudio, liveAudio)
+            } else {
+                liveAudio.mkdirs()
+            }
+
+            val newVoice = File(sandboxDir, "user_voice")
+            val liveVoice = File(filesDir, "user_voice")
+            if (newVoice.isDirectory) {
+                moveReplace(newVoice, liveVoice)
+            } else {
+                liveVoice.mkdirs()
+            }
+
+            if (replaceVault) {
+                for (vaultName in listOf(ENTRY_VAULT_HEADER, ENTRY_VAULT_STATE_PRIMARY, ENTRY_VAULT_STATE_DECOY)) {
+                    val newVaultFile = File(sandboxDir, vaultName)
+                    if (newVaultFile.isFile) {
+                        moveReplace(newVaultFile, File(filesDir, vaultName))
+                    }
+                }
+                val newVaultMedia = File(sandboxDir, "vault_media")
+                val liveVaultMedia = File(filesDir, "vault_media")
+                if (newVaultMedia.isDirectory) {
+                    moveReplace(newVaultMedia, liveVaultMedia)
+                }
+            }
+
+            // 仅用于单测模拟 SWAP_FILES 阶段进程被强杀：有意保留 txFile 与 rollbackDir，不进入 COMMITTED
+            if (simulateCrashBeforeCommit) {
+                return
+            }
+
+            // 阶段 3 (COMMITTED)：事务提交落盘 -> 排他写锁内同步失效 WAL 与重置暗室 -> 清理回滚快照与事务日志
+            writeTxLogAtomic(
+                txFile = txFile,
+                sessionId = sessionId,
+                phase = TX_PHASE_COMMITTED,
+                rollbackDir = rollbackDir,
+                replaceVault = replaceVault,
+                touchedItems = managedItems,
+                backedUpItems = backedUpItems,
+            )
+            var walInvalidated = true
+            try {
+                onInvalidateStateWal()
+            } catch (_: Throwable) {
+                walInvalidated = false
+            }
+            if (replaceVault) {
+                try {
+                    onVaultReplaced()
+                } catch (_: Throwable) {
+                }
+            }
+            val cleanedRollback = !rollbackDir.exists() || rollbackDir.deleteRecursively()
+            if (cleanedRollback && walInvalidated) {
+                txFile.delete()
+            }
+        } catch (error: Throwable) {
+            // 回滚前先立刻释放 sandboxDir 腾出磁盘空间，彻底消除低空间回滚 ENOSPC 死循环
+            try { sandboxDir.deleteRecursively() } catch (_: Exception) {}
+
+            // 与冷启动自愈收敛到同一套幂等恢复流程 executeTxRollback
+            val txObj = try {
+                if (txFile.isFile) {
+                    JSONObject(txFile.readText(StandardCharsets.UTF_8))
+                } else {
+                    buildTxJsonObject(
+                        sessionId = sessionId,
+                        phase = currentPhase,
+                        rollbackDir = rollbackDir,
+                        replaceVault = replaceVault,
+                        touchedItems = managedItems,
+                        backedUpItems = if (currentPhase == TX_PHASE_SWAP_FILES) backedUpItems else plannedBackupItems,
+                    )
+                }
+            } catch (_: Exception) {
+                buildTxJsonObject(
+                    sessionId = sessionId,
+                    phase = currentPhase,
+                    rollbackDir = rollbackDir,
+                    replaceVault = replaceVault,
+                    touchedItems = managedItems,
+                    backedUpItems = if (currentPhase == TX_PHASE_SWAP_FILES) backedUpItems else plannedBackupItems,
+                )
+            }
+            val rollbackOutcome = executeTxRollback(
+                filesDir = filesDir,
+                txFile = txFile,
+                tx = txObj,
+                rollbackItemFailureHook = rollbackItemFailureHook,
+                simulateCrashAfterRolledBackMarker = simulateCrashAfterRolledBackMarker,
+                onInvalidateStateWal = onInvalidateStateWal,
+            )
+            if (rollbackOutcome.status == TxRecoveryStatus.ROLLBACK_INCOMPLETE) {
+                throw BackupException(
+                    ErrorClassifier.CODE_ROLLBACK_INCOMPLETE,
+                    "Restore failed and original library rollback is incomplete; restart app to finish recovery",
+                )
+            }
+
+            if (error is BackupException) throw error
+            throw BackupException("io_error", error.message ?: "Atomic restore swap failed and rolled back")
+        }
+    }
+
+    private fun buildTxJsonObject(
+        sessionId: String,
+        phase: String,
+        rollbackDir: File,
+        replaceVault: Boolean,
+        touchedItems: List<String>,
+        backedUpItems: List<String>,
+    ): JSONObject = JSONObject().apply {
+        put("sessionId", sessionId)
+        put("phase", phase)
+        put("rollbackDir", rollbackDir.absolutePath)
+        put("replaceVault", replaceVault)
+        put("updatedAtMs", System.currentTimeMillis())
+        put("touchedItems", JSONArray().apply { touchedItems.forEach(::put) })
+        put("backedUpItems", JSONArray().apply { backedUpItems.forEach(::put) })
+    }
+
+    private fun writeTxLogAtomic(
+        txFile: File,
+        sessionId: String,
+        phase: String,
+        rollbackDir: File,
+        replaceVault: Boolean,
+        touchedItems: List<String>,
+        backedUpItems: List<String>,
+    ) {
+        val obj = buildTxJsonObject(
+            sessionId = sessionId,
+            phase = phase,
+            rollbackDir = rollbackDir,
+            replaceVault = replaceVault,
+            touchedItems = touchedItems,
+            backedUpItems = backedUpItems,
+        )
+        val tmp = File(txFile.parentFile, "${txFile.name}.tmp")
+        writeTextSynced(tmp, obj.toString())
+        if (!atomicRenameFile(tmp, txFile)) {
+            tmp.delete()
+            throw IOException("Failed to atomically persist restore_tx.json")
+        }
+    }
+
+    private fun atomicRenameFile(source: File, target: File): Boolean {
+        val renameMethod = osRenameMethod
+        if (renameMethod != null) {
+            try {
+                renameMethod.invoke(null, source.absolutePath, target.absolutePath)
+                return true
+            } catch (_: Throwable) {
+            }
+        }
+        if (target.exists()) {
+            target.delete()
+        }
+        return source.renameTo(target)
+    }
+
+    private fun moveReplace(source: File, target: File) {
+        val parent = target.parentFile
+        parent?.mkdirs()
+        if (!source.isDirectory) {
+            if (!target.isDirectory && atomicRenameFile(source, target)) return
+            val partFile = File(parent ?: File("."), ".${target.name}.${UUID.randomUUID().toString().take(8)}.move.part")
+            var replaced = false
+            try {
+                copyFileSynced(source, partFile, preferHardLink = false)
+                if (target.isDirectory) {
+                    target.deleteRecursively()
+                }
+                if (!atomicRenameFile(partFile, target)) {
+                    throw IOException("Failed to atomically move file ${source.name}")
+                }
+                replaced = true
+                if (!source.delete()) {
+                    throw IOException("Failed to remove source after copy: ${source.name}")
+                }
+            } finally {
+                if (!replaced) {
+                    try { partFile.delete() } catch (_: Exception) {}
+                }
+            }
+            return
+        }
+
+        // 目录原子搬移：优先同分区直接 renameTo；目标已存在时先暂存旧目标再切换；降级拷贝先完整写同级 .move.part 再替换
+        if (!target.exists() && source.renameTo(target)) return
+
+        val suffix = UUID.randomUUID().toString().take(8)
+        val oldTargetBackup = File(parent ?: File("."), ".${target.name}.$suffix.old.move.part")
+        var movedOldTarget = false
+        if (target.exists()) {
+            if (target.renameTo(oldTargetBackup)) {
+                movedOldTarget = true
+            } else {
+                if (target.isDirectory) target.deleteRecursively() else target.delete()
+            }
+        }
+
+        if (source.renameTo(target)) {
+            if (movedOldTarget && oldTargetBackup.exists()) {
+                try { oldTargetBackup.deleteRecursively() } catch (_: Exception) {}
+            }
+            return
+        }
+
+        val partDir = File(parent ?: File("."), ".${target.name}.$suffix.move.part")
+        var succeeded = false
+        try {
+            copyDirectoryTreeSynced(source, partDir, preferHardLink = false)
+            if (!partDir.renameTo(target)) {
+                throw IOException("Failed to atomically rename staged directory ${source.name}")
+            }
+            succeeded = true
+            if (movedOldTarget && oldTargetBackup.exists()) {
+                try { oldTargetBackup.deleteRecursively() } catch (_: Exception) {}
+            }
+            source.deleteRecursively()
+        } catch (error: Throwable) {
+            try { partDir.deleteRecursively() } catch (_: Exception) {}
+            if (!succeeded && movedOldTarget && !target.exists() && oldTargetBackup.exists()) {
+                try { oldTargetBackup.renameTo(target) } catch (_: Exception) {}
+            }
+            throw error
+        }
+    }
+
+    private fun parseStringArray(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        val result = mutableListOf<String>()
+        for (i in 0 until arr.length()) {
+            val s = arr.optString(i, "").trim()
+            if (s.isNotEmpty()) result.add(s)
+        }
+        return result
+    }
+
+    private fun parseExpectedFiles(manifest: JSONObject, schemaVersion: Int = SCHEMA_VERSION): Map<String, ExpectedFile> {
+        val requireStrict = schemaVersion >= 2
+        val result = LinkedHashMap<String, ExpectedFile>()
+        val files = manifest.optJSONArray("files")
+        if (files == null) {
+            if (requireStrict) {
+                throw BackupException("invalid_manifest", "Missing files list in manifest")
+            }
+            return result
+        }
+        if (requireStrict && files.length() == 0) {
+            throw BackupException("invalid_manifest", "Empty files list in manifest")
+        }
+        for (i in 0 until files.length()) {
+            val item = files.optJSONObject(i)
+                ?: throw BackupException("invalid_manifest", "Invalid manifest files entry")
+            val path = item.optString("path", "").trim()
+            if (!isSafeArchiveEntryPath(path) || path == ENTRY_MANIFEST) {
+                throw BackupException("invalid_manifest", "Unsafe or invalid path in manifest: $path")
+            }
+            if (result.containsKey(path)) {
+                throw BackupException("invalid_manifest", "Duplicate path in manifest: $path")
+            }
+            val size = if (item.has("size") && !item.isNull("size")) item.optLong("size", -1L) else null
+            if (size != null && size < 0L) {
+                throw BackupException("invalid_manifest", "Negative file size in manifest: $path")
+            }
+            if (requireStrict && (size == null || size < 0L)) {
+                throw BackupException("invalid_manifest", "Missing file size in manifest: $path")
+            }
+            val rawSha = item.optString("sha256", "").trim()
+            val sha256 = if (rawSha.isNotEmpty()) {
+                if (!SHA256_HEX_REGEX.matches(rawSha)) {
+                    throw BackupException("invalid_manifest", "Invalid sha256 format in manifest: $path")
+                }
+                rawSha.lowercase(Locale.US)
+            } else {
+                if (requireStrict) {
+                    throw BackupException("invalid_manifest", "Missing sha256 in manifest: $path")
+                }
+                null
+            }
+            result[path] = ExpectedFile(path = path, size = size, sha256 = sha256)
+        }
+        return result
+    }
+
+    private fun writeBytesEntry(zos: ZipOutputStream, entryName: String, bytes: ByteArray): RecordedFile {
+        val entry = ZipEntry(entryName)
+        zos.putNextEntry(entry)
+        zos.write(bytes)
+        zos.closeEntry()
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        return RecordedFile(
+            path = entryName,
+            size = bytes.size.toLong(),
+            sha256 = toHex(digest),
+        )
+    }
+
+    private fun writeFileEntryStreaming(zos: ZipOutputStream, entryName: String, file: File): RecordedFile {
+        val entry = ZipEntry(entryName)
+        zos.putNextEntry(entry)
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(IO_BUFFER_SIZE)
+        var total = 0L
+        BufferedInputStream(FileInputStream(file), IO_BUFFER_SIZE).use { input ->
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                zos.write(buffer, 0, read)
+                digest.update(buffer, 0, read)
+                total += read.toLong()
+            }
+        }
+        zos.closeEntry()
+        return RecordedFile(
+            path = entryName,
+            size = total,
+            sha256 = toHex(digest.digest()),
+        )
+    }
+
+    private fun extractEntryAndHash(
+        zf: ZipFile,
+        entry: ZipEntry,
+        destFile: File,
+        remainingBudget: Long,
+    ): Pair<Long, String> {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(IO_BUFFER_SIZE)
+        var written = 0L
+        zf.getInputStream(entry).use { input ->
+            FileOutputStream(destFile).use { out ->
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    written += read.toLong()
+                    if (written > remainingBudget) {
+                        throw BackupException("insufficient_space", "Archive extraction exceeded available storage budget")
+                    }
+                    out.write(buffer, 0, read)
+                    digest.update(buffer, 0, read)
+                }
+                out.flush()
+                try {
+                    out.fd.sync()
+                } catch (_: Exception) {
+                }
+            }
+        }
+        return written to toHex(digest.digest())
+    }
+
+    private fun readEntryUtf8(zf: ZipFile, entry: ZipEntry, errorCode: String): String {
+        val maxJsonBytes = 64L * 1024L * 1024L
+        if (entry.size > maxJsonBytes) {
+            throw BackupException(errorCode, "JSON entry exceeds size limit")
+        }
+        return try {
+            zf.getInputStream(entry).use { input ->
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(8192)
+                var total = 0L
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    total += read.toLong()
+                    if (total > maxJsonBytes) {
+                        throw BackupException(errorCode, "JSON entry exceeds size limit")
+                    }
+                    out.write(buf, 0, read)
+                }
+                out.toString(StandardCharsets.UTF_8.name())
+            }
+        } catch (error: BackupException) {
+            throw error
+        } catch (_: Exception) {
+            throw BackupException(errorCode, "Could not read ${entry.name}")
+        }
+    }
+
+    private fun writeTextSynced(file: File, content: String) {
+        FileOutputStream(file).use { out ->
+            out.write(content.toByteArray(StandardCharsets.UTF_8))
+            out.flush()
+            try {
+                out.fd.sync()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun countLogicalVaultItems(files: List<File>): Int =
+        countLogicalVaultItemNames(files.map { it.name })
+
+    private fun countLogicalVaultItemNames(names: List<String>): Int =
+        names.count { it.endsWith(".wyvm") && !it.endsWith(".motion.wyvm") && !it.endsWith(".voice.wyvm") }
+
+    private fun computeStats(
+        libraryBytes: ByteArray?,
+        memoriesBytes: ByteArray?,
+        mediaFiles: List<File>,
+    ): StateStats {
+        val entryNames = mediaFiles.map { USER_PHOTOS_PREFIX + it.name }.toSet()
+        return computeStatsFromEntryNames(libraryBytes, memoriesBytes, entryNames)
+    }
+
+    private fun computeStatsFromEntryNames(
+        libraryBytes: ByteArray?,
+        memoriesBytes: ByteArray?,
+        entryNames: Set<String>,
+    ): StateStats {
+        var albumCount = 0
+        var photoCount = 0
+        var motionPhotoCount = 0
+        var whisperCount = 0
+        var trashCount = 0
+
+        if (libraryBytes != null) {
+            try {
+                val lib = JSONObject(String(libraryBytes, StandardCharsets.UTF_8))
+                val albums = lib.optJSONArray("albums")
+                if (albums != null) {
+                    albumCount = albums.length()
+                    for (i in 0 until albums.length()) {
+                        val album = albums.optJSONObject(i) ?: continue
+                        val photos = album.optJSONArray("photos") ?: continue
+                        photoCount += photos.length()
+                        for (j in 0 until photos.length()) {
+                            val photo = photos.optJSONObject(j) ?: continue
+                            val mediaType = photo.optString("mediaType", "").trim()
+                            if (mediaType == MotionPhotoParser.MEDIA_TYPE_MOTION_PHOTO ||
+                                mediaType == MotionPhotoParser.MEDIA_TYPE_ANIMATED_GIF ||
+                                mediaType == MotionPhotoParser.MEDIA_TYPE_ANIMATED_WEBP
+                            ) {
+                                motionPhotoCount++
+                            }
+                        }
+                    }
+                }
+                val trashItems = lib.optJSONArray("trashItems")
+                if (trashItems != null) {
+                    trashCount = trashItems.length()
+                }
+            } catch (_: Exception) {
+            }
+        } else {
+            photoCount = entryNames.count { it.startsWith(USER_PHOTOS_PREFIX) && it.endsWith(".photo") }
+            motionPhotoCount = entryNames.count { it.startsWith(USER_PHOTOS_PREFIX) && it.endsWith(".motion.mp4") }
+        }
+
+        if (memoriesBytes != null) {
+            try {
+                val mem = JSONObject(String(memoriesBytes, StandardCharsets.UTF_8))
+                val whispers = mem.optJSONObject("whispers")
+                if (whispers != null) {
+                    val keys = whispers.keys()
+                    while (keys.hasNext()) {
+                        val key = keys.next()
+                        val list = whispers.optJSONArray(key)
+                        if (list != null) {
+                            whisperCount += list.length()
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        return StateStats(
+            albumCount = albumCount,
+            photoCount = photoCount,
+            motionPhotoCount = motionPhotoCount,
+            whisperCount = whisperCount,
+            trashCount = trashCount,
+        )
+    }
+
+    private fun jsonOptBoolean(obj: JSONObject, key: String, fallback: Boolean): Boolean {
+        if (!obj.has(key) || obj.isNull(key)) return fallback
+        return when (obj.optString(key, "").trim().lowercase()) {
+            "true", "1" -> true
+            "false", "0" -> false
+            else -> fallback
+        }
+    }
+
+    private fun toHex(bytes: ByteArray): String {
+        val hex = CharArray(bytes.size * 2)
+        val digits = "0123456789abcdef"
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xFF
+            hex[i * 2] = digits[v ushr 4]
+            hex[i * 2 + 1] = digits[v and 0x0F]
+        }
+        return String(hex)
+    }
+}

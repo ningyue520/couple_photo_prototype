@@ -17,10 +17,12 @@ import '../services/vault_store.dart';
 import '../services/voice_note_service.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
+import '../theme/app_window_spec.dart';
 import '../theme/gallery_theme_pack.dart';
 import '../theme/theme_typography.dart';
 import '../utils/vault_image_provider.dart';
 import '../widgets/framed_photo_shell.dart';
+import '../widgets/gallery_back_button.dart';
 import '../widgets/gallery_modal_sheet.dart';
 import '../widgets/glass_toast.dart';
 import '../widgets/optical_surface_card.dart';
@@ -59,6 +61,8 @@ class VaultHomePage extends StatefulWidget {
   State<VaultHomePage> createState() => _VaultHomePageState();
 }
 
+enum _VaultMediaFilter { all, photos, motion }
+
 class _VaultHomePageState extends State<VaultHomePage> {
   VaultStore? _boundVaultStore;
   FaceDownLockMonitor? _faceDownMonitor;
@@ -67,6 +71,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
   bool _isSelecting = false;
   bool _actionBusy = false;
   bool _resumingTransfers = false;
+  _VaultMediaFilter _mediaFilter = _VaultMediaFilter.all;
   final Set<String> _selectedIds = <String>{};
 
   @override
@@ -285,10 +290,23 @@ class _VaultHomePageState extends State<VaultHomePage> {
     });
   }
 
-  void _toggleSelectAll(List<VaultPhotoItem> items) {
+  void _setMediaFilter(_VaultMediaFilter filter) {
+    if (_actionBusy || _mediaFilter == filter) return;
     V3HapticsBridge.trigger('light_tap');
     setState(() {
-      if (_selectedIds.length == items.length) {
+      _mediaFilter = filter;
+      _selectedIds.clear();
+    });
+  }
+
+  void _toggleSelectAll(List<VaultPhotoItem> items) {
+    if (_actionBusy || items.isEmpty) return;
+    V3HapticsBridge.trigger('light_tap');
+    final bool allVisibleSelected = items.every(
+      (item) => _selectedIds.contains(item.id),
+    );
+    setState(() {
+      if (allVisibleSelected) {
         _selectedIds.clear();
       } else {
         _selectedIds
@@ -437,9 +455,14 @@ class _VaultHomePageState extends State<VaultHomePage> {
   Future<void> _restoreSelected(
     VaultStore store,
     AdaptivePhotoTheme theme,
+    List<VaultPhotoItem> visibleItems,
   ) async {
     if (_actionBusy || _selectedIds.isEmpty) return;
-    final targetIds = _selectedIds.toList(growable: false);
+    final visibleIds = visibleItems.map((e) => e.id).toSet();
+    final targetIds = _selectedIds
+        .where(visibleIds.contains)
+        .toList(growable: false);
+    if (targetIds.isEmpty) return;
     setState(() => _actionBusy = true);
     try {
       final result = await store.restorePhotosFromVaultDetailed(
@@ -572,9 +595,14 @@ class _VaultHomePageState extends State<VaultHomePage> {
   Future<void> _deleteSelected(
     VaultStore store,
     AdaptivePhotoTheme theme,
+    List<VaultPhotoItem> visibleItems,
   ) async {
     if (_actionBusy || _selectedIds.isEmpty) return;
-    final targetIds = _selectedIds.toList(growable: false);
+    final visibleIds = visibleItems.map((e) => e.id).toSet();
+    final targetIds = _selectedIds
+        .where(visibleIds.contains)
+        .toList(growable: false);
+    if (targetIds.isEmpty) return;
     final confirmed = await _confirmPermanentDelete(theme, targetIds.length);
     if (!confirmed || !mounted) return;
 
@@ -690,7 +718,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
   ) {
     final pack = theme.pack;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 6, 12, 6),
+      padding: EdgeInsets.fromLTRB(_isSelecting ? 12 : 7, 4, 12, 4),
       child: Row(
         children: <Widget>[
           if (_isSelecting)
@@ -702,14 +730,12 @@ class _VaultHomePageState extends State<VaultHomePage> {
               onTap: _actionBusy ? null : _exitSelection,
             )
           else
-            _buildIconCircleButton(
-              buttonKey: const Key('vault_home_back_btn'),
-              icon: Icons.arrow_back_ios_new_rounded,
-              semanticLabel: '返回',
+            GalleryBackButton(
+              key: const Key('vault_home_back_btn'),
               theme: theme,
               onTap: _actionBusy ? null : () => Navigator.of(context).maybePop(),
             ),
-          const SizedBox(width: 10),
+          SizedBox(width: _isSelecting ? 10 : 5),
           Expanded(
             child: Text(
               _isSelecting ? '已选 ${_selectedIds.length} 项' : '隐私暗室',
@@ -724,17 +750,24 @@ class _VaultHomePageState extends State<VaultHomePage> {
           ),
           const SizedBox(width: 6),
           if (_isSelecting) ...<Widget>[
-            _buildIconCircleButton(
-              buttonKey: const Key('vault_home_select_all_btn'),
-              icon: _selectedIds.length == items.length && items.isNotEmpty
-                  ? Icons.deselect_rounded
-                  : Icons.select_all_rounded,
-              semanticLabel:
-                  _selectedIds.length == items.length ? '取消全选' : '全选',
-              theme: theme,
-              highlight:
-                  _selectedIds.length == items.length && items.isNotEmpty,
-              onTap: _actionBusy ? null : () => _toggleSelectAll(items),
+            Builder(
+              builder: (_) {
+                final bool allSelected =
+                    items.isNotEmpty &&
+                    items.every((item) => _selectedIds.contains(item.id));
+                return _buildIconCircleButton(
+                  buttonKey: const Key('vault_home_select_all_btn'),
+                  icon: allSelected
+                      ? Icons.deselect_rounded
+                      : Icons.select_all_rounded,
+                  semanticLabel: allSelected ? '取消全选' : '全选',
+                  theme: theme,
+                  highlight: allSelected,
+                  onTap: (_actionBusy || items.isEmpty)
+                      ? null
+                      : () => _toggleSelectAll(items),
+                );
+              },
             ),
             const SizedBox(width: 6),
           ] else ...<Widget>[
@@ -1171,9 +1204,12 @@ class _VaultHomePageState extends State<VaultHomePage> {
   Widget _buildSelectionBottomBar(
     VaultStore store,
     AdaptivePhotoTheme theme,
+    List<VaultPhotoItem> visibleItems,
   ) {
     final pack = theme.pack;
-    final hasSelection = _selectedIds.isNotEmpty && !_actionBusy;
+    final visibleIds = visibleItems.map((e) => e.id).toSet();
+    final hasSelection =
+        _selectedIds.any(visibleIds.contains) && !_actionBusy;
     final radius = pack.photoRadius.clamp(12.0, 20.0);
 
     return SafeArea(
@@ -1203,11 +1239,14 @@ class _VaultHomePageState extends State<VaultHomePage> {
               Expanded(
                 child: Semantics(
                   button: true,
+                  enabled: hasSelection,
                   label: '移出暗室还原',
                   child: SpringPressable(
                     key: const Key('vault_restore_btn'),
                     onTap: hasSelection
-                        ? () => unawaited(_restoreSelected(store, theme))
+                        ? () => unawaited(
+                              _restoreSelected(store, theme, visibleItems),
+                            )
                         : null,
                     borderRadius: radius,
                     rippleColor: theme.accent,
@@ -1261,11 +1300,14 @@ class _VaultHomePageState extends State<VaultHomePage> {
               Expanded(
                 child: Semantics(
                   button: true,
+                  enabled: hasSelection,
                   label: '永久销毁',
                   child: SpringPressable(
                     key: const Key('vault_delete_btn'),
                     onTap: hasSelection
-                        ? () => unawaited(_deleteSelected(store, theme))
+                        ? () => unawaited(
+                              _deleteSelected(store, theme, visibleItems),
+                            )
                         : null,
                     borderRadius: radius,
                     rippleColor: theme.dangerColor,
@@ -1357,12 +1399,430 @@ class _VaultHomePageState extends State<VaultHomePage> {
     }
 
     final items = store.items;
-    final screenWidth = MediaQuery.sizeOf(context).width;
-    final crossAxisCount = screenWidth < 360 ? 2 : 3;
+    final windowSpec = AppWindowSpec.of(context);
+    final mediaPadding = MediaQuery.paddingOf(context);
+    final screenWidth = windowSpec.width;
+    final bool isTabletLandscape = windowSpec.useLeftNavRail;
+    final bool isTabletPortrait =
+        windowSpec.isTabletDevice && !isTabletLandscape;
+    bool isMotionVaultItem(VaultPhotoItem item) =>
+        item.isLivePhoto || item.hasMotionVideo || item.isAnimatedImage;
+    final int motionCount = items.where(isMotionVaultItem).length;
+    final int stillCount = items.length - motionCount;
+    final List<VaultPhotoItem> visibleItems =
+        (isTabletLandscape || isTabletPortrait)
+        ? switch (_mediaFilter) {
+            _VaultMediaFilter.all => items,
+            _VaultMediaFilter.photos =>
+              items.where((e) => !isMotionVaultItem(e)).toList(growable: false),
+            _VaultMediaFilter.motion =>
+              items.where(isMotionVaultItem).toList(growable: false),
+          }
+        : items;
+    final Map<String, int> itemIndexById = <String, int>{
+      for (var i = 0; i < items.length; i++) items[i].id: i,
+    };
+    final double gridAvailW = isTabletLandscape
+        ? math.max(240.0, screenWidth - mediaPadding.horizontal - 276.0 - 28.0)
+        : (isTabletPortrait
+              ? math.max(
+                  240.0,
+                  math.min(screenWidth - mediaPadding.horizontal, 760.0) - 24.0,
+                )
+              : math.max(120.0, screenWidth - mediaPadding.horizontal - 24.0));
+    final int crossAxisCount = isTabletLandscape
+        ? windowSpec.gridColumnsForWidth(
+            gridAvailW,
+            targetTileWidth: 196.0,
+            minCols: 3,
+            maxCols: 6,
+          )
+        : (isTabletPortrait
+              ? windowSpec.gridColumnsForWidth(
+                  gridAvailW,
+                  targetTileWidth: 172.0,
+                  minCols: 3,
+                  maxCols: 5,
+                )
+              : (windowSpec.isPhoneLandscape
+                    ? windowSpec.gridColumnsForWidth(
+                        gridAvailW,
+                        targetTileWidth: 152.0,
+                        minCols: 4,
+                        maxCols: 6,
+                      )
+                    : windowSpec.gridColumnsForWidth(
+                        gridAvailW,
+                        targetTileWidth: 126.0,
+                        minCols: 2,
+                        maxCols: 3,
+                      )));
+
+    Widget buildVaultGridArea(List<VaultPhotoItem> list) {
+      if (items.isEmpty) {
+        return _buildEmptyState(store, theme);
+      }
+      if (list.isEmpty) {
+        return Center(
+          child: SingleChildScrollView(
+            physics: const BouncingScrollPhysics(),
+            padding: EdgeInsets.all(windowSpec.isCompactHeight ? 12 : 24),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 360),
+              child: OpticalSurfaceCard(
+                theme: theme,
+                color: theme.cardSurfaceBg,
+                borderRadius: theme.pack.cardRadius,
+                padding: EdgeInsets.all(windowSpec.isCompactHeight ? 16 : 22),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Icon(
+                      _mediaFilter == _VaultMediaFilter.motion
+                          ? Icons.motion_photos_on_rounded
+                          : Icons.image_outlined,
+                      size: windowSpec.isCompactHeight ? 24 : 28,
+                      color: theme.textSecondary,
+                    ),
+                    SizedBox(height: windowSpec.isCompactHeight ? 8 : 10),
+                    Text(
+                      _mediaFilter == _VaultMediaFilter.motion
+                          ? '暗室中暂无实况与动态照片'
+                          : '暗室中暂无静帧相片',
+                      textAlign: TextAlign.center,
+                      style: ThemeTypography.sectionHeadingStyle(
+                        color: theme.textPrimary,
+                        fontSize: 15,
+                      ),
+                    ),
+                    SizedBox(height: windowSpec.isCompactHeight ? 10 : 14),
+                    Semantics(
+                      button: true,
+                      enabled: !_actionBusy,
+                      label: '查看全部私密回忆',
+                      child: SpringPressable(
+                        onTap: _actionBusy
+                            ? null
+                            : () => _setMediaFilter(_VaultMediaFilter.all),
+                        borderRadius: 999,
+                        rippleColor: theme.accent,
+                        child: Container(
+                          constraints: const BoxConstraints(minHeight: 44),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 18,
+                            vertical: 10,
+                          ),
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
+                            color: theme.controlActiveBg,
+                          ),
+                          child: Text(
+                            '查看全部私密回忆',
+                            style: ThemeTypography.metaStyle(
+                              color: theme.controlActiveFg,
+                              fontSize: 12.2,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+      return KeyedSubtree(
+        key: const Key('vault_home_grid'),
+        child: GridView.builder(
+          key: const PageStorageKey<String>('vault_home_grid_scroll'),
+          physics: const BouncingScrollPhysics(),
+          padding: EdgeInsets.fromLTRB(
+            12,
+            isTabletLandscape ? 8 : 2,
+            isTabletLandscape ? 16 : 12,
+            _isSelecting ? 16 : MediaQuery.paddingOf(context).bottom + 20,
+          ),
+          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: crossAxisCount,
+            crossAxisSpacing: isTabletLandscape ? 10 : 8,
+            mainAxisSpacing: isTabletLandscape ? 10 : 8,
+            childAspectRatio: 0.99,
+          ),
+          itemCount: list.length,
+          itemBuilder: (context, index) {
+            final item = list[index];
+            final int realIndex = itemIndexById[item.id] ?? index;
+            return _buildGridTile(
+              store,
+              theme,
+              item,
+              realIndex,
+            );
+          },
+        ),
+      );
+    }
+
+    Widget buildTabletPortraitFilterStrip() {
+      Widget pill({
+        required Key key,
+        required _VaultMediaFilter filter,
+        required String label,
+        required int count,
+      }) {
+        final bool active = _mediaFilter == filter;
+        return Semantics(
+          button: true,
+          enabled: !_actionBusy,
+          selected: active,
+          label: '$label（$count）',
+          child: SpringPressable(
+            key: key,
+            onTap: _actionBusy ? null : () => _setMediaFilter(filter),
+            borderRadius: 999,
+            rippleColor: theme.accent,
+            child: Container(
+              constraints: const BoxConstraints(minHeight: 44),
+              alignment: Alignment.center,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(999),
+                color: active ? theme.controlActiveBg : theme.cardSurfaceBg,
+                border: Border.all(
+                  color: active ? theme.controlActiveBg : theme.cardBorderColor,
+                  width: theme.cardBorderWidth,
+                ),
+              ),
+              child: Text(
+                '$label $count',
+                maxLines: 1,
+                softWrap: false,
+                style: ThemeTypography.metaStyle(
+                  color: active ? theme.controlActiveFg : theme.textPrimary,
+                  fontSize: 12,
+                  fontWeight: active ? FontWeight.w600 : FontWeight.w500,
+                ).copyWith(fontFeatures: ThemeTypography.tabularFigures),
+              ),
+            ),
+          ),
+        );
+      }
+
+      return Padding(
+        key: const Key('vault_tablet_portrait_filter_bar'),
+        padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          physics: const BouncingScrollPhysics(),
+          child: Row(
+            children: <Widget>[
+              pill(
+                key: const Key('vault_filter_all'),
+                filter: _VaultMediaFilter.all,
+                label: '全部',
+                count: items.length,
+              ),
+              const SizedBox(width: 8),
+              pill(
+                key: const Key('vault_filter_photos'),
+                filter: _VaultMediaFilter.photos,
+                label: '静帧',
+                count: stillCount,
+              ),
+              const SizedBox(width: 8),
+              pill(
+                key: const Key('vault_filter_motion'),
+                filter: _VaultMediaFilter.motion,
+                label: '实况动态',
+                count: motionCount,
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    Widget buildTabletSideRail() {
+      Widget filterRow({
+        required Key key,
+        required _VaultMediaFilter filter,
+        required IconData icon,
+        required String label,
+        required int count,
+      }) {
+        final bool active = _mediaFilter == filter;
+        return Semantics(
+          button: true,
+          enabled: !_actionBusy,
+          selected: active,
+          label: '$label（$count）',
+          child: GestureDetector(
+            key: key,
+            behavior: HitTestBehavior.opaque,
+            onTap: _actionBusy ? null : () => _setMediaFilter(filter),
+            child: Container(
+              constraints: const BoxConstraints(minHeight: 44),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(14),
+                color: active ? theme.accentSoft : Colors.transparent,
+                border: Border.all(
+                  color: active
+                      ? theme.accent.withValues(alpha: 0.32)
+                      : Colors.transparent,
+                  width: theme.cardBorderWidth,
+                ),
+              ),
+              child: Row(
+                children: <Widget>[
+                  Icon(
+                    icon,
+                    size: 16,
+                    color: active ? theme.accent : theme.textSecondary,
+                  ),
+                  const SizedBox(width: 9),
+                  Expanded(
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.metaStyle(
+                        color: active ? theme.textPrimary : theme.textSecondary,
+                        fontSize: 12.8,
+                        fontWeight: active ? FontWeight.w600 : FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                  Text(
+                    '$count',
+                    style: ThemeTypography.monoMetaStyle(
+                      color: active ? theme.accent : theme.textSecondary,
+                      fontSize: 11.2,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      }
+
+      return Padding(
+        padding: EdgeInsets.fromLTRB(
+          16,
+          8,
+          8,
+          MediaQuery.paddingOf(context).bottom + 16,
+        ),
+        child: SizedBox(
+          width: 252.0,
+          child: OpticalSurfaceCard(
+            key: const Key('vault_tablet_floating_side_card'),
+            theme: theme,
+            color: theme.cardSurfaceBg,
+            borderRadius: 22,
+            elevation: 0.85,
+            padding: EdgeInsets.zero,
+            child: SingleChildScrollView(
+              key: const PageStorageKey<String>('vault_tablet_side_rail_scroll'),
+              physics: const BouncingScrollPhysics(
+                parent: AlwaysScrollableScrollPhysics(),
+              ),
+              padding: const EdgeInsets.fromLTRB(14, 14, 14, 18),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  Container(
+                    padding: const EdgeInsets.all(13),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(16),
+                      color: theme.surfaceSecondary,
+                      border: Border.all(
+                        color: theme.cardBorderColor,
+                        width: theme.cardBorderWidth,
+                      ),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Row(
+                          children: <Widget>[
+                            Icon(
+                              Icons.verified_user_outlined,
+                              size: 15,
+                              color: theme.accent,
+                            ),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text(
+                                store.screenSecureEnabled
+                                    ? '防截屏与本地加密已开启'
+                                    : '本地分块加密隔离中',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ThemeTypography.metaStyle(
+                                  color: theme.accent,
+                                  fontSize: 11.2,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          '离开应用或息屏自动重锁，零明文外泄。',
+                          style: ThemeTypography.metaStyle(
+                            color: theme.textSecondary,
+                            fontSize: 11.4,
+                            height: 1.45,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  filterRow(
+                    key: const Key('vault_filter_all'),
+                    filter: _VaultMediaFilter.all,
+                    icon: Icons.photo_library_outlined,
+                    label: '全部私密回忆',
+                    count: items.length,
+                  ),
+                  const SizedBox(height: 6),
+                  filterRow(
+                    key: const Key('vault_filter_photos'),
+                    filter: _VaultMediaFilter.photos,
+                    icon: Icons.image_outlined,
+                    label: '静帧相片',
+                    count: stillCount,
+                  ),
+                  const SizedBox(height: 6),
+                  filterRow(
+                    key: const Key('vault_filter_motion'),
+                    filter: _VaultMediaFilter.motion,
+                    icon: Icons.motion_photos_on_rounded,
+                    label: '实况与动态',
+                    count: motionCount,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
 
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: SystemUiOverlayStyle(
         statusBarColor: Colors.transparent,
+        statusBarBrightness: theme.isLight
+            ? Brightness.light
+            : Brightness.dark,
         statusBarIconBrightness: theme.statusBarIconBrightness,
         systemNavigationBarColor: theme.canvasBase,
         systemNavigationBarIconBrightness: theme.statusBarIconBrightness,
@@ -1379,7 +1839,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: <Widget>[
-                  _buildTopBar(store, theme, items),
+                  _buildTopBar(store, theme, visibleItems),
                   if (_actionBusy)
                     LinearProgressIndicator(
                       minHeight: 2,
@@ -1388,39 +1848,79 @@ class _VaultHomePageState extends State<VaultHomePage> {
                     ),
                   if (_shouldShowPendingTransferBanner(store))
                     _buildPendingTransferBanner(store, theme),
-                  if (items.isNotEmpty)
+                  if (!isTabletLandscape && items.isNotEmpty)
                     _buildSummaryStrip(store, theme, items),
                   Expanded(
-                    child: items.isEmpty
-                        ? _buildEmptyState(store, theme)
-                        : GridView.builder(
-                            key: const Key('vault_home_grid'),
-                            physics: const BouncingScrollPhysics(),
-                            padding: EdgeInsets.fromLTRB(
-                              12,
-                              2,
-                              12,
-                              _isSelecting
-                                  ? 16
-                                  : MediaQuery.paddingOf(context).bottom + 20,
-                            ),
-                            gridDelegate:
-                                SliverGridDelegateWithFixedCrossAxisCount(
-                                  crossAxisCount: crossAxisCount,
-                                  crossAxisSpacing: 8,
-                                  mainAxisSpacing: 8,
-                                  childAspectRatio: 0.99,
+                    child: isTabletLandscape
+                        ? Row(
+                            key: const Key('vault_tablet_landscape_split'),
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: <Widget>[
+                              buildTabletSideRail(),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
+                                  children: <Widget>[
+                                    Expanded(
+                                      child: buildVaultGridArea(visibleItems),
+                                    ),
+                                    if (_isSelecting)
+                                      Center(
+                                        child: ConstrainedBox(
+                                          constraints: const BoxConstraints(
+                                            maxWidth: 560.0,
+                                          ),
+                                          child: _buildSelectionBottomBar(
+                                            store,
+                                            theme,
+                                            visibleItems,
+                                          ),
+                                        ),
+                                      ),
+                                  ],
                                 ),
-                            itemCount: items.length,
-                            itemBuilder: (context, index) => _buildGridTile(
-                              store,
-                              theme,
-                              items[index],
-                              index,
-                            ),
-                          ),
+                              ),
+                            ],
+                          )
+                        : (isTabletPortrait
+                            ? Center(
+                                child: ConstrainedBox(
+                                  key: const Key('vault_tablet_portrait_stage'),
+                                  constraints: const BoxConstraints(
+                                    maxWidth: 760.0,
+                                  ),
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.stretch,
+                                    children: <Widget>[
+                                      if (items.isNotEmpty)
+                                        buildTabletPortraitFilterStrip(),
+                                      Expanded(
+                                        child: buildVaultGridArea(visibleItems),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              )
+                            : buildVaultGridArea(visibleItems)),
                   ),
-                  if (_isSelecting) _buildSelectionBottomBar(store, theme),
+                  if (!isTabletLandscape && _isSelecting)
+                    Center(
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxWidth:
+                              (isTabletPortrait || windowSpec.isPhoneLandscape)
+                                  ? 560.0
+                                  : double.infinity,
+                        ),
+                        child: _buildSelectionBottomBar(
+                          store,
+                          theme,
+                          visibleItems,
+                        ),
+                      ),
+                    ),
                 ],
               ),
             ),
@@ -2032,96 +2532,131 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage>
     final String sheetTitle = allWhispers.isNotEmpty
         ? '私密悄悄话（${allWhispers.length}）'
         : '私密留声';
+    bool autoClosedOnLock = false;
     await showGalleryModalSheet<void>(
       context: context,
       theme: theme,
       title: sheetTitle,
-      trailing: IconButton(
-        tooltip: '关闭',
-        onPressed: () => Navigator.of(context).pop(),
-        icon: Icon(
-          Icons.close_rounded,
-          size: 18,
-          color: theme.textSecondary,
+      trailing: Builder(
+        builder: (modalCtx) => IconButton(
+          tooltip: '关闭',
+          onPressed: () {
+            if (ModalRoute.of(modalCtx)?.isCurrent == true) {
+              Navigator.of(modalCtx).pop();
+            }
+          },
+          icon: Icon(
+            Icons.close_rounded,
+            size: 18,
+            color: theme.textSecondary,
+          ),
         ),
       ),
       maxHeightFactor: 0.68,
       contentPadding: const EdgeInsets.fromLTRB(18, 0, 18, 16),
       builder: (sheetCtx) {
-        final compact = MediaQuery.sizeOf(sheetCtx).width <= 345;
-        return SingleChildScrollView(
-          physics: const BouncingScrollPhysics(),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              if (voiceNote != null) ...<Widget>[
-                VoiceNoteRecorderPlayerBar(
-                  key: const Key('vault_whispers_voice_bar'),
-                  theme: theme,
-                  targetKey: _voiceTargetKeyFor(item.id),
-                  note: voiceNote,
-                  readOnly: true,
-                  compact: compact,
-                  isVault: true,
-                  vaultId: item.id,
-                ),
-                if (allWhispers.isNotEmpty) const SizedBox(height: 10),
-              ],
-              for (final note in allWhispers)
-                Container(
-                  margin: const EdgeInsets.only(bottom: 8),
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(14),
-                    color: theme.cardSurfaceBg,
-                    border: Border.all(
-                      color: theme.cardBorderColor,
-                      width: theme.cardBorderWidth,
-                    ),
+        return AnimatedBuilder(
+          animation: widget.vaultStore,
+          builder: (ctx, _) {
+            if (!widget.vaultStore.isUnlocked) {
+              if (!autoClosedOnLock) {
+                autoClosedOnLock = true;
+                _stopVaultVoicePlayback();
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (sheetCtx.mounted &&
+                      ModalRoute.of(sheetCtx)?.isCurrent == true) {
+                    Navigator.of(sheetCtx).pop();
+                  }
+                });
+              }
+              return SizedBox(
+                key: const Key('vault_whispers_locked_shield'),
+                height: 120,
+                child: Center(
+                  child: Icon(
+                    Icons.lock_outline_rounded,
+                    size: 28,
+                    color: theme.textSecondary.withValues(alpha: 0.6),
                   ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      Row(
-                        children: <Widget>[
-                          Expanded(
-                            child: Text(
-                              note.author,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: ThemeTypography.metaStyle(
-                                color: theme.accent,
-                                fontSize: 12,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                          ),
-                          if (note.timeLabel.isNotEmpty)
-                            Text(
-                              note.timeLabel,
-                              style: ThemeTypography.metaStyle(
-                                color: theme.textSecondary,
-                                fontSize: 11,
-                              ),
-                            ),
-                        ],
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        note.text,
-                        style: ThemeTypography.bodyStyle(
-                          color: theme.textPrimary,
-                          fontSize: 13.5,
-                          height: 1.45,
+                ),
+              );
+            }
+            final compact = MediaQuery.sizeOf(ctx).width <= 345;
+            return SingleChildScrollView(
+              physics: const BouncingScrollPhysics(),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  if (voiceNote != null) ...<Widget>[
+                    VoiceNoteRecorderPlayerBar(
+                      key: const Key('vault_whispers_voice_bar'),
+                      theme: theme,
+                      targetKey: _voiceTargetKeyFor(item.id),
+                      note: voiceNote,
+                      readOnly: true,
+                      compact: compact,
+                      isVault: true,
+                      vaultId: item.id,
+                    ),
+                    if (allWhispers.isNotEmpty) const SizedBox(height: 10),
+                  ],
+                  for (final note in allWhispers)
+                    Container(
+                      margin: const EdgeInsets.only(bottom: 8),
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(14),
+                        color: theme.cardSurfaceBg,
+                        border: Border.all(
+                          color: theme.cardBorderColor,
+                          width: theme.cardBorderWidth,
                         ),
                       ),
-                    ],
-                  ),
-                ),
-            ],
-          ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Row(
+                            children: <Widget>[
+                              Expanded(
+                                child: Text(
+                                  note.author,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: ThemeTypography.metaStyle(
+                                    color: theme.accent,
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              ),
+                              if (note.timeLabel.isNotEmpty)
+                                Text(
+                                  note.timeLabel,
+                                  style: ThemeTypography.metaStyle(
+                                    color: theme.textSecondary,
+                                    fontSize: 11,
+                                  ),
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            note.text,
+                            style: ThemeTypography.bodyStyle(
+                              color: theme.textPrimary,
+                              fontSize: 13.5,
+                              height: 1.45,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+            );
+          },
         );
       },
     );
@@ -2274,10 +2809,19 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage>
     ];
     final isPlayingCurrent =
         _videoSession != null && _videoItemId == current.id && _videoPlaying;
+    final viewerSpec = AppWindowSpec.of(context);
+    final bool compactViewer = viewerSpec.isCompactHeight;
+    final String trimmedCaption = current.caption.trim();
+    final bool hasCompactTopInfo =
+        trimmedCaption.isNotEmpty ||
+        metaParts.isNotEmpty ||
+        isHearted ||
+        hasWhispersOrVoice;
 
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: SystemUiOverlayStyle(
         statusBarColor: Colors.transparent,
+        statusBarBrightness: Brightness.dark,
         statusBarIconBrightness: Brightness.light,
         systemNavigationBarColor: theme.canvasBase,
         systemNavigationBarIconBrightness: Brightness.light,
@@ -2314,37 +2858,22 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage>
                 child: SafeArea(
                   bottom: false,
                   child: Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
+                    padding: EdgeInsets.fromLTRB(
+                      7,
+                      compactViewer ? 2 : 6,
+                      12,
+                      compactViewer ? 2 : 6,
+                    ),
                     child: Row(
                       children: <Widget>[
-                        Semantics(
-                          button: true,
-                          label: '关闭看图器',
-                          child: SpringPressable(
-                            key: const Key('vault_viewer_back_btn'),
-                            onTap: _popViewerOnce,
-                            borderRadius: 999,
-                            rippleColor: theme.accent,
-                            child: Container(
-                              width: 38,
-                              height: 38,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                color: theme.glassFillElevated,
-                                border: Border.all(
-                                  color: theme.cardBorderColor,
-                                  width: theme.cardBorderWidth,
-                                ),
-                              ),
-                              child: Icon(
-                                Icons.arrow_back_ios_new_rounded,
-                                size: 16,
-                                color: theme.textPrimary,
-                              ),
-                            ),
-                          ),
+                        GalleryBackButton(
+                          key: const Key('vault_viewer_back_btn'),
+                          theme: theme,
+                          translucent: true,
+                          tooltip: '关闭看图器',
+                          onTap: _popViewerOnce,
                         ),
-                        const SizedBox(width: 8),
+                        const SizedBox(width: 6),
                         Expanded(
                           child: Center(
                             child: Container(
@@ -2471,7 +3000,7 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage>
                             ),
                           ),
                         ] else
-                          const SizedBox(width: 38),
+                          const SizedBox(width: 48),
                       ],
                     ),
                   ),
@@ -2485,250 +3014,408 @@ class _VaultPhotoViewerPageState extends State<_VaultPhotoViewerPage>
                 child: SafeArea(
                   top: false,
                   child: Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-                    child: Container(
-                      padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(theme.cardRadius),
-                        color: theme.glassFillElevated,
-                        border: Border.all(
-                          color: theme.cardBorderColor,
-                          width: theme.cardBorderWidth,
-                        ),
-                      ),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: <Widget>[
-                          if (current.caption.trim().isNotEmpty) ...<Widget>[
-                            Text(
-                              current.caption.trim(),
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: ThemeTypography.sectionHeadingStyle(
-                                color: theme.textPrimary,
-                                fontSize: 14.5,
-                                height: 1.4,
-                              ),
+                    padding: EdgeInsets.fromLTRB(
+                      12,
+                      0,
+                      12,
+                      compactViewer ? 6 : 12,
+                    ),
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 560.0),
+                        child: Container(
+                          padding: compactViewer
+                              ? const EdgeInsets.fromLTRB(12, 8, 12, 8)
+                              : const EdgeInsets.fromLTRB(14, 12, 14, 12),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(
+                              compactViewer
+                                  ? math.min(16.0, theme.cardRadius)
+                                  : theme.cardRadius,
                             ),
-                            const SizedBox(height: 6),
-                          ],
-                          Wrap(
-                            spacing: 8,
-                            runSpacing: 6,
-                            crossAxisAlignment: WrapCrossAlignment.center,
+                            color: theme.glassFillElevated,
+                            border: Border.all(
+                              color: theme.cardBorderColor,
+                              width: theme.cardBorderWidth,
+                            ),
+                          ),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: <Widget>[
-                              if (metaParts.isNotEmpty)
-                                Text(
-                                  metaParts.join(' · '),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: ThemeTypography.metaStyle(
-                                    color: theme.textSecondary,
-                                    fontSize: 11.8,
-                                  ),
-                                ),
-                              if (isHearted)
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 7,
-                                    vertical: 2,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    borderRadius: BorderRadius.circular(999),
-                                    color: theme.accentSoft,
-                                  ),
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
+                              if (compactViewer) ...<Widget>[
+                                if (hasCompactTopInfo) ...<Widget>[
+                                  Row(
                                     children: <Widget>[
-                                      Icon(
-                                        Icons.favorite_rounded,
-                                        size: 11,
-                                        color: theme.accent,
-                                      ),
-                                      const SizedBox(width: 3),
-                                      Text(
-                                        '$heartCount',
-                                        style: ThemeTypography.metaStyle(
-                                          color: theme.accent,
-                                          fontSize: 11,
-                                          fontWeight: FontWeight.w500,
+                                      if (trimmedCaption.isNotEmpty ||
+                                          metaParts.isNotEmpty)
+                                        Expanded(
+                                          child: Text(
+                                            trimmedCaption.isNotEmpty
+                                                ? (metaParts.isNotEmpty
+                                                      ? '$trimmedCaption · ${metaParts.join(' · ')}'
+                                                      : trimmedCaption)
+                                                : metaParts.join(' · '),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: ThemeTypography.metaStyle(
+                                              color: trimmedCaption.isNotEmpty
+                                                  ? theme.textPrimary
+                                                  : theme.textSecondary,
+                                              fontSize: 12.2,
+                                              fontWeight:
+                                                  trimmedCaption.isNotEmpty
+                                                      ? FontWeight.w500
+                                                      : FontWeight.w400,
+                                            ),
+                                          ),
+                                        )
+                                      else
+                                        const Spacer(),
+                                      if (isHearted) ...<Widget>[
+                                        const SizedBox(width: 6),
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 6,
+                                            vertical: 2,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            borderRadius: BorderRadius.circular(
+                                              999,
+                                            ),
+                                            color: theme.accentSoft,
+                                          ),
+                                          child: Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: <Widget>[
+                                              Icon(
+                                                Icons.favorite_rounded,
+                                                size: 11,
+                                                color: theme.accent,
+                                              ),
+                                              const SizedBox(width: 3),
+                                              Text(
+                                                '$heartCount',
+                                                style:
+                                                    ThemeTypography.metaStyle(
+                                                      color: theme.accent,
+                                                      fontSize: 10.5,
+                                                      fontWeight:
+                                                          FontWeight.w500,
+                                                    ),
+                                              ),
+                                            ],
+                                          ),
                                         ),
-                                      ),
+                                      ],
+                                      if (hasWhispersOrVoice) ...<Widget>[
+                                        const SizedBox(width: 6),
+                                        SpringPressable(
+                                          key: const Key(
+                                            'vault_viewer_whispers_btn',
+                                          ),
+                                          onTap: () => unawaited(
+                                            _showWhispersSheet(current, theme),
+                                          ),
+                                          borderRadius: 999,
+                                          rippleColor: theme.accent,
+                                          child: Container(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 8,
+                                              vertical: 2.5,
+                                            ),
+                                            decoration: BoxDecoration(
+                                              borderRadius:
+                                                  BorderRadius.circular(999),
+                                              color: theme.cardSurfaceBg,
+                                              border: Border.all(
+                                                color: theme.cardBorderColor,
+                                                width: theme.cardBorderWidth,
+                                              ),
+                                            ),
+                                            child: Text(
+                                              whisperCount > 0 &&
+                                                      voiceNote != null
+                                                  ? '悄悄话 $whisperCount · 留声'
+                                                  : (whisperCount > 0
+                                                        ? '悄悄话 $whisperCount'
+                                                        : '私密留声'),
+                                              maxLines: 1,
+                                              softWrap: false,
+                                              style: ThemeTypography.metaStyle(
+                                                color: theme.textPrimary,
+                                                fontSize: 10.8,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ],
                                     ],
                                   ),
-                                ),
-                              if (hasWhispersOrVoice)
-                                SpringPressable(
-                                  key: const Key('vault_viewer_whispers_btn'),
-                                  onTap: () =>
-                                      unawaited(_showWhispersSheet(current, theme)),
-                                  borderRadius: 999,
-                                  rippleColor: theme.accent,
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 8,
-                                      vertical: 3,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      borderRadius: BorderRadius.circular(999),
-                                      color: theme.cardSurfaceBg,
-                                      border: Border.all(
-                                        color: theme.cardBorderColor,
-                                        width: theme.cardBorderWidth,
-                                      ),
-                                    ),
-                                    child: Text(
-                                      whisperCount > 0 && voiceNote != null
-                                          ? '悄悄话 $whisperCount · 留声'
-                                          : (whisperCount > 0
-                                                ? '悄悄话 $whisperCount'
-                                                : '私密留声'),
-                                      style: ThemeTypography.metaStyle(
-                                        color: theme.textPrimary,
-                                        fontSize: 11,
-                                      ),
+                                  const SizedBox(height: 6),
+                                ],
+                              ] else ...<Widget>[
+                                if (trimmedCaption.isNotEmpty) ...<Widget>[
+                                  Text(
+                                    trimmedCaption,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: ThemeTypography.sectionHeadingStyle(
+                                      color: theme.textPrimary,
+                                      fontSize: 14.5,
+                                      height: 1.4,
                                     ),
                                   ),
+                                  const SizedBox(height: 6),
+                                ],
+                                Wrap(
+                                  spacing: 8,
+                                  runSpacing: 6,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  children: <Widget>[
+                                    if (metaParts.isNotEmpty)
+                                      Text(
+                                        metaParts.join(' · '),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: ThemeTypography.metaStyle(
+                                          color: theme.textSecondary,
+                                          fontSize: 11.8,
+                                        ),
+                                      ),
+                                    if (isHearted)
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 7,
+                                          vertical: 2,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          borderRadius: BorderRadius.circular(
+                                            999,
+                                          ),
+                                          color: theme.accentSoft,
+                                        ),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: <Widget>[
+                                            Icon(
+                                              Icons.favorite_rounded,
+                                              size: 11,
+                                              color: theme.accent,
+                                            ),
+                                            const SizedBox(width: 3),
+                                            Text(
+                                              '$heartCount',
+                                              style: ThemeTypography.metaStyle(
+                                                color: theme.accent,
+                                                fontSize: 11,
+                                                fontWeight: FontWeight.w500,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    if (hasWhispersOrVoice)
+                                      SpringPressable(
+                                        key: const Key(
+                                          'vault_viewer_whispers_btn',
+                                        ),
+                                        onTap: () => unawaited(
+                                          _showWhispersSheet(current, theme),
+                                        ),
+                                        borderRadius: 999,
+                                        rippleColor: theme.accent,
+                                        child: Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 8,
+                                            vertical: 3,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            borderRadius: BorderRadius.circular(
+                                              999,
+                                            ),
+                                            color: theme.cardSurfaceBg,
+                                            border: Border.all(
+                                              color: theme.cardBorderColor,
+                                              width: theme.cardBorderWidth,
+                                            ),
+                                          ),
+                                          child: Text(
+                                            whisperCount > 0 &&
+                                                    voiceNote != null
+                                                ? '悄悄话 $whisperCount · 留声'
+                                                : (whisperCount > 0
+                                                      ? '悄悄话 $whisperCount'
+                                                      : '私密留声'),
+                                            style: ThemeTypography.metaStyle(
+                                              color: theme.textPrimary,
+                                              fontSize: 11,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                  ],
                                 ),
-                            ],
-                          ),
-                          if (voiceNote != null) ...<Widget>[
-                            const SizedBox(height: 8),
-                            VoiceNoteRecorderPlayerBar(
-                              key: const Key('vault_viewer_voice_bar'),
-                              theme: theme,
-                              targetKey: _voiceTargetKeyFor(current.id),
-                              note: voiceNote,
-                              readOnly: true,
-                              compact: true,
-                              isVault: true,
-                              vaultId: current.id,
-                            ),
-                          ],
-                          const SizedBox(height: 10),
-                          Row(
-                            children: <Widget>[
-                              Expanded(
-                                child: Semantics(
-                                  button: true,
-                                  label: '移出暗室',
-                                  child: SpringPressable(
-                                    key: const Key('vault_viewer_restore_btn'),
-                                    onTap: _busy
-                                        ? null
-                                        : () => unawaited(
-                                            _restoreSingleItem(current),
+                              ],
+                              if (voiceNote != null) ...<Widget>[
+                                SizedBox(height: compactViewer ? 4 : 8),
+                                VoiceNoteRecorderPlayerBar(
+                                  key: const Key('vault_viewer_voice_bar'),
+                                  theme: theme,
+                                  targetKey: _voiceTargetKeyFor(current.id),
+                                  note: voiceNote,
+                                  readOnly: true,
+                                  compact: true,
+                                  isVault: true,
+                                  vaultId: current.id,
+                                ),
+                              ],
+                              if (!compactViewer ||
+                                  voiceNote != null)
+                                SizedBox(height: compactViewer ? 6 : 10),
+                              Row(
+                                children: <Widget>[
+                                  Expanded(
+                                    child: Semantics(
+                                      button: true,
+                                      label: '移出暗室',
+                                      child: SpringPressable(
+                                        key: const Key(
+                                          'vault_viewer_restore_btn',
+                                        ),
+                                        onTap: _busy
+                                            ? null
+                                            : () => unawaited(
+                                                _restoreSingleItem(current),
+                                              ),
+                                        borderRadius: 12,
+                                        rippleColor: theme.accent,
+                                        child: Container(
+                                          constraints: BoxConstraints(
+                                            minHeight: compactViewer ? 34 : 42,
                                           ),
-                                    borderRadius: 12,
-                                    rippleColor: theme.accent,
-                                    child: Container(
-                                      constraints: const BoxConstraints(
-                                        minHeight: 42,
-                                      ),
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 10,
-                                        vertical: 8,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        borderRadius: BorderRadius.circular(12),
-                                        color: theme.controlActiveBg,
-                                      ),
-                                      child: Row(
-                                        mainAxisAlignment:
-                                            MainAxisAlignment.center,
-                                        children: <Widget>[
-                                          Icon(
-                                            Icons.unarchive_outlined,
-                                            size: 15,
-                                            color: theme.controlActiveFg,
+                                          padding: EdgeInsets.symmetric(
+                                            horizontal: 10,
+                                            vertical: compactViewer ? 5 : 8,
                                           ),
-                                          const SizedBox(width: 5),
-                                          Flexible(
-                                            child: Text(
-                                              '移出暗室',
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: ThemeTypography.bodyStyle(
+                                          decoration: BoxDecoration(
+                                            borderRadius: BorderRadius.circular(
+                                              12,
+                                            ),
+                                            color: theme.controlActiveBg,
+                                          ),
+                                          child: Row(
+                                            mainAxisAlignment:
+                                                MainAxisAlignment.center,
+                                            children: <Widget>[
+                                              Icon(
+                                                Icons.unarchive_outlined,
+                                                size: 15,
                                                 color: theme.controlActiveFg,
-                                                fontSize: 13,
-                                                fontWeight: FontWeight.w500,
-                                                height: 1.2,
                                               ),
-                                            ),
+                                              const SizedBox(width: 5),
+                                              Flexible(
+                                                child: Text(
+                                                  '移出暗室',
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  style:
+                                                      ThemeTypography.bodyStyle(
+                                                        color: theme
+                                                            .controlActiveFg,
+                                                        fontSize: compactViewer
+                                                            ? 12.2
+                                                            : 13,
+                                                        fontWeight:
+                                                            FontWeight.w500,
+                                                        height: 1.2,
+                                                      ),
+                                                ),
+                                              ),
+                                            ],
                                           ),
-                                        ],
+                                        ),
                                       ),
                                     ),
                                   ),
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Semantics(
-                                  button: true,
-                                  label: '永久销毁',
-                                  child: SpringPressable(
-                                    key: const Key('vault_viewer_delete_btn'),
-                                    onTap: _busy
-                                        ? null
-                                        : () => unawaited(
-                                            _deleteSingleItem(current),
-                                          ),
-                                    borderRadius: 12,
-                                    rippleColor: theme.dangerColor,
-                                    child: Container(
-                                      constraints: const BoxConstraints(
-                                        minHeight: 42,
-                                      ),
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 10,
-                                        vertical: 8,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        borderRadius: BorderRadius.circular(12),
-                                        color: theme.dangerColor.withValues(
-                                          alpha: 0.2,
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Semantics(
+                                      button: true,
+                                      label: '永久销毁',
+                                      child: SpringPressable(
+                                        key: const Key(
+                                          'vault_viewer_delete_btn',
                                         ),
-                                        border: Border.all(
-                                          color: theme.dangerColor.withValues(
-                                            alpha: 0.45,
+                                        onTap: _busy
+                                            ? null
+                                            : () => unawaited(
+                                                _deleteSingleItem(current),
+                                              ),
+                                        borderRadius: 12,
+                                        rippleColor: theme.dangerColor,
+                                        child: Container(
+                                          constraints: BoxConstraints(
+                                            minHeight: compactViewer ? 34 : 42,
                                           ),
-                                          width: theme.cardBorderWidth,
-                                        ),
-                                      ),
-                                      child: Row(
-                                        mainAxisAlignment:
-                                            MainAxisAlignment.center,
-                                        children: <Widget>[
-                                          Icon(
-                                            Icons.delete_forever_outlined,
-                                            size: 15,
-                                            color: theme.dangerColor,
+                                          padding: EdgeInsets.symmetric(
+                                            horizontal: 10,
+                                            vertical: compactViewer ? 5 : 8,
                                           ),
-                                          const SizedBox(width: 5),
-                                          Flexible(
-                                            child: Text(
-                                              '永久销毁',
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: ThemeTypography.bodyStyle(
+                                          decoration: BoxDecoration(
+                                            borderRadius: BorderRadius.circular(
+                                              12,
+                                            ),
+                                            color: theme.dangerColor.withValues(
+                                              alpha: 0.2,
+                                            ),
+                                            border: Border.all(
+                                              color: theme.dangerColor
+                                                  .withValues(alpha: 0.45),
+                                              width: theme.cardBorderWidth,
+                                            ),
+                                          ),
+                                          child: Row(
+                                            mainAxisAlignment:
+                                                MainAxisAlignment.center,
+                                            children: <Widget>[
+                                              Icon(
+                                                Icons.delete_forever_outlined,
+                                                size: 15,
                                                 color: theme.dangerColor,
-                                                fontSize: 13,
-                                                fontWeight: FontWeight.w500,
-                                                height: 1.2,
                                               ),
-                                            ),
+                                              const SizedBox(width: 5),
+                                              Flexible(
+                                                child: Text(
+                                                  '永久销毁',
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  style:
+                                                      ThemeTypography.bodyStyle(
+                                                        color:
+                                                            theme.dangerColor,
+                                                        fontSize: compactViewer
+                                                            ? 12.2
+                                                            : 13,
+                                                        fontWeight:
+                                                            FontWeight.w500,
+                                                        height: 1.2,
+                                                      ),
+                                                ),
+                                              ),
+                                            ],
                                           ),
-                                        ],
+                                        ),
                                       ),
                                     ),
                                   ),
-                                ),
+                                ],
                               ),
                             ],
                           ),
-                        ],
+                        ),
                       ),
                     ),
                   ),

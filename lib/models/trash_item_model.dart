@@ -99,6 +99,7 @@ class TrashItemModel {
       if (bgm != null &&
           bgm.isNotEmpty &&
           !bgm.startsWith('assets/') &&
+          !bgm.startsWith('sync://') &&
           seenBgm.add(bgm)) {
         yield bgm;
       }

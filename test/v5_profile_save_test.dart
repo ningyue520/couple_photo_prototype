@@ -64,7 +64,13 @@ void main() {
     await tester.tap(find.byKey(const Key('couple_profile_save_btn')));
     await tester.pumpAndSettle();
     expect(find.text('档案尚未保存，请重试。'), findsOneWidget);
-    expect(find.text('After'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('couple_self_name_field')),
+        matching: find.text('After'),
+      ),
+      findsOneWidget,
+    );
     expect(writes, 1);
 
     await tester.ensureVisible(find.byKey(const Key('couple_profile_save_btn')));

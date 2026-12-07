@@ -85,6 +85,14 @@ class GalleryThemePack {
     required this.onAccent,
     required this.secondaryAccent,
     required this.dangerColor,
+    this.onDanger = const Color(0xFFFFFFFF),
+    this.successColor = const Color(0xFF2B6241),
+    this.onSuccess = const Color(0xFFFFFFFF),
+    this.warmGoldInk = const Color(0xFF7D5925),
+    this.onWarmGold = const Color(0xFFFFFFFF),
+    this.roseInk = const Color(0xFF9C4256),
+    this.onRose = const Color(0xFFFFFFFF),
+    this.amberInk = const Color(0xFF845B1E),
     required this.controlActiveBg,
     required this.controlActiveFg,
     required this.glassFill,
@@ -106,6 +114,9 @@ class GalleryThemePack {
     required this.motionSpring,
     required this.switchDuration,
     required this.switchCurve,
+    this._topSpecularOverride,
+    this._opticalShadowInkOverride,
+    this._darkShadowWeight,
   });
 
   final GalleryThemeId id;
@@ -120,6 +131,14 @@ class GalleryThemePack {
   final Color onAccent;
   final Color secondaryAccent;
   final Color dangerColor;
+  final Color onDanger;
+  final Color successColor;
+  final Color onSuccess;
+  final Color warmGoldInk;
+  final Color onWarmGold;
+  final Color roseInk;
+  final Color onRose;
+  final Color amberInk;
   final Color controlActiveBg;
   final Color controlActiveFg;
   final Color glassFill;
@@ -141,6 +160,9 @@ class GalleryThemePack {
   final SpringDescription motionSpring;
   final Duration switchDuration;
   final Curve switchCurve;
+  final Color? _topSpecularOverride;
+  final Color? _opticalShadowInkOverride;
+  final double? _darkShadowWeight;
 
   String get label => id.label;
   String get subtitle => id.subtitle;
@@ -149,19 +171,25 @@ class GalleryThemePack {
   double get controlPillRadius =>
       dockRadius >= 24.0 ? 999.0 : (dockRadius * 0.75).clamp(3.0, 12.0);
 
-  /// 顶缘受光微距高光色（浅色柔白微光，深色极淡哑银微光）。
+  /// 顶缘受光微距高光色（浅色柔白微光，深色极淡哑银微光；过渡中平滑插值零跳变）。
   Color get topSpecularColor =>
-      isDark ? const Color(0x1CFFFFFF) : const Color(0xD6FFFFFF);
+      _topSpecularOverride ??
+      (isDark ? const Color(0x1CFFFFFF) : const Color(0xD6FFFFFF));
 
-  /// 随每套主题冷暖基调微调的阴影墨色，杜绝纯黑死阴影。
-  Color get opticalShadowInk => switch (id) {
-    GalleryThemeId.warmPaper => const Color(0xFF2F2A26),
-    GalleryThemeId.seaSalt => const Color(0xFF1F2B35),
-    GalleryThemeId.teaHerb => const Color(0xFF212D24),
-    GalleryThemeId.porcelain => const Color(0xFF222328),
-    GalleryThemeId.eveningCinema => const Color(0xFF0A0908),
-    GalleryThemeId.graphiteSlate => const Color(0xFF060608),
-  };
+  /// 随每套主题冷暖基调微调的阴影墨色，杜绝纯黑死阴影（过渡中平滑插值零跳变）。
+  Color get opticalShadowInk =>
+      _opticalShadowInkOverride ??
+      switch (id) {
+        GalleryThemeId.warmPaper => const Color(0xFF2F2A26),
+        GalleryThemeId.seaSalt => const Color(0xFF1F2B35),
+        GalleryThemeId.teaHerb => const Color(0xFF212D24),
+        GalleryThemeId.porcelain => const Color(0xFF222328),
+        GalleryThemeId.eveningCinema => const Color(0xFF0A0908),
+        GalleryThemeId.graphiteSlate => const Color(0xFF060608),
+      };
+
+  double get _effectiveDarkWeight =>
+      (_darkShadowWeight ?? (isDark ? 1.0 : 0.0)).clamp(0.0, 1.0);
 
   /// 双层柔光环境影：近距接触影建立实体着陆感，弥散环境影呈现微距浮卡空气感。
   List<BoxShadow> opticalCardShadows({
@@ -174,14 +202,11 @@ class GalleryThemePack {
     final clampedElevation = elevation.clamp(0.4, 2.0);
     final strengthScale = (shadowStrength * clampedElevation).clamp(0.0, 1.8);
     final ink = opticalShadowInk;
-    final contactAlpha = ((isDark ? 0.24 : 0.055) * strengthScale).clamp(
-      0.0,
-      0.52,
-    );
-    final ambientAlpha = ((isDark ? 0.34 : 0.075) * strengthScale).clamp(
-      0.0,
-      0.62,
-    );
+    final darkW = _effectiveDarkWeight;
+    final baseContact = 0.055 + (0.24 - 0.055) * darkW;
+    final baseAmbient = 0.075 + (0.34 - 0.075) * darkW;
+    final contactAlpha = (baseContact * strengthScale).clamp(0.0, 0.52);
+    final ambientAlpha = (baseAmbient * strengthScale).clamp(0.0, 0.62);
     final geomScale = elevation.clamp(0.6, 1.6);
     final contactBlur = (compact ? 4.5 : 7.0) * geomScale;
     final contactY = (compact ? 1.5 : 2.5) * geomScale;
@@ -231,6 +256,14 @@ class GalleryThemePack {
       onAccent: Color.lerp(a.onAccent, b.onAccent, v)!,
       secondaryAccent: Color.lerp(a.secondaryAccent, b.secondaryAccent, v)!,
       dangerColor: Color.lerp(a.dangerColor, b.dangerColor, v)!,
+      onDanger: Color.lerp(a.onDanger, b.onDanger, v)!,
+      successColor: Color.lerp(a.successColor, b.successColor, v)!,
+      onSuccess: Color.lerp(a.onSuccess, b.onSuccess, v)!,
+      warmGoldInk: Color.lerp(a.warmGoldInk, b.warmGoldInk, v)!,
+      onWarmGold: Color.lerp(a.onWarmGold, b.onWarmGold, v)!,
+      roseInk: Color.lerp(a.roseInk, b.roseInk, v)!,
+      onRose: Color.lerp(a.onRose, b.onRose, v)!,
+      amberInk: Color.lerp(a.amberInk, b.amberInk, v)!,
       controlActiveBg: Color.lerp(a.controlActiveBg, b.controlActiveBg, v)!,
       controlActiveFg: Color.lerp(a.controlActiveFg, b.controlActiveFg, v)!,
       glassFill: Color.lerp(a.glassFill, b.glassFill, v)!,
@@ -256,6 +289,11 @@ class GalleryThemePack {
       motionSpring: pickB ? b.motionSpring : a.motionSpring,
       switchDuration: pickB ? b.switchDuration : a.switchDuration,
       switchCurve: pickB ? b.switchCurve : a.switchCurve,
+      topSpecularOverride:
+          Color.lerp(a.topSpecularColor, b.topSpecularColor, v),
+      opticalShadowInkOverride:
+          Color.lerp(a.opticalShadowInk, b.opticalShadowInk, v),
+      darkShadowWeight: lerpNum(a._effectiveDarkWeight, b._effectiveDarkWeight),
     );
   }
 
@@ -273,6 +311,14 @@ class GalleryThemePack {
     onAccent: Color(0xFFFFFFFF),
     secondaryAccent: Color(0xFFC8B8A6),
     dangerColor: Color(0xFFB1394B),
+    onDanger: Color(0xFFFFFFFF),
+    successColor: Color(0xFF2B6241),
+    onSuccess: Color(0xFFFFFFFF),
+    warmGoldInk: Color(0xFF7D5925),
+    onWarmGold: Color(0xFFFFFFFF),
+    roseInk: Color(0xFF9C4256),
+    onRose: Color(0xFFFFFFFF),
+    amberInk: Color(0xFF845B1E),
     controlActiveBg: Color(0xFF332E2A),
     controlActiveFg: Color(0xFFFAF8F5),
     glassFill: Color(0xEBF7F5F0),
@@ -310,6 +356,14 @@ class GalleryThemePack {
     onAccent: Color(0xFFFFFFFF),
     secondaryAccent: Color(0xFFB8C8D4),
     dangerColor: Color(0xFFA64350),
+    onDanger: Color(0xFFFFFFFF),
+    successColor: Color(0xFF2B6241),
+    onSuccess: Color(0xFFFFFFFF),
+    warmGoldInk: Color(0xFF7D5925),
+    onWarmGold: Color(0xFFFFFFFF),
+    roseInk: Color(0xFF9C4256),
+    onRose: Color(0xFFFFFFFF),
+    amberInk: Color(0xFF845B1E),
     controlActiveBg: Color(0xFF2C3B47),
     controlActiveFg: Color(0xFFF7FAFC),
     glassFill: Color(0xEBF1F5F8),
@@ -347,6 +401,14 @@ class GalleryThemePack {
     onAccent: Color(0xFFFFFFFF),
     secondaryAccent: Color(0xFFBAC8BC),
     dangerColor: Color(0xFFA2454B),
+    onDanger: Color(0xFFFFFFFF),
+    successColor: Color(0xFF2B6241),
+    onSuccess: Color(0xFFFFFFFF),
+    warmGoldInk: Color(0xFF7D5925),
+    onWarmGold: Color(0xFFFFFFFF),
+    roseInk: Color(0xFF9C4256),
+    onRose: Color(0xFFFFFFFF),
+    amberInk: Color(0xFF845B1E),
     controlActiveBg: Color(0xFF2E3B32),
     controlActiveFg: Color(0xFFF7FAF7),
     glassFill: Color(0xEBF2F5F0),
@@ -384,6 +446,14 @@ class GalleryThemePack {
     onAccent: Color(0xFF1A1816),
     secondaryAccent: Color(0xFF7E6E5D),
     dangerColor: Color(0xFFE28590),
+    onDanger: Color(0xFF1A1816),
+    successColor: Color(0xFF82BA94),
+    onSuccess: Color(0xFF151C17),
+    warmGoldInk: Color(0xFFD9B684),
+    onWarmGold: Color(0xFF1A1612),
+    roseInk: Color(0xFFDF92A3),
+    onRose: Color(0xFF1C1416),
+    amberInk: Color(0xFFE0B879),
     controlActiveBg: Color(0xFFEAE4DC),
     controlActiveFg: Color(0xFF1E1C1A),
     glassFill: Color(0xE022201E),
@@ -421,6 +491,14 @@ class GalleryThemePack {
     onAccent: Color(0xFFFFFFFF),
     secondaryAccent: Color(0xFFC2C4CC),
     dangerColor: Color(0xFFA5404B),
+    onDanger: Color(0xFFFFFFFF),
+    successColor: Color(0xFF2B6241),
+    onSuccess: Color(0xFFFFFFFF),
+    warmGoldInk: Color(0xFF7D5925),
+    onWarmGold: Color(0xFFFFFFFF),
+    roseInk: Color(0xFF9C4256),
+    onRose: Color(0xFFFFFFFF),
+    amberInk: Color(0xFF845B1E),
     controlActiveBg: Color(0xFF2E3036),
     controlActiveFg: Color(0xFFF8F8FA),
     glassFill: Color(0xEBF3F3F5),
@@ -458,6 +536,14 @@ class GalleryThemePack {
     onAccent: Color(0xFF18181B),
     secondaryAccent: Color(0xFF74757C),
     dangerColor: Color(0xFFE88D98),
+    onDanger: Color(0xFF18181B),
+    successColor: Color(0xFF82BA94),
+    onSuccess: Color(0xFF151C17),
+    warmGoldInk: Color(0xFFD9B684),
+    onWarmGold: Color(0xFF1A1612),
+    roseInk: Color(0xFFDF92A3),
+    onRose: Color(0xFF1C1416),
+    amberInk: Color(0xFFE0B879),
     controlActiveBg: Color(0xFFECECEF),
     controlActiveFg: Color(0xFF18181B),
     glassFill: Color(0xE01F1F22),

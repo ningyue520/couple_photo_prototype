@@ -5,6 +5,7 @@ import '../models/album_model.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
+import '../utils/scoped_photo_visibility_notifier.dart';
 import 'spring_pressable.dart';
 
 /// 高定摄影画廊照片卡片：
@@ -31,8 +32,8 @@ class GalleryPhotoCard extends StatelessWidget {
     this.rippleColor,
     this.lightweight = false,
     this.suppressShadow = false,
-    this.imageAlignment = Alignment.center,
-  });
+    AlignmentGeometry? imageAlignment,
+  }) : _explicitImageAlignment = imageAlignment;
 
   final PhotoItem photo;
   final ImageProvider provider;
@@ -50,10 +51,14 @@ class GalleryPhotoCard extends StatelessWidget {
   final Color? rippleColor;
   final bool lightweight;
   final bool suppressShadow;
-  final AlignmentGeometry imageAlignment;
+  final AlignmentGeometry? _explicitImageAlignment;
+
+  AlignmentGeometry get imageAlignment =>
+      _explicitImageAlignment ?? photo.smartAlignment;
 
   @override
   Widget build(BuildContext context) {
+    final bool reduceMotion = AppMotion.reduceMotionOf(context);
     final bool hideShadow = suppressShadow ||
         lightweight ||
         theme.usesHardEditorialOutline ||
@@ -211,7 +216,9 @@ class GalleryPhotoCard extends StatelessWidget {
                 right: 8,
                 child: AnimatedScale(
                   scale: isSelected ? 1.0 : 0.9,
-                  duration: const Duration(milliseconds: 180),
+                  duration: reduceMotion
+                      ? Duration.zero
+                      : const Duration(milliseconds: 180),
                   curve: Curves.easeOutBack,
                   child: Container(
                     width: 24,
@@ -242,19 +249,36 @@ class GalleryPhotoCard extends StatelessWidget {
     );
 
     if (hiddenPhotoIdListenable != null) {
-      cardBody = ValueListenableBuilder<String?>(
-        valueListenable: hiddenPhotoIdListenable!,
-        builder: (context, hiddenId, child) {
-          return Visibility(
-            visible: hiddenId != photo.id,
-            maintainSize: true,
-            maintainAnimation: true,
-            maintainState: true,
-            child: child!,
-          );
-        },
-        child: cardBody,
-      );
+      final listenable = hiddenPhotoIdListenable!;
+      if (listenable is ScopedPhotoVisibilityNotifier) {
+        cardBody = ValueListenableBuilder<bool>(
+          valueListenable: listenable.listenableFor(photo.id),
+          builder: (context, isVisible, child) {
+            return Visibility(
+              visible: isVisible,
+              maintainSize: true,
+              maintainAnimation: true,
+              maintainState: true,
+              child: child!,
+            );
+          },
+          child: cardBody,
+        );
+      } else {
+        cardBody = ValueListenableBuilder<String?>(
+          valueListenable: listenable,
+          builder: (context, hiddenId, child) {
+            return Visibility(
+              visible: hiddenId != photo.id,
+              maintainSize: true,
+              maintainAnimation: true,
+              maintainState: true,
+              child: child!,
+            );
+          },
+          child: cardBody,
+        );
+      }
     }
 
     final String semanticDesc = selectionMode
@@ -268,7 +292,7 @@ class GalleryPhotoCard extends StatelessWidget {
         label: semanticDesc,
         child: AnimatedScale(
           scale: selectionMode && isSelected ? 0.94 : 1.0,
-          duration: AppMotion.quickSwitch,
+          duration: reduceMotion ? Duration.zero : AppMotion.quickSwitch,
           curve: AppMotion.switchCurve,
           child: GestureDetector(
             onLongPress: onLongPress,

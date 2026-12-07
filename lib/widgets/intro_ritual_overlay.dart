@@ -1,21 +1,27 @@
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 
 import '../theme/app_theme.dart';
 import '../theme/theme_typography.dart';
+import '../utils/couple_label_parser.dart';
+import 'optical_surface_card.dart';
 
 /// V7.0 随主题暖纸/暗房开场仪式（约 1.3s，轻点即刻进入画廊）：
-/// 极简双相框线缓缓合拢定格，端正宋体书名与双人副标柔和显影。
+/// 极简双相框线缓缓合拢定格，端正宋体书名与适配单/双人态的副标柔和显影。
 class IntroRitualOverlay extends StatefulWidget {
   const IntroRitualOverlay({
     super.key,
     required this.coupleLabel,
     required this.onFinished,
     this.theme,
+    this.isPaired = false,
   });
 
   final String coupleLabel;
   final VoidCallback onFinished;
   final AdaptivePhotoTheme? theme;
+  final bool isPaired;
 
   @override
   State<IntroRitualOverlay> createState() => _IntroRitualOverlayState();
@@ -94,167 +100,242 @@ class _IntroRitualOverlayState extends State<IntroRitualOverlay>
   Widget build(BuildContext context) {
     final activeTheme = widget.theme ?? AdaptivePhotoTheme.fallbackLight;
     final initials = _extractInitials(widget.coupleLabel);
+    final bool showDualChips = widget.isPaired;
+    final String soloMonogram = CoupleLabelParser.monogramOf(
+      CoupleLabelParser.soloNameOf(widget.coupleLabel),
+    );
+
+    final Size screenSize = MediaQuery.sizeOf(context);
+    final double h = screenSize.height;
+    final double w = screenSize.width;
+    final double safeMaxH = math.max(120.0, h - 28.0);
+    final double frameHeight = math.min(safeMaxH, math.min(h * 0.62, 292.0));
+    final double heightScale = (frameHeight / 292.0).clamp(0.55, 1.0);
+    final double frameWidth = math.min(
+      math.max(168.0, w - 36.0),
+      232.0 * heightScale,
+    );
+    final bool isCompact = frameHeight < 250.0;
+    final double glowDiameter = math.min(240.0, frameHeight * 0.96);
+    final double cardHorizontalPadding = isCompact ? 14.0 : 18.0;
+    final double cardVerticalPadding = isCompact ? 12.0 : 18.0;
+    final double textMaxWidth = math.max(
+      120.0,
+      frameWidth - cardHorizontalPadding * 2,
+    );
+
+    final Widget ambientHalo = Container(
+      width: glowDiameter,
+      height: glowDiameter,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        gradient: RadialGradient(
+          colors: <Color>[
+            activeTheme.accent.withValues(
+              alpha: activeTheme.isLight ? 0.14 : 0.22,
+            ),
+            activeTheme.secondaryAccent.withValues(
+              alpha: activeTheme.isLight ? 0.08 : 0.12,
+            ),
+            Colors.transparent,
+          ],
+        ),
+      ),
+    );
+
+    final Widget titleBlock = Column(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        Text(
+          '与你同框',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: ThemeTypography.titleStyle(
+            color: activeTheme.textPrimary,
+            fontSize: isCompact ? 22 : 26,
+            letterSpacing: isCompact ? 2.4 : 3.2,
+          ),
+        ),
+        SizedBox(height: isCompact ? 6 : 8),
+        Text(
+          showDualChips ? '只属于两个人的光影画册' : '珍藏此刻的光影画册',
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          textAlign: TextAlign.center,
+          style: ThemeTypography.metaStyle(
+            color: activeTheme.textSecondary,
+            fontSize: isCompact ? 11.5 : 12,
+            letterSpacing: 1.0,
+          ),
+        ),
+      ],
+    );
+
+    final Widget leftChip = _RitualChip(
+      label: initials.$1,
+      fill: activeTheme.paperFrameBg,
+      borderColor: activeTheme.accent,
+      textColor: activeTheme.accent,
+    );
+    final Widget rightChip = _RitualChip(
+      label: initials.$2,
+      fill: activeTheme.accent,
+      borderColor: activeTheme.paperFrameBg,
+      textColor: activeTheme.onAccent,
+    );
+    final Widget soloChip = _RitualChip(
+      label: soloMonogram,
+      fill: activeTheme.accent,
+      borderColor: activeTheme.paperFrameBg,
+      textColor: activeTheme.onAccent,
+    );
+
+    final Widget emblemAnimated = AnimatedBuilder(
+      animation: _controller,
+      child: showDualChips ? null : soloChip,
+      builder: (context, cachedSoloChip) {
+        final double mergeT = Curves.easeOutCubic.transform(
+          (_controller.value / 0.52).clamp(0.0, 1.0),
+        );
+        if (showDualChips) {
+          return Stack(
+            alignment: Alignment.center,
+            children: <Widget>[
+              Transform.translate(
+                offset: Offset(-11 - (1.0 - mergeT) * 18.0, 0),
+                child: leftChip,
+              ),
+              Transform.translate(
+                offset: Offset(11 + (1.0 - mergeT) * 18.0, 0),
+                child: rightChip,
+              ),
+            ],
+          );
+        }
+        return Center(
+          child: Transform.scale(
+            scale: 0.88 + 0.12 * mergeT,
+            child: cachedSoloChip,
+          ),
+        );
+      },
+    );
+
+    final Widget textAnimated = FadeTransition(
+      opacity: _textOpacityAnim,
+      child: AnimatedBuilder(
+        animation: _controller,
+        child: titleBlock,
+        builder: (context, cachedTitleBlock) {
+          final double textT = Curves.easeOutCubic.transform(
+            ((_controller.value - 0.14) / 0.44).clamp(0.0, 1.0),
+          );
+          return Transform.translate(
+            offset: Offset(0, (1.0 - textT) * 8.0),
+            child: cachedTitleBlock,
+          );
+        },
+      ),
+    );
+
+    final Widget staticCard = Container(
+      width: frameWidth,
+      height: frameHeight,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(activeTheme.cardRadius),
+        color: activeTheme.paperFrameBg.withValues(alpha: 0.92),
+        border: Border.all(
+          color: activeTheme.cardBorderColor,
+          width: 0.65,
+        ),
+        boxShadow: <BoxShadow>[
+          BoxShadow(
+            color: activeTheme.subtleShadowColor,
+            blurRadius: 28,
+            offset: const Offset(0, 12),
+          ),
+        ],
+      ),
+      child: OpticalRimOverlay(
+        theme: activeTheme,
+        borderRadius: activeTheme.cardRadius,
+        strokeWidth: 0.7,
+        child: Padding(
+          padding: EdgeInsets.symmetric(
+            horizontal: cardHorizontalPadding,
+            vertical: cardVerticalPadding,
+          ),
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: textMaxWidth),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: <Widget>[
+                  SizedBox(
+                    width: 96,
+                    height: 36,
+                    child: emblemAnimated,
+                  ),
+                  SizedBox(height: isCompact ? 12 : 18),
+                  textAnimated,
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
 
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: _finish,
-      child: FadeTransition(
-        opacity: _overallOpacityAnim,
-        child: AnimatedBuilder(
-          animation: _controller,
-          builder: (context, _) {
-            final t = _controller.value;
-            final mergeT =
-                Curves.easeOutCubic.transform((t / 0.52).clamp(0.0, 1.0));
-            final textT =
-                Curves.easeOutCubic.transform(((t - 0.14) / 0.44).clamp(0.0, 1.0));
-            final frameInset = (1.0 - mergeT) * 18.0;
-
-            return Container(
-              color: activeTheme.canvasBase,
-              alignment: Alignment.center,
+      child: MediaQuery.withClampedTextScaling(
+        maxScaleFactor: 1.25,
+        child: FadeTransition(
+          opacity: _overallOpacityAnim,
+          child: ColoredBox(
+            color: activeTheme.canvasBase,
+            child: Center(
               child: Stack(
                 alignment: Alignment.center,
                 children: <Widget>[
-                  Container(
-                    width: 240,
-                    height: 240,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      gradient: RadialGradient(
-                        colors: <Color>[
-                          activeTheme.accent.withValues(
-                            alpha: activeTheme.isLight ? 0.14 : 0.22,
-                          ),
-                          activeTheme.secondaryAccent.withValues(
-                            alpha: activeTheme.isLight ? 0.08 : 0.12,
-                          ),
-                          Colors.transparent,
-                        ],
-                      ),
-                    ),
-                  ),
-                  Transform.scale(
-                    scale: 0.94 + 0.06 * mergeT,
-                    child: Container(
-                      width: 232 + frameInset,
-                      height: 292 + frameInset,
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(activeTheme.cardRadius),
-                        color: activeTheme.paperFrameBg.withValues(alpha: 0.88),
-                        border: Border.all(
-                          color: activeTheme.accent.withValues(alpha: 0.34),
-                          width: 0.9,
-                        ),
-                        boxShadow: <BoxShadow>[
-                          BoxShadow(
-                            color: activeTheme.subtleShadowColor,
-                            blurRadius: 28,
-                            offset: const Offset(0, 12),
-                          ),
-                        ],
-                      ),
-                      padding: const EdgeInsets.all(14),
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(
-                            (activeTheme.photoRadius).clamp(6.0, 18.0),
-                          ),
-                          border: Border.all(
-                            color: activeTheme.cardBorderColor,
-                            width: 0.8,
-                          ),
-                        ),
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: <Widget>[
-                            SizedBox(
-                              width: 96,
-                              height: 36,
-                              child: Stack(
-                                alignment: Alignment.center,
-                                children: <Widget>[
-                                  Transform.translate(
-                                    offset: Offset(
-                                      -11 - (1.0 - mergeT) * 18.0,
-                                      0,
-                                    ),
-                                    child: _RitualChip(
-                                      label: initials.$1,
-                                      fill: activeTheme.paperFrameBg,
-                                      borderColor: activeTheme.accent,
-                                      textColor: activeTheme.accent,
-                                    ),
-                                  ),
-                                  Transform.translate(
-                                    offset: Offset(
-                                      11 + (1.0 - mergeT) * 18.0,
-                                      0,
-                                    ),
-                                    child: _RitualChip(
-                                      label: initials.$2,
-                                      fill: activeTheme.accent,
-                                      borderColor: activeTheme.paperFrameBg,
-                                      textColor: activeTheme.onAccent,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            const SizedBox(height: 18),
-                            FadeTransition(
-                              opacity: _textOpacityAnim,
-                              child: Transform.translate(
-                                offset: Offset(0, (1.0 - textT) * 8),
-                                child: Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: <Widget>[
-                                    Text(
-                                      '与你同框',
-                                      style: ThemeTypography.titleStyle(
-                                        color: activeTheme.textPrimary,
-                                        fontSize: 26,
-                                        letterSpacing: 3.2,
-                                      ),
-                                    ),
-                                    const SizedBox(height: 8),
-                                    Text(
-                                      '只属于两个人的光影画册',
-                                      textAlign: TextAlign.center,
-                                      style: ThemeTypography.metaStyle(
-                                        color: activeTheme.textSecondary,
-                                        fontSize: 12,
-                                        letterSpacing: 1.0,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
+                  RepaintBoundary(child: ambientHalo),
+                  RepaintBoundary(
+                    child: AnimatedBuilder(
+                      animation: _controller,
+                      child: staticCard,
+                      builder: (context, cachedCard) {
+                        final double mergeT = Curves.easeOutCubic.transform(
+                          (_controller.value / 0.52).clamp(0.0, 1.0),
+                        );
+                        final double cardScale = 1.04 - 0.04 * mergeT;
+                        return Transform.scale(
+                          scale: cardScale,
+                          child: cachedCard,
+                        );
+                      },
                     ),
                   ),
                 ],
               ),
-            );
-          },
+            ),
+          ),
         ),
       ),
     );
   }
 
   (String, String) _extractInitials(String label) {
-    final parts = label
-        .split('&')
-        .map((e) => e.trim())
-        .where((e) => e.isNotEmpty)
-        .toList();
-    if (parts.length >= 2) {
-      return (parts[0].characters.last, parts[1].characters.last);
-    }
-    return ('你', '我');
+    final parsed = CoupleLabelParser.parse(label);
+    return (
+      CoupleLabelParser.monogramOf(parsed.selfName),
+      CoupleLabelParser.monogramOf(
+        parsed.partnerName,
+        fallback: CoupleLabelParser.defaultPartnerName,
+      ),
+    );
   }
 }
 

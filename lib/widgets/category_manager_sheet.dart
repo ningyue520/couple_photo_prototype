@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 
 import '../services/album_library_store.dart';
@@ -23,7 +25,13 @@ Future<void> showCategoryManagerSheet(
     theme: theme,
     showDragHandle: false,
     contentPadding: EdgeInsets.zero,
-    maxHeightFactor: 0.95,
+    maxHeightFactor: 0.88,
+    presentation: GallerySheetPresentation.dialog,
+    themeListenable: libraryStore,
+    themeResolver: () => AdaptivePhotoTheme.fromGalleryTheme(
+      themeId: libraryStore.galleryTheme,
+      ambientTintEnabled: false,
+    ),
     builder: (sheetCtx) {
       return _CategoryManagerSheetBody(
         libraryStore: libraryStore,
@@ -199,378 +207,452 @@ class _CategoryManagerSheetBodyState extends State<_CategoryManagerSheetBody> {
           ambientTintEnabled: false,
         );
         final pack = currentTheme.pack;
-        final media = MediaQuery.of(context);
-        final bottomInset = media.viewInsets.bottom;
-        final double ceilingH =
-            (media.size.height * 0.82) > 220.0 ? (media.size.height * 0.82) : 220.0;
-        final double availableH =
-            (media.size.height - bottomInset - media.padding.top - 16)
-                .clamp(120.0, ceilingH);
-        final bool ultraCompact = availableH < 250.0;
-        final double vPad = ultraCompact ? 8.0 : 12.0;
+        final Size screenSize = MediaQuery.sizeOf(context);
+        final double topPadding = MediaQuery.paddingOf(context).top;
+        final bool isDesktopModal = GalleryModalSheetScope.isDesktopModalOf(
+          context,
+        );
+        // 桌面弹窗/侧抽屉外层宿主已消费并剥离 viewInsets.bottom，手机端底部抽屉由本组件负责抬升。
+        final double bottomInset = isDesktopModal
+            ? 0.0
+            : MediaQuery.viewInsetsOf(context).bottom;
+        final double ceilingH = math.max(220.0, screenSize.height * 0.82);
+        final double mediaAvailableH =
+            (screenSize.height - bottomInset - topPadding - 16)
+                .clamp(math.min(120.0, ceilingH), ceilingH);
 
         return Padding(
           padding: EdgeInsets.only(bottom: bottomInset),
-          child: ConstrainedBox(
-            constraints: BoxConstraints(maxHeight: availableH),
-            child: Container(
-              key: const Key('category_manager_sheet'),
-              padding: EdgeInsets.fromLTRB(18, vPad, 18, vPad + 2),
-              color: currentTheme.glassFillElevated,
-              child: Material(
-                type: MaterialType.transparency,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: <Widget>[
-                      Center(
-                        child: Container(
-                          width: 36,
-                          height: 3.5,
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(99),
-                            color: currentTheme.textSecondary.withValues(
-                              alpha: 0.34,
-                            ),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final double constrainedH = constraints.maxHeight.isFinite
+                  ? constraints.maxHeight
+                  : mediaAvailableH;
+              final double availableH = math.max(
+                0.0,
+                math.min(constrainedH, mediaAvailableH),
+              );
+              final bool ultraCompact = availableH < 260.0;
+              final bool tightKeyboard = availableH < 220.0;
+              final bool extremeTight = availableH < 176.0;
+              final double vPad = tightKeyboard
+                  ? 6.0
+                  : (ultraCompact ? 8.0 : (isDesktopModal ? 18.0 : 12.0));
+
+              Widget buildListArea() {
+                if (categories.isEmpty) {
+                  final Widget emptyCard = Container(
+                    key: const Key('category_manager_empty'),
+                    padding: EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: ultraCompact ? 12 : 22,
+                    ),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(16),
+                      color: currentTheme.paperFrameBg,
+                      border: Border.all(
+                        color: currentTheme.cardBorderColor,
+                        width: pack.cardBorderWidth,
+                      ),
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Icon(
+                          Icons.folder_open_rounded,
+                          size: ultraCompact ? 22 : 26,
+                          color: currentTheme.textSecondary,
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          '暂无自定义分类，所有相册都会展示在「全部」里',
+                          textAlign: TextAlign.center,
+                          style: ThemeTypography.metaStyle(
+                            color: currentTheme.textSecondary,
+                            fontSize: 12.5,
                           ),
                         ),
-                      ),
-                      SizedBox(height: ultraCompact ? 8 : 12),
-                      Row(
-                        children: <Widget>[
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              mainAxisSize: MainAxisSize.min,
-                              children: <Widget>[
-                                Text(
-                                  '管理分类',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: ThemeTypography.sectionHeadingStyle(
-                                    color: currentTheme.textPrimary,
-                                    fontSize: ultraCompact ? 16.0 : 17.5,
-                                  ),
-                                ),
-                                if (!ultraCompact) ...<Widget>[
-                                  const SizedBox(height: 2),
+                      ],
+                    ),
+                  );
+                  if (extremeTight) {
+                    return emptyCard;
+                  }
+                  return Flexible(
+                    child: SingleChildScrollView(
+                      physics: const BouncingScrollPhysics(),
+                      child: emptyCard,
+                    ),
+                  );
+                }
+
+                final double listH = extremeTight
+                    ? math.min(categories.length * 68.0, 148.0)
+                    : mathMinBoundedListHeight(
+                        availableH: availableH,
+                        itemCount: categories.length,
+                        ultraCompact: ultraCompact,
+                        tightKeyboard: tightKeyboard,
+                        hasError: _errorText != null,
+                      );
+
+                final Widget listBox = SizedBox(
+                  height: listH,
+                  child: ReorderableListView.builder(
+                    buildDefaultDragHandles: false,
+                    physics: const BouncingScrollPhysics(),
+                    itemCount: categories.length,
+                    onReorderItem: (oldIndex, newIndex) {
+                      V3HapticsBridge.trigger('light_tap');
+                      final adjusted = newIndex > oldIndex
+                          ? newIndex + 1
+                          : newIndex;
+                      store.reorderCategories(oldIndex, adjusted);
+                    },
+                    proxyDecorator: (child, index, animation) {
+                      return Material(
+                        type: MaterialType.transparency,
+                        child: child,
+                      );
+                    },
+                    itemBuilder: (context, index) {
+                      final cat = categories[index];
+                      final count = store.albumsForCategory(cat).length;
+                      return Container(
+                        key: ValueKey<String>('cat_mgr_row_$cat'),
+                        margin: const EdgeInsets.only(bottom: 8),
+                        padding: const EdgeInsets.fromLTRB(14, 6, 6, 6),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(15),
+                          color: currentTheme.paperFrameBg,
+                          border: Border.all(
+                            color: currentTheme.cardBorderColor,
+                            width: pack.cardBorderWidth,
+                          ),
+                        ),
+                        child: Row(
+                          children: <Widget>[
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
                                   Text(
-                                    '自由增删、重命名或拖动排序，删除分类不会删相册',
-                                    maxLines: 2,
+                                    cat,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: ThemeTypography.bodyStyle(
+                                      color: currentTheme.textPrimary,
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w500,
+                                    ),
+                                  ),
+                                  Text(
+                                    '$count 本相册',
+                                    maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: ThemeTypography.metaStyle(
                                       color: currentTheme.textSecondary,
-                                      fontSize: 11.2,
+                                      fontSize: 11,
                                     ),
                                   ),
                                 ],
-                              ],
+                              ),
                             ),
-                          ),
-                          const SizedBox(width: 8),
-                          Semantics(
-                            button: true,
-                            label: '关闭管理分类',
-                            child: SpringPressable(
-                              key: const Key('category_manager_close_btn'),
-                              onTap: () => Navigator.of(context).pop(),
-                              borderRadius: pack.controlPillRadius,
-                              rippleColor: currentTheme.accent,
-                              child: Container(
-                                width: 32,
-                                height: 32,
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(
-                                    pack.controlPillRadius,
+                            IconButton(
+                              key: Key('category_rename_$cat'),
+                              tooltip: '重命名 $cat',
+                              constraints: const BoxConstraints(
+                                minWidth: 44,
+                                minHeight: 44,
+                              ),
+                              padding: EdgeInsets.zero,
+                              onPressed: () =>
+                                  _handleRename(cat, currentTheme),
+                              icon: Icon(
+                                Icons.edit_outlined,
+                                size: 18,
+                                color: currentTheme.textSecondary,
+                              ),
+                            ),
+                            IconButton(
+                              key: Key('category_delete_$cat'),
+                              tooltip: '删除 $cat',
+                              constraints: const BoxConstraints(
+                                minWidth: 44,
+                                minHeight: 44,
+                              ),
+                              padding: EdgeInsets.zero,
+                              onPressed: () => _handleDelete(
+                                cat,
+                                count,
+                                currentTheme,
+                              ),
+                              icon: Icon(
+                                Icons.delete_outline_rounded,
+                                size: 18,
+                                color: currentTheme.dangerColor,
+                              ),
+                            ),
+                            ReorderableDragStartListener(
+                              key: Key('category_drag_$cat'),
+                              index: index,
+                              child: SizedBox(
+                                width: 44,
+                                height: 44,
+                                child: Center(
+                                  child: Icon(
+                                    Icons.drag_handle_rounded,
+                                    size: 20,
+                                    color: currentTheme.textSecondary,
                                   ),
-                                  color: currentTheme.paperFrameBg,
-                                  border: Border.all(
-                                    color: currentTheme.cardBorderColor,
-                                    width: pack.cardBorderWidth,
-                                  ),
-                                ),
-                                child: Icon(
-                                  Icons.close_rounded,
-                                  size: 16,
-                                  color: currentTheme.textSecondary,
                                 ),
                               ),
                             ),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
+                );
+                return extremeTight ? listBox : Flexible(child: listBox);
+              }
+
+              final List<Widget> columnChildren = <Widget>[
+                if (!isDesktopModal && !tightKeyboard) ...<Widget>[
+                  Center(
+                    child: Container(
+                      width: 36,
+                      height: 3.5,
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(99),
+                        color: currentTheme.textSecondary.withValues(
+                          alpha: 0.34,
+                        ),
+                      ),
+                    ),
+                  ),
+                  SizedBox(height: ultraCompact ? 6 : 12),
+                ],
+                Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Text(
+                            '管理分类',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ThemeTypography.sectionHeadingStyle(
+                              color: currentTheme.textPrimary,
+                              fontSize: ultraCompact ? 16.0 : 17.5,
+                            ),
                           ),
+                          if (!ultraCompact) ...<Widget>[
+                            const SizedBox(height: 2),
+                            Text(
+                              '自由增删、重命名或拖动排序，删除分类不会删相册',
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: ThemeTypography.metaStyle(
+                                color: currentTheme.textSecondary,
+                                fontSize: 11.2,
+                              ),
+                            ),
+                          ],
                         ],
                       ),
-                      SizedBox(height: ultraCompact ? 8 : 14),
-                      // 顶部新增输入行
-                      Row(
-                        children: <Widget>[
-                          Expanded(
-                            child: TextField(
-                              key: const Key('category_add_input'),
-                              controller: _addCtrl,
-                              textInputAction: TextInputAction.done,
-                              onSubmitted: (_) => _submitNewCategory(),
-                              onChanged: (_) {
-                                if (_errorText != null) {
-                                  setState(() => _errorText = null);
-                                }
-                              },
-                              style: ThemeTypography.bodyStyle(
-                                color: currentTheme.textPrimary,
-                                fontSize: 14,
-                              ),
-                              cursorColor: currentTheme.accent,
-                              decoration: InputDecoration(
-                                isDense: true,
-                                filled: true,
-                                fillColor: currentTheme.surfaceSecondary
-                                    .withValues(alpha: 0.72),
-                                hintText: '输入新分类名称…',
-                                hintStyle: ThemeTypography.metaStyle(
-                                  color: currentTheme.textSecondary,
-                                  fontSize: 13,
-                                ),
-                                contentPadding: EdgeInsets.symmetric(
-                                  horizontal: 14,
-                                  vertical: ultraCompact ? 8 : 10,
-                                ),
-                                border: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(14),
-                                  borderSide: BorderSide(
-                                    color: currentTheme.cardBorderColor,
-                                    width: pack.cardBorderWidth,
-                                  ),
-                                ),
-                                enabledBorder: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(14),
-                                  borderSide: BorderSide(
-                                    color: currentTheme.cardBorderColor,
-                                    width: pack.cardBorderWidth,
-                                  ),
-                                ),
-                                focusedBorder: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(14),
-                                  borderSide: BorderSide(
-                                    color: currentTheme.accent,
-                                    width: 1.0,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          SpringPressable(
-                            key: const Key('category_add_submit'),
-                            onTap: _submitNewCategory,
-                            borderRadius: pack.controlPillRadius,
-                            rippleColor: currentTheme.accent,
+                    ),
+                    const SizedBox(width: 4),
+                    Semantics(
+                      button: true,
+                      excludeSemantics: true,
+                      label: '关闭管理分类',
+                      child: SpringPressable(
+                        key: const Key('category_manager_close_btn'),
+                        onTap: () {
+                          if (ModalRoute.of(context)?.isCurrent != true) return;
+                          Navigator.of(context).pop();
+                        },
+                        borderRadius: pack.controlPillRadius,
+                        rippleColor: currentTheme.accent,
+                        child: SizedBox(
+                          width: 44,
+                          height: 44,
+                          child: Center(
                             child: Container(
-                              padding: EdgeInsets.symmetric(
-                                horizontal: 16,
-                                vertical: ultraCompact ? 8 : 10,
-                              ),
+                              width: 32,
+                              height: 32,
                               decoration: BoxDecoration(
                                 borderRadius: BorderRadius.circular(
                                   pack.controlPillRadius,
                                 ),
-                                color: currentTheme.controlActiveBg,
-                              ),
-                              child: Text(
-                                '添加',
-                                style: ThemeTypography.metaStyle(
-                                  color: currentTheme.controlActiveFg,
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w500,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                      if (_errorText != null) ...<Widget>[
-                        const SizedBox(height: 6),
-                        Text(
-                          _errorText!,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: ThemeTypography.metaStyle(
-                            color: currentTheme.dangerColor,
-                            fontSize: 11.5,
-                          ),
-                        ),
-                      ],
-                      SizedBox(height: ultraCompact ? 8 : 12),
-                      if (categories.isEmpty)
-                        Flexible(
-                          child: SingleChildScrollView(
-                            physics: const BouncingScrollPhysics(),
-                            child: Container(
-                              key: const Key('category_manager_empty'),
-                              padding: EdgeInsets.symmetric(
-                                horizontal: 16,
-                                vertical: ultraCompact ? 14 : 22,
-                              ),
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(16),
                                 color: currentTheme.paperFrameBg,
                                 border: Border.all(
                                   color: currentTheme.cardBorderColor,
                                   width: pack.cardBorderWidth,
                                 ),
                               ),
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: <Widget>[
-                                  Icon(
-                                    Icons.folder_open_rounded,
-                                    size: ultraCompact ? 22 : 26,
-                                    color: currentTheme.textSecondary,
-                                  ),
-                                  const SizedBox(height: 8),
-                                  Text(
-                                    '暂无自定义分类，所有相册都会展示在「全部」里',
-                                    textAlign: TextAlign.center,
-                                    style: ThemeTypography.metaStyle(
-                                      color: currentTheme.textSecondary,
-                                      fontSize: 12.5,
-                                    ),
-                                  ),
-                                ],
+                              child: Icon(
+                                Icons.close_rounded,
+                                size: 16,
+                                color: currentTheme.textSecondary,
                               ),
                             ),
                           ),
-                        )
-                      else
-                        Flexible(
-                          child: SizedBox(
-                            height: mathMinBoundedListHeight(
-                              availableH: availableH,
-                              itemCount: categories.length,
-                              ultraCompact: ultraCompact,
-                              hasError: _errorText != null,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                SizedBox(height: tightKeyboard ? 4 : (ultraCompact ? 8 : 14)),
+                // 顶部新增输入行
+                Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: TextField(
+                        key: const Key('category_add_input'),
+                        controller: _addCtrl,
+                        textInputAction: TextInputAction.done,
+                        onSubmitted: (_) => _submitNewCategory(),
+                        onChanged: (_) {
+                          if (_errorText != null) {
+                            setState(() => _errorText = null);
+                          }
+                        },
+                        style: ThemeTypography.bodyStyle(
+                          color: currentTheme.textPrimary,
+                          fontSize: 14,
+                        ),
+                        cursorColor: currentTheme.accent,
+                        decoration: InputDecoration(
+                          isDense: true,
+                          filled: true,
+                          fillColor: currentTheme.surfaceSecondary.withValues(
+                            alpha: 0.72,
+                          ),
+                          hintText: '输入新分类名称…',
+                          hintStyle: ThemeTypography.metaStyle(
+                            color: currentTheme.textSecondary,
+                            fontSize: 13,
+                          ),
+                          contentPadding: EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: ultraCompact ? 8 : 10,
+                          ),
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(14),
+                            borderSide: BorderSide(
+                              color: currentTheme.cardBorderColor,
+                              width: pack.cardBorderWidth,
                             ),
-                            child: ReorderableListView.builder(
-                              buildDefaultDragHandles: false,
-                              physics: const BouncingScrollPhysics(),
-                              itemCount: categories.length,
-                              onReorderItem: (oldIndex, newIndex) {
-                                V3HapticsBridge.trigger('light_tap');
-                                final adjusted = newIndex > oldIndex
-                                    ? newIndex + 1
-                                    : newIndex;
-                                store.reorderCategories(oldIndex, adjusted);
-                              },
-                              proxyDecorator: (child, index, animation) {
-                                return Material(
-                                  type: MaterialType.transparency,
-                                  child: child,
-                                );
-                              },
-                              itemBuilder: (context, index) {
-                                final cat = categories[index];
-                                final count =
-                                    store.albumsForCategory(cat).length;
-                                return Container(
-                                  key: ValueKey<String>('cat_mgr_row_$cat'),
-                                  margin: const EdgeInsets.only(bottom: 8),
-                                  padding: const EdgeInsets.fromLTRB(
-                                    14,
-                                    9,
-                                    8,
-                                    9,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    borderRadius: BorderRadius.circular(15),
-                                    color: currentTheme.paperFrameBg,
-                                    border: Border.all(
-                                      color: currentTheme.cardBorderColor,
-                                      width: pack.cardBorderWidth,
-                                    ),
-                                  ),
-                                  child: Row(
-                                    children: <Widget>[
-                                      Expanded(
-                                        child: Column(
-                                          crossAxisAlignment:
-                                              CrossAxisAlignment.start,
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: <Widget>[
-                                            Text(
-                                              cat,
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: ThemeTypography.bodyStyle(
-                                                color: currentTheme.textPrimary,
-                                                fontSize: 14,
-                                                fontWeight: FontWeight.w500,
-                                              ),
-                                            ),
-                                            Text(
-                                              '$count 本相册',
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: ThemeTypography.metaStyle(
-                                                color:
-                                                    currentTheme.textSecondary,
-                                                fontSize: 11,
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                      IconButton(
-                                        key: Key('category_rename_$cat'),
-                                        tooltip: '重命名 $cat',
-                                        visualDensity: VisualDensity.compact,
-                                        onPressed: () =>
-                                            _handleRename(cat, currentTheme),
-                                        icon: Icon(
-                                          Icons.edit_outlined,
-                                          size: 18,
-                                          color: currentTheme.textSecondary,
-                                        ),
-                                      ),
-                                      IconButton(
-                                        key: Key('category_delete_$cat'),
-                                        tooltip: '删除 $cat',
-                                        visualDensity: VisualDensity.compact,
-                                        onPressed: () => _handleDelete(
-                                          cat,
-                                          count,
-                                          currentTheme,
-                                        ),
-                                        icon: Icon(
-                                          Icons.delete_outline_rounded,
-                                          size: 18,
-                                          color: currentTheme.dangerColor,
-                                        ),
-                                      ),
-                                      ReorderableDragStartListener(
-                                        key: Key('category_drag_$cat'),
-                                        index: index,
-                                        child: Padding(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 6,
-                                            vertical: 6,
-                                          ),
-                                          child: Icon(
-                                            Icons.drag_handle_rounded,
-                                            size: 20,
-                                            color: currentTheme.textSecondary,
-                                          ),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                );
-                              },
+                          ),
+                          enabledBorder: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(14),
+                            borderSide: BorderSide(
+                              color: currentTheme.cardBorderColor,
+                              width: pack.cardBorderWidth,
+                            ),
+                          ),
+                          focusedBorder: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(14),
+                            borderSide: BorderSide(
+                              color: currentTheme.accent,
+                              width: 1.0,
                             ),
                           ),
                         ),
-                    ],
-                  ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Semantics(
+                      button: true,
+                      excludeSemantics: true,
+                      label: '添加分类',
+                      child: SpringPressable(
+                        key: const Key('category_add_submit'),
+                        onTap: _submitNewCategory,
+                        borderRadius: pack.controlPillRadius,
+                        rippleColor: currentTheme.accent,
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(
+                            minHeight: tightKeyboard ? 40 : 44,
+                          ),
+                          child: Container(
+                            alignment: Alignment.center,
+                            padding: EdgeInsets.symmetric(
+                              horizontal: 16,
+                              vertical: ultraCompact ? 8 : 10,
+                            ),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(
+                                pack.controlPillRadius,
+                              ),
+                              color: currentTheme.controlActiveBg,
+                            ),
+                            child: Text(
+                              '添加',
+                              style: ThemeTypography.metaStyle(
+                                color: currentTheme.controlActiveFg,
+                                fontSize: 13,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
-              ),
-            ),
+                if (_errorText != null) ...<Widget>[
+                  SizedBox(height: tightKeyboard ? 3 : 6),
+                  Text(
+                    _errorText!,
+                    maxLines: tightKeyboard ? 1 : 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.metaStyle(
+                      color: currentTheme.dangerColor,
+                      fontSize: 11.5,
+                    ),
+                  ),
+                ],
+                SizedBox(height: tightKeyboard ? 4 : (ultraCompact ? 8 : 12)),
+                buildListArea(),
+              ];
+
+              final Widget innerColumn = Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: columnChildren,
+              );
+
+              final Widget body = Container(
+                key: const Key('category_manager_sheet'),
+                padding: EdgeInsets.fromLTRB(
+                  isDesktopModal ? 20 : 18,
+                  vPad,
+                  isDesktopModal ? 20 : 18,
+                  vPad + 2,
+                ),
+                child: Material(
+                  type: MaterialType.transparency,
+                  child: extremeTight
+                      ? SingleChildScrollView(
+                          physics: const BouncingScrollPhysics(),
+                          child: innerColumn,
+                        )
+                      : innerColumn,
+                ),
+              );
+
+              return ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: availableH),
+                child: body,
+              );
+            },
+          ),
         );
       },
     );
@@ -580,13 +662,15 @@ class _CategoryManagerSheetBodyState extends State<_CategoryManagerSheetBody> {
     required double availableH,
     required int itemCount,
     required bool ultraCompact,
+    required bool tightKeyboard,
     required bool hasError,
   }) {
     final double headerAllowance =
-        (ultraCompact ? 112.0 : 158.0) + (hasError ? 24.0 : 0.0);
+        (tightKeyboard ? 116.0 : (ultraCompact ? 132.0 : 172.0)) +
+        (hasError ? 24.0 : 0.0);
     final double maxList =
-        (availableH - headerAllowance).clamp(48.0, availableH);
+        (availableH - headerAllowance).clamp(0.0, availableH);
     final double estimatedNeeded = itemCount * 68.0;
-    return estimatedNeeded < maxList ? estimatedNeeded : maxList;
+    return math.min(estimatedNeeded, maxList);
   }
 }

@@ -10,12 +10,16 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- V11 双人实时共管按需网络权限：单人未配对态网络引擎物理休眠 0 外联；配对后全链路 E2EE 零知识加密，暗室永不离机 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
-    <!-- 离线隐私红线：显式移除任何依赖可能传递注入的网络与前台服务权限 -->
-    <uses-permission android:name="android.permission.INTERNET" tools:node="remove" />
-    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" tools:node="remove" />
+    <!-- 严格禁止任何依赖传递注入前台服务权限与广告追踪 ID 权限 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" tools:node="remove" />
+    <uses-permission android:name="com.google.android.gms.permission.AD_ID" tools:node="remove" />
 
     <application
         android:label="与你同框"
@@ -70,9 +74,13 @@
                 <data android:pathPattern=".*\\.withyou-album" />
                 <data android:pathPattern=".*\\..*\\.withyou-album" />
                 <data android:pathPattern=".*\\..*\\..*\\.withyou-album" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\.withyou-album" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\..*\\.withyou-album" />
                 <data android:pathPattern=".*\\.withyou-capsule" />
                 <data android:pathPattern=".*\\..*\\.withyou-capsule" />
                 <data android:pathPattern=".*\\..*\\..*\\.withyou-capsule" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\.withyou-capsule" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\..*\\.withyou-capsule" />
             </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
@@ -85,9 +93,13 @@
                 <data android:pathPattern=".*\\.withyou-album" />
                 <data android:pathPattern=".*\\..*\\.withyou-album" />
                 <data android:pathPattern=".*\\..*\\..*\\.withyou-album" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\.withyou-album" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\..*\\.withyou-album" />
                 <data android:pathPattern=".*\\.withyou-capsule" />
                 <data android:pathPattern=".*\\..*\\.withyou-capsule" />
                 <data android:pathPattern=".*\\..*\\..*\\.withyou-capsule" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\.withyou-capsule" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\..*\\.withyou-capsule" />
             </intent-filter>
         </activity>
         <meta-data

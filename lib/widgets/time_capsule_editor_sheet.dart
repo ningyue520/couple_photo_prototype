@@ -48,7 +48,13 @@ Future<TimeCapsuleEntry?> showTimeCapsuleEditorSheet(
     theme: theme,
     showDragHandle: false,
     contentPadding: EdgeInsets.zero,
-    maxHeightFactor: 0.94,
+    maxHeightFactor: 0.90,
+    presentation: GallerySheetPresentation.dialog,
+    themeListenable: libraryStore,
+    themeResolver: () => AdaptivePhotoTheme.fromGalleryTheme(
+      themeId: libraryStore.effectiveGalleryTheme(),
+      ambientTintEnabled: libraryStore.ambientTintEnabled,
+    ),
     builder: (sheetCtx) => _TimeCapsuleEditorSheetBody(
       hostContext: context,
       theme: theme,
@@ -205,6 +211,7 @@ class _TimeCapsuleEditorSheetBodyState
   late final TextEditingController _passphraseCtrl;
   late final AnimationController _sealCtrl;
   late final AnimationController _sealBloomCtrl;
+  late final Listenable _sealAnimation;
   late final List<_PressDustParticle> _pressDust;
 
   late DateTime _unlockDateTime;
@@ -245,6 +252,10 @@ class _TimeCapsuleEditorSheetBodyState
       vsync: this,
       duration: _sealSettleBloomDuration,
     );
+    _sealAnimation = Listenable.merge(<Listenable>[
+      _sealCtrl,
+      _sealBloomCtrl,
+    ]);
 
     final rng = math.Random(1314520);
     _pressDust = List<_PressDustParticle>.generate(16, (i) {
@@ -435,7 +446,9 @@ class _TimeCapsuleEditorSheetBodyState
       }
 
       if (!mounted) return;
-      Navigator.of(context).pop(entry);
+      if (ModalRoute.of(context)?.isCurrent == true) {
+        Navigator.of(context).pop(entry);
+      }
     } catch (_) {
       _sealedDone = false;
       _sealCtrl.reset();
@@ -532,7 +545,8 @@ class _TimeCapsuleEditorSheetBodyState
       theme: widget.theme,
       showDragHandle: false,
       contentPadding: EdgeInsets.zero,
-      maxHeightFactor: 0.90,
+      maxHeightFactor: 0.88,
+      presentation: GallerySheetPresentation.dialog,
       builder: (sheetCtx) => _UnifiedMechanicalDateTimeWheelSheet(
         theme: widget.theme,
         initialDateTime: _unlockDateTime,
@@ -557,15 +571,22 @@ class _TimeCapsuleEditorSheetBodyState
 
   @override
   Widget build(BuildContext context) {
-    final theme = widget.theme;
-    final media = MediaQuery.of(context);
-    final screenWidth = media.size.width;
-    final dpr = media.devicePixelRatio;
-    final compact = screenWidth <= 345;
-    final textScale = media.textScaler.scale(1.0);
-    final bottomSafe = math.max(media.viewInsets.bottom, media.padding.bottom);
-    final maxH = (media.size.height - media.padding.top - bottomSafe - 20)
-        .clamp(320.0, media.size.height * 0.92);
+    final theme = GalleryModalSheetScope.themeOf(context) ?? widget.theme;
+    final Size screenSize = MediaQuery.sizeOf(context);
+    final double screenWidth = screenSize.width;
+    final double dpr = MediaQuery.devicePixelRatioOf(context);
+    final double topPadding = MediaQuery.paddingOf(context).top;
+    final bool isDesktopModal = GalleryModalSheetScope.isDesktopModalOf(
+      context,
+    );
+    final double bottomInset = isDesktopModal
+        ? 0.0
+        : MediaQuery.viewInsetsOf(context).bottom;
+    final compact = !isDesktopModal && screenWidth <= 345;
+    final textScale = MediaQuery.textScalerOf(context).scale(1.0);
+    final double upperH = math.max(160.0, screenSize.height * 0.92);
+    final double maxH = (screenSize.height - topPadding - bottomInset - 20)
+        .clamp(math.min(320.0, upperH), upperH);
     final reduceMotion = AppMotion.reduceMotionOf(context);
     final now = DateTime.now();
     final upcomingAnniversaries = widget.libraryStore
@@ -574,88 +595,100 @@ class _TimeCapsuleEditorSheetBodyState
         .toList(growable: false);
     final publicPhotos = _publicPhotos();
 
-    return Padding(
-      padding: EdgeInsets.fromLTRB(10, 0, 10, bottomSafe + 10),
-      child: ConstrainedBox(
-        constraints: BoxConstraints(maxHeight: maxH),
-        child: Container(
-          key: const Key('time_capsule_editor_sheet'),
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
-          decoration: BoxDecoration(
-            color: theme.paperFrameBg,
-            borderRadius: BorderRadius.circular(24),
-            border: Border.all(
-              color: theme.cardBorderColor,
-              width: theme.cardBorderWidth,
-            ),
-          ),
-          child: Material(
-            type: MaterialType.transparency,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
+    // 宿主 GalleryModalSheet（手机端与平板弹窗）已提供顶圆角、边框、受光边与 SafeArea，严禁手机端二次套娃。
+    final Widget editorContainer = Container(
+      key: const Key('time_capsule_editor_sheet'),
+      padding: isDesktopModal
+          ? const EdgeInsets.fromLTRB(22, 18, 22, 18)
+          : const EdgeInsets.fromLTRB(16, 10, 16, 14),
+      child: Material(
+        type: MaterialType.transparency,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            if (!isDesktopModal) ...<Widget>[
+              Center(
+                child: Container(
+                  width: 34,
+                  height: 3.2,
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(99),
+                    color: theme.textSecondary.withValues(alpha: 0.30),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+            ],
+            Row(
               children: <Widget>[
-                Center(
-                  child: Container(
-                    width: 34,
-                    height: 3.2,
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(99),
-                      color: theme.textSecondary.withValues(alpha: 0.30),
+                WaxSealMedallionWidget(style: _sealStyle, size: 30),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        '封存一封时光胶囊信',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: ThemeTypography.sectionHeadingStyle(
+                          color: theme.textPrimary,
+                          fontSize: 15.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      Text(
+                        '到期自动浮现火漆信封 · 100% 本机离线珍藏',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: ThemeTypography.metaStyle(
+                          color: theme.textSecondary,
+                          fontSize: 11,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Semantics(
+                  button: true,
+                  enabled: !_submitting,
+                  excludeSemantics: true,
+                  label: '关闭时光胶囊编辑器',
+                  child: SpringPressable(
+                    onTap: _submitting
+                        ? null
+                        : () {
+                            if (ModalRoute.of(context)?.isCurrent != true) {
+                              return;
+                            }
+                            Navigator.of(context).pop();
+                          },
+                    borderRadius: 999,
+                    rippleColor: theme.accent,
+                    child: SizedBox(
+                      width: 44,
+                      height: 44,
+                      child: Center(
+                        child: Container(
+                          width: 28,
+                          height: 28,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: theme.surfaceSecondary,
+                          ),
+                          child: Icon(
+                            Icons.close_rounded,
+                            size: 16,
+                            color: theme.textSecondary,
+                          ),
+                        ),
+                      ),
                     ),
                   ),
                 ),
-                const SizedBox(height: 10),
-                Row(
-                  children: <Widget>[
-                    WaxSealMedallionWidget(style: _sealStyle, size: 30),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: <Widget>[
-                          Text(
-                            '封存一封时光胶囊信',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: ThemeTypography.sectionHeadingStyle(
-                              color: theme.textPrimary,
-                              fontSize: 15.5,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          Text(
-                            '到期自动浮现火漆信封 · 100% 本机离线珍藏',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: ThemeTypography.metaStyle(
-                              color: theme.textSecondary,
-                              fontSize: 11,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    SpringPressable(
-                      onTap: () => Navigator.of(context).pop(),
-                      borderRadius: 999,
-                      rippleColor: theme.accent,
-                      child: Container(
-                        width: 28,
-                        height: 28,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: theme.surfaceSecondary,
-                        ),
-                        child: Icon(
-                          Icons.close_rounded,
-                          size: 16,
-                          color: theme.textSecondary,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
+              ],
+            ),
                 const SizedBox(height: 12),
 
                 // 中央内容区 + 实体铜印压蜡舞台叠加层（IgnorePointer 绝不遮挡底部手指按压区域）
@@ -1213,10 +1246,7 @@ class _TimeCapsuleEditorSheetBodyState
                       // 核心高光：长按期间柔和浮现「实体铜印压蜡舞台」（IgnorePointer 不抢手势、不挡按钮）
                       if (!reduceMotion)
                         AnimatedBuilder(
-                          animation: Listenable.merge(<Listenable>[
-                            _sealCtrl,
-                            _sealBloomCtrl,
-                          ]),
+                          animation: _sealAnimation,
                           builder: (context, _) {
                             final p = _sealCtrl.value;
                             final bloom = _sealBloomCtrl.value;
@@ -1250,10 +1280,7 @@ class _TimeCapsuleEditorSheetBodyState
                   onTapUp: (_) => _onHoldCancel(),
                   onTapCancel: _onHoldCancel,
                   child: AnimatedBuilder(
-                    animation: Listenable.merge(<Listenable>[
-                      _sealCtrl,
-                      _sealBloomCtrl,
-                    ]),
+                    animation: _sealAnimation,
                     builder: (context, _) {
                       final p = _sealCtrl.value.clamp(0.0, 1.0);
                       final scale = reduceMotion
@@ -1354,7 +1381,17 @@ class _TimeCapsuleEditorSheetBodyState
               ],
             ),
           ),
-        ),
+        );
+
+    if (isDesktopModal) {
+      return editorContainer;
+    }
+
+    return Padding(
+      padding: EdgeInsets.only(bottom: bottomInset),
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: maxH),
+        child: editorContainer,
       ),
     );
   }
@@ -1576,112 +1613,113 @@ class _UnifiedMechanicalDateTimeWheelSheetState
       return;
     }
     unawaited(HapticsService.instance.trigger(HapticCue.lightTap));
+    if (ModalRoute.of(context)?.isCurrent != true) return;
     Navigator.of(context).pop(candidate);
   }
 
   @override
   Widget build(BuildContext context) {
-    final theme = widget.theme;
-    final compact = MediaQuery.sizeOf(context).width <= 345;
+    final theme = GalleryModalSheetScope.themeOf(context) ?? widget.theme;
+    final bool isDesktopModal = GalleryModalSheetScope.isDesktopModalOf(
+      context,
+    );
+    final compact = !isDesktopModal && MediaQuery.sizeOf(context).width <= 345;
     final daysCount = _daysInMonth(_year, _month);
     final preview =
         '${_year.toString().padLeft(4, '0')}.${_month.toString().padLeft(2, '0')}.${_day.toString().padLeft(2, '0')} · '
         '${_hour.toString().padLeft(2, '0')}:${_minute.toString().padLeft(2, '0')}';
 
-    return SafeArea(
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
-        child: Container(
-          key: const Key('capsule_wheel_datetime_sheet'),
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
-          decoration: BoxDecoration(
-            color: theme.paperFrameBg,
-            borderRadius: BorderRadius.circular(24),
-            border: Border.all(
-              color: theme.cardBorderColor,
-              width: 0.6,
-            ),
-          ),
-          child: Material(
-            type: MaterialType.transparency,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
+    // 宿主 GalleryModalSheet 已提供外框、圆角、描边与 SafeArea，严禁手机端二次套娃。
+    final Widget wheelContainer = Container(
+      key: const Key('capsule_wheel_datetime_sheet'),
+      padding: isDesktopModal
+          ? const EdgeInsets.fromLTRB(20, 16, 20, 20)
+          : const EdgeInsets.fromLTRB(16, 10, 16, 14),
+      child: Material(
+        type: MaterialType.transparency,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            if (!isDesktopModal) ...<Widget>[
+              Center(
+                child: Container(
+                  width: 34,
+                  height: 3.2,
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(99),
+                    color: theme.textSecondary.withValues(alpha: 0.28),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+            ],
+            Row(
               children: <Widget>[
-                Center(
-                  child: Container(
-                    width: 34,
-                    height: 3.2,
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(99),
-                      color: theme.textSecondary.withValues(alpha: 0.28),
+                TextButton(
+                  onPressed: () {
+                    if (ModalRoute.of(context)?.isCurrent != true) return;
+                    Navigator.of(context).pop();
+                  },
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(44, 44),
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                  ),
+                  child: Text(
+                    '取消',
+                    style: ThemeTypography.metaStyle(
+                      color: theme.textSecondary,
+                      fontSize: 13,
                     ),
                   ),
                 ),
-                const SizedBox(height: 10),
-                Row(
-                  children: <Widget>[
-                    TextButton(
-                      onPressed: () => Navigator.of(context).pop(),
-                      style: TextButton.styleFrom(
-                        minimumSize: const Size(44, 34),
-                        padding: const EdgeInsets.symmetric(horizontal: 6),
-                      ),
-                      child: Text(
-                        '取消',
-                        style: ThemeTypography.metaStyle(
-                          color: theme.textSecondary,
-                          fontSize: 13,
-                        ),
-                      ),
-                    ),
-                    Expanded(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          Text(
-                            '选择解封时间',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: ThemeTypography.sectionHeadingStyle(
-                              color: theme.textPrimary,
-                              fontSize: 14.5,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          const SizedBox(height: 1),
-                          Text(
-                            preview,
-                            key: const Key('capsule_wheel_preview_label'),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: ThemeTypography.monoMetaStyle(
-                              color: theme.accent,
-                              fontSize: 11.4,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    TextButton(
-                      key: const Key('capsule_wheel_confirm_btn'),
-                      onPressed: _confirm,
-                      style: TextButton.styleFrom(
-                        minimumSize: const Size(44, 34),
-                        padding: const EdgeInsets.symmetric(horizontal: 6),
-                      ),
-                      child: Text(
-                        '确定',
-                        style: ThemeTypography.metaStyle(
-                          color: theme.accent,
-                          fontSize: 13.2,
+                Expanded(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Text(
+                        '选择解封时间',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: ThemeTypography.sectionHeadingStyle(
+                          color: theme.textPrimary,
+                          fontSize: 14.5,
                           fontWeight: FontWeight.w600,
                         ),
                       ),
-                    ),
-                  ],
+                      const SizedBox(height: 1),
+                      Text(
+                        preview,
+                        key: const Key('capsule_wheel_preview_label'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: ThemeTypography.monoMetaStyle(
+                          color: theme.accent,
+                          fontSize: 11.4,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
+                TextButton(
+                  key: const Key('capsule_wheel_confirm_btn'),
+                  onPressed: _confirm,
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(44, 44),
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                  ),
+                  child: Text(
+                    '确定',
+                    style: ThemeTypography.metaStyle(
+                      color: theme.accent,
+                      fontSize: 13.2,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
                 const SizedBox(height: 8),
 
                 // 列头单位标
@@ -1832,9 +1870,9 @@ class _UnifiedMechanicalDateTimeWheelSheetState
               ],
             ),
           ),
-        ),
-      ),
-    );
+        );
+
+    return wheelContainer;
   }
 
   Widget _buildColHeader(

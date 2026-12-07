@@ -144,7 +144,12 @@ class SparkleBurstOverlay extends StatefulWidget {
 
 class _SparkleBurstOverlayState extends State<SparkleBurstOverlay>
     with SingleTickerProviderStateMixin {
+  static const int _maxParticles = 160;
+  static const int _maxHearts = 8;
+  static const double _wandEmitInterval = 0.036; // ~27.8 粒/秒，与刷新率无关
+
   late final Ticker _ticker;
+  final ValueNotifier<int> _paintTick = ValueNotifier<int>(0);
   final List<_SparkleParticle> _particles = <_SparkleParticle>[];
   final List<_HeartBloom> _hearts = <_HeartBloom>[];
   final List<Offset> _wandTrail = <Offset>[];
@@ -153,6 +158,7 @@ class _SparkleBurstOverlayState extends State<SparkleBurstOverlay>
   Duration? _lastElapsed;
   Offset? _wandLocalPos;
   double _wandHoldTime = 0.0;
+  double _wandEmitAccum = 0.0;
 
   static const List<Color> _palette = <Color>[
     AppTheme.accentMoonlight,
@@ -160,6 +166,20 @@ class _SparkleBurstOverlayState extends State<SparkleBurstOverlay>
     AppTheme.accentRoseGlow,
     AppTheme.accentMistBlue,
   ];
+
+  void _addParticle(_SparkleParticle particle) {
+    if (_particles.length >= _maxParticles) {
+      _particles.removeAt(0);
+    }
+    _particles.add(particle);
+  }
+
+  void _addHeart(_HeartBloom heart) {
+    if (_hearts.length >= _maxHearts) {
+      _hearts.removeAt(0);
+    }
+    _hearts.add(heart);
+  }
 
   @override
   void initState() {
@@ -181,6 +201,7 @@ class _SparkleBurstOverlayState extends State<SparkleBurstOverlay>
   void dispose() {
     widget.controller.removeListener(_onControllerUpdated);
     _ticker.dispose();
+    _paintTick.dispose();
     super.dispose();
   }
 
@@ -203,7 +224,7 @@ class _SparkleBurstOverlayState extends State<SparkleBurstOverlay>
       final local = toLocal(req.origin);
       if (req.showHeart) {
         final baseColor = req.heartColor ?? AppTheme.accentRoseGlow;
-        _hearts.add(
+        _addHeart(
           _HeartBloom(
             x: local.dx,
             y: local.dy,
@@ -217,10 +238,11 @@ class _SparkleBurstOverlayState extends State<SparkleBurstOverlay>
           ),
         );
       }
-      for (int i = 0; i < req.count; i++) {
+      final int spawnCount = req.count.clamp(0, _maxParticles);
+      for (int i = 0; i < spawnCount; i++) {
         final angle = _rng.nextDouble() * math.pi * 2;
         final speed = 60.0 + _rng.nextDouble() * 175.0;
-        _particles.add(
+        _addParticle(
           _SparkleParticle(
             x: local.dx,
             y: local.dy,
@@ -240,6 +262,7 @@ class _SparkleBurstOverlayState extends State<SparkleBurstOverlay>
       final localWand = toLocal(widget.controller.wandGlobalPos!);
       if (_wandLocalPos == null) {
         _wandHoldTime = 0.0;
+        _wandEmitAccum = 0.0;
         _wandTrail.clear();
       }
       _wandLocalPos = localWand;
@@ -247,11 +270,11 @@ class _SparkleBurstOverlayState extends State<SparkleBurstOverlay>
       if (_wandTrail.length > 26) {
         _wandTrail.removeAt(0);
       }
-      // 拖动沿途持续撒落微粒
+      // 拖动沿途持续撒落微粒（受上限保护）
       for (int i = 0; i < 3; i++) {
         final a = _rng.nextDouble() * math.pi * 2;
         final s = 18.0 + _rng.nextDouble() * 68.0;
-        _particles.add(
+        _addParticle(
           _SparkleParticle(
             x: localWand.dx + (_rng.nextDouble() - 0.5) * 10,
             y: localWand.dy + (_rng.nextDouble() - 0.5) * 10,
@@ -266,10 +289,13 @@ class _SparkleBurstOverlayState extends State<SparkleBurstOverlay>
       }
     } else {
       _wandLocalPos = null;
+      _wandEmitAccum = 0.0;
       if (_wandTrail.isNotEmpty) {
         _wandTrail.clear();
       }
     }
+
+    _paintTick.value++;
 
     if (!_ticker.isActive &&
         (_particles.isNotEmpty ||
@@ -291,65 +317,73 @@ class _SparkleBurstOverlayState extends State<SparkleBurstOverlay>
     }
     final dt = ((elapsed - prev).inMicroseconds / 1000000.0).clamp(0.0, 0.05);
 
-    setState(() {
-      if (_wandLocalPos != null) {
-        _wandHoldTime += dt;
-        // 静止按住期间缓慢冒出向上飘的微光碎星
-        if (_rng.nextDouble() < 0.45) {
-          final a = _rng.nextDouble() * math.pi * 2;
-          _particles.add(
-            _SparkleParticle(
-              x: _wandLocalPos!.dx,
-              y: _wandLocalPos!.dy,
-              vx: math.cos(a) * 28.0,
-              vy: -36.0 - _rng.nextDouble() * 44.0,
-              size: 2.8 + _rng.nextDouble() * 3.2,
-              color: _palette[_rng.nextInt(_palette.length)],
-              maxLife: 0.65,
-              isStar: true,
-            ),
-          );
-        }
+    if (_wandLocalPos != null) {
+      _wandHoldTime += dt;
+      _wandEmitAccum += dt;
+      while (_wandEmitAccum >= _wandEmitInterval) {
+        _wandEmitAccum -= _wandEmitInterval;
+        final a = _rng.nextDouble() * math.pi * 2;
+        _addParticle(
+          _SparkleParticle(
+            x: _wandLocalPos!.dx,
+            y: _wandLocalPos!.dy,
+            vx: math.cos(a) * 28.0,
+            vy: -36.0 - _rng.nextDouble() * 44.0,
+            size: 2.8 + _rng.nextDouble() * 3.2,
+            color: _palette[_rng.nextInt(_palette.length)],
+            maxLife: 0.65,
+            isStar: true,
+          ),
+        );
       }
+    } else {
+      _wandEmitAccum = 0.0;
+    }
 
-      for (int i = _particles.length - 1; i >= 0; i--) {
-        final p = _particles[i];
-        p.life += dt;
-        if (p.life >= p.maxLife) {
-          _particles.removeAt(i);
-          continue;
-        }
-        p.vx *= 0.94;
-        p.vy = p.vy * 0.94 + 28.0 * dt;
-        p.x += p.vx * dt;
-        p.y += p.vy * dt;
+    final double damp = math.pow(0.94, dt * 60.0).toDouble();
+    for (int i = _particles.length - 1; i >= 0; i--) {
+      final p = _particles[i];
+      p.life += dt;
+      if (p.life >= p.maxLife) {
+        _particles.removeAt(i);
+        continue;
       }
+      p.vx *= damp;
+      p.vy = p.vy * damp + 28.0 * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+    }
 
-      for (int i = _hearts.length - 1; i >= 0; i--) {
-        final h = _hearts[i];
-        h.life += dt;
-        if (h.life >= _HeartBloom.maxLife) {
-          _hearts.removeAt(i);
-        }
+    for (int i = _hearts.length - 1; i >= 0; i--) {
+      final h = _hearts[i];
+      h.life += dt;
+      if (h.life >= _HeartBloom.maxLife) {
+        _hearts.removeAt(i);
       }
+    }
 
-      if (_particles.isEmpty && _hearts.isEmpty && _wandLocalPos == null) {
-        _ticker.stop();
-      }
-    });
+    _paintTick.value++;
+
+    if (_particles.isEmpty && _hearts.isEmpty && _wandLocalPos == null) {
+      _ticker.stop();
+    }
   }
 
   @override
   Widget build(BuildContext context) {
+    final bool isLightSurface =
+        Theme.of(context).brightness == Brightness.light;
     return RepaintBoundary(
       child: IgnorePointer(
         child: CustomPaint(
           painter: _SparkleAdditivePainter(
+            repaint: _paintTick,
             particles: _particles,
             hearts: _hearts,
-            wandPos: _wandLocalPos,
-            wandHoldTime: _wandHoldTime,
+            readWandPos: () => _wandLocalPos,
+            readWandHoldTime: () => _wandHoldTime,
             wandTrail: _wandTrail,
+            isLightSurface: isLightSurface,
           ),
           child: const SizedBox.expand(),
         ),
@@ -360,21 +394,34 @@ class _SparkleBurstOverlayState extends State<SparkleBurstOverlay>
 
 class _SparkleAdditivePainter extends CustomPainter {
   _SparkleAdditivePainter({
+    required Listenable repaint,
     required this.particles,
     required this.hearts,
-    required this.wandPos,
-    required this.wandHoldTime,
+    required this.readWandPos,
+    required this.readWandHoldTime,
     required this.wandTrail,
-  });
+    required this.isLightSurface,
+  }) : super(repaint: repaint);
+
+  static const double _heartBaseSize = 46.0;
+  static final Path _cachedHeartPath = _buildHeartPath(_heartBaseSize);
 
   final List<_SparkleParticle> particles;
   final List<_HeartBloom> hearts;
-  final Offset? wandPos;
-  final double wandHoldTime;
+  final Offset? Function() readWandPos;
+  final double Function() readWandHoldTime;
   final List<Offset> wandTrail;
+  final bool isLightSurface;
+
+  Color _adaptColor(Color raw) {
+    if (!isLightSurface) return raw;
+    return Color.lerp(raw, const Color(0xFFB56576), 0.56)!;
+  }
 
   @override
   void paint(Canvas canvas, Size size) {
+    final Offset? wandPos = readWandPos();
+    final double wandHoldTime = readWandHoldTime();
     if (particles.isEmpty &&
         hearts.isEmpty &&
         wandPos == null &&
@@ -382,15 +429,23 @@ class _SparkleAdditivePainter extends CustomPainter {
       return;
     }
 
-    // 1. 仙女棒流光丝带拖尾（Additive Glow）
+    final BlendMode glowMode =
+        isLightSurface ? BlendMode.srcOver : BlendMode.plus;
+
+    // 1. 仙女棒流光丝带拖尾
     if (wandTrail.length >= 2) {
+      final trailColor =
+          isLightSurface ? const Color(0xFFC48A47) : AppTheme.accentGold;
+      final trailPaint = Paint()
+        ..blendMode = glowMode
+        ..strokeCap = StrokeCap.round;
       for (int i = 1; i < wandTrail.length; i++) {
         final ratio = i / wandTrail.length;
-        final trailPaint = Paint()
-          ..blendMode = BlendMode.plus
-          ..strokeCap = StrokeCap.round
+        trailPaint
           ..strokeWidth = ratio * 6.5
-          ..color = AppTheme.accentGold.withValues(alpha: ratio * 0.55);
+          ..color = trailColor.withValues(
+            alpha: ratio * (isLightSurface ? 0.62 : 0.55),
+          );
         canvas.drawLine(wandTrail[i - 1], wandTrail[i], trailPaint);
       }
     }
@@ -402,59 +457,78 @@ class _SparkleAdditivePainter extends CustomPainter {
       final coreRadius = (46.0 - 20.0 * chargeT) * pulse;
 
       final glowPaint = Paint()
-        ..blendMode = BlendMode.plus
+        ..blendMode = glowMode
         ..shader = RadialGradient(
-          colors: <Color>[
-            Colors.white.withValues(alpha: 0.78),
-            AppTheme.accentGold.withValues(alpha: 0.45),
-            AppTheme.accentRoseGlow.withValues(alpha: 0.18),
-            Colors.transparent,
-          ],
+          colors: isLightSurface
+              ? <Color>[
+                  const Color(0xFFFFF4DC).withValues(alpha: 0.85),
+                  const Color(0xFFC98B4B).withValues(alpha: 0.48),
+                  AppTheme.accentRose.withValues(alpha: 0.20),
+                  Colors.transparent,
+                ]
+              : <Color>[
+                  Colors.white.withValues(alpha: 0.78),
+                  AppTheme.accentGold.withValues(alpha: 0.45),
+                  AppTheme.accentRoseGlow.withValues(alpha: 0.18),
+                  Colors.transparent,
+                ],
           stops: const <double>[0.0, 0.35, 0.72, 1.0],
-        ).createShader(Rect.fromCircle(center: wandPos!, radius: coreRadius));
-      canvas.drawCircle(wandPos!, coreRadius, glowPaint);
+        ).createShader(Rect.fromCircle(center: wandPos, radius: coreRadius));
+      canvas.drawCircle(wandPos, coreRadius, glowPaint);
     }
 
-    // 3. 辉光四芒星与微光粒子
-    final paint = Paint()..blendMode = BlendMode.plus;
+    // 3. 辉光四芒星与微光粒子（复用单个 Path 降低 GC 压力）
+    final paint = Paint()..blendMode = glowMode;
+    final Path starPath = Path();
     for (final p in particles) {
       final progress = (p.life / p.maxLife).clamp(0.0, 1.0);
       final alpha = (1.0 - Curves.easeIn.transform(progress)).clamp(0.0, 1.0);
       final r = p.size * (1.0 - progress * 0.30);
-      paint.color = p.color.withValues(alpha: alpha * 0.92);
+      paint.color = _adaptColor(p.color).withValues(alpha: alpha * 0.92);
 
       if (p.isStar) {
-        final path = Path()
+        starPath
+          ..reset()
           ..moveTo(p.x, p.y - r * 1.55)
           ..quadraticBezierTo(p.x, p.y, p.x + r * 1.55, p.y)
           ..quadraticBezierTo(p.x, p.y, p.x, p.y + r * 1.55)
           ..quadraticBezierTo(p.x, p.y, p.x - r * 1.55, p.y)
           ..quadraticBezierTo(p.x, p.y, p.x, p.y - r * 1.55)
           ..close();
-        canvas.drawPath(path, paint);
+        canvas.drawPath(starPath, paint);
       } else {
         canvas.drawCircle(Offset(p.x, p.y), r * 0.65, paint);
       }
     }
 
     // 4. 双击指尖柔光波纹环 + 立体微倾渐变爱心弹跳浮升
+    const Rect heartRect = Rect.fromLTWH(
+      -_heartBaseSize,
+      -_heartBaseSize,
+      _heartBaseSize * 2,
+      _heartBaseSize * 2,
+    );
     for (final h in hearts) {
       final p = (h.life / _HeartBloom.maxLife).clamp(0.0, 1.0);
+      final Color heartPrimary = isLightSurface
+          ? Color.lerp(h.primaryColor, AppTheme.accentRose, 0.5)!
+          : h.primaryColor;
+      final Color heartSecondary = isLightSurface
+          ? Color.lerp(h.secondaryColor, AppTheme.accentRoseGlow, 0.55)!
+          : h.secondaryColor;
 
-      // 4.1 指尖扩散柔光波纹环 (14dp -> 76dp)
       if (p < 0.72) {
         final ringT = Curves.easeOutCubic.transform((p / 0.72).clamp(0.0, 1.0));
         final ringRadius = 14.0 + 62.0 * ringT;
-        final ringAlpha = (1.0 - ringT) * 0.65;
+        final ringAlpha = (1.0 - ringT) * (isLightSurface ? 0.58 : 0.65);
         final ringPaint = Paint()
-          ..blendMode = BlendMode.plus
+          ..blendMode = glowMode
           ..style = PaintingStyle.stroke
           ..strokeWidth = 2.4 * (1.0 - ringT * 0.65)
-          ..color = h.primaryColor.withValues(alpha: ringAlpha);
+          ..color = heartPrimary.withValues(alpha: ringAlpha);
         canvas.drawCircle(Offset(h.x, h.y), ringRadius, ringPaint);
       }
 
-      // 4.2 爱心尺寸曲线：0~24% easeOutBack 弹跳至 1.22，24~42% 回稳 1.0，42~100% 飘升至 1.18 渐隐
       final double scale;
       if (p < 0.24) {
         final u = Curves.easeOutBack.transform((p / 0.24).clamp(0.0, 1.0));
@@ -467,8 +541,9 @@ class _SparkleAdditivePainter extends CustomPainter {
         scale = 1.0 + 0.18 * u;
       }
 
-      final double liftT =
-          p <= 0.26 ? 0.0 : Curves.easeOut.transform(((p - 0.26) / 0.74).clamp(0.0, 1.0));
+      final double liftT = p <= 0.26
+          ? 0.0
+          : Curves.easeOut.transform(((p - 0.26) / 0.74).clamp(0.0, 1.0));
       final double offsetY = -46.0 * liftT;
       final double alpha = p < 0.12
           ? (p / 0.12)
@@ -477,46 +552,54 @@ class _SparkleAdditivePainter extends CustomPainter {
               : (1.0 - Curves.easeIn.transform(((p - 0.44) / 0.56).clamp(0.0, 1.0)))
                   .clamp(0.0, 1.0);
 
-      const double baseSize = 46.0;
-      final Path heartPath = _buildHeartPath(baseSize);
-
       canvas.save();
       canvas.translate(h.x, h.y + offsetY);
       canvas.rotate(h.tilt * (1.0 - 0.25 * liftT));
       canvas.scale(scale, scale);
 
-      // 外层辉光晕
+      // 外层径向柔光晕（替代 MaskFilter.blur，避免逐帧高斯离屏滤波开销）
+      const double haloRadius = _heartBaseSize * 1.05;
       final glowPaint = Paint()
-        ..blendMode = BlendMode.plus
-        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 12)
-        ..color = h.primaryColor.withValues(alpha: alpha * 0.52);
-      canvas.drawPath(heartPath, glowPaint);
+        ..blendMode = glowMode
+        ..shader = RadialGradient(
+          colors: <Color>[
+            heartPrimary.withValues(alpha: alpha * (isLightSurface ? 0.34 : 0.48)),
+            heartPrimary.withValues(alpha: alpha * (isLightSurface ? 0.12 : 0.18)),
+            Colors.transparent,
+          ],
+          stops: const <double>[0.0, 0.52, 1.0],
+        ).createShader(
+          const Rect.fromLTWH(
+            -haloRadius,
+            -haloRadius - 4.0,
+            haloRadius * 2,
+            haloRadius * 2,
+          ),
+        );
+      canvas.drawCircle(const Offset(0, -4.0), haloRadius, glowPaint);
 
-      // 玫瑰粉至暖珊瑚金线性渐变填充
-      final rect = const Rect.fromLTWH(-baseSize, -baseSize, baseSize * 2, baseSize * 2);
       final fillPaint = Paint()
         ..shader = LinearGradient(
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
           colors: <Color>[
-            h.secondaryColor.withValues(alpha: alpha),
-            h.primaryColor.withValues(alpha: alpha),
+            heartSecondary.withValues(alpha: alpha),
+            heartPrimary.withValues(alpha: alpha),
           ],
-        ).createShader(rect);
-      canvas.drawPath(heartPath, fillPaint);
+        ).createShader(heartRect);
+      canvas.drawPath(_cachedHeartPath, fillPaint);
 
-      // 晶莹高光内轮廓
       final rimPaint = Paint()
         ..style = PaintingStyle.stroke
         ..strokeWidth = 1.2
         ..color = Colors.white.withValues(alpha: alpha * 0.46);
-      canvas.drawPath(heartPath, rimPaint);
+      canvas.drawPath(_cachedHeartPath, rimPaint);
 
       canvas.restore();
     }
   }
 
-  Path _buildHeartPath(double s) {
+  static Path _buildHeartPath(double s) {
     final path = Path()
       ..moveTo(0, s * 0.34)
       ..cubicTo(
@@ -540,5 +623,10 @@ class _SparkleAdditivePainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _SparkleAdditivePainter oldDelegate) => true;
+  bool shouldRepaint(covariant _SparkleAdditivePainter oldDelegate) {
+    return oldDelegate.isLightSurface != isLightSurface ||
+        oldDelegate.particles != particles ||
+        oldDelegate.hearts != hearts ||
+        oldDelegate.wandTrail != wandTrail;
+  }
 }

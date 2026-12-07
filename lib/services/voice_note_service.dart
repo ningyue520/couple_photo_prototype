@@ -677,6 +677,58 @@ class VoiceNoteService {
     }
   }
 
+  /// 读取指定合法白名单离线语音文件的原始音频字节（供双人同步端到端加密传输）。
+  Future<Uint8List?> readVoiceFileBytes(String voiceFileName) async {
+    if (!VoiceNoteAttachment.isValidFileName(voiceFileName)) {
+      return null;
+    }
+    try {
+      final raw = await _methodChannel.invokeMethod<Object?>(
+        'readVoiceFileBytes',
+        <String, dynamic>{'voiceFileName': voiceFileName},
+      );
+      if (raw is Uint8List && raw.isNotEmpty) return raw;
+      if (raw is List && raw.isNotEmpty) {
+        return Uint8List.fromList(raw.cast<int>());
+      }
+      if (raw is Map) {
+        final bytes = raw['bytes'];
+        if (bytes is Uint8List && bytes.isNotEmpty) return bytes;
+        if (bytes is List && bytes.isNotEmpty) {
+          return Uint8List.fromList(bytes.cast<int>());
+        }
+      }
+      return null;
+    } on MissingPluginException {
+      return null;
+    } on PlatformException catch (error) {
+      _recordError('read_voice_file_bytes', error.code);
+      return null;
+    }
+  }
+
+  /// 将端到端解密后的伴侣语音留声字节安全写入 `user_voice/` 白名单文件（供原生播放器回放）。
+  Future<bool> writeVoiceFileBytes(
+    String voiceFileName,
+    Uint8List bytes,
+  ) async {
+    if (!VoiceNoteAttachment.isValidFileName(voiceFileName) || bytes.isEmpty) {
+      return false;
+    }
+    try {
+      final raw = await _methodChannel.invokeMethod<Object?>(
+        'writeVoiceFileBytes',
+        <String, dynamic>{'voiceFileName': voiceFileName, 'bytes': bytes},
+      );
+      return _parseBoolResult(raw, mapKey: 'ok');
+    } on MissingPluginException {
+      return false;
+    } on PlatformException catch (error) {
+      _recordError('write_voice_file_bytes', error.code);
+      return false;
+    }
+  }
+
   /// 安全删除指定合法白名单语音文件（若正在播放该文件先自动停播）。
   Future<bool> deleteVoiceFile(String voiceFileName) async {
     if (!VoiceNoteAttachment.isValidFileName(voiceFileName)) {

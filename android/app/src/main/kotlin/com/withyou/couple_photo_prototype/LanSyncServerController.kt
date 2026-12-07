@@ -1,0 +1,3127 @@
+package com.withyou.couple_photo_prototype
+
+import android.content.Context
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
+import android.util.Log
+import java.io.BufferedInputStream
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.Closeable
+import java.io.EOFException
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketTimeoutException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Arrays
+import java.util.Locale
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
+
+/**
+ * V11.0 局域网毫秒级实时传输纯协议规范（零 Android 依赖，兼容 minSdk 24 与纯 JVM 单测）。
+ *
+ * 职责边界：
+ * - RFC 6455 WebSocket 握手密钥计算（`Sec-WebSocket-Accept` SHA-1 + Base64）、握手报文构造与校验；
+ * - RFC 6455 二进制/控制帧编解码（7-bit / 126 / 127 扩展长度、4 字节 client mask 掩码编解码、单帧上限防 OOM）；
+ * - 断点续传分片流二进制子协议封装（`WYL1` 魔数头，支持 chunk / ack / resume）；
+ * - RFC 1918 与 RFC 3927/4193 局域网私网 IP 白名单校验 `isAllowedLanAddress`（严防 SSRF 扫公网/环回/云元数据）；
+ * - 配对二维码 JSON 编解码与 10 分钟过期校验；
+ * - 暗室（Vault）标识符硬隔离，禁止任何含 `vault` 字样的传输 ID / 空间 ID 进入同步协议。
+ */
+object LanSyncProtocolSpec {
+    const val SERVICE_TYPE = "_withyousync._tcp."
+    const val SERVICE_NAME_PREFIX = "WithYouSync-"
+    const val WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+    const val HTTP_STATUS_SWITCHING_PROTOCOLS = 101
+    const val HTTP_STATUS_FORBIDDEN = 403
+    const val HTTP_STATUS_CONFLICT = 409
+    const val HTTP_STATUS_GONE = 410
+    const val HEADER_WITHYOU_STATUS = "X-WithYou-Status"
+    const val HEADER_UNBIND_PROOF = "X-WithYou-Unbind-Proof"
+    const val HEADER_PAIRING_TOKEN = "X-WithYou-Pairing-Token"
+    const val STATUS_SPACE_UNBOUND = "SPACE_UNBOUND"
+    const val MAX_UNBOUND_TOMBSTONES = 256
+
+    /** 单帧最大允许载荷（16 MiB），严格防御畸形长度字段引发 OOM。 */
+    const val MAX_WS_FRAME_BYTES = 16 * 1024 * 1024
+    const val MAX_HANDSHAKE_HEADER_BYTES = 8 * 1024
+    const val DEFAULT_CHUNK_SIZE_BYTES = 64 * 1024
+    const val MAX_CHUNK_SIZE_BYTES = 512 * 1024
+    const val MIN_CHUNK_SIZE_BYTES = 1024
+
+    const val PAIRING_QR_VERSION = 1
+    const val PAIRING_QR_TTL_MS = 10L * 60L * 1000L
+    const val PAIRING_CLOCK_SKEW_TOLERANCE_MS = 60L * 1000L
+
+    const val OPCODE_CONTINUATION = 0x0
+    const val OPCODE_TEXT = 0x1
+    const val OPCODE_BINARY = 0x2
+    const val OPCODE_CLOSE = 0x8
+    const val OPCODE_PING = 0x9
+    const val OPCODE_PONG = 0xA
+
+    const val PACKET_TYPE_APP_DATA: Byte = 0x01
+    const val PACKET_TYPE_BLOB_CHUNK: Byte = 0x02
+    const val PACKET_TYPE_BLOB_ACK: Byte = 0x03
+    const val PACKET_TYPE_BLOB_RESUME_REQ: Byte = 0x04
+
+    private val PACKET_MAGIC = byteArrayOf(
+        'W'.code.toByte(),
+        'Y'.code.toByte(),
+        'L'.code.toByte(),
+        '1'.code.toByte(),
+    )
+
+    private const val BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    private val BASE64_DECODE_TABLE = IntArray(128) { -1 }.apply {
+        for (i in BASE64_ALPHABET.indices) {
+            this[BASE64_ALPHABET[i].code] = i
+        }
+    }
+
+    private val SAFE_ID_REGEX = Regex("""^[A-Za-z0-9._-]{1,64}$""")
+    private val SAFE_TRANSFER_ID_REGEX = Regex("""^[A-Za-z0-9._-]{1,96}$""")
+    private val SAFE_PATH_REGEX = Regex("""^/[A-Za-z0-9/_\-.]{0,128}$""")
+    private val IPV4_SEGMENT_REGEX = Regex("""^(0|[1-9][0-9]{0,2})$""")
+    private val IPV6_ZONE_REGEX = Regex("""^[A-Za-z0-9_.\-]{1,32}$""")
+    private val HEX_64_REGEX = Regex("""^[0-9a-f]{64}$""")
+    private val HEX_CHARS = "0123456789abcdef".toCharArray()
+    private val UNBIND_HKDF_SALT = "withyou:v11:unbind-salt".toByteArray(StandardCharsets.UTF_8)
+    private val UNBIND_HKDF_INFO = "withyou:v11:unbind-tombstone".toByteArray(StandardCharsets.UTF_8)
+    private const val HMAC_SHA256_ALG = "HmacSHA256"
+
+    private val FORBIDDEN_VAULT_KEYWORDS = listOf(
+        "vault",
+        ".wyv",
+        ".wyvm",
+        "decoy",
+        "vault_staging",
+    )
+
+    private val SINGLE_VALUE_REQUEST_HEADERS = setOf(
+        "host",
+        "upgrade",
+        "connection",
+        "sec-websocket-key",
+        "sec-websocket-version",
+        "x-withyou-peer",
+        "x-withyou-space",
+        "x-withyou-pairing-token",
+    )
+
+    private val SINGLE_VALUE_RESPONSE_HEADERS = setOf(
+        "upgrade",
+        "connection",
+        "sec-websocket-accept",
+        "x-withyou-peer",
+        "x-withyou-status",
+        "x-withyou-unbind-proof",
+    )
+
+    data class WebSocketHandshakeRequest(
+        val method: String,
+        val path: String,
+        val headers: Map<String, String>,
+        val clientKey: String,
+        val peerId: String,
+        val spaceIdHash: String = "",
+        val pairingToken: String = "",
+    )
+
+    enum class HandshakeAuthDecision {
+        AUTHORIZED,
+        SPACE_UNBOUND_410,
+        FORBIDDEN_403,
+    }
+
+    data class HandshakeResponseStatus(
+        val accepted: Boolean,
+        val statusCode: Int,
+        val spaceUnbound: Boolean,
+        val withYouStatus: String,
+        val unbindProof: String? = null,
+    )
+
+    /** 客户端握手遇到对端返回 `HTTP/1.1 410 Gone` + `X-WithYou-Status: SPACE_UNBOUND` 时抛出的结构化异常。 */
+    class SpaceUnboundException(
+        val host: String,
+        val port: Int,
+        val spaceIdHash: String,
+        val statusCode: Int = HTTP_STATUS_GONE,
+    ) : IOException("Remote LAN peer reported $STATUS_SPACE_UNBOUND ($statusCode)")
+
+    data class WebSocketFrame(
+        val fin: Boolean,
+        val opcode: Int,
+        val masked: Boolean,
+        val payload: ByteArray,
+    ) {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is WebSocketFrame) return false
+            return fin == other.fin &&
+                opcode == other.opcode &&
+                masked == other.masked &&
+                payload.contentEquals(other.payload)
+        }
+
+        override fun hashCode(): Int {
+            var result = fin.hashCode()
+            result = 31 * result + opcode
+            result = 31 * result + masked.hashCode()
+            result = 31 * result + payload.contentHashCode()
+            return result
+        }
+    }
+
+    data class BlobChunkPacket(
+        val transferId: String,
+        val offset: Long,
+        val totalBytes: Long,
+        val data: ByteArray,
+    ) {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is BlobChunkPacket) return false
+            return transferId == other.transferId &&
+                offset == other.offset &&
+                totalBytes == other.totalBytes &&
+                data.contentEquals(other.data)
+        }
+
+        override fun hashCode(): Int {
+            var result = transferId.hashCode()
+            result = 31 * result + offset.hashCode()
+            result = 31 * result + totalBytes.hashCode()
+            result = 31 * result + data.contentHashCode()
+            return result
+        }
+    }
+
+    data class BlobAckPacket(
+        val transferId: String,
+        val ackedOffset: Long,
+    )
+
+    data class PairingQrPayload(
+        val version: Int = PAIRING_QR_VERSION,
+        val spaceId: String,
+        val host: String,
+        val port: Int,
+        val ephemeralPubKeyBase64: String,
+        val pairingToken: String,
+        val deviceName: String,
+        val issuedAtMs: Long,
+        val expiresAtMs: Long,
+    )
+
+    // =========================================================================
+    // 1. API 24+ 与纯 JVM 通用 RFC 4648 Base64 编解码（严禁使用 API 26 java.util.Base64）
+    // =========================================================================
+
+    fun encodeBase64(bytes: ByteArray): String {
+        if (bytes.isEmpty()) return ""
+        val sb = StringBuilder(((bytes.size + 2) / 3) * 4)
+        var i = 0
+        while (i < bytes.size) {
+            val b0 = bytes[i].toInt() and 0xFF
+            val hasB1 = i + 1 < bytes.size
+            val hasB2 = i + 2 < bytes.size
+            val b1 = if (hasB1) bytes[i + 1].toInt() and 0xFF else 0
+            val b2 = if (hasB2) bytes[i + 2].toInt() and 0xFF else 0
+            val triple = (b0 shl 16) or (b1 shl 8) or b2
+            sb.append(BASE64_ALPHABET[(triple ushr 18) and 0x3F])
+            sb.append(BASE64_ALPHABET[(triple ushr 12) and 0x3F])
+            sb.append(if (hasB1) BASE64_ALPHABET[(triple ushr 6) and 0x3F] else '=')
+            sb.append(if (hasB2) BASE64_ALPHABET[triple and 0x3F] else '=')
+            i += 3
+        }
+        return sb.toString()
+    }
+
+    fun decodeBase64OrNull(raw: String): ByteArray? {
+        val cleaned = raw.filterNot { it == '\r' || it == '\n' || it == ' ' || it == '\t' }
+        if (cleaned.isEmpty()) return ByteArray(0)
+        if (cleaned.length % 4 != 0) return null
+        val padCount = when {
+            cleaned.endsWith("==") -> 2
+            cleaned.endsWith("=") -> 1
+            else -> 0
+        }
+        val outLen = (cleaned.length / 4) * 3 - padCount
+        val out = ByteArray(outLen)
+        var outIdx = 0
+        var i = 0
+        while (i < cleaned.length) {
+            val c0 = decodeBase64Char(cleaned[i])
+            val c1 = decodeBase64Char(cleaned[i + 1])
+            if (c0 < 0 || c1 < 0) return null
+            val ch2 = cleaned[i + 2]
+            val ch3 = cleaned[i + 3]
+            val isLastQuad = i + 4 == cleaned.length
+            val c2 = if (ch2 == '=' && isLastQuad && ch3 == '=') 0 else decodeBase64Char(ch2)
+            val c3 = if (ch3 == '=' && isLastQuad) 0 else decodeBase64Char(ch3)
+            if (c2 < 0 || c3 < 0) return null
+            val triple = (c0 shl 18) or (c1 shl 12) or (c2 shl 6) or c3
+            if (outIdx < outLen) out[outIdx++] = ((triple ushr 16) and 0xFF).toByte()
+            if (outIdx < outLen) out[outIdx++] = ((triple ushr 8) and 0xFF).toByte()
+            if (outIdx < outLen) out[outIdx++] = (triple and 0xFF).toByte()
+            i += 4
+        }
+        return out
+    }
+
+    private fun decodeBase64Char(ch: Char): Int {
+        val code = ch.code
+        return if (code in 0..127) BASE64_DECODE_TABLE[code] else -1
+    }
+
+    // =========================================================================
+    // 2. 标识符安全与暗室隔离守卫
+    // =========================================================================
+
+    fun containsForbiddenVaultKeyword(raw: String): Boolean {
+        val lower = raw.lowercase(Locale.ROOT)
+        return FORBIDDEN_VAULT_KEYWORDS.any { lower.contains(it) }
+    }
+
+    fun isSafePeerId(peerId: String): Boolean {
+        if (peerId.isEmpty() || peerId.contains("..")) return false
+        if (containsForbiddenVaultKeyword(peerId)) return false
+        return SAFE_ID_REGEX.matches(peerId)
+    }
+
+    fun isSafeTransferId(transferId: String): Boolean {
+        if (transferId.isEmpty() || transferId.contains("..")) return false
+        if (containsForbiddenVaultKeyword(transferId)) return false
+        return SAFE_TRANSFER_ID_REGEX.matches(transferId)
+    }
+
+    fun isSafeHeaderToken(value: String): Boolean {
+        if (value.isEmpty() || value.length > 256) return false
+        for (ch in value) {
+            if (ch == '\r' || ch == '\n' || ch.code < 0x20 || ch.code == 0x7F) return false
+        }
+        return true
+    }
+
+    // =========================================================================
+    // 3. RFC 6455 WebSocket 握手密钥与报文处理
+    // =========================================================================
+
+    fun generateWebSocketClientKey(random: SecureRandom = SecureRandom()): String {
+        val nonce = ByteArray(16)
+        random.nextBytes(nonce)
+        return encodeBase64(nonce)
+    }
+
+    fun isValidWebSocketClientKey(secWebSocketKey: String): Boolean {
+        val trimmed = secWebSocketKey.trim()
+        if (!isSafeHeaderToken(trimmed)) return false
+        val decoded = decodeBase64OrNull(trimmed) ?: return false
+        return decoded.size == 16
+    }
+
+    /**
+     * 按 RFC 6455 §1.3 / §4.2.2 计算 `Sec-WebSocket-Accept`：
+     * `Base64(SHA-1(trim(Sec-WebSocket-Key) + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))`
+     */
+    fun computeWebSocketAcceptKey(secWebSocketKey: String): String {
+        val trimmed = secWebSocketKey.trim()
+        require(isSafeHeaderToken(trimmed)) { "Invalid Sec-WebSocket-Key" }
+        val input = (trimmed + WS_GUID).toByteArray(StandardCharsets.US_ASCII)
+        val digest = MessageDigest.getInstance("SHA-1").digest(input)
+        return encodeBase64(digest)
+    }
+
+    fun buildClientHandshakeRequest(
+        hostHeader: String,
+        path: String = "/sync/v1",
+        clientKey: String,
+        peerId: String,
+        spaceIdHash: String = "",
+        pairingToken: String = "",
+    ): String {
+        require(isSafeHeaderToken(hostHeader)) { "Unsafe Host header" }
+        require(SAFE_PATH_REGEX.matches(path) && !path.contains("..")) { "Unsafe WebSocket path" }
+        require(isValidWebSocketClientKey(clientKey)) { "Invalid RFC 6455 client key" }
+        require(isSafePeerId(peerId)) { "Unsafe peerId" }
+        if (spaceIdHash.isNotEmpty()) {
+            require(isSafePeerId(spaceIdHash)) { "Unsafe spaceIdHash" }
+        }
+        if (pairingToken.isNotEmpty()) {
+            require(isSafePeerId(pairingToken)) { "Unsafe pairingToken" }
+        }
+        val sb = StringBuilder(256)
+        sb.append("GET ").append(path).append(" HTTP/1.1\r\n")
+        sb.append("Host: ").append(hostHeader).append("\r\n")
+        sb.append("Upgrade: websocket\r\n")
+        sb.append("Connection: Upgrade\r\n")
+        sb.append("Sec-WebSocket-Key: ").append(clientKey.trim()).append("\r\n")
+        sb.append("Sec-WebSocket-Version: 13\r\n")
+        sb.append("X-WithYou-Peer: ").append(peerId).append("\r\n")
+        if (spaceIdHash.isNotEmpty()) {
+            sb.append("X-WithYou-Space: ").append(spaceIdHash).append("\r\n")
+        }
+        if (pairingToken.isNotEmpty()) {
+            sb.append(HEADER_PAIRING_TOKEN).append(": ").append(pairingToken).append("\r\n")
+        }
+        sb.append("\r\n")
+        return sb.toString()
+    }
+
+    fun buildServerHandshakeResponse(
+        secWebSocketKey: String,
+        serverPeerId: String = "",
+    ): String {
+        val acceptKey = computeWebSocketAcceptKey(secWebSocketKey)
+        if (serverPeerId.isNotEmpty()) {
+            require(isSafePeerId(serverPeerId)) { "Unsafe serverPeerId" }
+        }
+        val sb = StringBuilder(256)
+        sb.append("HTTP/1.1 101 Switching Protocols\r\n")
+        sb.append("Upgrade: websocket\r\n")
+        sb.append("Connection: Upgrade\r\n")
+        sb.append("Sec-WebSocket-Accept: ").append(acceptKey).append("\r\n")
+        if (serverPeerId.isNotEmpty()) {
+            sb.append("X-WithYou-Peer: ").append(serverPeerId).append("\r\n")
+        }
+        sb.append("\r\n")
+        return sb.toString()
+    }
+
+    private fun containsBareCrOrLf(rawHeaders: String): Boolean {
+        var i = 0
+        while (i < rawHeaders.length) {
+            val ch = rawHeaders[i]
+            if (ch == '\r') {
+                if (i + 1 >= rawHeaders.length || rawHeaders[i + 1] != '\n') return true
+                i += 2
+            } else if (ch == '\n') {
+                return true
+            } else {
+                i++
+            }
+        }
+        return false
+    }
+
+    fun parseClientHandshakeRequest(rawHeaders: String): WebSocketHandshakeRequest? {
+        if (rawHeaders.isEmpty() || rawHeaders.length > MAX_HANDSHAKE_HEADER_BYTES) return null
+        if (containsBareCrOrLf(rawHeaders)) return null
+        val lines = rawHeaders.split("\r\n").filter { it.isNotEmpty() }
+        if (lines.isEmpty()) return null
+        val requestLine = lines[0].split(' ')
+        if (requestLine.size != 3) return null
+        val method = requestLine[0]
+        val path = requestLine[1]
+        val httpVersion = requestLine[2]
+        if (method != "GET" || httpVersion != "HTTP/1.1") return null
+        if (!SAFE_PATH_REGEX.matches(path) || path.contains("..")) return null
+
+        val headers = LinkedHashMap<String, String>()
+        for (i in 1 until lines.size) {
+            val line = lines[i]
+            val colon = line.indexOf(':')
+            if (colon <= 0) return null
+            val name = line.substring(0, colon).trim().lowercase(Locale.ROOT)
+            val value = line.substring(colon + 1).trim()
+            if (name.isEmpty() || !isSafeHeaderToken(value)) return null
+            if (name in SINGLE_VALUE_REQUEST_HEADERS && headers.containsKey(name)) return null
+            headers[name] = value
+        }
+
+        val host = headers["host"] ?: return null
+        if (host.isEmpty()) return null
+        val upgrade = headers["upgrade"]?.lowercase(Locale.ROOT) ?: return null
+        val connection = headers["connection"]?.lowercase(Locale.ROOT) ?: return null
+        val version = headers["sec-websocket-version"] ?: return null
+        val clientKey = headers["sec-websocket-key"] ?: return null
+        if (upgrade != "websocket") return null
+        if (!connection.split(',').any { it.trim() == "upgrade" }) return null
+        if (version != "13") return null
+        if (!isValidWebSocketClientKey(clientKey)) return null
+
+        val rawPeerId = headers["x-withyou-peer"]?.trim().orEmpty()
+        val peerId = if (rawPeerId.isNotEmpty()) {
+            if (!isSafePeerId(rawPeerId)) return null
+            rawPeerId
+        } else {
+            "lan-peer"
+        }
+        val rawSpaceHash = headers["x-withyou-space"]?.trim().orEmpty()
+        if (rawSpaceHash.isNotEmpty() && !isSafePeerId(rawSpaceHash)) return null
+        val rawPairingToken = headers[HEADER_PAIRING_TOKEN.lowercase(Locale.ROOT)]?.trim().orEmpty()
+        if (rawPairingToken.isNotEmpty() && !isSafePeerId(rawPairingToken)) return null
+        return WebSocketHandshakeRequest(
+            method = method,
+            path = path,
+            headers = headers,
+            clientKey = clientKey,
+            peerId = peerId,
+            spaceIdHash = rawSpaceHash,
+            pairingToken = rawPairingToken,
+        )
+    }
+
+    /**
+     * 基于 RFC 5869 HKDF-SHA256 从空间主密钥派生 32 字节解绑墓碑证明密钥（数学等价于
+     * `CoupleCryptoEngine.hkdfDeriveKey(ikm = spaceMasterKey, salt = "withyou:v11:unbind-salt", info = "withyou:v11:unbind-tombstone", length = 32)`）。
+     */
+    fun deriveUnbindTombstoneKey(spaceMasterKey: ByteArray): ByteArray {
+        require(spaceMasterKey.isNotEmpty()) { "spaceMasterKey must not be empty" }
+        return hkdfSha256(
+            ikm = spaceMasterKey,
+            salt = UNBIND_HKDF_SALT,
+            info = UNBIND_HKDF_INFO,
+            outputLen = 32,
+        )
+    }
+
+    /** 计算 410 解绑认证证明头：`HMAC-SHA256(unbindKey, "SPACE_UNBOUND|$spaceIdHash|$clientSecWebSocketKey")`（64 位小写 hex）。 */
+    fun computeUnbindProofHex(
+        unbindKey: ByteArray,
+        spaceIdHash: String,
+        clientSecWebSocketKey: String,
+    ): String {
+        require(unbindKey.isNotEmpty()) { "unbindKey must not be empty" }
+        val cleanSpace = spaceIdHash.trim()
+        val cleanKey = clientSecWebSocketKey.trim()
+        require(cleanSpace.isNotEmpty() && isSafeHeaderToken(cleanSpace)) { "Unsafe spaceIdHash for unbind proof" }
+        require(cleanKey.isNotEmpty() && isSafeHeaderToken(cleanKey)) { "Unsafe clientSecWebSocketKey for unbind proof" }
+        val mac = Mac.getInstance(HMAC_SHA256_ALG)
+        mac.init(SecretKeySpec(unbindKey, HMAC_SHA256_ALG))
+        val msg = "SPACE_UNBOUND|$cleanSpace|$cleanKey".toByteArray(StandardCharsets.UTF_8)
+        return bytesToLowerHex(mac.doFinal(msg))
+    }
+
+    /** 常时校验对端 410 响应携带的 `X-WithYou-Unbind-Proof`（缺失密钥或证明头一律 Fail-Closed 返回 false）。 */
+    fun verifyUnbindProof(
+        unbindKey: ByteArray?,
+        spaceIdHash: String,
+        clientSecWebSocketKey: String,
+        proofHeader: String?,
+    ): Boolean {
+        if (unbindKey == null || unbindKey.isEmpty()) return false
+        if (proofHeader.isNullOrBlank()) return false
+        val cleanProof = proofHeader.trim().lowercase(Locale.ROOT)
+        if (cleanProof.length != 64 || !HEX_64_REGEX.matches(cleanProof)) return false
+        val cleanSpace = spaceIdHash.trim()
+        val cleanKey = clientSecWebSocketKey.trim()
+        if (cleanSpace.isEmpty() || !isSafeHeaderToken(cleanSpace)) return false
+        if (cleanKey.isEmpty() || !isSafeHeaderToken(cleanKey)) return false
+        val expectedHex = try {
+            computeUnbindProofHex(unbindKey, cleanSpace, cleanKey)
+        } catch (_: Throwable) {
+            return false
+        }
+        return MessageDigest.isEqual(
+            expectedHex.toByteArray(StandardCharsets.US_ASCII),
+            cleanProof.toByteArray(StandardCharsets.US_ASCII),
+        )
+    }
+
+    private fun hkdfSha256(
+        ikm: ByteArray,
+        salt: ByteArray,
+        info: ByteArray,
+        outputLen: Int,
+    ): ByteArray {
+        require(outputLen in 1..(255 * 32)) { "Invalid HKDF outputLen: $outputLen" }
+        val effectiveSalt = if (salt.isEmpty()) ByteArray(32) else salt
+        val extractMac = Mac.getInstance(HMAC_SHA256_ALG)
+        extractMac.init(SecretKeySpec(effectiveSalt, HMAC_SHA256_ALG))
+        val prk = extractMac.doFinal(ikm)
+        return try {
+            val blocks = (outputLen + 31) / 32
+            val okm = ByteArray(outputLen)
+            val expandMac = Mac.getInstance(HMAC_SHA256_ALG)
+            val prkSpec = SecretKeySpec(prk, HMAC_SHA256_ALG)
+            var prev = ByteArray(0)
+            var offset = 0
+            for (counter in 1..blocks) {
+                expandMac.init(prkSpec)
+                if (prev.isNotEmpty()) expandMac.update(prev)
+                if (info.isNotEmpty()) expandMac.update(info)
+                expandMac.update(counter.toByte())
+                val next = expandMac.doFinal()
+                Arrays.fill(prev, 0.toByte())
+                prev = next
+                val copyLen = minOf(32, outputLen - offset)
+                System.arraycopy(prev, 0, okm, offset, copyLen)
+                offset += copyLen
+            }
+            Arrays.fill(prev, 0.toByte())
+            okm
+        } finally {
+            Arrays.fill(prk, 0.toByte())
+        }
+    }
+
+    private fun bytesToLowerHex(bytes: ByteArray): String {
+        val out = CharArray(bytes.size * 2)
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xFF
+            out[i * 2] = HEX_CHARS[v ushr 4]
+            out[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+        }
+        return String(out)
+    }
+
+    /** 常时校验入站握手携带的 `X-WithYou-Space` 与本机已配对空间哈希是否一致，Fail-Closed 严禁空值放行。 */
+    fun isSpaceHashAuthorized(expectedSpaceIdHash: String, actualSpaceIdHash: String): Boolean {
+        val expected = expectedSpaceIdHash.trim()
+        if (expected.isEmpty()) return false
+        val actual = actualSpaceIdHash.trim()
+        if (actual.isEmpty()) return false
+        return MessageDigest.isEqual(
+            expected.toByteArray(StandardCharsets.US_ASCII),
+            actual.toByteArray(StandardCharsets.US_ASCII),
+        )
+    }
+
+    /**
+     * 权威判定入站 WebSocket 握手的空间鉴权结果：
+     * 1. 若携带的 `actualSpaceIdHash` 命中任意已解绑墓碑哈希（常时比对），优先返回 [HandshakeAuthDecision.SPACE_UNBOUND_410]；
+     * 2. 当 `expectedPairingToken` 非空时，要求 `actualPairingToken` 常时匹配；
+     * 3. 当 `requireExpectedSpaceHash = true`（所有真实业务入站连接）或客户端携带了非空空间哈希但本机未绑定时，
+     *    `expectedSpaceIdHash` 为空（且未命中配对令牌）一律返回 [HandshakeAuthDecision.FORBIDDEN_403] 拒绝放行；
+     * 4. 否则常时校验是否匹配当前活跃 `expectedSpaceIdHash`，不匹配一律返回 [HandshakeAuthDecision.FORBIDDEN_403]。
+     */
+    fun evaluateInboundSpaceAuthorization(
+        expectedSpaceIdHash: String,
+        actualSpaceIdHash: String,
+        unboundSpaceHashes: Set<String>,
+        requireExpectedSpaceHash: Boolean = false,
+        expectedPairingToken: String = "",
+        actualPairingToken: String = "",
+    ): HandshakeAuthDecision {
+        val actual = actualSpaceIdHash.trim()
+        if (actual.isNotEmpty() && unboundSpaceHashes.isNotEmpty()) {
+            val actualBytes = actual.toByteArray(StandardCharsets.US_ASCII)
+            for (tombstone in unboundSpaceHashes) {
+                val t = tombstone.trim()
+                if (t.isNotEmpty() && MessageDigest.isEqual(t.toByteArray(StandardCharsets.US_ASCII), actualBytes)) {
+                    return HandshakeAuthDecision.SPACE_UNBOUND_410
+                }
+            }
+        }
+        val expected = expectedSpaceIdHash.trim()
+        val expToken = expectedPairingToken.trim()
+        val actToken = actualPairingToken.trim()
+        if (expToken.isNotEmpty()) {
+            val tokenMatched = actToken.isNotEmpty() && MessageDigest.isEqual(
+                expToken.toByteArray(StandardCharsets.US_ASCII),
+                actToken.toByteArray(StandardCharsets.US_ASCII),
+            )
+            if (!tokenMatched) return HandshakeAuthDecision.FORBIDDEN_403
+            if (expected.isEmpty()) {
+                return if (actual.isEmpty()) HandshakeAuthDecision.AUTHORIZED else HandshakeAuthDecision.FORBIDDEN_403
+            }
+        }
+        if (expected.isEmpty()) {
+            if (!requireExpectedSpaceHash && actual.isEmpty()) {
+                return HandshakeAuthDecision.AUTHORIZED
+            }
+            return HandshakeAuthDecision.FORBIDDEN_403
+        }
+        return if (isSpaceHashAuthorized(expected, actual)) {
+            HandshakeAuthDecision.AUTHORIZED
+        } else {
+            HandshakeAuthDecision.FORBIDDEN_403
+        }
+    }
+
+    fun buildSpaceUnboundHandshakeResponse(unbindProofHex: String? = null): String {
+        val sb = StringBuilder(160)
+        sb.append("HTTP/1.1 ").append(HTTP_STATUS_GONE).append(" Gone\r\n")
+        sb.append(HEADER_WITHYOU_STATUS).append(": ").append(STATUS_SPACE_UNBOUND).append("\r\n")
+        val cleanProof = unbindProofHex?.trim().orEmpty()
+        if (cleanProof.isNotEmpty()) {
+            require(isSafeHeaderToken(cleanProof)) { "Unsafe X-WithYou-Unbind-Proof header" }
+            sb.append(HEADER_UNBIND_PROOF).append(": ").append(cleanProof).append("\r\n")
+        }
+        sb.append("Connection: close\r\n\r\n")
+        return sb.toString()
+    }
+
+    fun buildForbiddenHandshakeResponse(): String =
+        "HTTP/1.1 $HTTP_STATUS_FORBIDDEN Forbidden\r\n" +
+            "Connection: close\r\n\r\n"
+
+    fun buildConflictHandshakeResponse(): String =
+        "HTTP/1.1 $HTTP_STATUS_CONFLICT Conflict\r\n" +
+            "Connection: close\r\n\r\n"
+
+    /**
+     * 解析服务端握手响应状态：识别标准 `101 Switching Protocols`、`410 Gone + X-WithYou-Status: SPACE_UNBOUND`
+     * （附带可选 `X-WithYou-Unbind-Proof`）与其他拒绝状态码（如 `403 Forbidden`）。
+     */
+    fun parseServerHandshakeResponse(
+        rawHeaders: String,
+        expectedClientKey: String,
+    ): HandshakeResponseStatus {
+        if (rawHeaders.isEmpty() || rawHeaders.length > MAX_HANDSHAKE_HEADER_BYTES || containsBareCrOrLf(rawHeaders)) {
+            return HandshakeResponseStatus(accepted = false, statusCode = 0, spaceUnbound = false, withYouStatus = "")
+        }
+        val lines = rawHeaders.split("\r\n").filter { it.isNotEmpty() }
+        if (lines.isEmpty()) {
+            return HandshakeResponseStatus(accepted = false, statusCode = 0, spaceUnbound = false, withYouStatus = "")
+        }
+        val statusParts = lines[0].split(' ')
+        val statusCode = if (
+            statusParts.size >= 2 &&
+            statusParts[0] == "HTTP/1.1" &&
+            statusParts[1].length == 3 &&
+            statusParts[1].all { it in '0'..'9' }
+        ) {
+            statusParts[1].toIntOrNull() ?: 0
+        } else {
+            0
+        }
+
+        val headers = LinkedHashMap<String, String>()
+        for (i in 1 until lines.size) {
+            val colon = lines[i].indexOf(':')
+            if (colon <= 0) {
+                return HandshakeResponseStatus(accepted = false, statusCode = 0, spaceUnbound = false, withYouStatus = "")
+            }
+            val name = lines[i].substring(0, colon).trim().lowercase(Locale.ROOT)
+            val value = lines[i].substring(colon + 1).trim()
+            if (name.isEmpty()) {
+                return HandshakeResponseStatus(accepted = false, statusCode = 0, spaceUnbound = false, withYouStatus = "")
+            }
+            if (name in SINGLE_VALUE_RESPONSE_HEADERS && headers.containsKey(name)) {
+                return HandshakeResponseStatus(accepted = false, statusCode = 0, spaceUnbound = false, withYouStatus = "")
+            }
+            headers[name] = value
+        }
+        val withYouStatus = headers[HEADER_WITHYOU_STATUS.lowercase(Locale.ROOT)].orEmpty()
+        val unbindProof = headers[HEADER_UNBIND_PROOF.lowercase(Locale.ROOT)]?.takeIf { it.isNotEmpty() }
+        val isUnbound = statusCode == HTTP_STATUS_GONE &&
+            withYouStatus.equals(STATUS_SPACE_UNBOUND, ignoreCase = true)
+        val accepted = statusCode == HTTP_STATUS_SWITCHING_PROTOCOLS &&
+            verifyServerHandshakeResponse(rawHeaders, expectedClientKey)
+        return HandshakeResponseStatus(
+            accepted = accepted,
+            statusCode = statusCode,
+            spaceUnbound = isUnbound,
+            withYouStatus = withYouStatus,
+            unbindProof = unbindProof,
+        )
+    }
+
+    fun verifyServerHandshakeResponse(rawHeaders: String, expectedClientKey: String): Boolean {
+        if (rawHeaders.isEmpty() || rawHeaders.length > MAX_HANDSHAKE_HEADER_BYTES) return false
+        if (containsBareCrOrLf(rawHeaders)) return false
+        if (!isValidWebSocketClientKey(expectedClientKey)) return false
+        val lines = rawHeaders.split("\r\n").filter { it.isNotEmpty() }
+        if (lines.isEmpty()) return false
+        val statusLine = lines[0]
+        if (!statusLine.startsWith("HTTP/1.1 101 ") && statusLine != "HTTP/1.1 101") return false
+
+        val headers = LinkedHashMap<String, String>()
+        for (i in 1 until lines.size) {
+            val colon = lines[i].indexOf(':')
+            if (colon <= 0) return false
+            val name = lines[i].substring(0, colon).trim().lowercase(Locale.ROOT)
+            val value = lines[i].substring(colon + 1).trim()
+            if (name.isEmpty()) return false
+            if (name in SINGLE_VALUE_RESPONSE_HEADERS && headers.containsKey(name)) return false
+            headers[name] = value
+        }
+
+        val upgrade = headers["upgrade"]?.lowercase(Locale.ROOT) ?: return false
+        val connection = headers["connection"]?.lowercase(Locale.ROOT) ?: return false
+        val actualAccept = headers["sec-websocket-accept"] ?: return false
+        if (upgrade != "websocket") return false
+        if (!connection.split(',').any { it.trim() == "upgrade" }) return false
+
+        val expectedAccept = computeWebSocketAcceptKey(expectedClientKey)
+        return MessageDigest.isEqual(
+            actualAccept.toByteArray(StandardCharsets.US_ASCII),
+            expectedAccept.toByteArray(StandardCharsets.US_ASCII),
+        )
+    }
+
+    // =========================================================================
+    // 4. RFC 6455 WebSocket 帧编解码（支持 7-bit / 126 / 127 + 掩码 + 防 OOM）
+    // =========================================================================
+
+    fun encodeFrame(
+        payload: ByteArray,
+        opcode: Int = OPCODE_BINARY,
+        fin: Boolean = true,
+        maskKey: ByteArray? = null,
+        maxPayloadBytes: Int = MAX_WS_FRAME_BYTES,
+    ): ByteArray {
+        require(opcode in 0..0x0F) { "Invalid WebSocket opcode: $opcode" }
+        val limit = maxPayloadBytes.coerceIn(1, MAX_WS_FRAME_BYTES)
+        require(payload.size <= limit) {
+            "WebSocket payload size ${payload.size} exceeds max limit $limit"
+        }
+        val isControlFrame = (opcode and 0x08) != 0
+        if (isControlFrame) {
+            require(fin) { "RFC 6455 control frames must not be fragmented" }
+            require(payload.size <= 125) { "RFC 6455 control frame payload exceeds 125 bytes" }
+        }
+        if (maskKey != null) {
+            require(maskKey.size == 4) { "RFC 6455 mask key must be exactly 4 bytes" }
+        }
+
+        val lengthBytes = when {
+            payload.size <= 125 -> 0
+            payload.size <= 65535 -> 2
+            else -> 8
+        }
+        val maskBytes = if (maskKey != null) 4 else 0
+        val out = ByteArray(2 + lengthBytes + maskBytes + payload.size)
+        var pos = 0
+
+        out[pos++] = ((if (fin) 0x80 else 0x00) or (opcode and 0x0F)).toByte()
+        val maskBit = if (maskKey != null) 0x80 else 0x00
+        when {
+            payload.size <= 125 -> {
+                out[pos++] = (maskBit or payload.size).toByte()
+            }
+            payload.size <= 65535 -> {
+                out[pos++] = (maskBit or 126).toByte()
+                out[pos++] = ((payload.size ushr 8) and 0xFF).toByte()
+                out[pos++] = (payload.size and 0xFF).toByte()
+            }
+            else -> {
+                out[pos++] = (maskBit or 127).toByte()
+                val lenLong = payload.size.toLong()
+                for (shift in 56 downTo 0 step 8) {
+                    out[pos++] = ((lenLong ushr shift) and 0xFFL).toByte()
+                }
+            }
+        }
+
+        if (maskKey != null) {
+            System.arraycopy(maskKey, 0, out, pos, 4)
+            pos += 4
+            for (i in payload.indices) {
+                out[pos + i] = (payload[i].toInt() xor maskKey[i and 3].toInt()).toByte()
+            }
+        } else if (payload.isNotEmpty()) {
+            System.arraycopy(payload, 0, out, pos, payload.size)
+        }
+        return out
+    }
+
+    /**
+     * 从输入流解码单个 RFC 6455 WebSocket 帧。
+     * - 流在帧边界正常结束时返回 `null`；
+     * - 帧头或帧体中途截断抛出 [EOFException]；
+     * - 帧长度超过 `maxPayloadBytes` 在分配内存前即抛出 [IllegalArgumentException] 严防 OOM；
+     * - `requireMasked == true` 且收到未掩码帧时抛出 [SecurityException]。
+     */
+    @Throws(IOException::class)
+    fun decodeFrame(
+        input: InputStream,
+        requireMasked: Boolean = false,
+        maxPayloadBytes: Int = MAX_WS_FRAME_BYTES,
+        deadlineNanos: Long = 0L,
+        frameBodyTimeoutMs: Long = 0L,
+    ): WebSocketFrame? {
+        val first = input.read()
+        if (first < 0) return null
+        val activeDeadline = when {
+            deadlineNanos > 0L -> deadlineNanos
+            frameBodyTimeoutMs > 0L -> System.nanoTime() + frameBodyTimeoutMs * 1_000_000L
+            else -> 0L
+        }
+        return try {
+            decodeFrameAfterFirstByte(
+                first = first,
+                input = input,
+                requireMasked = requireMasked,
+                maxPayloadBytes = maxPayloadBytes,
+                activeDeadline = activeDeadline,
+            )
+        } catch (ste: SocketTimeoutException) {
+            throw IOException("WebSocket frame body read timed out", ste)
+        }
+    }
+
+    @Throws(IOException::class)
+    private fun decodeFrameAfterFirstByte(
+        first: Int,
+        input: InputStream,
+        requireMasked: Boolean,
+        maxPayloadBytes: Int,
+        activeDeadline: Long,
+    ): WebSocketFrame {
+        checkReadDeadline(activeDeadline)
+        val second = input.read()
+        if (second < 0) throw EOFException("Unexpected EOF reading WebSocket frame header")
+        checkReadDeadline(activeDeadline)
+
+        val fin = (first and 0x80) != 0
+        val rsv = first and 0x70
+        if (rsv != 0) {
+            throw IllegalArgumentException("Unsupported WebSocket RSV bits: 0x${rsv.toString(16)}")
+        }
+        val opcode = first and 0x0F
+        val masked = (second and 0x80) != 0
+        if (requireMasked && !masked) {
+            throw SecurityException("RFC 6455 requires client-to-server WebSocket frames to be masked")
+        }
+
+        val lenCode = second and 0x7F
+        val payloadLength: Long = when (lenCode) {
+            in 0..125 -> lenCode.toLong()
+            126 -> {
+                val b0 = readRequiredByte(input, activeDeadline)
+                val b1 = readRequiredByte(input, activeDeadline)
+                ((b0 shl 8) or b1).toLong()
+            }
+            127 -> {
+                var value = 0L
+                for (i in 0 until 8) {
+                    val b = readRequiredByte(input, activeDeadline).toLong()
+                    if (i == 0 && (b and 0x80L) != 0L) {
+                        throw IllegalArgumentException("RFC 6455 64-bit length MSB must be 0")
+                    }
+                    value = (value shl 8) or b
+                }
+                value
+            }
+            else -> throw IllegalArgumentException("Invalid WebSocket length code: $lenCode")
+        }
+
+        val isControlFrame = (opcode and 0x08) != 0
+        if (isControlFrame) {
+            if (!fin) throw IllegalArgumentException("RFC 6455 control frame cannot be fragmented")
+            if (payloadLength > 125L) throw IllegalArgumentException("RFC 6455 control frame exceeds 125 bytes")
+        }
+
+        val limit = maxPayloadBytes.coerceIn(1, MAX_WS_FRAME_BYTES).toLong()
+        if (payloadLength < 0L || payloadLength > limit) {
+            throw IllegalArgumentException(
+                "WebSocket frame payload length $payloadLength exceeds limit $limit",
+            )
+        }
+
+        val maskKey = if (masked) {
+            ByteArray(4).also { readFully(input, it, activeDeadline) }
+        } else {
+            null
+        }
+
+        val intLength = payloadLength.toInt()
+        val payload = ByteArray(intLength)
+        if (intLength > 0) {
+            readFully(input, payload, activeDeadline)
+            if (maskKey != null) {
+                for (i in 0 until intLength) {
+                    payload[i] = (payload[i].toInt() xor maskKey[i and 3].toInt()).toByte()
+                }
+            }
+        }
+        return WebSocketFrame(
+            fin = fin,
+            opcode = opcode,
+            masked = masked,
+            payload = payload,
+        )
+    }
+
+    fun decodeFrameFromBytes(
+        raw: ByteArray,
+        requireMasked: Boolean = false,
+        maxPayloadBytes: Int = MAX_WS_FRAME_BYTES,
+    ): WebSocketFrame {
+        return decodeFrame(
+            input = ByteArrayInputStream(raw),
+            requireMasked = requireMasked,
+            maxPayloadBytes = maxPayloadBytes,
+        ) ?: throw EOFException("Empty WebSocket frame buffer")
+    }
+
+    private fun checkReadDeadline(deadlineNanos: Long) {
+        if (deadlineNanos > 0L && System.nanoTime() > deadlineNanos) {
+            throw SocketTimeoutException("WebSocket read deadline exceeded")
+        }
+    }
+
+    private fun readRequiredByte(input: InputStream, deadlineNanos: Long = 0L): Int {
+        checkReadDeadline(deadlineNanos)
+        val b = input.read()
+        if (b < 0) throw EOFException("Unexpected EOF inside WebSocket frame")
+        checkReadDeadline(deadlineNanos)
+        return b and 0xFF
+    }
+
+    private fun readFully(input: InputStream, target: ByteArray, deadlineNanos: Long = 0L) {
+        var offset = 0
+        while (offset < target.size) {
+            checkReadDeadline(deadlineNanos)
+            val n = input.read(target, offset, target.size - offset)
+            if (n < 0) throw EOFException("Truncated WebSocket frame payload at $offset/${target.size}")
+            offset += n
+            checkReadDeadline(deadlineNanos)
+        }
+    }
+
+    // =========================================================================
+    // 5. 断点续传分片流二进制封装（`WYL1` 魔数头）
+    // =========================================================================
+
+    fun hasPacketMagic(bytes: ByteArray): Boolean =
+        bytes.size >= 5 &&
+            bytes[0] == PACKET_MAGIC[0] &&
+            bytes[1] == PACKET_MAGIC[1] &&
+            bytes[2] == PACKET_MAGIC[2] &&
+            bytes[3] == PACKET_MAGIC[3]
+
+    fun encodeAppDataPacket(payload: ByteArray): ByteArray {
+        val out = ByteArray(5 + payload.size)
+        System.arraycopy(PACKET_MAGIC, 0, out, 0, 4)
+        out[4] = PACKET_TYPE_APP_DATA
+        if (payload.isNotEmpty()) {
+            System.arraycopy(payload, 0, out, 5, payload.size)
+        }
+        return out
+    }
+
+    fun decodeAppDataPacket(packet: ByteArray): ByteArray? {
+        if (!hasPacketMagic(packet) || packet[4] != PACKET_TYPE_APP_DATA) return null
+        return packet.copyOfRange(5, packet.size)
+    }
+
+    fun encodeBlobChunk(
+        transferId: String,
+        offset: Long,
+        totalBytes: Long,
+        data: ByteArray,
+    ): ByteArray {
+        require(isSafeTransferId(transferId)) { "Unsafe transferId" }
+        require(offset >= 0L && totalBytes >= 0L) { "Negative offset or totalBytes" }
+        require(data.size <= MAX_CHUNK_SIZE_BYTES) { "Chunk data exceeds max chunk size" }
+        require(offset <= totalBytes && data.size.toLong() <= totalBytes - offset) {
+            "Chunk range [offset=$offset, len=${data.size}] exceeds totalBytes=$totalBytes"
+        }
+        val idBytes = transferId.toByteArray(StandardCharsets.UTF_8)
+        val totalLen = 4 + 1 + 2 + idBytes.size + 8 + 8 + 4 + data.size
+        val buf = ByteBuffer.allocate(totalLen).order(ByteOrder.BIG_ENDIAN)
+        buf.put(PACKET_MAGIC)
+        buf.put(PACKET_TYPE_BLOB_CHUNK)
+        buf.putShort(idBytes.size.toShort())
+        buf.put(idBytes)
+        buf.putLong(offset)
+        buf.putLong(totalBytes)
+        buf.putInt(data.size)
+        buf.put(data)
+        return buf.array()
+    }
+
+    fun decodeBlobChunk(packet: ByteArray): BlobChunkPacket? {
+        if (!hasPacketMagic(packet) || packet[4] != PACKET_TYPE_BLOB_CHUNK) return null
+        if (packet.size < 5 + 2 + 8 + 8 + 4) return null
+        val buf = ByteBuffer.wrap(packet).order(ByteOrder.BIG_ENDIAN)
+        buf.position(5)
+        val idLen = buf.short.toInt() and 0xFFFF
+        if (idLen == 0 || idLen > 96 || buf.remaining() < idLen + 20) return null
+        val idBytes = ByteArray(idLen)
+        buf.get(idBytes)
+        val transferId = String(idBytes, StandardCharsets.UTF_8)
+        if (!isSafeTransferId(transferId)) return null
+        val offset = buf.long
+        val totalBytes = buf.long
+        val dataLen = buf.int
+        if (offset < 0L || totalBytes < 0L || dataLen < 0 || dataLen > MAX_CHUNK_SIZE_BYTES) return null
+        if (buf.remaining() != dataLen) return null
+        if (offset > totalBytes || dataLen.toLong() > totalBytes - offset) return null
+        val data = ByteArray(dataLen)
+        buf.get(data)
+        return BlobChunkPacket(
+            transferId = transferId,
+            offset = offset,
+            totalBytes = totalBytes,
+            data = data,
+        )
+    }
+
+    fun encodeBlobAck(transferId: String, ackedOffset: Long): ByteArray {
+        require(isSafeTransferId(transferId)) { "Unsafe transferId" }
+        require(ackedOffset >= 0L) { "Negative ackedOffset" }
+        val idBytes = transferId.toByteArray(StandardCharsets.UTF_8)
+        val buf = ByteBuffer.allocate(4 + 1 + 2 + idBytes.size + 8).order(ByteOrder.BIG_ENDIAN)
+        buf.put(PACKET_MAGIC)
+        buf.put(PACKET_TYPE_BLOB_ACK)
+        buf.putShort(idBytes.size.toShort())
+        buf.put(idBytes)
+        buf.putLong(ackedOffset)
+        return buf.array()
+    }
+
+    fun decodeBlobAck(packet: ByteArray): BlobAckPacket? {
+        if (!hasPacketMagic(packet) || packet[4] != PACKET_TYPE_BLOB_ACK) return null
+        if (packet.size < 5 + 2 + 8) return null
+        val buf = ByteBuffer.wrap(packet).order(ByteOrder.BIG_ENDIAN)
+        buf.position(5)
+        val idLen = buf.short.toInt() and 0xFFFF
+        if (idLen == 0 || idLen > 96 || buf.remaining() != idLen + 8) return null
+        val idBytes = ByteArray(idLen)
+        buf.get(idBytes)
+        val transferId = String(idBytes, StandardCharsets.UTF_8)
+        if (!isSafeTransferId(transferId)) return null
+        val ackedOffset = buf.long
+        if (ackedOffset < 0L) return null
+        return BlobAckPacket(transferId = transferId, ackedOffset = ackedOffset)
+    }
+
+    // =========================================================================
+    // 6. RFC 1918 / Link-Local 私网 IP 白名单校验（严防 SSRF 扫公网/环回/云元数据）
+    // =========================================================================
+
+    /**
+     * 仅放行局域网私网 IP 字面量（不做 DNS 解析，严防 DNS Rebinding、公网扫描、环回与云元数据 SSRF）：
+     * - IPv4 RFC 1918：`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`
+     * - IPv4 RFC 3927 Link-Local：`169.254.1.0` ~ `169.254.254.255`（显式排除 `169.254.169.254` 云元数据与首尾保留段）
+     * - IPv6 Link-Local：`fe80::/10`（允许合法 `%zoneId`）
+     * - IPv6 ULA (RFC 4193)：`fc00::/7`（`fc00::/8` 与 `fd00::/8`）
+     */
+    fun isAllowedLanAddress(host: String?): Boolean {
+        if (host.isNullOrBlank()) return false
+        val trimmed = host.trim()
+        if (trimmed.length > 128) return false
+        for (ch in trimmed) {
+            if (ch.code <= 0x20 || ch == '/' || ch == '\\' || ch == '@' || ch == '?' || ch == '#') {
+                return false
+            }
+        }
+
+        // 处理可选 IPv6 方括号 `[fe80::1]`
+        val unwrapped = if (trimmed.startsWith("[") || trimmed.endsWith("]")) {
+            if (!trimmed.startsWith("[") || !trimmed.endsWith("]") || trimmed.length <= 2) return false
+            val inner = trimmed.substring(1, trimmed.length - 1)
+            if (!inner.contains(':')) return false
+            inner
+        } else {
+            trimmed
+        }
+
+        // 包含冒号按纯 IPv6 字面量严格解析（不接受 IPv4:port 形式）
+        if (unwrapped.contains(':')) {
+            return isAllowedLanIpv6Literal(unwrapped)
+        }
+
+        // 否则按纯十进制点分 IPv4 严格解析（严防八进制/十六进制/域名绕过）
+        val octets = parseStrictIpv4Octets(unwrapped) ?: return false
+        return isAllowedLanIpv4Octets(octets)
+    }
+
+    internal fun parseStrictIpv4Octets(raw: String): IntArray? {
+        val parts = raw.split('.')
+        if (parts.size != 4) return null
+        val out = IntArray(4)
+        for (i in 0 until 4) {
+            val part = parts[i]
+            if (!IPV4_SEGMENT_REGEX.matches(part)) return null
+            val v = part.toIntOrNull() ?: return null
+            if (v !in 0..255) return null
+            out[i] = v
+        }
+        return out
+    }
+
+    private fun isAllowedLanIpv4Octets(o: IntArray): Boolean {
+        val a = o[0]
+        val b = o[1]
+        val c = o[2]
+        val d = o[3]
+        // 拒绝 0.0.0.0/8、127.0.0.0/8、224.0.0.0/4、240.0.0.0/4、广播地址
+        if (a == 0 || a == 127 || a >= 224) return false
+        if (a == 255 && b == 255 && c == 255 && d == 255) return false
+
+        // RFC 1918: 10.0.0.0/8
+        if (a == 10) return true
+        // RFC 1918: 172.16.0.0/12 (172.16.x.x - 172.31.x.x)
+        if (a == 172 && b in 16..31) return true
+        // RFC 1918: 192.168.0.0/16
+        if (a == 192 && b == 168) return true
+        // RFC 3927 Link-Local: 169.254.1.0 - 169.254.254.255，显式拦截云元数据 169.254.169.254
+        if (a == 169 && b == 254) {
+            if (c == 0 || c == 255) return false
+            if (c == 169 && d == 254) return false
+            if (c == 170 && d == 2) return false
+            return true
+        }
+        return false
+    }
+
+    internal fun parseStrictIpv6Bytes(rawWithOptionalZone: String): ByteArray? {
+        val percentIdx = rawWithOptionalZone.indexOf('%')
+        val addrPart = if (percentIdx >= 0) {
+            val zone = rawWithOptionalZone.substring(percentIdx + 1)
+            if (!IPV6_ZONE_REGEX.matches(zone)) return null
+            rawWithOptionalZone.substring(0, percentIdx)
+        } else {
+            rawWithOptionalZone
+        }
+        if (addrPart.isEmpty() || addrPart.contains('.') || addrPart.indexOf('%') >= 0) {
+            // 显式拒绝 IPv4-mapped IPv6（如 ::ffff:127.0.0.1 / ::ffff:192.168.1.1），彻底消除双栈绕过面
+            return null
+        }
+        val doubleColonIdx = addrPart.indexOf("::")
+        if (doubleColonIdx >= 0 && addrPart.indexOf("::", doubleColonIdx + 2) >= 0) {
+            return null
+        }
+
+        val headGroups: List<String>
+        val tailGroups: List<String>
+        if (doubleColonIdx >= 0) {
+            val headStr = addrPart.substring(0, doubleColonIdx)
+            val tailStr = addrPart.substring(doubleColonIdx + 2)
+            if (headStr.startsWith(":") || tailStr.endsWith(":")) return null
+            headGroups = if (headStr.isEmpty()) emptyList() else headStr.split(':')
+            tailGroups = if (tailStr.isEmpty()) emptyList() else tailStr.split(':')
+            if (headGroups.size + tailGroups.size >= 8) return null
+        } else {
+            if (addrPart.startsWith(":") || addrPart.endsWith(":")) return null
+            headGroups = addrPart.split(':')
+            tailGroups = emptyList()
+            if (headGroups.size != 8) return null
+        }
+
+        val groups = IntArray(8)
+        for (i in headGroups.indices) {
+            val v = parseHex16Group(headGroups[i]) ?: return null
+            groups[i] = v
+        }
+        val tailStart = 8 - tailGroups.size
+        for (i in tailGroups.indices) {
+            val v = parseHex16Group(tailGroups[i]) ?: return null
+            groups[tailStart + i] = v
+        }
+
+        val out = ByteArray(16)
+        for (i in 0 until 8) {
+            out[i * 2] = ((groups[i] ushr 8) and 0xFF).toByte()
+            out[i * 2 + 1] = (groups[i] and 0xFF).toByte()
+        }
+        return out
+    }
+
+    private fun parseHex16Group(group: String): Int? {
+        if (group.isEmpty() || group.length > 4) return null
+        var value = 0
+        for (ch in group) {
+            val digit = when (ch) {
+                in '0'..'9' -> ch.code - '0'.code
+                in 'a'..'f' -> ch.code - 'a'.code + 10
+                in 'A'..'F' -> ch.code - 'A'.code + 10
+                else -> return null
+            }
+            value = (value shl 4) or digit
+        }
+        return value
+    }
+
+    private fun isAllowedLanIpv6Literal(raw: String): Boolean {
+        val bytes = parseStrictIpv6Bytes(raw) ?: return false
+        val b0 = bytes[0].toInt() and 0xFF
+        val b1 = bytes[1].toInt() and 0xFF
+
+        // 拒绝 :: 与 ::1（未指定与环回）以及全零后缀
+        val isAllZero = bytes.all { it == 0.toByte() }
+        val isLoopback = (0 until 15).all { bytes[it] == 0.toByte() } && bytes[15] == 1.toByte()
+        if (isAllZero || isLoopback) return false
+
+        // 拒绝多播 ff00::/8
+        if (b0 == 0xFF) return false
+
+        // 拒绝 IPv4-mapped ::ffff:0:0/96（纯 hex 写法 ::ffff:7f00:1 也一并封堵）
+        val isIpv4Mapped = (0 until 10).all { bytes[it] == 0.toByte() } &&
+            (bytes[10].toInt() and 0xFF) == 0xFF &&
+            (bytes[11].toInt() and 0xFF) == 0xFF
+        if (isIpv4Mapped) return false
+
+        // 允许 Link-Local fe80::/10 (首 10 bit 为 1111 1110 10 -> b0 == 0xFE && (b1 and 0xC0) == 0x80)
+        val isLinkLocal = b0 == 0xFE && (b1 and 0xC0) == 0x80
+        // 允许 ULA fc00::/7 (RFC 4193)
+        val isUniqueLocal = (b0 and 0xFE) == 0xFC
+        if (!isLinkLocal && !isUniqueLocal) return false
+
+        // 确保接口 ID 非全零
+        val hasInterfaceId = (8 until 16).any { bytes[it] != 0.toByte() }
+        return hasInterfaceId
+    }
+
+    // =========================================================================
+    // 7. 配对二维码 JSON 编解码与 10 分钟过期校验（零 org.json 依赖）
+    // =========================================================================
+
+    fun encodePairingQrJson(payload: PairingQrPayload): String {
+        require(payload.version == PAIRING_QR_VERSION) { "Unsupported pairing QR version: ${payload.version}" }
+        require(isSafePeerId(payload.spaceId)) { "Unsafe spaceId in pairing QR" }
+        require(isAllowedLanAddress(payload.host)) { "Pairing QR host must be a valid LAN IP" }
+        require(payload.port in 1024..65535) { "Pairing QR port out of range: ${payload.port}" }
+        val pubKeyBytes = decodeBase64OrNull(payload.ephemeralPubKeyBase64)
+        require(pubKeyBytes != null && pubKeyBytes.size in 16..64) { "Invalid ephemeralPubKeyBase64" }
+        require(isSafePeerId(payload.pairingToken)) { "Unsafe pairingToken" }
+        require(payload.deviceName.isNotBlank() && payload.deviceName.length <= 64) { "Invalid deviceName" }
+        require(payload.issuedAtMs > 0L && payload.expiresAtMs > payload.issuedAtMs) { "Invalid pairing timestamps" }
+        require(payload.expiresAtMs - payload.issuedAtMs <= PAIRING_QR_TTL_MS) {
+            "Pairing QR TTL exceeds 10 minutes"
+        }
+
+        val sb = StringBuilder(256)
+        sb.append('{')
+        sb.append("\"v\":").append(payload.version).append(',')
+        sb.append("\"spaceId\":\"").append(escapeJsonString(payload.spaceId)).append("\",")
+        sb.append("\"host\":\"").append(escapeJsonString(payload.host.trim())).append("\",")
+        sb.append("\"port\":").append(payload.port).append(',')
+        sb.append("\"pubKey\":\"").append(escapeJsonString(payload.ephemeralPubKeyBase64.trim())).append("\",")
+        sb.append("\"token\":\"").append(escapeJsonString(payload.pairingToken)).append("\",")
+        sb.append("\"deviceName\":\"").append(escapeJsonString(payload.deviceName.trim())).append("\",")
+        sb.append("\"issuedAtMs\":").append(payload.issuedAtMs).append(',')
+        sb.append("\"expiresAtMs\":").append(payload.expiresAtMs)
+        sb.append('}')
+        return sb.toString()
+    }
+
+    fun decodePairingQrJson(rawJson: String): PairingQrPayload? {
+        if (rawJson.isBlank() || rawJson.length > 2048) return null
+        val map = parseFlatJsonObject(rawJson) ?: return null
+        val version = (map["v"] as? Long)?.toInt() ?: return null
+        if (version != PAIRING_QR_VERSION) return null
+        val spaceId = map["spaceId"] as? String ?: return null
+        val host = map["host"] as? String ?: return null
+        val port = (map["port"] as? Long)?.toInt() ?: return null
+        val pubKey = map["pubKey"] as? String ?: return null
+        val token = map["token"] as? String ?: return null
+        val deviceName = map["deviceName"] as? String ?: return null
+        val issuedAtMs = map["issuedAtMs"] as? Long ?: return null
+        val expiresAtMs = map["expiresAtMs"] as? Long ?: return null
+
+        if (!isSafePeerId(spaceId)) return null
+        if (!isAllowedLanAddress(host)) return null
+        if (port !in 1024..65535) return null
+        val pubKeyBytes = decodeBase64OrNull(pubKey) ?: return null
+        if (pubKeyBytes.size !in 16..64) return null
+        if (!isSafePeerId(token)) return null
+        if (deviceName.isBlank() || deviceName.length > 64) return null
+        if (issuedAtMs <= 0L || expiresAtMs <= issuedAtMs) return null
+        if (expiresAtMs - issuedAtMs > PAIRING_QR_TTL_MS) return null
+
+        return PairingQrPayload(
+            version = version,
+            spaceId = spaceId,
+            host = host.trim(),
+            port = port,
+            ephemeralPubKeyBase64 = pubKey.trim(),
+            pairingToken = token,
+            deviceName = deviceName.trim(),
+            issuedAtMs = issuedAtMs,
+            expiresAtMs = expiresAtMs,
+        )
+    }
+
+    /**
+     * 配对码 10 分钟过期校验：
+     * - 有效期超过 10 分钟（防伪造长期有效码）或 `expiresAtMs <= issuedAtMs` 均视为过期；
+     * - `nowMs >= expiresAtMs` 视为过期；
+     * - `issuedAtMs` 超前当前时间超过 60 秒时钟容忍窗口亦视为无效/过期。
+     */
+    fun isPairingQrExpired(
+        payload: PairingQrPayload,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        if (payload.issuedAtMs <= 0L || payload.expiresAtMs <= payload.issuedAtMs) return true
+        if (payload.expiresAtMs - payload.issuedAtMs > PAIRING_QR_TTL_MS) return true
+        if (nowMs >= payload.expiresAtMs) return true
+        if (nowMs + PAIRING_CLOCK_SKEW_TOLERANCE_MS < payload.issuedAtMs) return true
+        return false
+    }
+
+    fun decodeAndValidatePairingQr(
+        rawJson: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): PairingQrPayload? {
+        val decoded = decodePairingQrJson(rawJson) ?: return null
+        return if (isPairingQrExpired(decoded, nowMs)) null else decoded
+    }
+
+    private fun escapeJsonString(raw: String): String {
+        val sb = StringBuilder(raw.length + 8)
+        for (ch in raw) {
+            when (ch) {
+                '\\' -> sb.append("\\\\")
+                '"' -> sb.append("\\\"")
+                '\b' -> sb.append("\\b")
+                '\u000C' -> sb.append("\\f")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                else -> {
+                    if (ch.code < 0x20) {
+                        sb.append("\\u")
+                        val hex = ch.code.toString(16).padStart(4, '0')
+                        sb.append(hex)
+                    } else {
+                        sb.append(ch)
+                    }
+                }
+            }
+        }
+        return sb.toString()
+    }
+
+    /** 极简严格扁平 JSON 对象解析器（仅接受 String 与非负/有符号 Long，用于零依赖配对二维码解析）。 */
+    private fun parseFlatJsonObject(raw: String): Map<String, Any>? {
+        val s = raw.trim()
+        if (s.length < 2 || s.first() != '{' || s.last() != '}') return null
+        val out = LinkedHashMap<String, Any>()
+        var idx = 1
+        val end = s.length - 1
+
+        fun skipWs() {
+            while (idx < end && s[idx].isWhitespace()) idx++
+        }
+
+        fun readJsonString(): String? {
+            if (idx >= end || s[idx] != '"') return null
+            idx++
+            val sb = StringBuilder()
+            while (idx < end) {
+                val ch = s[idx++]
+                when (ch) {
+                    '"' -> return sb.toString()
+                    '\\' -> {
+                        if (idx >= end) return null
+                        when (val esc = s[idx++]) {
+                            '"' -> sb.append('"')
+                            '\\' -> sb.append('\\')
+                            '/' -> sb.append('/')
+                            'b' -> sb.append('\b')
+                            'f' -> sb.append('\u000C')
+                            'n' -> sb.append('\n')
+                            'r' -> sb.append('\r')
+                            't' -> sb.append('\t')
+                            'u' -> {
+                                if (idx + 4 > end) return null
+                                val code = s.substring(idx, idx + 4).toIntOrNull(16) ?: return null
+                                sb.append(code.toChar())
+                                idx += 4
+                            }
+                            else -> return null
+                        }
+                    }
+                    else -> {
+                        if (ch.code < 0x20) return null
+                        sb.append(ch)
+                    }
+                }
+            }
+            return null
+        }
+
+        fun readJsonLong(): Long? {
+            val start = idx
+            if (idx < end && s[idx] == '-') idx++
+            val digitsStart = idx
+            while (idx < end && s[idx] in '0'..'9') idx++
+            if (idx == digitsStart) return null
+            return s.substring(start, idx).toLongOrNull()
+        }
+
+        skipWs()
+        if (idx == end) return out
+        while (idx < end) {
+            skipWs()
+            val key = readJsonString() ?: return null
+            skipWs()
+            if (idx >= end || s[idx] != ':') return null
+            idx++
+            skipWs()
+            if (idx >= end) return null
+            val value: Any = when (s[idx]) {
+                '"' -> readJsonString() ?: return null
+                '-', in '0'..'9' -> readJsonLong() ?: return null
+                else -> return null
+            }
+            out[key] = value
+            skipWs()
+            if (idx == end) break
+            if (s[idx] != ',') return null
+            idx++
+        }
+        return out
+    }
+}
+
+/**
+ * V11.0 Android 原生局域网毫秒级实时传输引擎。
+ *
+ * 架构与安全设计：
+ * - 单人未配对态构造即静默，物理 0 字节外联；仅在显式调用 `startServer` / `startDiscovery` / `connectToPeer` 时启用网络；
+ * - 使用 Android `NsdManager` 自动广播与发现同 Wi-Fi / 热点下的伴侣设备（`_withyousync._tcp.`）；
+ * - 使用纯 JDK `ServerSocket` / `Socket` 运行 RFC 6455 WebSocket 密文帧收发与 `WYL1` 断点续传分片流，
+ *   不走明文 `HttpURLConnection`，100% 满足 `android:usesCleartextTraffic="false"`；
+ * - 所有目标连接地址与 NSD 解析结果均经 [LanSyncProtocolSpec.isAllowedLanAddress] 严格白名单过滤，杜绝 SSRF；
+ * - 所有异常与超时均有界防护，资源优雅释放，精准统计发送/接收字节并回调 [onTraffic]。
+ */
+class LanSyncServerController(
+    context: Context,
+    private val onTraffic: (sent: Long, received: Long) -> Unit,
+    private val onInboundFrame: (peerId: String, bytes: ByteArray) -> Unit,
+) : Closeable {
+
+    class UnverifiedSpaceUnboundException(
+        val spaceIdHash: String,
+        message: String = "Unverified 410 SPACE_UNBOUND rejected",
+    ) : IOException(message)
+
+    data class DiscoveredPeer(
+        val serviceName: String,
+        val host: String,
+        val port: Int,
+        val peerId: String,
+        val discoveredAtMs: Long,
+    )
+
+    data class LanServerStatus(
+        val running: Boolean,
+        val boundHost: String?,
+        val port: Int,
+        val serviceName: String?,
+        val connectedPeers: List<String>,
+        val discoveredPeers: List<DiscoveredPeer>,
+        val totalSentBytes: Long,
+        val totalReceivedBytes: Long,
+    )
+
+    private class PeerSession(
+        val sessionKey: String,
+        val peerId: String,
+        val remoteHost: String,
+        val spaceIdHash: String,
+        val socket: Socket,
+        val output: OutputStream,
+        val isClientRole: Boolean,
+        val connectedAtMs: Long = System.currentTimeMillis(),
+    ) {
+        val writeLock = Any()
+        val closing = AtomicBoolean(false)
+        val closed = AtomicBoolean(false)
+        val lastActiveAtMs = AtomicLong(connectedAtMs)
+
+        fun touch() {
+            lastActiveAtMs.set(System.currentTimeMillis())
+        }
+
+        fun isAlive(): Boolean = !closed.get() && !closing.get() && !socket.isClosed
+
+        fun closeQuietly() {
+            closing.set(true)
+            if (closed.compareAndSet(false, true)) {
+                runCatching { socket.close() }
+            }
+        }
+    }
+
+    private val appContext: Context = context.applicationContext
+    private val secureRandom = SecureRandom()
+
+    private val running = AtomicBoolean(false)
+    private val closed = AtomicBoolean(false)
+    private val discovering = AtomicBoolean(false)
+    private val totalSentBytes = AtomicLong(0L)
+    private val totalReceivedBytes = AtomicLong(0L)
+    private val preAuthConnections = AtomicInteger(0)
+    private val nsdResolveInFlight = AtomicInteger(0)
+    private val sessionSeq = AtomicLong(0L)
+
+    @Volatile
+    private var serverSocket: ServerSocket? = null
+
+    @Volatile
+    private var localPeerId: String = "local"
+
+    @Volatile
+    private var expectedSpaceIdHash: String = ""
+
+    @Volatile
+    private var expectedPairingToken: String = ""
+
+    @Volatile
+    private var boundHost: String? = null
+
+    @Volatile
+    private var boundPort: Int = 0
+
+    @Volatile
+    private var registeredServiceName: String? = null
+
+    @Volatile
+    private var nsdRegistrationListener: NsdManager.RegistrationListener? = null
+
+    @Volatile
+    private var nsdDiscoveryListener: NsdManager.DiscoveryListener? = null
+
+    @Volatile
+    private var multicastLock: WifiManager.MulticastLock? = null
+
+    @Volatile
+    private var onPeerDiscoveredListener: ((DiscoveredPeer) -> Unit)? = null
+
+    @Volatile
+    private var onBlobChunkReceivedListener: ((peerId: String, chunk: LanSyncProtocolSpec.BlobChunkPacket) -> Unit)? = null
+
+    @Volatile
+    private var onSpaceUnboundListener: ((host: String, port: Int, spaceIdHash: String, statusCode: Int) -> Unit)? = null
+
+    @Volatile
+    private var onPeerConnectedListener: ((peerId: String, remoteHost: String, isInbound: Boolean) -> Unit)? = null
+
+    @Volatile
+    private var onPeerDisconnectedListener: ((peerId: String) -> Unit)? = null
+
+    private val nsdResolveLock = Any()
+    private val lifecycleLock = Any()
+    private val unboundLock = Any()
+    private val ackOffsetsLock = Any()
+    private val discoveredPeersLock = Any()
+
+    // Key 为 "$peerId#in#$connId" 或 "$peerId#out#$connId"，防双端互连互踢及未验证重复 peerId 顶替真伴侣
+    private val sessions = ConcurrentHashMap<String, PeerSession>()
+    private val pendingNsdResolves = ConcurrentHashMap.newKeySet<String>()
+
+    private val discoveredPeers = object : LinkedHashMap<String, DiscoveredPeer>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, DiscoveredPeer>?): Boolean =
+            size > MAX_DISCOVERED_PEERS
+    }
+
+    private val lastAckedOffsets = object : LinkedHashMap<String, Long>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean =
+            size > MAX_ACKED_OFFSETS
+    }
+
+    private val unboundTombstones = object : LinkedHashMap<String, ByteArray?>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray?>?): Boolean {
+            if (size > LanSyncProtocolSpec.MAX_UNBOUND_TOMBSTONES) {
+                eldest?.value?.let { Arrays.fill(it, 0.toByte()) }
+                return true
+            }
+            return false
+        }
+    }
+
+    private val threadSeq = AtomicInteger(0)
+    private val ioExecutor: ThreadPoolExecutor = ThreadPoolExecutor(
+        IO_CORE_POOL_SIZE,
+        IO_MAX_POOL_SIZE,
+        IO_KEEP_ALIVE_SECONDS,
+        TimeUnit.SECONDS,
+        ArrayBlockingQueue(IO_QUEUE_CAPACITY),
+        ThreadFactory { runnable ->
+            Thread(runnable, "withyou-lan-${threadSeq.incrementAndGet()}").apply {
+                isDaemon = true
+            }
+        },
+        ThreadPoolExecutor.AbortPolicy(),
+    ).apply {
+        allowCoreThreadTimeOut(true)
+    }
+
+    fun setOnPeerDiscoveredListener(listener: ((DiscoveredPeer) -> Unit)?) {
+        onPeerDiscoveredListener = listener
+    }
+
+    fun setOnBlobChunkReceivedListener(
+        listener: ((peerId: String, chunk: LanSyncProtocolSpec.BlobChunkPacket) -> Unit)?,
+    ) {
+        onBlobChunkReceivedListener = listener
+    }
+
+    fun setOnSpaceUnboundListener(
+        listener: ((host: String, port: Int, spaceIdHash: String, statusCode: Int) -> Unit)?,
+    ) {
+        onSpaceUnboundListener = listener
+    }
+
+    fun setOnPeerConnectedListener(
+        listener: ((peerId: String, remoteHost: String, isInbound: Boolean) -> Unit)?,
+    ) {
+        onPeerConnectedListener = listener
+    }
+
+    fun setOnPeerDisconnectedListener(listener: ((peerId: String) -> Unit)?) {
+        onPeerDisconnectedListener = listener
+    }
+
+    /**
+     * 注册已解绑旧空间的哈希墓碑及可选认证密钥（有界 LRU 上限 256）。
+     * 命中入站握手时返回 `410 Gone + X-WithYou-Status: SPACE_UNBOUND`（若已登记 `unbindKey` 则附带 HMAC 证明头），
+     * 并在登记时立即关闭匹配该空间的活跃会话。
+     */
+    fun registerUnboundSpaceHash(
+        spaceIdHash: String,
+        unbindKey: ByteArray? = null,
+    ): Boolean {
+        val clean = spaceIdHash.trim()
+        if (!LanSyncProtocolSpec.isSafePeerId(clean)) return false
+        val keyCopy = unbindKey?.takeIf { it.isNotEmpty() }?.copyOf()
+        synchronized(unboundLock) {
+            val previousKey = unboundTombstones[clean]
+            if (keyCopy != null) {
+                previousKey?.let { Arrays.fill(it, 0.toByte()) }
+                unboundTombstones[clean] = keyCopy
+            } else if (!unboundTombstones.containsKey(clean)) {
+                unboundTombstones[clean] = null
+            } else {
+                // 刷新 LRU 热度并保留既有非空 unbindKey
+                unboundTombstones[clean] = previousKey
+            }
+        }
+        val evictExpected = synchronized(lifecycleLock) {
+            if (constantTimeAsciiEquals(expectedSpaceIdHash, clean)) {
+                expectedSpaceIdHash = ""
+                true
+            } else {
+                false
+            }
+        }
+        val toClose = ArrayList<PeerSession>()
+        for (session in sessions.values) {
+            if (evictExpected || constantTimeAsciiEquals(session.spaceIdHash, clean)) {
+                toClose.add(session)
+            }
+        }
+        for (session in toClose) {
+            removeAndNotifyDisconnect(session)
+        }
+        return true
+    }
+
+    fun setUnboundSpaceHashes(hashes: Collection<String>) {
+        val preservedKeys = HashMap<String, ByteArray>()
+        synchronized(unboundLock) {
+            for ((k, v) in unboundTombstones) {
+                if (v != null && v.isNotEmpty()) {
+                    preservedKeys[k] = v.copyOf()
+                }
+            }
+            clearUnboundTombstonesLocked()
+            for (raw in hashes) {
+                val clean = raw.trim()
+                if (!LanSyncProtocolSpec.isSafePeerId(clean)) continue
+                val existingKey = preservedKeys.remove(clean)
+                unboundTombstones[clean] = existingKey
+            }
+        }
+        for (leftover in preservedKeys.values) {
+            Arrays.fill(leftover, 0.toByte())
+        }
+    }
+
+    fun setUnboundSpaceTombstones(tombstones: Map<String, ByteArray?>) {
+        synchronized(unboundLock) {
+            clearUnboundTombstonesLocked()
+            for ((rawHash, rawKey) in tombstones) {
+                val clean = rawHash.trim()
+                if (!LanSyncProtocolSpec.isSafePeerId(clean)) continue
+                unboundTombstones[clean] = rawKey?.takeIf { it.isNotEmpty() }?.copyOf()
+            }
+        }
+    }
+
+    fun isUnboundSpaceHash(spaceHash: String): Boolean {
+        val clean = spaceHash.trim()
+        if (clean.isEmpty()) return false
+        val snapshot = getUnboundSpaceHashesSnapshot()
+        return LanSyncProtocolSpec.evaluateInboundSpaceAuthorization(
+            expectedSpaceIdHash = "__never_match__",
+            actualSpaceIdHash = clean,
+            unboundSpaceHashes = snapshot,
+        ) == LanSyncProtocolSpec.HandshakeAuthDecision.SPACE_UNBOUND_410
+    }
+
+    fun getUnboundSpaceHashesSnapshot(): Set<String> = synchronized(unboundLock) {
+        HashSet(unboundTombstones.keys)
+    }
+
+    /**
+     * 启动本地 RFC 6455 WebSocket 服务端，并按需通过 NSD 广播 `_withyousync._tcp.` 服务。
+     * 返回实际绑定的本地监听端口。
+     */
+    @Throws(IOException::class)
+    fun startServer(
+        localPeerId: String,
+        preferredPort: Int = 0,
+        advertiseNsd: Boolean = true,
+        expectedSpaceIdHash: String = "",
+        expectedPairingToken: String = "",
+    ): Int {
+        require(LanSyncProtocolSpec.isSafePeerId(localPeerId)) { "Unsafe localPeerId: $localPeerId" }
+        require(preferredPort == 0 || preferredPort in 1024..65535) {
+            "preferredPort must be 0 or in 1024..65535"
+        }
+        val cleanSpaceHash = expectedSpaceIdHash.trim()
+        if (cleanSpaceHash.isNotEmpty()) {
+            require(LanSyncProtocolSpec.isSafePeerId(cleanSpaceHash)) { "Unsafe expectedSpaceIdHash" }
+        }
+        val cleanPairingToken = expectedPairingToken.trim()
+        if (cleanPairingToken.isNotEmpty()) {
+            require(LanSyncProtocolSpec.isSafePeerId(cleanPairingToken)) { "Unsafe expectedPairingToken" }
+        }
+
+        val staleSessionsToKick = ArrayList<PeerSession>()
+        val resultPort: Int = synchronized(lifecycleLock) {
+            if (closed.get()) {
+                throw IOException("LanSyncServerController has been closed")
+            }
+            if (running.get()) {
+                val prevSpaceHash = this.expectedSpaceIdHash
+                this.localPeerId = localPeerId
+                this.expectedSpaceIdHash = cleanSpaceHash
+                this.expectedPairingToken = cleanPairingToken
+                if (prevSpaceHash != cleanSpaceHash) {
+                    for (session in sessions.values) {
+                        if (!constantTimeAsciiEquals(session.spaceIdHash, cleanSpaceHash)) {
+                            staleSessionsToKick.add(session)
+                        }
+                    }
+                }
+                boundPort
+            } else {
+                this.localPeerId = localPeerId
+                this.expectedSpaceIdHash = cleanSpaceHash
+                this.expectedPairingToken = cleanPairingToken
+                var createdSocket: ServerSocket? = null
+                try {
+                    val detectedLanIp = findLocalLanIpAddress()
+                    val socket = ServerSocket().apply {
+                        reuseAddress = true
+                        soTimeout = ACCEPT_POLL_TIMEOUT_MS
+                    }
+                    createdSocket = socket
+                    var actualBoundHost: String? = null
+                    if (detectedLanIp != null && LanSyncProtocolSpec.isAllowedLanAddress(detectedLanIp)) {
+                        try {
+                            socket.bind(InetSocketAddress(InetAddress.getByName(detectedLanIp), preferredPort))
+                            actualBoundHost = detectedLanIp
+                        } catch (_: IOException) {
+                            socket.bind(InetSocketAddress(preferredPort))
+                        }
+                    } else {
+                        socket.bind(InetSocketAddress(preferredPort))
+                    }
+                    serverSocket = socket
+                    boundHost = actualBoundHost
+                    boundPort = socket.localPort
+                    running.set(true)
+
+                    if (!executeIoSafely { acceptLoop(socket) }) {
+                        throw IOException("Failed to schedule LAN acceptLoop on bounded IO executor")
+                    }
+                    if (advertiseNsd) {
+                        registerNsdServiceSafe(localPeerId, boundPort)
+                    }
+                    boundPort
+                } catch (t: Throwable) {
+                    running.set(false)
+                    serverSocket = null
+                    boundHost = null
+                    boundPort = 0
+                    unregisterNsdServiceSafe()
+                    runCatching { createdSocket?.close() }
+                    if (t is IOException) throw t
+                    throw IOException("Failed to start LAN server: ${t.message}", t)
+                }
+            }
+        }
+        for (stale in staleSessionsToKick) {
+            removeAndNotifyDisconnect(stale)
+        }
+        return resultPort
+    }
+
+    /** 开启同局域网 `_withyousync._tcp.` 设备发现（仅收录通过私网白名单的伴侣设备）。 */
+    fun startDiscovery(onDiscovered: ((DiscoveredPeer) -> Unit)? = null): Boolean {
+        if (onDiscovered != null) {
+            onPeerDiscoveredListener = onDiscovered
+        }
+        synchronized(lifecycleLock) {
+            if (closed.get()) return false
+            if (discovering.get()) return true
+            val nsd = getNsdManagerOrNull() ?: return false
+            acquireMulticastLockSafe()
+            val listener = object : NsdManager.DiscoveryListener {
+                override fun onDiscoveryStarted(regType: String) {
+                    synchronized(lifecycleLock) {
+                        if (nsdDiscoveryListener === this && !closed.get()) {
+                            discovering.set(true)
+                        }
+                    }
+                }
+
+                override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                    if (!discovering.get() || closed.get()) return
+                    val type = serviceInfo.serviceType ?: return
+                    if (!type.contains("_withyousync._tcp")) return
+                    val name = serviceInfo.serviceName ?: return
+                    if (name == registeredServiceName) return
+                    resolveDiscoveredServiceAsync(nsd, serviceInfo)
+                }
+
+                override fun onServiceLost(serviceInfo: NsdServiceInfo) {
+                    val name = serviceInfo.serviceName ?: return
+                    pendingNsdResolves.remove(name)
+                    synchronized(discoveredPeersLock) {
+                        discoveredPeers.remove(name)
+                    }
+                }
+
+                override fun onDiscoveryStopped(serviceType: String) {
+                    synchronized(lifecycleLock) {
+                        if (nsdDiscoveryListener === this) {
+                            discovering.set(false)
+                            nsdDiscoveryListener = null
+                            releaseMulticastLockSafe()
+                        }
+                    }
+                }
+
+                override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                    synchronized(lifecycleLock) {
+                        if (nsdDiscoveryListener === this) {
+                            discovering.set(false)
+                            nsdDiscoveryListener = null
+                            releaseMulticastLockSafe()
+                        }
+                    }
+                    runCatching { nsd.stopServiceDiscovery(this) }
+                }
+
+                override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
+                    synchronized(lifecycleLock) {
+                        if (nsdDiscoveryListener === this) {
+                            discovering.set(false)
+                            nsdDiscoveryListener = null
+                            releaseMulticastLockSafe()
+                        }
+                    }
+                }
+            }
+            return try {
+                nsdDiscoveryListener = listener
+                discovering.set(true)
+                nsd.discoverServices(
+                    LanSyncProtocolSpec.SERVICE_TYPE,
+                    NsdManager.PROTOCOL_DNS_SD,
+                    listener,
+                )
+                true
+            } catch (t: Throwable) {
+                Log.w(TAG, "NSD startDiscovery failed: ${t.javaClass.simpleName}")
+                nsdDiscoveryListener = null
+                discovering.set(false)
+                releaseMulticastLockSafe()
+                false
+            }
+        }
+    }
+
+    fun stopDiscovery() {
+        synchronized(lifecycleLock) {
+            stopDiscoveryLocked()
+        }
+    }
+
+    private fun stopDiscoveryLocked() {
+        discovering.set(false)
+        val listener = nsdDiscoveryListener
+        nsdDiscoveryListener = null
+        if (listener != null) {
+            runCatching { getNsdManagerOrNull()?.stopServiceDiscovery(listener) }
+        }
+        releaseMulticastLockSafe()
+    }
+
+    /**
+     * 主动发起局域网 RFC 6455 WebSocket 直连。
+     * - 严格拦截公网 IP、环回地址、云元数据与非 IP 域名（防 SSRF）；
+     * - 收到 `410 SPACE_UNBOUND` 时必须用 `unbindKey` 对 `X-WithYou-Unbind-Proof` 执行常时 HMAC 验签，
+     *   仅验签通过才触发 [onSpaceUnboundListener] 并抛出 [LanSyncProtocolSpec.SpaceUnboundException]；
+     *   未认证或验签失败一律抛出 [UnverifiedSpaceUnboundException] 断连。
+     */
+    @Throws(IOException::class)
+    fun connectToPeer(
+        host: String,
+        port: Int,
+        localPeerId: String,
+        remotePeerIdHint: String? = null,
+        spaceIdHash: String = "",
+        unbindKey: ByteArray? = null,
+    ): String {
+        if (closed.get()) {
+            throw IOException("LanSyncServerController has been closed")
+        }
+        if (!LanSyncProtocolSpec.isAllowedLanAddress(host)) {
+            throw SecurityException("Blocked non-LAN target host: $host")
+        }
+        require(port in 1024..65535) { "LAN peer port out of range: $port" }
+        require(LanSyncProtocolSpec.isSafePeerId(localPeerId)) { "Unsafe localPeerId" }
+        if (remotePeerIdHint != null) {
+            require(LanSyncProtocolSpec.isSafePeerId(remotePeerIdHint)) { "Unsafe remotePeerIdHint" }
+        }
+
+        val cleanHost = host.trim().removePrefix("[").removeSuffix("]")
+        val hostHeader = if (cleanHost.contains(':')) "[$cleanHost]:$port" else "$cleanHost:$port"
+        val socket = Socket()
+        var registeredSession: PeerSession? = null
+        try {
+            socket.tcpNoDelay = true
+            socket.connect(InetSocketAddress(InetAddress.getByName(cleanHost), port), CONNECT_TIMEOUT_MS)
+            val handshakeDeadlineNanos = System.nanoTime() + HANDSHAKE_TIMEOUT_MS * 1_000_000L
+            socket.soTimeout = HANDSHAKE_TIMEOUT_MS
+
+            val clientKey = LanSyncProtocolSpec.generateWebSocketClientKey(secureRandom)
+            val requestText = LanSyncProtocolSpec.buildClientHandshakeRequest(
+                hostHeader = hostHeader,
+                path = "/sync/v1",
+                clientKey = clientKey,
+                peerId = localPeerId,
+                spaceIdHash = spaceIdHash,
+                pairingToken = expectedPairingToken,
+            )
+            val requestBytes = requestText.toByteArray(StandardCharsets.US_ASCII)
+            val output = socket.getOutputStream()
+            output.write(requestBytes)
+            output.flush()
+            recordTraffic(sent = requestBytes.size.toLong(), received = 0L)
+
+            val bufferedInput = BufferedInputStream(socket.getInputStream(), IO_BUFFER_BYTES)
+            val responseHeaderBytes = readHttpHeaderBlock(bufferedInput, socket, handshakeDeadlineNanos)
+            recordTraffic(sent = 0L, received = responseHeaderBytes.size.toLong())
+            val responseHeaders = String(responseHeaderBytes, StandardCharsets.US_ASCII)
+            val responseStatus = LanSyncProtocolSpec.parseServerHandshakeResponse(responseHeaders, clientKey)
+            if (responseStatus.spaceUnbound) {
+                val proofVerified = LanSyncProtocolSpec.verifyUnbindProof(
+                    unbindKey = unbindKey,
+                    spaceIdHash = spaceIdHash,
+                    clientSecWebSocketKey = clientKey,
+                    proofHeader = responseStatus.unbindProof,
+                )
+                if (proofVerified) {
+                    runCatching {
+                        onSpaceUnboundListener?.invoke(cleanHost, port, spaceIdHash, responseStatus.statusCode)
+                    }
+                    throw LanSyncProtocolSpec.SpaceUnboundException(
+                        host = cleanHost,
+                        port = port,
+                        spaceIdHash = spaceIdHash,
+                        statusCode = responseStatus.statusCode,
+                    )
+                } else {
+                    Log.w(TAG, "Rejected unverified 410 SPACE_UNBOUND handshake response on port $port")
+                    throw UnverifiedSpaceUnboundException(spaceIdHash)
+                }
+            }
+            if (!responseStatus.accepted) {
+                throw SecurityException(
+                    "Invalid RFC 6455 server handshake response (HTTP ${responseStatus.statusCode})",
+                )
+            }
+
+            val peerId = extractPeerIdFromHeaders(responseHeaders)
+                ?: remotePeerIdHint
+                ?: "lan_${cleanHost.replace(':', '_').replace('.', '_')}_$port"
+            val safePeerId = if (LanSyncProtocolSpec.isSafePeerId(peerId)) peerId else "lan-peer-$port"
+
+            socket.soTimeout = IDLE_READ_TIMEOUT_MS
+            val session = PeerSession(
+                sessionKey = buildSessionKey(safePeerId, isClientRole = true),
+                peerId = safePeerId,
+                remoteHost = cleanHost,
+                spaceIdHash = spaceIdHash.trim(),
+                socket = socket,
+                output = output,
+                isClientRole = true,
+            )
+            if (!registerSession(session)) {
+                throw IOException("LanSyncServerController stopped or closed during connectToPeer")
+            }
+            registeredSession = session
+            if (!executeIoSafely { readFrameLoop(session, bufferedInput) }) {
+                removeAndNotifyDisconnect(session)
+                registeredSession = null
+                throw IOException("Failed to schedule LAN readFrameLoop on bounded IO executor")
+            }
+            runCatching { onPeerConnectedListener?.invoke(safePeerId, cleanHost, false) }
+            return safePeerId
+        } catch (t: Throwable) {
+            if (registeredSession != null) {
+                removeAndNotifyDisconnect(registeredSession)
+            } else {
+                runCatching { socket.close() }
+            }
+            if (t is IOException || t is SecurityException || t is IllegalArgumentException) throw t
+            throw IOException("Failed to connect LAN peer: ${t.message}", t)
+        }
+    }
+
+    /**
+     * 发送单帧 E2EE 密文二进制载荷给指定伴侣设备。
+     * 当指定非空 `peerId` 时，严格只路由到匹配该 `peerId` 的活跃会话，严禁跨设备回退。
+     */
+    fun sendFrame(peerId: String, encryptedBytes: ByteArray): Boolean {
+        val wrapped = LanSyncProtocolSpec.encodeAppDataPacket(encryptedBytes)
+        val candidates = resolveWritableSessionsForPeer(peerId)
+        for (session in candidates) {
+            if (writeSessionFrame(session, LanSyncProtocolSpec.OPCODE_BINARY, wrapped)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /** 广播密文帧给当前所有已连接的同局域网设备（按 peerId 去重并支持同设备备用连接回退），返回成功送达设备数。 */
+    fun broadcastFrame(encryptedBytes: ByteArray): Int {
+        if (sessions.isEmpty()) return 0
+        val wrapped = LanSyncProtocolSpec.encodeAppDataPacket(encryptedBytes)
+        val groupedByPeer = LinkedHashMap<String, MutableList<PeerSession>>()
+        for (session in sessions.values) {
+            if (!session.isAlive()) continue
+            groupedByPeer.getOrPut(session.peerId) { ArrayList(2) }.add(session)
+        }
+        var delivered = 0
+        for (peerSessions in groupedByPeer.values) {
+            peerSessions.sortByDescending { it.lastActiveAtMs.get() }
+            for (session in peerSessions) {
+                if (writeSessionFrame(session, LanSyncProtocolSpec.OPCODE_BINARY, wrapped)) {
+                    delivered++
+                    break
+                }
+            }
+        }
+        return delivered
+    }
+
+    /**
+     * 通过 WebSocket 二进制通道执行断点续传密文分片流发送。
+     * - 支持从 `resumeOffset` 续传；输入流短于 `resumeOffset` 时抛出 [EOFException] 严禁返回倒退值；
+     * - 每次分片精确统计实际线上传输字节数并回调 [onTraffic]；
+     * - 发生连接中断时返回已发送偏移量以便上层记录断点。
+     */
+    @Throws(IOException::class)
+    fun sendEncryptedStreamResumable(
+        peerId: String,
+        transferId: String,
+        input: InputStream,
+        totalBytes: Long,
+        resumeOffset: Long = 0L,
+        chunkSize: Int = LanSyncProtocolSpec.DEFAULT_CHUNK_SIZE_BYTES,
+        onProgress: ((sentBytes: Long, totalBytes: Long) -> Unit)? = null,
+    ): Long {
+        require(LanSyncProtocolSpec.isSafeTransferId(transferId)) { "Unsafe transferId: $transferId" }
+        require(totalBytes >= 0L && resumeOffset in 0L..totalBytes) {
+            "Invalid stream range: resumeOffset=$resumeOffset, totalBytes=$totalBytes"
+        }
+        val safeChunkSize = chunkSize.coerceIn(
+            LanSyncProtocolSpec.MIN_CHUNK_SIZE_BYTES,
+            LanSyncProtocolSpec.MAX_CHUNK_SIZE_BYTES,
+        )
+        val session = resolveWritableSessionsForPeer(peerId).firstOrNull() ?: return resumeOffset
+
+        var skipped = 0L
+        while (skipped < resumeOffset) {
+            val s = input.skip(resumeOffset - skipped)
+            if (s <= 0L) {
+                if (input.read() < 0) {
+                    throw EOFException("Input stream shorter than resumeOffset ($skipped < $resumeOffset)")
+                }
+                skipped += 1L
+            } else {
+                skipped += s
+            }
+        }
+
+        var currentOffset = skipped
+        val buffer = ByteArray(safeChunkSize)
+        while (currentOffset < totalBytes && session.isAlive()) {
+            val remaining = (totalBytes - currentOffset).coerceAtMost(safeChunkSize.toLong()).toInt()
+            val read = input.read(buffer, 0, remaining)
+            if (read <= 0) break
+            val slice = if (read == buffer.size) buffer.copyOf() else buffer.copyOf(read)
+            val chunkPacket = LanSyncProtocolSpec.encodeBlobChunk(
+                transferId = transferId,
+                offset = currentOffset,
+                totalBytes = totalBytes,
+                data = slice,
+            )
+            if (!writeSessionFrame(session, LanSyncProtocolSpec.OPCODE_BINARY, chunkPacket)) {
+                break
+            }
+            currentOffset += read.toLong()
+            runCatching { onProgress?.invoke(currentOffset, totalBytes) }
+        }
+        return currentOffset
+    }
+
+    fun getLastAckedOffset(transferId: String): Long = synchronized(ackOffsetsLock) {
+        lastAckedOffsets[transferId] ?: 0L
+    }
+
+    fun disconnectPeer(peerId: String) {
+        val targetPeer = peerId.trim()
+        if (targetPeer.isEmpty()) return
+        val toClose = ArrayList<PeerSession>(2)
+        for (session in sessions.values) {
+            if (session.peerId == targetPeer) {
+                toClose.add(session)
+            }
+        }
+        for (session in toClose) {
+            removeAndNotifyDisconnect(session)
+        }
+    }
+
+    fun getStatus(): LanServerStatus {
+        val discoveredSnapshot = synchronized(discoveredPeersLock) {
+            ArrayList(discoveredPeers.values)
+        }
+        val isRunning = running.get()
+        return LanServerStatus(
+            running = isRunning,
+            boundHost = if (isRunning) (boundHost ?: findLocalLanIpAddress()) else findLocalLanIpAddress(),
+            port = if (isRunning) boundPort else 0,
+            serviceName = registeredServiceName,
+            connectedPeers = sessions.values.filter { it.isAlive() }.map { it.peerId }.distinct(),
+            discoveredPeers = discoveredSnapshot,
+            totalSentBytes = totalSentBytes.get(),
+            totalReceivedBytes = totalReceivedBytes.get(),
+        )
+    }
+
+    /** 查询本机首选局域网私网 IPv4（仅返回通过 [LanSyncProtocolSpec.isAllowedLanAddress] 的非 VPN/非蜂窝活动网卡地址）。 */
+    fun findLocalLanIpAddress(): String? = Companion.findLocalLanIpAddress()
+
+    /**
+     * 干净停止服务端、设备发现与全部活动连接（幂等、异常不崩溃）。
+     * 绝不在调用线程阻塞执行网络 `output.write/flush`，确保主线程 `onStop`/`onDestroy` 零 ANR 与零 `NetworkOnMainThreadException`。
+     */
+    fun stop() {
+        stopInternal(immediateClose = false)
+    }
+
+    override fun close() {
+        closed.set(true)
+        stopInternal(immediateClose = true)
+        synchronized(unboundLock) {
+            clearUnboundTombstonesLocked()
+        }
+        runCatching { ioExecutor.shutdownNow() }
+    }
+
+    private fun stopInternal(immediateClose: Boolean) {
+        val srv: ServerSocket?
+        val active: List<PeerSession>
+        synchronized(lifecycleLock) {
+            running.set(false)
+            stopDiscoveryLocked()
+            unregisterNsdServiceSafe()
+            srv = serverSocket
+            serverSocket = null
+            boundHost = null
+            boundPort = 0
+            active = ArrayList(sessions.values)
+            sessions.clear()
+            pendingNsdResolves.clear()
+            synchronized(discoveredPeersLock) {
+                discoveredPeers.clear()
+            }
+            synchronized(ackOffsetsLock) {
+                lastAckedOffsets.clear()
+            }
+        }
+
+        if (srv != null) {
+            runCatching { srv.close() }
+        }
+        if (active.isEmpty()) return
+
+        for (session in active) {
+            session.closing.set(true)
+        }
+
+        if (immediateClose || closed.get()) {
+            for (session in active) {
+                session.closeQuietly()
+            }
+            return
+        }
+
+        val scheduled = executeIoSafely {
+            val deadlineNanos = System.nanoTime() + CLOSE_FLUSH_TIMEOUT_MS * 1_000_000L
+            for (session in active) {
+                if (System.nanoTime() < deadlineNanos) {
+                    sendBestEffortCloseFrame(session)
+                }
+                session.closeQuietly()
+            }
+        }
+        if (!scheduled) {
+            for (session in active) {
+                session.closeQuietly()
+            }
+        }
+    }
+
+    private fun sendBestEffortCloseFrame(session: PeerSession) {
+        if (session.closed.get() || session.socket.isClosed) return
+        runCatching {
+            session.socket.soTimeout = CLOSE_FLUSH_TIMEOUT_MS
+            val maskKey = if (session.isClientRole) {
+                ByteArray(4).also { secureRandom.nextBytes(it) }
+            } else {
+                null
+            }
+            val closeBytes = LanSyncProtocolSpec.encodeFrame(
+                payload = ByteArray(0),
+                opcode = LanSyncProtocolSpec.OPCODE_CLOSE,
+                fin = true,
+                maskKey = maskKey,
+            )
+            synchronized(session.writeLock) {
+                if (!session.closed.get() && !session.socket.isClosed) {
+                    session.output.write(closeBytes)
+                    session.output.flush()
+                }
+            }
+        }
+    }
+
+    // =========================================================================
+    // 内部网络循环与辅助逻辑
+    // =========================================================================
+
+    private fun executeIoSafely(task: () -> Unit): Boolean {
+        if (closed.get() || ioExecutor.isShutdown) return false
+        return try {
+            ioExecutor.execute(task)
+            true
+        } catch (_: RejectedExecutionException) {
+            false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun tryAcquirePreAuthSlot(): Boolean {
+        while (true) {
+            val current = preAuthConnections.get()
+            if (current >= MAX_PRE_AUTH_CONNECTIONS) return false
+            if (preAuthConnections.compareAndSet(current, current + 1)) return true
+        }
+    }
+
+    private fun acceptLoop(srv: ServerSocket) {
+        while (running.get() && !closed.get() && !srv.isClosed) {
+            try {
+                val clientSocket = srv.accept()
+                if (!running.get() || closed.get()) {
+                    runCatching { clientSocket.close() }
+                    break
+                }
+                val remoteIp = clientSocket.inetAddress?.hostAddress
+                if (!LanSyncProtocolSpec.isAllowedLanAddress(remoteIp)) {
+                    runCatching { clientSocket.close() }
+                    continue
+                }
+                if (sessions.size >= MAX_CONCURRENT_PEERS * 2) {
+                    runCatching { clientSocket.close() }
+                    continue
+                }
+                if (!tryAcquirePreAuthSlot()) {
+                    runCatching { clientSocket.close() }
+                    continue
+                }
+                if (!executeIoSafely { handleInboundClient(clientSocket, preAuthAcquired = true) }) {
+                    preAuthConnections.decrementAndGet()
+                    runCatching { clientSocket.close() }
+                }
+            } catch (_: SocketTimeoutException) {
+                // 轮询退出检查，正常继续
+            } catch (_: IOException) {
+                if (!running.get() || closed.get()) break
+            } catch (_: Throwable) {
+                if (!running.get() || closed.get()) break
+            }
+        }
+    }
+
+    private fun handleInboundClient(socket: Socket, preAuthAcquired: Boolean) {
+        var preAuthReleased = !preAuthAcquired
+        fun releasePreAuthSlot() {
+            if (!preAuthReleased) {
+                preAuthReleased = true
+                preAuthConnections.decrementAndGet()
+            }
+        }
+
+        val remoteHost = socket.inetAddress?.hostAddress
+        if (!LanSyncProtocolSpec.isAllowedLanAddress(remoteHost)) {
+            releasePreAuthSlot()
+            runCatching { socket.close() }
+            return
+        }
+        try {
+            socket.tcpNoDelay = true
+            val handshakeDeadlineNanos = System.nanoTime() + HANDSHAKE_TIMEOUT_MS * 1_000_000L
+            socket.soTimeout = HANDSHAKE_TIMEOUT_MS
+            val bufferedInput = BufferedInputStream(socket.getInputStream(), IO_BUFFER_BYTES)
+            val headerBytes = readHttpHeaderBlock(bufferedInput, socket, handshakeDeadlineNanos)
+            recordTraffic(sent = 0L, received = headerBytes.size.toLong())
+
+            val rawHeaders = String(headerBytes, StandardCharsets.US_ASCII)
+            val handshake = LanSyncProtocolSpec.parseClientHandshakeRequest(rawHeaders)
+            if (handshake == null) {
+                val reject = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"
+                    .toByteArray(StandardCharsets.US_ASCII)
+                runCatching {
+                    socket.getOutputStream().write(reject)
+                    socket.getOutputStream().flush()
+                    recordTraffic(sent = reject.size.toLong(), received = 0L)
+                }
+                runCatching { socket.close() }
+                return
+            }
+
+            val tombstoneHashesSnapshot = getUnboundSpaceHashesSnapshot()
+            when (
+                LanSyncProtocolSpec.evaluateInboundSpaceAuthorization(
+                    expectedSpaceIdHash = expectedSpaceIdHash,
+                    actualSpaceIdHash = handshake.spaceIdHash,
+                    unboundSpaceHashes = tombstoneHashesSnapshot,
+                    requireExpectedSpaceHash = true,
+                    expectedPairingToken = expectedPairingToken,
+                    actualPairingToken = handshake.pairingToken,
+                )
+            ) {
+                LanSyncProtocolSpec.HandshakeAuthDecision.SPACE_UNBOUND_410 -> {
+                    val unbindKey = findUnboundTombstoneKeyCopy(handshake.spaceIdHash)
+                    val proofHex = try {
+                        if (unbindKey != null && unbindKey.isNotEmpty()) {
+                            LanSyncProtocolSpec.computeUnbindProofHex(
+                                unbindKey = unbindKey,
+                                spaceIdHash = handshake.spaceIdHash,
+                                clientSecWebSocketKey = handshake.clientKey,
+                            )
+                        } else {
+                            null
+                        }
+                    } finally {
+                        unbindKey?.let { Arrays.fill(it, 0.toByte()) }
+                    }
+                    val gone = LanSyncProtocolSpec.buildSpaceUnboundHandshakeResponse(proofHex)
+                        .toByteArray(StandardCharsets.US_ASCII)
+                    runCatching {
+                        socket.getOutputStream().write(gone)
+                        socket.getOutputStream().flush()
+                        recordTraffic(sent = gone.size.toLong(), received = 0L)
+                    }
+                    runCatching { socket.close() }
+                    return
+                }
+                LanSyncProtocolSpec.HandshakeAuthDecision.FORBIDDEN_403 -> {
+                    val forbidden = LanSyncProtocolSpec.buildForbiddenHandshakeResponse()
+                        .toByteArray(StandardCharsets.US_ASCII)
+                    runCatching {
+                        socket.getOutputStream().write(forbidden)
+                        socket.getOutputStream().flush()
+                        recordTraffic(sent = forbidden.size.toLong(), received = 0L)
+                    }
+                    runCatching { socket.close() }
+                    return
+                }
+                LanSyncProtocolSpec.HandshakeAuthDecision.AUTHORIZED -> Unit
+            }
+
+            // 防重复 X-WithYou-Peer 顶替已有活跃伴侣会话：跨源冲突或同源过多入站一律返回 409 Conflict
+            val existingSamePeerInbound = sessions.values.filter {
+                it.peerId == handshake.peerId && !it.isClientRole && it.isAlive()
+            }
+            val hasDifferentHostConflict = existingSamePeerInbound.any { it.remoteHost != remoteHost }
+            if (hasDifferentHostConflict || existingSamePeerInbound.size >= MAX_INBOUND_PER_PEER) {
+                val conflict = LanSyncProtocolSpec.buildConflictHandshakeResponse()
+                    .toByteArray(StandardCharsets.US_ASCII)
+                runCatching {
+                    socket.getOutputStream().write(conflict)
+                    socket.getOutputStream().flush()
+                    recordTraffic(sent = conflict.size.toLong(), received = 0L)
+                }
+                runCatching { socket.close() }
+                return
+            }
+
+            val responseBytes = LanSyncProtocolSpec.buildServerHandshakeResponse(
+                secWebSocketKey = handshake.clientKey,
+                serverPeerId = localPeerId,
+            ).toByteArray(StandardCharsets.US_ASCII)
+            val output = socket.getOutputStream()
+            output.write(responseBytes)
+            output.flush()
+            recordTraffic(sent = responseBytes.size.toLong(), received = 0L)
+
+            socket.soTimeout = IDLE_READ_TIMEOUT_MS
+            val session = PeerSession(
+                sessionKey = buildSessionKey(handshake.peerId, isClientRole = false),
+                peerId = handshake.peerId,
+                remoteHost = remoteHost!!,
+                spaceIdHash = handshake.spaceIdHash,
+                socket = socket,
+                output = output,
+                isClientRole = false,
+            )
+            if (!registerSession(session)) {
+                return
+            }
+            releasePreAuthSlot()
+            runCatching { onPeerConnectedListener?.invoke(session.peerId, session.remoteHost, true) }
+            readFrameLoop(session, bufferedInput)
+        } catch (_: Throwable) {
+            runCatching { socket.close() }
+        } finally {
+            releasePreAuthSlot()
+        }
+    }
+
+    private fun readFrameLoop(session: PeerSession, input: InputStream) {
+        var fragmentBuffer = ByteArrayOutputStream(INITIAL_FRAGMENT_BUFFER_BYTES)
+        var fragmentedOpcode = -1
+        var emptyContinuationCount = 0
+        var missedPongs = 0
+        try {
+            while (!session.closed.get() && !session.closing.get()) {
+                val frame = try {
+                    LanSyncProtocolSpec.decodeFrame(
+                        input = input,
+                        requireMasked = !session.isClientRole,
+                        maxPayloadBytes = LanSyncProtocolSpec.MAX_WS_FRAME_BYTES,
+                        frameBodyTimeoutMs = FRAME_BODY_TIMEOUT_MS,
+                    )
+                } catch (_: SocketTimeoutException) {
+                    if (missedPongs >= MAX_MISSED_PONGS) {
+                        break
+                    }
+                    missedPongs++
+                    // 空闲心跳保活：发 PING 写成功绝不反向 touch() 掩盖半开连接
+                    if (!writeSessionFrame(
+                            session = session,
+                            opcode = LanSyncProtocolSpec.OPCODE_PING,
+                            payload = PING_PAYLOAD,
+                            updateActivityTimestamp = false,
+                        )
+                    ) {
+                        break
+                    }
+                    continue
+                } ?: break
+
+                missedPongs = 0
+                val approxWireReceived = estimateFrameWireBytes(frame.payload.size, frame.masked)
+                session.touch()
+                recordTraffic(sent = 0L, received = approxWireReceived)
+
+                when (frame.opcode) {
+                    LanSyncProtocolSpec.OPCODE_PING -> {
+                        writeSessionFrame(session, LanSyncProtocolSpec.OPCODE_PONG, frame.payload)
+                    }
+                    LanSyncProtocolSpec.OPCODE_PONG -> {
+                        // 已重置 missedPongs = 0，完成心跳确认
+                    }
+                    LanSyncProtocolSpec.OPCODE_CLOSE -> {
+                        writeSessionFrame(session, LanSyncProtocolSpec.OPCODE_CLOSE, ByteArray(0))
+                        break
+                    }
+                    LanSyncProtocolSpec.OPCODE_BINARY, LanSyncProtocolSpec.OPCODE_TEXT -> {
+                        if (frame.fin && fragmentedOpcode < 0) {
+                            dispatchInboundPayload(session, frame.payload)
+                        } else if (!frame.fin && fragmentedOpcode < 0) {
+                            fragmentBuffer.reset()
+                            fragmentBuffer.write(frame.payload)
+                            fragmentedOpcode = frame.opcode
+                            emptyContinuationCount = 0
+                        } else {
+                            // 违反分片顺序，关闭异常连接
+                            break
+                        }
+                    }
+                    LanSyncProtocolSpec.OPCODE_CONTINUATION -> {
+                        if (fragmentedOpcode < 0) break
+                        if (frame.payload.isEmpty() && !frame.fin) {
+                            emptyContinuationCount++
+                            if (emptyContinuationCount > MAX_EMPTY_CONTINUATION_FRAMES) {
+                                break
+                            }
+                        } else {
+                            emptyContinuationCount = 0
+                        }
+                        if (fragmentBuffer.size() + frame.payload.size > LanSyncProtocolSpec.MAX_WS_FRAME_BYTES) {
+                            break
+                        }
+                        fragmentBuffer.write(frame.payload)
+                        if (frame.fin) {
+                            val assembled = fragmentBuffer.toByteArray()
+                            if (assembled.size > FRAGMENT_BUFFER_SHRINK_THRESHOLD_BYTES) {
+                                fragmentBuffer = ByteArrayOutputStream(INITIAL_FRAGMENT_BUFFER_BYTES)
+                            } else {
+                                fragmentBuffer.reset()
+                            }
+                            fragmentedOpcode = -1
+                            emptyContinuationCount = 0
+                            dispatchInboundPayload(session, assembled)
+                        }
+                    }
+                    else -> break
+                }
+            }
+        } catch (_: Throwable) {
+            // 任何解码、越界、断连异常均优雅收敛，绝不崩溃
+        } finally {
+            removeAndNotifyDisconnect(session)
+        }
+    }
+
+    private fun dispatchInboundPayload(session: PeerSession, payload: ByteArray) {
+        if (LanSyncProtocolSpec.hasPacketMagic(payload)) {
+            when (payload[4]) {
+                LanSyncProtocolSpec.PACKET_TYPE_APP_DATA -> {
+                    val appBytes = LanSyncProtocolSpec.decodeAppDataPacket(payload) ?: return
+                    runCatching { onInboundFrame(session.peerId, appBytes) }
+                }
+                LanSyncProtocolSpec.PACKET_TYPE_BLOB_CHUNK -> {
+                    val chunk = LanSyncProtocolSpec.decodeBlobChunk(payload) ?: return
+                    runCatching { onBlobChunkReceivedListener?.invoke(session.peerId, chunk) }
+                    val nextOffset = chunk.offset + chunk.data.size.toLong()
+                    val ackPacket = LanSyncProtocolSpec.encodeBlobAck(chunk.transferId, nextOffset)
+                    writeSessionFrame(session, LanSyncProtocolSpec.OPCODE_BINARY, ackPacket)
+                }
+                LanSyncProtocolSpec.PACKET_TYPE_BLOB_ACK -> {
+                    val ack = LanSyncProtocolSpec.decodeBlobAck(payload) ?: return
+                    synchronized(ackOffsetsLock) {
+                        val cur = lastAckedOffsets[ack.transferId] ?: 0L
+                        lastAckedOffsets[ack.transferId] = if (ack.ackedOffset > cur) ack.ackedOffset else cur
+                    }
+                }
+            }
+            return
+        }
+        runCatching { onInboundFrame(session.peerId, payload) }
+    }
+
+    private fun writeSessionFrame(
+        session: PeerSession,
+        opcode: Int,
+        payload: ByteArray,
+        updateActivityTimestamp: Boolean = true,
+    ): Boolean {
+        if (session.closed.get() || session.closing.get()) return false
+        val encoded = try {
+            val maskKey = if (session.isClientRole) {
+                ByteArray(4).also { secureRandom.nextBytes(it) }
+            } else {
+                null
+            }
+            LanSyncProtocolSpec.encodeFrame(
+                payload = payload,
+                opcode = opcode,
+                fin = true,
+                maskKey = maskKey,
+            )
+        } catch (_: IllegalArgumentException) {
+            // 单帧参数超限等非法参数错误仅拒绝本次发送，不误杀健康连接
+            return false
+        }
+
+        return try {
+            synchronized(session.writeLock) {
+                if (session.closed.get() || session.closing.get()) return false
+                session.output.write(encoded)
+                session.output.flush()
+            }
+            if (updateActivityTimestamp) {
+                session.touch()
+            }
+            recordTraffic(sent = encoded.size.toLong(), received = 0L)
+            true
+        } catch (_: Throwable) {
+            removeAndNotifyDisconnect(session)
+            false
+        }
+    }
+
+    private fun removeAndNotifyDisconnect(session: PeerSession) {
+        val removed = sessions.remove(session.sessionKey, session)
+        session.closeQuietly()
+        if (removed && !hasActiveSessionForPeer(session.peerId)) {
+            runCatching { onPeerDisconnectedListener?.invoke(session.peerId) }
+        }
+    }
+
+    private fun buildSessionKey(peerId: String, isClientRole: Boolean): String {
+        val id = sessionSeq.incrementAndGet()
+        return if (isClientRole) "$peerId#out#$id" else "$peerId#in#$id"
+    }
+
+    private fun hasActiveSessionForPeer(peerId: String): Boolean =
+        sessions.values.any { it.peerId == peerId && it.isAlive() }
+
+    /**
+     * 解析可写对端会话列表（按优先级排序）：
+     * - 当指定非空 `peerId` 时，严格仅返回精确匹配 `session.peerId == targetPeer` 的活跃会话（最新活跃优先），
+     *   严禁回退到其他设备的连接（彻底消除跨设备路由劫持）；
+     * - 仅当 `targetPeer.isEmpty()` 时，才按入站优先、出站次之的顺序返回活跃会话。
+     */
+    private fun resolveWritableSessionsForPeer(peerId: String?): List<PeerSession> {
+        val targetPeer = peerId?.trim().orEmpty()
+        val byRecent = compareByDescending<PeerSession> { it.lastActiveAtMs.get() }
+            .thenByDescending { it.connectedAtMs }
+        if (targetPeer.isNotEmpty()) {
+            val exact = ArrayList<PeerSession>(2)
+            for (session in sessions.values) {
+                if (session.isAlive() && session.peerId == targetPeer) {
+                    exact.add(session)
+                }
+            }
+            if (exact.isNotEmpty()) {
+                exact.sortWith(byRecent)
+                return exact
+            }
+        }
+        val inboundFallbacks = ArrayList<PeerSession>(4)
+        val outboundFallbacks = ArrayList<PeerSession>(4)
+        for (session in sessions.values) {
+            if (!session.isAlive()) continue
+            if (!session.isClientRole) {
+                inboundFallbacks.add(session)
+            } else {
+                outboundFallbacks.add(session)
+            }
+        }
+        inboundFallbacks.sortWith(byRecent)
+        outboundFallbacks.sortWith(byRecent)
+        val ordered = ArrayList<PeerSession>(inboundFallbacks.size + outboundFallbacks.size)
+        ordered.addAll(inboundFallbacks)
+        ordered.addAll(outboundFallbacks)
+        return ordered
+    }
+
+    private fun registerSession(session: PeerSession): Boolean {
+        synchronized(lifecycleLock) {
+            val allowed = if (session.isClientRole) {
+                !closed.get()
+            } else {
+                running.get() && !closed.get()
+            }
+            if (!allowed) {
+                session.closeQuietly()
+                return false
+            }
+            val previous = sessions.put(session.sessionKey, session)
+            if (previous != null && previous !== session) {
+                previous.closeQuietly()
+            }
+            return true
+        }
+    }
+
+    private fun clearUnboundTombstonesLocked() {
+        for (keyBytes in unboundTombstones.values) {
+            keyBytes?.let { Arrays.fill(it, 0.toByte()) }
+        }
+        unboundTombstones.clear()
+    }
+
+    private fun findUnboundTombstoneKeyCopy(spaceIdHash: String): ByteArray? {
+        val target = spaceIdHash.trim()
+        if (target.isEmpty()) return null
+        val targetBytes = target.toByteArray(StandardCharsets.US_ASCII)
+        var matched: ByteArray? = null
+        synchronized(unboundLock) {
+            for ((k, v) in unboundTombstones) {
+                val kBytes = k.toByteArray(StandardCharsets.US_ASCII)
+                if (MessageDigest.isEqual(kBytes, targetBytes)) {
+                    matched = v?.copyOf()
+                }
+            }
+        }
+        return matched
+    }
+
+    private fun constantTimeAsciiEquals(a: String, b: String): Boolean {
+        val left = a.trim()
+        val right = b.trim()
+        if (left.isEmpty() || right.isEmpty()) return false
+        return MessageDigest.isEqual(
+            left.toByteArray(StandardCharsets.US_ASCII),
+            right.toByteArray(StandardCharsets.US_ASCII),
+        )
+    }
+
+    private fun recordTraffic(sent: Long, received: Long) {
+        val safeSent = sent.coerceAtLeast(0L)
+        val safeReceived = received.coerceAtLeast(0L)
+        if (safeSent == 0L && safeReceived == 0L) return
+        if (safeSent > 0L) totalSentBytes.addAndGet(safeSent)
+        if (safeReceived > 0L) totalReceivedBytes.addAndGet(safeReceived)
+        runCatching { onTraffic(safeSent, safeReceived) }
+    }
+
+    @Throws(IOException::class)
+    private fun readHttpHeaderBlock(
+        input: InputStream,
+        socket: Socket,
+        deadlineNanos: Long,
+    ): ByteArray {
+        val out = ByteArrayOutputStream(512)
+        var state = 0
+        while (out.size() < LanSyncProtocolSpec.MAX_HANDSHAKE_HEADER_BYTES) {
+            val remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000L
+            if (remainingMs <= 0L) {
+                throw SocketTimeoutException("WebSocket handshake total deadline exceeded")
+            }
+            socket.soTimeout = remainingMs.coerceIn(1L, HANDSHAKE_TIMEOUT_MS.toLong()).toInt()
+            val b = input.read()
+            if (b < 0) throw EOFException("Unexpected EOF during WebSocket handshake")
+            out.write(b)
+            state = when {
+                state == 0 && b == '\r'.code -> 1
+                state == 1 && b == '\n'.code -> 2
+                state == 2 && b == '\r'.code -> 3
+                state == 3 && b == '\n'.code -> return out.toByteArray()
+                b == '\r'.code -> 1
+                else -> 0
+            }
+        }
+        throw IOException("WebSocket handshake header exceeds ${LanSyncProtocolSpec.MAX_HANDSHAKE_HEADER_BYTES} bytes")
+    }
+
+    private fun extractPeerIdFromHeaders(rawHeaders: String): String? {
+        for (line in rawHeaders.split("\r\n")) {
+            val idx = line.indexOf(':')
+            if (idx <= 0) continue
+            val key = line.substring(0, idx).trim().lowercase(Locale.ROOT)
+            if (key == "x-withyou-peer") {
+                val value = line.substring(idx + 1).trim()
+                if (LanSyncProtocolSpec.isSafePeerId(value)) return value
+            }
+        }
+        return null
+    }
+
+    private fun estimateFrameWireBytes(payloadSize: Int, masked: Boolean): Long {
+        val extLen = when {
+            payloadSize <= 125 -> 0
+            payloadSize <= 65535 -> 2
+            else -> 8
+        }
+        val maskLen = if (masked) 4 else 0
+        return (2 + extLen + maskLen + payloadSize).toLong()
+    }
+
+    // =========================================================================
+    // Android NsdManager 服务广播与解析（严格私网白名单过滤 + 有界去重防风暴）
+    // =========================================================================
+
+    private fun getNsdManagerOrNull(): NsdManager? =
+        runCatching { appContext.getSystemService(Context.NSD_SERVICE) as? NsdManager }.getOrNull()
+
+    private fun registerNsdServiceSafe(peerId: String, port: Int) {
+        val nsd = getNsdManagerOrNull() ?: return
+        val desiredName = "${LanSyncProtocolSpec.SERVICE_NAME_PREFIX}$peerId".take(60)
+        val serviceInfo = NsdServiceInfo().apply {
+            serviceName = desiredName
+            serviceType = LanSyncProtocolSpec.SERVICE_TYPE
+            this.port = port
+        }
+        val listener = object : NsdManager.RegistrationListener {
+            override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {
+                registeredServiceName = serviceInfo.serviceName
+            }
+
+            override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                registeredServiceName = null
+            }
+
+            override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) {
+                registeredServiceName = null
+            }
+
+            override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                registeredServiceName = null
+            }
+        }
+        runCatching {
+            nsdRegistrationListener = listener
+            nsd.registerService(serviceInfo, NsdManager.PROTOCOL_DNS_SD, listener)
+        }.onFailure {
+            nsdRegistrationListener = null
+            Log.w(TAG, "NSD registerService failed: ${it.javaClass.simpleName}")
+        }
+    }
+
+    private fun unregisterNsdServiceSafe() {
+        val listener = nsdRegistrationListener
+        nsdRegistrationListener = null
+        registeredServiceName = null
+        if (listener != null) {
+            runCatching { getNsdManagerOrNull()?.unregisterService(listener) }
+        }
+    }
+
+    private fun tryAcquireNsdResolveSlot(): Boolean {
+        while (true) {
+            val cur = nsdResolveInFlight.get()
+            if (cur >= MAX_CONCURRENT_NSD_RESOLVES) return false
+            if (nsdResolveInFlight.compareAndSet(cur, cur + 1)) return true
+        }
+    }
+
+    private fun isSelfLocalAddress(candidateIp: String): Boolean {
+        val clean = candidateIp.trim().removePrefix("[").removeSuffix("]").substringBefore('%')
+        if (clean.isEmpty()) return false
+        val currentBound = boundHost?.trim()
+        if (!currentBound.isNullOrEmpty() && currentBound.equals(clean, ignoreCase = true)) {
+            return true
+        }
+        return runCatching {
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching false
+            while (interfaces.hasMoreElements()) {
+                val iface = interfaces.nextElement()
+                if (!iface.isUp) continue
+                val addrs = iface.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val ip = addrs.nextElement().hostAddress?.substringBefore('%') ?: continue
+                    if (ip.equals(clean, ignoreCase = true)) return@runCatching true
+                }
+            }
+            false
+        }.getOrDefault(false)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun resolveDiscoveredServiceAsync(nsd: NsdManager, foundInfo: NsdServiceInfo) {
+        val svcKey = foundInfo.serviceName?.trim().orEmpty()
+        if (svcKey.isEmpty() || svcKey == registeredServiceName) return
+        if (pendingNsdResolves.size >= MAX_DISCOVERED_PEERS) return
+        if (!pendingNsdResolves.add(svcKey)) return
+        if (!tryAcquireNsdResolveSlot()) {
+            pendingNsdResolves.remove(svcKey)
+            return
+        }
+        val scheduled = executeIoSafely {
+            try {
+                synchronized(nsdResolveLock) {
+                    if (!discovering.get() || closed.get()) return@executeIoSafely
+                    val latch = CountDownLatch(1)
+                    val dispatched = runCatching {
+                        nsd.resolveService(
+                            foundInfo,
+                            object : NsdManager.ResolveListener {
+                                override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                                    latch.countDown()
+                                }
+
+                                override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
+                                    try {
+                                        val resolvedHost = serviceInfo.host?.hostAddress ?: return
+                                        val resolvedPort = serviceInfo.port
+                                        if (!LanSyncProtocolSpec.isAllowedLanAddress(resolvedHost)) return
+                                        if (resolvedPort !in 1024..65535) return
+                                        val svcName = serviceInfo.serviceName ?: return
+                                        if (svcName == registeredServiceName) return
+                                        if (running.get() && resolvedPort == boundPort && isSelfLocalAddress(resolvedHost)) {
+                                            return
+                                        }
+                                        val extractedPeer = svcName
+                                            .removePrefix(LanSyncProtocolSpec.SERVICE_NAME_PREFIX)
+                                            .takeIf { LanSyncProtocolSpec.isSafePeerId(it) }
+                                            ?: "lan-peer-$resolvedPort"
+                                        val peer = DiscoveredPeer(
+                                            serviceName = svcName,
+                                            host = resolvedHost,
+                                            port = resolvedPort,
+                                            peerId = extractedPeer,
+                                            discoveredAtMs = System.currentTimeMillis(),
+                                        )
+                                        synchronized(discoveredPeersLock) {
+                                            discoveredPeers[svcName] = peer
+                                        }
+                                        runCatching { onPeerDiscoveredListener?.invoke(peer) }
+                                    } finally {
+                                        latch.countDown()
+                                    }
+                                }
+                            },
+                        )
+                        true
+                    }.getOrDefault(false)
+                    if (dispatched) {
+                        runCatching { latch.await(NSD_RESOLVE_TIMEOUT_MS, TimeUnit.MILLISECONDS) }
+                    }
+                }
+            } finally {
+                pendingNsdResolves.remove(svcKey)
+                nsdResolveInFlight.decrementAndGet()
+            }
+        }
+        if (!scheduled) {
+            pendingNsdResolves.remove(svcKey)
+            nsdResolveInFlight.decrementAndGet()
+        }
+    }
+
+    private fun acquireMulticastLockSafe() {
+        runCatching {
+            val wifi = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+            val lock = multicastLock ?: wifi.createMulticastLock("withyou-lan-nsd").apply {
+                setReferenceCounted(false)
+                multicastLock = this
+            }
+            if (!lock.isHeld) {
+                lock.acquire()
+            }
+        }
+    }
+
+    private fun releaseMulticastLockSafe() {
+        runCatching {
+            val lock = multicastLock
+            multicastLock = null
+            if (lock != null && lock.isHeld) {
+                lock.release()
+            }
+        }
+    }
+
+    companion object {
+        private const val TAG = "LanSyncServerController"
+        private const val ACCEPT_POLL_TIMEOUT_MS = 1_500
+        private const val CONNECT_TIMEOUT_MS = 5_000
+        private const val HANDSHAKE_TIMEOUT_MS = 5_000
+        private const val IDLE_READ_TIMEOUT_MS = 30_000
+        private const val FRAME_BODY_TIMEOUT_MS = 30_000L
+        private const val CLOSE_FLUSH_TIMEOUT_MS = 200
+        private const val NSD_RESOLVE_TIMEOUT_MS = 3_000L
+        private const val IO_BUFFER_BYTES = 16 * 1024
+        private const val INITIAL_FRAGMENT_BUFFER_BYTES = 4 * 1024
+        private const val FRAGMENT_BUFFER_SHRINK_THRESHOLD_BYTES = 256 * 1024
+        // 与 allowCoreThreadTimeOut(true) 配合，使 acceptLoop / readFrameLoop 等长驻阻塞任务
+        // 不会占满 core 线程而把新入站 handleInboundClient 饿死在有界队列中，同时严守 12 线程上限。
+        private const val IO_MAX_POOL_SIZE = 12
+        private const val IO_CORE_POOL_SIZE = IO_MAX_POOL_SIZE
+        private const val IO_KEEP_ALIVE_SECONDS = 30L
+        private const val IO_QUEUE_CAPACITY = 64
+        private const val MAX_CONCURRENT_PEERS = 8
+        private const val MAX_PRE_AUTH_CONNECTIONS = 8
+        private const val MAX_INBOUND_PER_PEER = 2
+        private const val MAX_ACKED_OFFSETS = 256
+        private const val MAX_DISCOVERED_PEERS = 64
+        private const val MAX_CONCURRENT_NSD_RESOLVES = 4
+        private const val MAX_MISSED_PONGS = 2
+        private const val MAX_EMPTY_CONTINUATION_FRAMES = 4
+        private val PING_PAYLOAD = byteArrayOf('w'.code.toByte(), 'y'.code.toByte())
+
+        private val VPN_OR_CELLULAR_IFACE_PREFIXES = listOf(
+            "tun",
+            "tap",
+            "ppp",
+            "rmnet",
+            "v4-rmnet",
+            "r_rmnet",
+            "ccmni",
+            "clat",
+            "iwlan",
+            "epdg",
+            "wg",
+            "utun",
+            "tailscale",
+            "ipsec",
+            "pdp",
+            "wwan",
+            "dummy",
+            "lo",
+        )
+
+        /**
+         * 纯只读查询本机首选局域网私网 IPv4（绝不建 socket、绝不发包、绝不唤醒 NSD/ServerSocket）。
+         * 严格排除蜂窝与 VPN 虚拟网卡且绝不兜底返回蜂窝/VPN 地址；
+         * 优先返回 Wi-Fi (`wlan*`/`swlan*`/`ap*`) / 有线网卡 (`eth*`/`en*`) 上的 RFC 1918 地址，其次其他非 VPN 私网 IP，最后 169.254.*。
+         */
+        fun findLocalLanIpAddress(): String? {
+            return try {
+                var bestWifiOrEth: String? = null
+                var fallbackPrivate: String? = null
+                var fallbackLinkLocal: String? = null
+                val interfaces = NetworkInterface.getNetworkInterfaces() ?: return null
+                while (interfaces.hasMoreElements()) {
+                    val iface = interfaces.nextElement()
+                    if (!iface.isUp || iface.isLoopback || iface.isVirtual) continue
+                    val ifaceName = iface.name?.lowercase(Locale.ROOT).orEmpty()
+                    val isPreferredLanIface = ifaceName.startsWith("wlan") ||
+                        ifaceName.startsWith("swlan") ||
+                        ifaceName.startsWith("eth") ||
+                        ifaceName.startsWith("en") ||
+                        ifaceName.startsWith("ap")
+                    val isLikelyVpnOrCellular = !isPreferredLanIface &&
+                        VPN_OR_CELLULAR_IFACE_PREFIXES.any { ifaceName.startsWith(it) }
+                    if (isLikelyVpnOrCellular) continue
+
+                    val addrs = iface.inetAddresses
+                    while (addrs.hasMoreElements()) {
+                        val addr = addrs.nextElement()
+                        if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                            val ip = addr.hostAddress ?: continue
+                            if (!LanSyncProtocolSpec.isAllowedLanAddress(ip)) continue
+                            when {
+                                ip.startsWith("169.254.") -> {
+                                    if (fallbackLinkLocal == null) fallbackLinkLocal = ip
+                                }
+                                isPreferredLanIface -> {
+                                    if (bestWifiOrEth == null) bestWifiOrEth = ip
+                                }
+                                else -> {
+                                    if (fallbackPrivate == null) fallbackPrivate = ip
+                                }
+                            }
+                        }
+                    }
+                }
+                bestWifiOrEth ?: fallbackPrivate ?: fallbackLinkLocal
+            } catch (_: Throwable) {
+                null
+            }
+        }
+    }
+}

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
@@ -44,7 +45,13 @@ Future<TimeFrameSaveOutcome?> showTimeFrameResultSheet(
     theme: theme,
     showDragHandle: false,
     contentPadding: EdgeInsets.zero,
-    maxHeightFactor: 0.94,
+    maxHeightFactor: 0.90,
+    presentation: GallerySheetPresentation.dialog,
+    themeListenable: libraryStore,
+    themeResolver: () => AdaptivePhotoTheme.fromGalleryTheme(
+      themeId: libraryStore.effectiveGalleryTheme(),
+      ambientTintEnabled: libraryStore.ambientTintEnabled,
+    ),
     builder: (sheetCtx) => _TimeFrameResultSheet(
       theme: theme,
       libraryStore: libraryStore,
@@ -244,13 +251,15 @@ class _TimeFrameResultSheetState extends State<_TimeFrameResultSheet> {
       }
 
       V3HapticsBridge.trigger('glass_switch');
-      Navigator.of(context).pop(
-        TimeFrameSaveOutcome(
-          saved: true,
-          targetAlbumId: album.albumId,
-          savedPhoto: newPhoto,
-        ),
-      );
+      if (ModalRoute.of(context)?.isCurrent == true) {
+        Navigator.of(context).pop(
+          TimeFrameSaveOutcome(
+            saved: true,
+            targetAlbumId: album.albumId,
+            savedPhoto: newPhoto,
+          ),
+        );
+      }
     } catch (_) {
       if (mounted) {
         setState(() => _errorMessage = '保存过程遇到异常，请重试');
@@ -264,29 +273,22 @@ class _TimeFrameResultSheetState extends State<_TimeFrameResultSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = widget.theme;
+    final theme = GalleryModalSheetScope.themeOf(context) ?? widget.theme;
     final screenSize = MediaQuery.sizeOf(context);
-    final safeBottom = MediaQuery.paddingOf(context).bottom;
     final hPad = screenSize.width <= 340 ? 16.0 : 20.0;
     final albums = widget.libraryStore.albums;
+    final bool isDesktopModal = GalleryModalSheetScope.isDesktopModalOf(
+      context,
+    );
 
-    return ConstrainedBox(
-      constraints: BoxConstraints(
-        maxHeight: (screenSize.height * 0.88).clamp(300.0, 680.0),
-      ),
-      child: Container(
-        key: const Key('time_frame_result_sheet'),
-        decoration: BoxDecoration(
-          color: theme.paperFrameBg,
-          borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
-          border: Border(
-            top: BorderSide(color: theme.cardBorderColor, width: 0.6),
-          ),
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
+    // 宿主 GalleryModalSheet（手机端与平板弹窗）已提供顶圆角、边框、阴影与 SafeArea，严禁手机端二次套娃。
+    final Widget sheetBody = Container(
+      key: const Key('time_frame_result_sheet'),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          if (!isDesktopModal)
             Padding(
               padding: const EdgeInsets.only(top: 10, bottom: 10),
               child: Center(
@@ -299,45 +301,55 @@ class _TimeFrameResultSheetState extends State<_TimeFrameResultSheet> {
                   ),
                 ),
               ),
-            ),
-            Padding(
-              padding: EdgeInsets.symmetric(horizontal: hPad),
-              child: Row(
-                children: <Widget>[
-                  Expanded(
-                    child: Text(
-                      '收录此刻同框',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: ThemeTypography.sectionHeadingStyle(
-                        color: theme.textPrimary,
-                        fontSize: 17,
-                        fontWeight: FontWeight.w600,
-                      ),
+            )
+          else
+            const SizedBox(height: 14),
+          Padding(
+            padding: EdgeInsets.fromLTRB(hPad, 0, hPad - 8, 0),
+            child: Row(
+              children: <Widget>[
+                Expanded(
+                  child: Text(
+                    '收录此刻同框',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.sectionHeadingStyle(
+                      color: theme.textPrimary,
+                      fontSize: 17,
+                      fontWeight: FontWeight.w600,
                     ),
                   ),
-                  IconButton(
-                    onPressed: _saving
-                        ? null
-                        : () => Navigator.of(context).pop(),
-                    icon: Icon(
-                      Icons.close_rounded,
-                      size: 20,
-                      color: theme.textSecondary,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            Flexible(
-              child: SingleChildScrollView(
-                physics: const BouncingScrollPhysics(),
-                padding: EdgeInsets.fromLTRB(
-                  hPad,
-                  6,
-                  hPad,
-                  (safeBottom > 0 ? safeBottom : 14) + 12,
                 ),
+                IconButton(
+                  tooltip: '关闭',
+                  constraints: const BoxConstraints(
+                    minWidth: 44,
+                    minHeight: 44,
+                  ),
+                  onPressed: _saving
+                      ? null
+                      : () {
+                          if (ModalRoute.of(context)?.isCurrent != true) return;
+                          Navigator.of(context).pop();
+                        },
+                  icon: Icon(
+                    Icons.close_rounded,
+                    size: 20,
+                    color: theme.textSecondary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Flexible(
+            child: SingleChildScrollView(
+              physics: const BouncingScrollPhysics(),
+              padding: EdgeInsets.fromLTRB(
+                hPad,
+                6,
+                hPad,
+                isDesktopModal ? 20 : 18,
+              ),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   mainAxisSize: MainAxisSize.min,
@@ -533,7 +545,18 @@ class _TimeFrameResultSheetState extends State<_TimeFrameResultSheet> {
             ),
           ],
         ),
-      ),
+      );
+
+    if (isDesktopModal) {
+      return sheetBody;
+    }
+    final double maxSheetH = math.min(
+      680.0,
+      math.max(180.0, screenSize.height * 0.88),
+    );
+    return ConstrainedBox(
+      constraints: BoxConstraints(maxHeight: maxSheetH),
+      child: sheetBody,
     );
   }
 

@@ -1,0 +1,2533 @@
+import 'dart:async';
+import 'dart:collection';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+
+import '../../models/couple_space_model.dart';
+import 'couple_sync_protocol.dart';
+import 'lan_realtime_transport.dart';
+import 'webdav_sync_transport.dart';
+
+String _cloudTrimmedString(Object? raw, {String fallback = ''}) {
+  if (raw is String) {
+    final trimmed = raw.trim();
+    return trimmed.isEmpty ? fallback : trimmed;
+  }
+  return fallback;
+}
+
+String? _cloudNullableTrimmedString(Object? raw) {
+  if (raw is String) {
+    final trimmed = raw.trim();
+    return trimmed.isEmpty ? null : trimmed;
+  }
+  return null;
+}
+
+bool _cloudBool(Object? raw, {bool fallback = false}) {
+  if (raw is bool) return raw;
+  return fallback;
+}
+
+int _cloudFiniteInt(Object? raw, {int fallback = 0}) {
+  if (raw is int) return raw;
+  if (raw is num && raw.isFinite) return raw.toInt();
+  if (raw is String) return int.tryParse(raw.trim()) ?? fallback;
+  return fallback;
+}
+
+int? _cloudNullableFiniteInt(Object? raw) {
+  if (raw is int) return raw;
+  if (raw is num && raw.isFinite) return raw.toInt();
+  if (raw is String) return int.tryParse(raw.trim());
+  return null;
+}
+
+/// 与 `server_blueprint/openapi.yaml` 100% 对齐的 7 个极简云端同步路由常量。
+abstract final class CloudApiRoutes {
+  static const String healthPath = '/v1/health';
+  static const String pairingRoomsPath = '/v1/pairing/rooms';
+  static const String sessionRefreshPath = '/v1/sessions/refresh';
+
+  static String spaceOpsPath(String spaceId) => '/v1/spaces/$spaceId/ops';
+  static String spaceWsPath(String spaceId) => '/v1/spaces/$spaceId/ws';
+  static String spaceBlobsPresignPath(String spaceId) =>
+      '/v1/spaces/$spaceId/blobs/presign';
+  static String spaceQuotaPath(String spaceId) => '/v1/spaces/$spaceId/quota';
+  static String spaceUnbindPath(String spaceId) => '/v1/spaces/$spaceId/unbind';
+}
+
+/// 云端 HTTP 响应抽象模型。
+@immutable
+class CloudHttpResponse {
+  const CloudHttpResponse({
+    required this.statusCode,
+    required this.bodyBytes,
+    this.headers = const <String, String>{},
+  });
+
+  final int statusCode;
+  final Uint8List bodyBytes;
+  final Map<String, String> headers;
+
+  String get bodyText => utf8.decode(bodyBytes, allowMalformed: true);
+
+  Map<String, dynamic>? tryDecodeJsonObject() {
+    if (bodyBytes.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(bodyText);
+      if (decoded is Map) {
+        return Map<String, dynamic>.from(decoded);
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+/// 云端 HTTP 执行器接口（支持测试依赖注入，默认采用 `dart:io` [DartIoCloudHttpClient]）。
+abstract class CloudHttpClient {
+  Future<CloudHttpResponse> send({
+    required String method,
+    required Uri uri,
+    Map<String, String> headers = const <String, String>{},
+    Uint8List? bodyBytes,
+    Duration timeout = const Duration(seconds: 15),
+  });
+
+  Future<void> close();
+}
+
+/// 基于 Dart 标准库 `dart:io` 的零依赖 HTTPS 客户端（禁止重定向防降级/SSRF，限体防 OOM 与总超时截断）。
+class DartIoCloudHttpClient implements CloudHttpClient {
+  DartIoCloudHttpClient({
+    HttpClient? httpClient,
+    this.maxResponseBytes = defaultMaxResponseBytes,
+  }) : _httpClient = httpClient ?? HttpClient();
+
+  static const int defaultMaxResponseBytes = 36 * 1024 * 1024;
+
+  final HttpClient _httpClient;
+  final int maxResponseBytes;
+  bool _closed = false;
+
+  Duration _remainingOrThrow(DateTime deadline) {
+    final remaining = deadline.difference(DateTime.now());
+    if (remaining <= Duration.zero) {
+      throw TimeoutException('Cloud HTTP request exceeded total timeout');
+    }
+    return remaining;
+  }
+
+  @override
+  Future<CloudHttpResponse> send({
+    required String method,
+    required Uri uri,
+    Map<String, String> headers = const <String, String>{},
+    Uint8List? bodyBytes,
+    Duration timeout = const Duration(seconds: 15),
+  }) async {
+    if (_closed) {
+      throw StateError('CloudHttpClient is already closed');
+    }
+    if (uri.scheme.toLowerCase() != 'https') {
+      throw const FormatException('CloudHttpClient strictly requires https://');
+    }
+    final deadline = DateTime.now().add(timeout);
+    await CloudEndpointValidator.assertDnsResolvesToPublicOnly(
+      uri.host,
+      timeout: _remainingOrThrow(deadline),
+    );
+    final request = await _httpClient
+        .openUrl(method, uri)
+        .timeout(_remainingOrThrow(deadline));
+    request.followRedirects = false;
+    headers.forEach((key, value) {
+      request.headers.set(key, value);
+    });
+    if (bodyBytes != null) {
+      request.contentLength = bodyBytes.length;
+      request.add(bodyBytes);
+    }
+    final response = await request.close().timeout(_remainingOrThrow(deadline));
+    final builder = BytesBuilder(copy: false);
+    var totalBytes = 0;
+    final iterator = StreamIterator<List<int>>(response);
+    try {
+      while (await iterator.moveNext().timeout(_remainingOrThrow(deadline))) {
+        final chunk = iterator.current;
+        totalBytes += chunk.length;
+        if (totalBytes > maxResponseBytes) {
+          throw HttpException(
+            'Cloud HTTP response exceeded limit ($maxResponseBytes bytes)',
+            uri: uri,
+          );
+        }
+        builder.add(chunk);
+      }
+    } finally {
+      await iterator.cancel();
+    }
+    final flatHeaders = <String, String>{};
+    response.headers.forEach((name, values) {
+      if (values.isNotEmpty) {
+        flatHeaders[name.toLowerCase()] = values.join(', ');
+      }
+    });
+    return CloudHttpResponse(
+      statusCode: response.statusCode,
+      bodyBytes: builder.takeBytes(),
+      headers: Map<String, String>.unmodifiable(flatHeaders),
+    );
+  }
+
+  @override
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    _httpClient.close(force: true);
+  }
+}
+
+/// 云端 WebSocket 连接抽象（供实时房间与测试桩复用）。
+abstract class CloudWebSocketConnection {
+  Stream<String> get messages;
+  Future<void> get done;
+  void sendText(String text);
+  Future<void> close([int? code, String? reason]);
+}
+
+/// 云端 WebSocket 建连工厂接口。
+abstract class CloudWebSocketConnector {
+  Future<CloudWebSocketConnection> connect(
+    Uri uri, {
+    Map<String, String> headers = const <String, String>{},
+    Iterable<String>? protocols,
+  });
+}
+
+class _DartIoWebSocketConnection implements CloudWebSocketConnection {
+  _DartIoWebSocketConnection(this._socket)
+    : _messages = _socket
+          .where((event) => event is String || event is List<int>)
+          .map((event) {
+            if (event is String) return event;
+            return utf8.decode(event as List<int>, allowMalformed: true);
+          })
+          .asBroadcastStream();
+
+  final WebSocket _socket;
+  final Stream<String> _messages;
+
+  @override
+  Stream<String> get messages => _messages;
+
+  @override
+  Future<void> get done => _socket.done;
+
+  @override
+  void sendText(String text) {
+    _socket.add(text);
+  }
+
+  @override
+  Future<void> close([int? code, String? reason]) =>
+      _socket.close(code, reason);
+}
+
+/// 基于 `dart:io` 的标准 WSS 连接器（强制 `wss://`，内置建连超时与 25s 心跳保活）。
+class DartIoCloudWebSocketConnector implements CloudWebSocketConnector {
+  const DartIoCloudWebSocketConnector({
+    this.connectTimeout = const Duration(seconds: 15),
+    this.pingInterval = const Duration(seconds: 25),
+  });
+
+  final Duration connectTimeout;
+  final Duration pingInterval;
+
+  @override
+  Future<CloudWebSocketConnection> connect(
+    Uri uri, {
+    Map<String, String> headers = const <String, String>{},
+    Iterable<String>? protocols,
+  }) async {
+    if (uri.scheme.toLowerCase() != 'wss') {
+      throw const FormatException('Cloud WebSocket strictly requires wss://');
+    }
+    await CloudEndpointValidator.assertDnsResolvesToPublicOnly(
+      uri.host,
+      timeout: connectTimeout,
+    );
+    final socket = await WebSocket.connect(
+      uri.toString(),
+      headers: headers,
+      protocols: protocols,
+    ).timeout(connectTimeout);
+    socket.pingInterval = pingInterval;
+    return _DartIoWebSocketConnection(socket);
+  }
+}
+
+/// 云端设备会话令牌对（对齐 OpenAPI `SessionTokenPair`）。
+@immutable
+class CloudSessionTokens {
+  const CloudSessionTokens({
+    required this.spaceId,
+    required this.memberId,
+    required this.deviceId,
+    required this.accessToken,
+    required this.refreshToken,
+    required this.accessTokenExpiresAtMs,
+    required this.refreshTokenExpiresAtMs,
+  });
+
+  final String spaceId;
+  final String memberId;
+  final String deviceId;
+  final String accessToken;
+  final String refreshToken;
+  final int accessTokenExpiresAtMs;
+  final int refreshTokenExpiresAtMs;
+
+  factory CloudSessionTokens.fromJson(Map<String, dynamic> json) {
+    return CloudSessionTokens(
+      spaceId: _cloudTrimmedString(json['spaceId']),
+      memberId: _cloudTrimmedString(json['memberId']),
+      deviceId: _cloudTrimmedString(json['deviceId']),
+      accessToken: _cloudTrimmedString(json['accessToken']),
+      refreshToken: _cloudTrimmedString(json['refreshToken']),
+      accessTokenExpiresAtMs: _cloudFiniteInt(json['accessTokenExpiresAtMs']),
+      refreshTokenExpiresAtMs: _cloudFiniteInt(json['refreshTokenExpiresAtMs']),
+    );
+  }
+}
+
+/// 云端空间配额快照（对齐 OpenAPI `SpaceQuotaResponse`）。
+@immutable
+class CloudSpaceQuota {
+  const CloudSpaceQuota({
+    required this.spaceId,
+    required this.usedBytes,
+    required this.quotaBytes,
+    required this.remainingBytes,
+    required this.blobCount,
+    required this.latestCursor,
+    required this.memberCount,
+    required this.activeDeviceCount,
+    required this.onlineWsCount,
+    required this.maxMembers,
+    required this.e2eeZeroKnowledge,
+    required this.serverTimeMs,
+  });
+
+  final String spaceId;
+  final int usedBytes;
+  final int quotaBytes;
+  final int remainingBytes;
+  final int blobCount;
+  final int latestCursor;
+  final int memberCount;
+  final int activeDeviceCount;
+  final int onlineWsCount;
+  final int maxMembers;
+  final bool e2eeZeroKnowledge;
+  final int serverTimeMs;
+
+  factory CloudSpaceQuota.fromJson(Map<String, dynamic> json) {
+    return CloudSpaceQuota(
+      spaceId: _cloudTrimmedString(json['spaceId']),
+      usedBytes: _cloudFiniteInt(json['usedBytes']),
+      quotaBytes: _cloudFiniteInt(json['quotaBytes']),
+      remainingBytes: _cloudFiniteInt(json['remainingBytes']),
+      blobCount: _cloudFiniteInt(json['blobCount']),
+      latestCursor: _cloudFiniteInt(json['latestCursor']),
+      memberCount: _cloudFiniteInt(json['memberCount']),
+      activeDeviceCount: _cloudFiniteInt(json['activeDeviceCount']),
+      onlineWsCount: _cloudFiniteInt(json['onlineWsCount']),
+      maxMembers: _cloudFiniteInt(json['maxMembers'], fallback: 2),
+      e2eeZeroKnowledge: _cloudBool(json['e2eeZeroKnowledge']),
+      serverTimeMs: _cloudFiniteInt(json['serverTimeMs']),
+    );
+  }
+}
+
+/// 云端火漆配对结果（支持创建、加入与轮询）。
+@immutable
+class CloudPairingResult {
+  const CloudPairingResult({
+    required this.ok,
+    this.roomCode,
+    this.spaceId,
+    this.status,
+    this.expiresAtMs,
+    this.peerMemberId,
+    this.peerDeviceId,
+    this.peerIdentityPublicKeyB64,
+    this.peerHandshakeCiphertextB64,
+    this.securityEmblemHash,
+    this.tokens,
+    this.errorCode,
+    this.errorMessage,
+  });
+
+  final bool ok;
+  final String? roomCode;
+  final String? spaceId;
+  final String? status;
+  final int? expiresAtMs;
+  final String? peerMemberId;
+  final String? peerDeviceId;
+  final String? peerIdentityPublicKeyB64;
+  final String? peerHandshakeCiphertextB64;
+  final String? securityEmblemHash;
+  final CloudSessionTokens? tokens;
+  final String? errorCode;
+  final String? errorMessage;
+
+  factory CloudPairingResult.failure({
+    required String errorCode,
+    String? errorMessage,
+  }) {
+    return CloudPairingResult(
+      ok: false,
+      errorCode: errorCode,
+      errorMessage: errorMessage,
+    );
+  }
+}
+
+/// 云端后端地址安全校验器（强制 HTTPS/WSS + 严防 SSRF 与明文降级）。
+abstract final class CloudEndpointValidator {
+  static Uri? validateBaseUrl(String? rawUrl) {
+    final uri = WebDavPathSpec.validateHttpsEndpoint(
+      rawUrl,
+      allowPrivateLanHttps: false,
+    );
+    if (uri == null) return null;
+    final cleanPath = uri.path.endsWith('/')
+        ? uri.path.substring(0, uri.path.length - 1)
+        : uri.path;
+    return uri.replace(path: cleanPath);
+  }
+
+  static Uri buildApiUri(
+    Uri baseUri,
+    String apiPath, {
+    Map<String, String>? queryParameters,
+  }) {
+    final normalizedPath = '${baseUri.path}$apiPath';
+    return baseUri.replace(
+      path: normalizedPath,
+      queryParameters: queryParameters,
+    );
+  }
+
+  static Uri buildWebSocketUri(Uri baseUri, String wsPath) {
+    final normalizedPath = '${baseUri.path}$wsPath';
+    return baseUri.replace(scheme: 'wss', path: normalizedPath);
+  }
+
+  /// 二次 DNS 解析反 SSRF 守卫：阻断类似 `127.0.0.1.nip.io` / `localtest.me` 指向内网或环回的域名（带超时防黑洞挂死）。
+  static Future<void> assertDnsResolvesToPublicOnly(
+    String host, {
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
+    final addresses = await InternetAddress.lookup(host).timeout(timeout);
+    if (addresses.isEmpty) {
+      throw SocketException('DNS lookup returned no addresses for $host');
+    }
+    for (final addr in addresses) {
+      if (!isPublicRoutableAddress(addr)) {
+        throw SocketException(
+          'Blocked SSRF DNS resolution target for host: $host',
+        );
+      }
+    }
+  }
+
+  /// 判断已解析的 [InternetAddress] 是否属于合法公网可路由单播地址。
+  static bool isPublicRoutableAddress(InternetAddress addr) {
+    if (addr.isLoopback || addr.isLinkLocal || addr.isMulticast) {
+      return false;
+    }
+    final raw = addr.rawAddress;
+    if (addr.type == InternetAddressType.IPv4 && raw.length == 4) {
+      final a = raw[0];
+      final b = raw[1];
+      if (a == 0 || a == 127 || a >= 224) return false;
+      if (a == 10) return false;
+      if (a == 172 && b >= 16 && b <= 31) return false;
+      if (a == 192 && b == 168) return false;
+      if (a == 169 && b == 254) return false;
+      if (a == 100 && b >= 64 && b <= 127) return false;
+      return true;
+    }
+    if (addr.type == InternetAddressType.IPv6 && raw.length == 16) {
+      final b0 = raw[0];
+      final b1 = raw[1];
+      // 拦截 ::/128、::1/128、::/96（前 12 字节全 0）
+      if (raw.sublist(0, 12).every((b) => b == 0)) return false;
+      // 拦截 IPv4-mapped IPv6 (::ffff:0:0/96) 避免双栈绕过
+      final isV4Mapped =
+          raw.sublist(0, 10).every((b) => b == 0) &&
+          raw[10] == 0xFF &&
+          raw[11] == 0xFF;
+      if (isV4Mapped) return false;
+      // 拦截 NAT64 64:ff9b::/96 与文档保留段 2001:db8::/32
+      if (b0 == 0x00 && b1 == 0x64 && raw[2] == 0xFF && raw[3] == 0x9B) {
+        return false;
+      }
+      if (b0 == 0x20 && b1 == 0x01 && raw[2] == 0x0D && raw[3] == 0xB8) {
+        return false;
+      }
+      // 拦截 Link-Local (fe80::/10)、Site-Local (fec0::/10)、ULA (fc00::/7)、Multicast (ff00::/8)
+      if (b0 == 0xFE && (b1 & 0x80) == 0x80) return false;
+      if ((b0 & 0xFE) == 0xFC) return false;
+      if (b0 == 0xFF) return false;
+      return true;
+    }
+    return false;
+  }
+}
+
+/// 商业上云实时同步适配器（对接 `server_blueprint/openapi.yaml` 7 个极简接口 + WebSocket 自动重连）。
+///
+/// 安全红线：
+/// 1. 未配置云端 HTTPS 地址时状态恒为 `SyncTransportConnectionState.unconfigured`，
+///    **绝不发起任何公网 HTTP / WebSocket 请求**；
+/// 2. 强制 HTTPS / WSS 并拦截所有内网/环回/云元数据 SSRF 地址；
+/// 3. 所有 OpLog、Blob 与同屏信令均以密文传输，严格阻断暗室（Vault）与路径穿越；
+/// 4. 收到 `401` 时支持 Refresh Token 滚动换签重试；WebSocket 断线采用指数退避自动重连。
+class CloudSyncTransport
+    implements
+        CoupleSyncTransport,
+        CoupleSyncUnbindSignaling,
+        CoupleSyncUnbindPublisher {
+  CloudSyncTransport({
+    CloudHttpClient? httpClient,
+    CloudWebSocketConnector? webSocketConnector,
+    MethodChannel? cryptoChannel,
+    this.coViewEncryptor,
+    this.coViewDecryptor,
+    int Function()? nowMsProvider,
+    this.baseReconnectDelay = const Duration(milliseconds: 500),
+    this.maxReconnectDelay = const Duration(seconds: 30),
+    this.maxReconnectAttempts = 8,
+    this.enableRealtimeWebSocket = true,
+  }) : _httpClient = httpClient ?? DartIoCloudHttpClient(),
+       _ownsHttpClient = httpClient == null,
+       _wsConnector =
+           webSocketConnector ?? const DartIoCloudWebSocketConnector(),
+       _cryptoChannel =
+           cryptoChannel ?? const MethodChannel(kCoupleSyncMethodChannelName),
+       _nowMsProvider = nowMsProvider ?? _defaultNowMs;
+
+  final CloudHttpClient _httpClient;
+  final bool _ownsHttpClient;
+  final CloudWebSocketConnector _wsConnector;
+  final MethodChannel _cryptoChannel;
+  final CoViewSignalEncryptor? coViewEncryptor;
+  final CoViewSignalDecryptor? coViewDecryptor;
+  final int Function() _nowMsProvider;
+  final Duration baseReconnectDelay;
+  final Duration maxReconnectDelay;
+  final int maxReconnectAttempts;
+  final bool enableRealtimeWebSocket;
+
+  final StreamController<SyncTransportConnectionState> _stateController =
+      StreamController<SyncTransportConnectionState>.broadcast();
+  final StreamController<SyncEnvelopeV1> _inboundEnvelopeController =
+      StreamController<SyncEnvelopeV1>.broadcast();
+  final StreamController<CoViewState> _inboundCoViewController =
+      StreamController<CoViewState>.broadcast();
+  final StreamController<SyncTransportTrafficEvent> _trafficController =
+      StreamController<SyncTransportTrafficEvent>.broadcast();
+  final StreamController<List<SyncPeerPresence>> _peersController =
+      StreamController<List<SyncPeerPresence>>.broadcast();
+  final StreamController<RemoteUnbindSignal> _remoteUnbindController =
+      StreamController<RemoteUnbindSignal>.broadcast();
+
+  SyncTransportConnectionState _connectionState =
+      SyncTransportConnectionState.unconfigured;
+  SyncTransportConfig? _config;
+  Uri? _baseUri;
+  String? _accessToken;
+  String? _refreshToken;
+  bool _connected = false;
+  bool _disposed = false;
+  bool _manualDisconnect = false;
+
+  static const int maxKnownRemoteBlobs = 4096;
+  static const int maxPushBatchCount = 100;
+  static const int maxPushBatchBytes = 480 * 1024;
+  static const int _maxSeenCoViewSignals = 512;
+  static const int _maxCoViewLeaders = 64;
+  static const Duration _wsConnectTimeout = Duration(seconds: 15);
+  static const Set<String> _allowedPresignedHeaderNames = <String>{
+    'content-type',
+    'content-length',
+    'content-md5',
+    'if-none-match',
+  };
+
+  CloudWebSocketConnection? _wsConnection;
+  StreamSubscription<String>? _wsMessageSub;
+  Timer? _reconnectTimer;
+  int _reconnectAttempt = 0;
+  bool _openingWs = false;
+  int _wsGeneration = 0;
+  bool _wsAuthRefreshedInCycle = false;
+  int _lastWsPongAtMs = 0;
+  int _rateLimitedUntilMs = 0;
+  Future<CloudSessionTokens?>? _inFlightRefresh;
+  final Random _jitterRandom = Random.secure();
+
+  final Map<String, SyncPeerPresence> _onlinePeers =
+      <String, SyncPeerPresence>{};
+  final LinkedHashSet<String> _knownRemoteBlobs = LinkedHashSet<String>();
+  final LinkedHashSet<String> _seenCoViewSignalIds = LinkedHashSet<String>();
+  final LinkedHashMap<String, int> _lastCoViewUpdatedAtByLeader =
+      LinkedHashMap<String, int>();
+
+  Uri? get baseUri => _baseUri;
+  String? get currentAccessToken => _accessToken;
+  String? get currentRefreshToken => _refreshToken;
+  int get reconnectAttemptCount => _reconnectAttempt;
+  bool get isWebSocketConnected => _wsConnection != null;
+  int get lastWebSocketPongAtMs => _lastWsPongAtMs;
+  int get rateLimitedUntilMs => _rateLimitedUntilMs;
+
+  void _recordKnownRemoteBlob(String casKey) {
+    _knownRemoteBlobs.remove(casKey);
+    _knownRemoteBlobs.add(casKey);
+    while (_knownRemoteBlobs.length > maxKnownRemoteBlobs) {
+      _knownRemoteBlobs.remove(_knownRemoteBlobs.first);
+    }
+  }
+
+  String _redactError(String raw) => WebDavPathSpec.redactSecrets(
+    raw,
+    extraSecrets: <String?>[_accessToken, _refreshToken],
+  );
+
+  int? _parseRetryAfterSeconds(Map<String, String> headers) {
+    final raw = headers['retry-after']?.trim();
+    if (raw == null || raw.isEmpty) return null;
+    final secs = int.tryParse(raw);
+    if (secs != null && secs >= 0) {
+      return secs.clamp(1, 3600);
+    }
+    try {
+      final target = HttpDate.parse(raw);
+      final diffMs = target.millisecondsSinceEpoch - _nowMsProvider();
+      if (diffMs <= 0) return 1;
+      return ((diffMs + 999) ~/ 1000).clamp(1, 3600);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _recordRateLimitBackoff(Map<String, String> headers) {
+    final secs = _parseRetryAfterSeconds(headers);
+    if (secs != null) {
+      _rateLimitedUntilMs = _nowMsProvider() + secs * 1000;
+    }
+  }
+
+  static bool _isAllowedPresignedHeader(String name, String value) {
+    if (name.contains('\r') ||
+        name.contains('\n') ||
+        value.contains('\r') ||
+        value.contains('\n')) {
+      return false;
+    }
+    final lower = name.trim().toLowerCase();
+    if (lower.isEmpty) return false;
+    if (_allowedPresignedHeaderNames.contains(lower)) return true;
+    return lower.startsWith('x-amz-');
+  }
+
+  @override
+  SyncTransportKind get kind => SyncTransportKind.cloud;
+
+  @override
+  String get transportId => 'cloud:${_config?.deviceId ?? "unassigned"}';
+
+  @override
+  SyncTransportConnectionState get connectionState => _connectionState;
+
+  @override
+  bool get isConfigured => _baseUri != null;
+
+  @override
+  Stream<SyncTransportConnectionState> get connectionStateStream =>
+      _stateController.stream;
+
+  @override
+  Stream<SyncEnvelopeV1> get inboundEnvelopes =>
+      _inboundEnvelopeController.stream;
+
+  @override
+  Stream<CoViewState> get inboundCoViewSignals =>
+      _inboundCoViewController.stream;
+
+  @override
+  Stream<SyncTransportTrafficEvent> get trafficEvents =>
+      _trafficController.stream;
+
+  @override
+  Stream<List<SyncPeerPresence>> get discoveredPeers => _peersController.stream;
+
+  @override
+  Stream<RemoteUnbindSignal> get remoteUnbindSignals =>
+      _remoteUnbindController.stream;
+
+  bool _handlePossibleSpaceUnboundResponse(CloudHttpResponse resp) {
+    final json = resp.tryDecodeJsonObject();
+    final errCode = _cloudNullableTrimmedString(json?['error'])?.toUpperCase();
+    final isGone =
+        resp.statusCode == RemoteUnbindSignal.httpStatusGone ||
+        errCode == RemoteUnbindSignal.errorCodeSpaceUnbound;
+    if (!isGone) return false;
+    final verified =
+        _cloudBool(json?['verifiedCryptographically']) ||
+        _cloudBool(json?['unbindProofVerified']);
+    _manualDisconnect = true;
+    _connected = false;
+    _cancelReconnectTimer();
+    unawaited(_closeWebSocket());
+    if (!_disposed && _config != null) {
+      final respSpaceId = _cloudNullableTrimmedString(json?['spaceId']);
+      final targetSpaceId = respSpaceId ?? _config!.spaceId;
+      _remoteUnbindController.add(
+        RemoteUnbindSignal(
+          spaceId: targetSpaceId,
+          initiatorMemberId: _cloudTrimmedString(json?['unboundByMemberId']),
+          unboundAtMs: _cloudFiniteInt(
+            json?['unboundAtMs'],
+            fallback: _nowMsProvider(),
+          ),
+          viaOfflineTombstone: true,
+          statusCode: RemoteUnbindSignal.httpStatusGone,
+          sourceTransport: SyncTransportKind.cloud,
+          reason: RemoteUnbindSignal.errorCodeSpaceUnbound,
+          verifiedCryptographically: verified,
+        ),
+      );
+    }
+    _setState(SyncTransportConnectionState.disconnected);
+    return true;
+  }
+
+  /// 上行通知云端执行体面解绑（`POST /v1/spaces/{spaceId}/unbind`）：
+  /// 持久化 `410 SPACE_UNBOUND` 墓碑并由 Durable Object 广播 `space_unbound` 给在线伴侣；
+  /// 未配置后端 URL 时物理 0 外联，直接返回 `false`。
+  @override
+  Future<bool> notifySpaceUnbound({
+    required String spaceId,
+    required String initiatorMemberId,
+    String initiatorDisplayName = '',
+    required int unboundAtMs,
+    String reason = '',
+  }) async {
+    if (_disposed || !isConfigured || _baseUri == null || _config == null) {
+      return false;
+    }
+    if (!LanAddressGuard.isSafeIdentifier(spaceId) ||
+        spaceId.trim() != _config!.spaceId) {
+      return false;
+    }
+    final cleanReason = reason.trim();
+    if (cleanReason.isNotEmpty &&
+        LanAddressGuard.containsVaultOrTraversal(cleanReason)) {
+      return false;
+    }
+    final uri = CloudEndpointValidator.buildApiUri(
+      _baseUri!,
+      CloudApiRoutes.spaceUnbindPath(_config!.spaceId),
+    );
+    final payload = <String, Object?>{
+      'keepCompleteLocalCopy': true,
+      if (cleanReason.isNotEmpty)
+        'reason': cleanReason.length > 120
+            ? cleanReason.substring(0, 120)
+            : cleanReason,
+    };
+    final bodyBytes = Uint8List.fromList(utf8.encode(jsonEncode(payload)));
+    try {
+      final resp = await _sendAuthenticatedJson(
+        method: 'POST',
+        uri: uri,
+        bodyBytes: bodyBytes,
+        category: TrafficCategory.handshake,
+      );
+      if (resp == null) return false;
+      if (resp.statusCode == 200) return true;
+      if (resp.statusCode == RemoteUnbindSignal.httpStatusGone) return true;
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  String get _endpointSummary {
+    final uri = _baseUri;
+    if (uri == null) return 'cloud://unconfigured';
+    final portSuffix = uri.hasPort && uri.port != 443 ? ':${uri.port}' : '';
+    return 'https://${uri.host}$portSuffix';
+  }
+
+  void _setState(SyncTransportConnectionState next) {
+    if (_disposed || _connectionState == next) return;
+    _connectionState = next;
+    _stateController.add(next);
+  }
+
+  void _emitTraffic({
+    required TrafficDirection direction,
+    required TrafficCategory category,
+    required int bytes,
+  }) {
+    if (_disposed || bytes <= 0) return;
+    _trafficController.add(
+      SyncTransportTrafficEvent(
+        transportKind: SyncTransportKind.cloud,
+        direction: direction,
+        category: category,
+        bytes: bytes,
+        timestampMs: _nowMsProvider(),
+        endpointSummary: _endpointSummary,
+      ),
+    );
+  }
+
+  /// 更新当前设备会话令牌（可由火漆配对或外部持久化恢复注入）。
+  void updateSessionTokens({
+    required String accessToken,
+    String? refreshToken,
+  }) {
+    _accessToken = accessToken.trim().isEmpty ? null : accessToken.trim();
+    if (refreshToken != null) {
+      _refreshToken = refreshToken.trim().isEmpty ? null : refreshToken.trim();
+    }
+  }
+
+  @override
+  Future<bool> connect(SyncTransportConfig config) async {
+    if (_disposed) return false;
+    _manualDisconnect = false;
+    _cancelReconnectTimer();
+
+    final rawBaseUrl = (config.cloudBaseUrl ?? config.endpointUrl)?.trim();
+    if (rawBaseUrl == null || rawBaseUrl.isEmpty) {
+      _config = null;
+      _baseUri = null;
+      _connected = false;
+      _setState(SyncTransportConnectionState.unconfigured);
+      return false;
+    }
+
+    if (!LanAddressGuard.isSafeIdentifier(config.spaceId) ||
+        !LanAddressGuard.isSafeIdentifier(config.memberId) ||
+        !LanAddressGuard.isSafeIdentifier(config.deviceId)) {
+      _baseUri = null;
+      _connected = false;
+      _setState(SyncTransportConnectionState.error);
+      return false;
+    }
+
+    final validated = CloudEndpointValidator.validateBaseUrl(rawBaseUrl);
+    if (validated == null) {
+      _baseUri = null;
+      _connected = false;
+      _setState(SyncTransportConnectionState.error);
+      return false;
+    }
+
+    final previousSpaceId = _config?.spaceId;
+    if (previousSpaceId != null && previousSpaceId != config.spaceId) {
+      await _closeWebSocket();
+      _knownRemoteBlobs.clear();
+      _onlinePeers.clear();
+      _seenCoViewSignalIds.clear();
+      _lastCoViewUpdatedAtByLeader.clear();
+      _accessToken = null;
+      _refreshToken = null;
+      _inFlightRefresh = null;
+      _rateLimitedUntilMs = 0;
+      if (!_disposed) {
+        _peersController.add(const <SyncPeerPresence>[]);
+      }
+    }
+
+    _config = config;
+    _baseUri = validated;
+    if (config.sessionToken != null && config.sessionToken!.trim().isNotEmpty) {
+      _accessToken = config.sessionToken!.trim();
+    }
+    final extraRefresh = _cloudNullableTrimmedString(
+      config.extra['refreshToken'],
+    );
+    if (extraRefresh != null) {
+      _refreshToken = extraRefresh;
+    }
+
+    _setState(SyncTransportConnectionState.connecting);
+
+    final healthy = await _probeHealthEndpoint(validated);
+    if (!healthy) {
+      _connected = false;
+      _setState(SyncTransportConnectionState.error);
+      return false;
+    }
+
+    _connected = true;
+    _reconnectAttempt = 0;
+    _wsAuthRefreshedInCycle = false;
+
+    if (enableRealtimeWebSocket && _accessToken != null) {
+      await _openWebSocket();
+    }
+
+    if (!_disposed && _connected) {
+      _setState(SyncTransportConnectionState.connected);
+    }
+    return _connected;
+  }
+
+  @override
+  Future<void> disconnect() async {
+    _manualDisconnect = true;
+    _connected = false;
+    _wsGeneration += 1;
+    _openingWs = false;
+    _wsAuthRefreshedInCycle = false;
+    _cancelReconnectTimer();
+    await _closeWebSocket();
+    _accessToken = null;
+    _refreshToken = null;
+    _inFlightRefresh = null;
+    _onlinePeers.clear();
+    if (!_disposed) {
+      _peersController.add(const <SyncPeerPresence>[]);
+    }
+    _setState(
+      isConfigured
+          ? SyncTransportConnectionState.disconnected
+          : SyncTransportConnectionState.unconfigured,
+    );
+  }
+
+  /// 接口 1/7：`GET /v1/health` 服务健康检查与 E2EE 零知识协商。
+  @override
+  Future<bool> checkHealth() async {
+    if (_disposed || _baseUri == null) return false;
+    return _probeHealthEndpoint(_baseUri!);
+  }
+
+  Future<bool> _probeHealthEndpoint(Uri baseUri) async {
+    final uri = CloudEndpointValidator.buildApiUri(
+      baseUri,
+      CloudApiRoutes.healthPath,
+    );
+    try {
+      final resp = await _httpClient.send(
+        method: 'GET',
+        uri: uri,
+        headers: const <String, String>{'Accept': 'application/json'},
+      );
+      _emitTraffic(
+        direction: TrafficDirection.upload,
+        category: TrafficCategory.handshake,
+        bytes: 64,
+      );
+      _emitTraffic(
+        direction: TrafficDirection.download,
+        category: TrafficCategory.handshake,
+        bytes: resp.bodyBytes.length,
+      );
+      if (resp.statusCode != 200) return false;
+      final body = resp.tryDecodeJsonObject();
+      if (body == null) return false;
+      return body['status'] == 'ok' &&
+          body['e2eeRequired'] == true &&
+          body['zeroKnowledge'] == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 接口 2/7（create）：`POST /v1/pairing/rooms` 创建 10 分钟火漆配对房间。
+  Future<CloudPairingResult> createPairingRoom({
+    required String identityPublicKeyB64,
+    required String handshakeCiphertextB64,
+    required String securityEmblemHash,
+    int ttlSeconds = 600,
+  }) async {
+    if (_disposed || _baseUri == null || _config == null) {
+      return CloudPairingResult.failure(
+        errorCode: 'unconfigured',
+        errorMessage: '云端后端未配置，未发起任何公网请求',
+      );
+    }
+    final payload = <String, Object?>{
+      'action': 'create',
+      'spaceId': _config!.spaceId,
+      'memberId': _config!.memberId,
+      'deviceId': _config!.deviceId,
+      'identityPublicKeyB64': identityPublicKeyB64.trim(),
+      'handshakeCiphertextB64': handshakeCiphertextB64.trim(),
+      'securityEmblemHash': securityEmblemHash.trim().toLowerCase(),
+      'ttlSeconds': ttlSeconds.clamp(60, 600),
+    };
+    return _postPairingAction(
+      payload,
+      requireAuth: _accessToken != null && _accessToken!.isNotEmpty,
+    );
+  }
+
+  /// 接口 2/7（join）：`POST /v1/pairing/rooms` 凭 8 位短码加入火漆配对房间。
+  Future<CloudPairingResult> joinPairingRoom({
+    required String roomCode,
+    required String identityPublicKeyB64,
+    required String handshakeCiphertextB64,
+    required String securityEmblemHash,
+  }) async {
+    if (_disposed || _baseUri == null || _config == null) {
+      return CloudPairingResult.failure(
+        errorCode: 'unconfigured',
+        errorMessage: '云端后端未配置，未发起任何公网请求',
+      );
+    }
+    final payload = <String, Object?>{
+      'action': 'join',
+      'roomCode': roomCode.trim().toUpperCase(),
+      'memberId': _config!.memberId,
+      'deviceId': _config!.deviceId,
+      'identityPublicKeyB64': identityPublicKeyB64.trim(),
+      'handshakeCiphertextB64': handshakeCiphertextB64.trim(),
+      'securityEmblemHash': securityEmblemHash.trim().toLowerCase(),
+    };
+    return _postPairingAction(
+      payload,
+      requireAuth: _accessToken != null && _accessToken!.isNotEmpty,
+    );
+  }
+
+  /// 接口 2/7（poll）：`POST /v1/pairing/rooms` 房主轮询伴侣加入结果。
+  Future<CloudPairingResult> pollPairingRoom({required String roomCode}) async {
+    if (_disposed || _baseUri == null || _config == null) {
+      return CloudPairingResult.failure(
+        errorCode: 'unconfigured',
+        errorMessage: '云端后端未配置，未发起任何公网请求',
+      );
+    }
+    final payload = <String, Object?>{
+      'action': 'poll',
+      'roomCode': roomCode.trim().toUpperCase(),
+    };
+    return _postPairingAction(payload, requireAuth: true);
+  }
+
+  Future<CloudPairingResult> _postPairingAction(
+    Map<String, Object?> payload, {
+    bool requireAuth = false,
+  }) async {
+    if (LanAddressGuard.hasForbiddenPayloadMarker(payload)) {
+      return CloudPairingResult.failure(
+        errorCode: 'vault_isolation_violation',
+        errorMessage: '拦截到违反暗室或零明文约束的配对请求',
+      );
+    }
+    final uri = CloudEndpointValidator.buildApiUri(
+      _baseUri!,
+      CloudApiRoutes.pairingRoomsPath,
+    );
+    final bodyBytes = Uint8List.fromList(utf8.encode(jsonEncode(payload)));
+    final headers = <String, String>{
+      'Content-Type': 'application/json',
+      'Accept': 'application/json',
+      if (requireAuth && _accessToken != null)
+        'Authorization': 'Bearer $_accessToken',
+    };
+    try {
+      final resp = await _httpClient.send(
+        method: 'POST',
+        uri: uri,
+        headers: headers,
+        bodyBytes: bodyBytes,
+      );
+      _emitTraffic(
+        direction: TrafficDirection.upload,
+        category: TrafficCategory.handshake,
+        bytes: bodyBytes.length,
+      );
+      _emitTraffic(
+        direction: TrafficDirection.download,
+        category: TrafficCategory.handshake,
+        bytes: resp.bodyBytes.length,
+      );
+      final json = resp.tryDecodeJsonObject();
+      if (resp.statusCode == 429) {
+        _recordRateLimitBackoff(resp.headers);
+      }
+      if (resp.statusCode != 200 && resp.statusCode != 201 || json == null) {
+        return CloudPairingResult.failure(
+          errorCode:
+              _cloudNullableTrimmedString(json?['error']) ??
+              'http_${resp.statusCode}',
+          errorMessage: _cloudNullableTrimmedString(json?['message']),
+        );
+      }
+
+      CloudSessionTokens? tokens;
+      if (json['accessToken'] is String && json['refreshToken'] is String) {
+        tokens = CloudSessionTokens.fromJson(json);
+        _accessToken = tokens.accessToken;
+        _refreshToken = tokens.refreshToken;
+      }
+
+      return CloudPairingResult(
+        ok: true,
+        roomCode: _cloudNullableTrimmedString(json['roomCode']),
+        spaceId: _cloudNullableTrimmedString(json['spaceId']),
+        status: _cloudNullableTrimmedString(json['status']),
+        expiresAtMs: _cloudNullableFiniteInt(json['expiresAtMs']),
+        peerMemberId:
+            _cloudNullableTrimmedString(json['hostMemberId']) ??
+            _cloudNullableTrimmedString(json['guestMemberId']),
+        peerDeviceId:
+            _cloudNullableTrimmedString(json['hostDeviceId']) ??
+            _cloudNullableTrimmedString(json['guestDeviceId']),
+        peerIdentityPublicKeyB64:
+            _cloudNullableTrimmedString(json['hostIdentityPublicKeyB64']) ??
+            _cloudNullableTrimmedString(json['guestIdentityPublicKeyB64']),
+        peerHandshakeCiphertextB64:
+            _cloudNullableTrimmedString(json['hostHandshakeCiphertextB64']) ??
+            _cloudNullableTrimmedString(json['guestHandshakeCiphertextB64']),
+        securityEmblemHash:
+            _cloudNullableTrimmedString(json['securityEmblemHash']) ??
+            _cloudNullableTrimmedString(json['guestSecurityEmblemHash']),
+        tokens: tokens,
+      );
+    } catch (e) {
+      return CloudPairingResult.failure(
+        errorCode: 'network_error',
+        errorMessage: _redactError(e.toString()),
+      );
+    }
+  }
+
+  /// 接口 3/7：`POST /v1/sessions/refresh` 设备会话滚动换签（带 SingleFlight 锁防止并发 401 重放踢登）。
+  Future<CloudSessionTokens?> refreshSession() {
+    final existing = _inFlightRefresh;
+    if (existing != null) {
+      return existing;
+    }
+    if (_disposed ||
+        _baseUri == null ||
+        _config == null ||
+        _refreshToken == null ||
+        _refreshToken!.isEmpty) {
+      return Future<CloudSessionTokens?>.value(null);
+    }
+
+    late final Future<CloudSessionTokens?> future;
+    future = _performRefreshSession().whenComplete(() {
+      if (identical(_inFlightRefresh, future)) {
+        _inFlightRefresh = null;
+      }
+    });
+    _inFlightRefresh = future;
+    return future;
+  }
+
+  Future<CloudSessionTokens?> _performRefreshSession() async {
+    if (_disposed ||
+        _baseUri == null ||
+        _config == null ||
+        _refreshToken == null ||
+        _refreshToken!.isEmpty) {
+      return null;
+    }
+
+    final targetSpaceId = _config!.spaceId;
+    final uri = CloudEndpointValidator.buildApiUri(
+      _baseUri!,
+      CloudApiRoutes.sessionRefreshPath,
+    );
+    final bodyBytes = Uint8List.fromList(
+      utf8.encode(
+        jsonEncode(<String, Object?>{
+          'spaceId': targetSpaceId,
+          'memberId': _config!.memberId,
+          'deviceId': _config!.deviceId,
+          'refreshToken': _refreshToken,
+        }),
+      ),
+    );
+    try {
+      final resp = await _httpClient.send(
+        method: 'POST',
+        uri: uri,
+        headers: const <String, String>{
+          'Content-Type': 'application/json',
+          'Accept': 'application/json',
+        },
+        bodyBytes: bodyBytes,
+      );
+      _emitTraffic(
+        direction: TrafficDirection.upload,
+        category: TrafficCategory.handshake,
+        bytes: bodyBytes.length,
+      );
+      _emitTraffic(
+        direction: TrafficDirection.download,
+        category: TrafficCategory.handshake,
+        bytes: resp.bodyBytes.length,
+      );
+      if (resp.statusCode == 429) {
+        _recordRateLimitBackoff(resp.headers);
+      }
+      if (resp.statusCode != 200) {
+        _handlePossibleSpaceUnboundResponse(resp);
+        return null;
+      }
+      final json = resp.tryDecodeJsonObject();
+      if (json == null) return null;
+      final tokens = CloudSessionTokens.fromJson(json);
+      if (tokens.accessToken.isEmpty || tokens.refreshToken.isEmpty) {
+        return null;
+      }
+      if (_disposed || _config?.spaceId != targetSpaceId) {
+        return null;
+      }
+      _accessToken = tokens.accessToken;
+      _refreshToken = tokens.refreshToken;
+      return tokens;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  List<List<Map<String, Object?>>> _partitionWireEnvelopes(
+    List<Map<String, Object?>> wireEnvelopes,
+  ) {
+    final batches = <List<Map<String, Object?>>>[];
+    var current = <Map<String, Object?>>[];
+    var currentBytes = 128; // 外壳 JSON 头部预留
+
+    for (final item in wireEnvelopes) {
+      final itemBytes = utf8.encode(jsonEncode(item)).length + 2;
+      final exceedsCount = current.length >= maxPushBatchCount;
+      final exceedsSize =
+          current.isNotEmpty && currentBytes + itemBytes > maxPushBatchBytes;
+      if (exceedsCount || exceedsSize) {
+        batches.add(current);
+        current = <Map<String, Object?>>[];
+        currentBytes = 128;
+      }
+      current.add(item);
+      currentBytes += itemBytes;
+    }
+    if (current.isNotEmpty) {
+      batches.add(current);
+    }
+    return batches;
+  }
+
+  /// 接口 4/7（Push）：`POST /v1/spaces/{spaceId}/ops` 批量幂等推送加密 OpLog 信封（自动按 100 条 / 480 KiB 分片）。
+  @override
+  Future<SyncPushResult> pushEnvelopes(List<SyncEnvelopeV1> envelopes) async {
+    if (_disposed || !isConfigured) {
+      return SyncPushResult.failure(
+        errorCode: 'unconfigured',
+        errorMessage: '云端同步未配置后端地址，未发起任何公网请求',
+      );
+    }
+    if (!_connected || _config == null) {
+      return SyncPushResult.failure(
+        errorCode: 'not_connected',
+        errorMessage: '云端同步通道尚未连接',
+      );
+    }
+    if (envelopes.isEmpty) {
+      return const SyncPushResult(accepted: true, acceptedCount: 0);
+    }
+
+    final wireEnvelopes = <Map<String, Object?>>[];
+    for (final env in envelopes) {
+      if (env.spaceId != _config!.spaceId ||
+          !LanAddressGuard.isSafeEnvelope(env)) {
+        return SyncPushResult.failure(
+          errorCode: 'vault_or_invalid_envelope',
+          errorMessage: '拦截到非法或违反暗室隔离规则的加密信封',
+        );
+      }
+      wireEnvelopes.add(_toCloudEnvelopeJson(env));
+    }
+
+    final uri = CloudEndpointValidator.buildApiUri(
+      _baseUri!,
+      CloudApiRoutes.spaceOpsPath(_config!.spaceId),
+    );
+    final batches = _partitionWireEnvelopes(wireEnvelopes);
+
+    _setState(SyncTransportConnectionState.syncing);
+    var totalAccepted = 0;
+    var totalSent = 0;
+    var totalRecv = 0;
+    String? latestCursor;
+
+    try {
+      for (final batch in batches) {
+        final bodyBytes = Uint8List.fromList(
+          utf8.encode(
+            jsonEncode(<String, Object?>{
+              'protocolVersion': kCoupleSyncProtocolVersion,
+              'deviceId': _config!.deviceId,
+              'envelopes': batch,
+            }),
+          ),
+        );
+        final resp = await _sendAuthenticatedJson(
+          method: 'POST',
+          uri: uri,
+          bodyBytes: bodyBytes,
+          category: TrafficCategory.opLog,
+        );
+        if (resp == null) {
+          _setState(SyncTransportConnectionState.error);
+          return SyncPushResult.failure(
+            errorCode: 'unauthorized',
+            errorMessage: '缺少有效访问令牌',
+          );
+        }
+        if (_handlePossibleSpaceUnboundResponse(resp)) {
+          return SyncPushResult.failure(
+            errorCode: RemoteUnbindSignal.errorCodeSpaceUnbound,
+            errorMessage: '对方已解除双人绑定',
+          );
+        }
+        final json = resp.tryDecodeJsonObject();
+        if (resp.statusCode == 429) {
+          _recordRateLimitBackoff(resp.headers);
+          final retrySec = _parseRetryAfterSeconds(resp.headers);
+          _setState(SyncTransportConnectionState.connected);
+          return SyncPushResult.failure(
+            errorCode:
+                _cloudNullableTrimmedString(json?['error']) ?? 'http_429',
+            errorMessage:
+                _cloudNullableTrimmedString(json?['message']) ??
+                (retrySec != null ? '请求过于频繁，请 ${retrySec}s 后重试' : '云端请求限流'),
+          );
+        }
+        if (resp.statusCode == 403) {
+          _setState(SyncTransportConnectionState.error);
+          return SyncPushResult.failure(
+            errorCode:
+                _cloudNullableTrimmedString(json?['error']) ?? 'http_403',
+            errorMessage:
+                _cloudNullableTrimmedString(json?['message']) ?? '设备权限已被拒绝或吊销',
+          );
+        }
+        if (resp.statusCode != 200 || json == null) {
+          _setState(SyncTransportConnectionState.error);
+          return SyncPushResult.failure(
+            errorCode:
+                _cloudNullableTrimmedString(json?['error']) ??
+                'http_${resp.statusCode}',
+            errorMessage: _cloudNullableTrimmedString(json?['message']),
+          );
+        }
+
+        final accepted = (json['acceptedOpIds'] is List)
+            ? (json['acceptedOpIds'] as List).length
+            : 0;
+        final duplicates = (json['duplicateOpIds'] is List)
+            ? (json['duplicateOpIds'] as List).length
+            : 0;
+        totalAccepted += accepted + duplicates;
+        totalSent += bodyBytes.length;
+        totalRecv += resp.bodyBytes.length;
+        final cursorVal = json['latestCursor']?.toString();
+        if (cursorVal != null && cursorVal.isNotEmpty) {
+          latestCursor = cursorVal;
+        }
+      }
+
+      if (_connected) {
+        _setState(SyncTransportConnectionState.connected);
+      }
+      return SyncPushResult(
+        accepted: true,
+        acceptedCount: totalAccepted,
+        newCursor: latestCursor,
+        bytesSent: totalSent,
+        bytesReceived: totalRecv,
+      );
+    } catch (e) {
+      _setState(SyncTransportConnectionState.error);
+      return SyncPushResult.failure(
+        errorCode: 'network_error',
+        errorMessage: _redactError(e.toString()),
+      );
+    }
+  }
+
+  /// 接口 4/7（Pull）：`GET /v1/spaces/{spaceId}/ops?sinceCursor=&limit=` 按游标增量拉取密文 OpLog。
+  @override
+  Future<SyncPullResult> pullEnvelopes({
+    String? sinceCursor,
+    int limit = 100,
+  }) async {
+    if (_disposed || !isConfigured) {
+      return SyncPullResult.failure(
+        errorCode: 'unconfigured',
+        errorMessage: '云端同步未配置后端地址，未发起任何公网请求',
+      );
+    }
+    if (!_connected || _config == null) {
+      return SyncPullResult.failure(
+        errorCode: 'not_connected',
+        errorMessage: '云端同步通道尚未连接',
+      );
+    }
+
+    final safeSince = int.tryParse(sinceCursor?.trim() ?? '') ?? 0;
+    final safeLimit = limit.clamp(1, 200);
+    final uri = CloudEndpointValidator.buildApiUri(
+      _baseUri!,
+      CloudApiRoutes.spaceOpsPath(_config!.spaceId),
+      queryParameters: <String, String>{
+        'sinceCursor': '${safeSince < 0 ? 0 : safeSince}',
+        'limit': '$safeLimit',
+      },
+    );
+
+    _setState(SyncTransportConnectionState.syncing);
+    try {
+      final resp = await _sendAuthenticatedJson(
+        method: 'GET',
+        uri: uri,
+        category: TrafficCategory.opLog,
+      );
+      if (resp == null) {
+        _setState(SyncTransportConnectionState.error);
+        return SyncPullResult.failure(
+          errorCode: 'unauthorized',
+          errorMessage: '缺少有效访问令牌',
+        );
+      }
+      if (_handlePossibleSpaceUnboundResponse(resp)) {
+        return SyncPullResult.failure(
+          errorCode: RemoteUnbindSignal.errorCodeSpaceUnbound,
+          errorMessage: '对方已解除双人绑定',
+        );
+      }
+      final json = resp.tryDecodeJsonObject();
+      if (resp.statusCode == 429) {
+        _recordRateLimitBackoff(resp.headers);
+        final retrySec = _parseRetryAfterSeconds(resp.headers);
+        _setState(SyncTransportConnectionState.connected);
+        return SyncPullResult.failure(
+          errorCode: _cloudNullableTrimmedString(json?['error']) ?? 'http_429',
+          errorMessage:
+              _cloudNullableTrimmedString(json?['message']) ??
+              (retrySec != null ? '请求过于频繁，请 ${retrySec}s 后重试' : '云端请求限流'),
+        );
+      }
+      if (resp.statusCode == 403) {
+        _setState(SyncTransportConnectionState.error);
+        return SyncPullResult.failure(
+          errorCode: _cloudNullableTrimmedString(json?['error']) ?? 'http_403',
+          errorMessage:
+              _cloudNullableTrimmedString(json?['message']) ?? '设备权限已被拒绝或吊销',
+        );
+      }
+      if (resp.statusCode != 200 || json == null) {
+        _setState(SyncTransportConnectionState.error);
+        return SyncPullResult.failure(
+          errorCode:
+              _cloudNullableTrimmedString(json?['error']) ??
+              'http_${resp.statusCode}',
+          errorMessage: _cloudNullableTrimmedString(json?['message']),
+        );
+      }
+
+      final items = json['items'];
+      final envelopes = <SyncEnvelopeV1>[];
+      if (items is List) {
+        for (final item in items) {
+          if (item is! Map) continue;
+          try {
+            final cursorStr = item['serverCursor']?.toString();
+            final rawEnv = item['envelope'];
+            if (rawEnv is! Map) continue;
+            final parsed = _fromCloudEnvelopeJson(
+              <String, dynamic>{
+                for (final entry in rawEnv.entries)
+                  entry.key.toString(): entry.value,
+              },
+              spaceId: _config!.spaceId,
+              serverCursor: cursorStr,
+            );
+            if (parsed != null && LanAddressGuard.isSafeEnvelope(parsed)) {
+              envelopes.add(parsed);
+            }
+          } catch (_) {
+            // 单条坏信封隔离跳过，防止毒丸阻塞整批拉取
+          }
+        }
+      }
+
+      final nextCursor = json['nextCursor']?.toString() ?? sinceCursor;
+      final hasMore = _cloudBool(json['hasMore']);
+
+      if (_connected) {
+        _setState(SyncTransportConnectionState.connected);
+      }
+      return SyncPullResult(
+        envelopes: List<SyncEnvelopeV1>.unmodifiable(envelopes),
+        nextCursor: nextCursor,
+        hasMore: hasMore,
+        bytesSent: 64,
+        bytesReceived: resp.bodyBytes.length,
+      );
+    } catch (e) {
+      _setState(SyncTransportConnectionState.error);
+      return SyncPullResult.failure(
+        errorCode: 'network_error',
+        errorMessage: _redactError(e.toString()),
+      );
+    }
+  }
+
+  /// 接口 6/7（PUT）：先请求 `/v1/spaces/{spaceId}/blobs/presign`，CAS 命中免传，否则直传 R2。
+  @override
+  Future<SyncBlobTransferResult> uploadBlob({
+    required String blobHash,
+    required SyncBlobTier tier,
+    required Uint8List encryptedBytes,
+  }) async {
+    if (_disposed || !isConfigured) {
+      return SyncBlobTransferResult.failure(
+        blobHash: blobHash,
+        tier: tier,
+        errorCode: 'unconfigured',
+        errorMessage: '云端同步未配置后端地址，未发起任何公网请求',
+      );
+    }
+    if (!_connected || _config == null) {
+      return SyncBlobTransferResult.failure(
+        blobHash: blobHash,
+        tier: tier,
+        errorCode: 'not_connected',
+      );
+    }
+
+    final normalizedHash = blobHash.trim().toLowerCase();
+    if (!LanAddressGuard.isValidBlobHash(normalizedHash)) {
+      return SyncBlobTransferResult.failure(
+        blobHash: blobHash,
+        tier: tier,
+        errorCode: 'invalid_blob_hash',
+      );
+    }
+    if (encryptedBytes.length < 28) {
+      return SyncBlobTransferResult.failure(
+        blobHash: normalizedHash,
+        tier: tier,
+        errorCode: 'e2ee_ciphertext_too_short',
+        errorMessage: '密文块长度不足（至少需含 12B Nonce + 16B 认证标签）',
+      );
+    }
+
+    final policy = _config!.bandwidthPolicy;
+    final onWifi = _config!.onWifi;
+    if (tier == SyncBlobTier.thumbnail &&
+        !policy.shouldAutoTransferThumbnail(onWifi: onWifi)) {
+      return SyncBlobTransferResult.skipped(
+        blobHash: normalizedHash,
+        tier: tier,
+      );
+    }
+    if (tier == SyncBlobTier.original &&
+        !policy.shouldAutoTransferOriginal(onWifi: onWifi)) {
+      return SyncBlobTransferResult.skipped(
+        blobHash: normalizedHash,
+        tier: tier,
+      );
+    }
+
+    final casKey = '${tier.storageValue}:$normalizedHash';
+    if (_knownRemoteBlobs.contains(casKey)) {
+      return SyncBlobTransferResult(
+        ok: true,
+        blobHash: normalizedHash,
+        tier: tier,
+        bytesTransferred: 0,
+      );
+    }
+
+    final presignUri = CloudEndpointValidator.buildApiUri(
+      _baseUri!,
+      CloudApiRoutes.spaceBlobsPresignPath(_config!.spaceId),
+    );
+    final reqBody = Uint8List.fromList(
+      utf8.encode(
+        jsonEncode(<String, Object?>{
+          'operation': 'put',
+          'sha256': normalizedHash,
+          'contentLength': encryptedBytes.length,
+          'contentType': 'application/octet-stream',
+          'tier': tier.nativeWireTier,
+        }),
+      ),
+    );
+
+    try {
+      final presignResp = await _sendAuthenticatedJson(
+        method: 'POST',
+        uri: presignUri,
+        bodyBytes: reqBody,
+        category: TrafficCategory.handshake,
+      );
+      if (presignResp == null) {
+        return SyncBlobTransferResult.failure(
+          blobHash: normalizedHash,
+          tier: tier,
+          errorCode: 'unauthorized',
+        );
+      }
+      if (_handlePossibleSpaceUnboundResponse(presignResp)) {
+        return SyncBlobTransferResult.failure(
+          blobHash: normalizedHash,
+          tier: tier,
+          errorCode: RemoteUnbindSignal.errorCodeSpaceUnbound,
+          errorMessage: '对方已解除双人绑定',
+        );
+      }
+      final presignJson = presignResp.tryDecodeJsonObject();
+      if (presignResp.statusCode == 429) {
+        _recordRateLimitBackoff(presignResp.headers);
+      }
+      if (presignResp.statusCode != 200 || presignJson == null) {
+        return SyncBlobTransferResult.failure(
+          blobHash: normalizedHash,
+          tier: tier,
+          errorCode:
+              _cloudNullableTrimmedString(presignJson?['error']) ??
+              'http_${presignResp.statusCode}',
+          errorMessage: _cloudNullableTrimmedString(presignJson?['message']),
+        );
+      }
+
+      // CAS 秒传命中：R2 已存在相同 sha256 密文块，0 字节免传！
+      if (_cloudBool(presignJson['alreadyExists'])) {
+        _recordKnownRemoteBlob(casKey);
+        return SyncBlobTransferResult(
+          ok: true,
+          blobHash: normalizedHash,
+          tier: tier,
+          bytesTransferred: 0,
+        );
+      }
+
+      final rawSignedUrl = _cloudNullableTrimmedString(presignJson['url']);
+      final signedUri = _validatePresignedTransferUrl(rawSignedUrl);
+      if (signedUri == null) {
+        return SyncBlobTransferResult.failure(
+          blobHash: normalizedHash,
+          tier: tier,
+          errorCode: 'invalid_presigned_url',
+        );
+      }
+
+      final headers = <String, String>{
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': '${encryptedBytes.length}',
+      };
+      final rawReqHeaders = presignJson['requiredHeaders'];
+      if (rawReqHeaders is Map) {
+        for (final entry in rawReqHeaders.entries) {
+          final k = entry.key.toString().trim();
+          final v = entry.value?.toString() ?? '';
+          if (_isAllowedPresignedHeader(k, v)) {
+            headers[k] = v;
+          }
+        }
+      }
+
+      final putResp = await _httpClient.send(
+        method: 'PUT',
+        uri: signedUri,
+        headers: headers,
+        bodyBytes: encryptedBytes,
+      );
+      _emitTraffic(
+        direction: TrafficDirection.upload,
+        category: tier.trafficCategory,
+        bytes: encryptedBytes.length,
+      );
+      if (putResp.statusCode < 200 || putResp.statusCode >= 300) {
+        return SyncBlobTransferResult.failure(
+          blobHash: normalizedHash,
+          tier: tier,
+          errorCode: 'r2_put_${putResp.statusCode}',
+        );
+      }
+
+      _recordKnownRemoteBlob(casKey);
+      return SyncBlobTransferResult(
+        ok: true,
+        blobHash: normalizedHash,
+        tier: tier,
+        bytesTransferred: encryptedBytes.length,
+      );
+    } catch (e) {
+      return SyncBlobTransferResult.failure(
+        blobHash: normalizedHash,
+        tier: tier,
+        errorCode: 'network_error',
+        errorMessage: _redactError(e.toString()),
+      );
+    }
+  }
+
+  /// 接口 6/7（GET）：先签发预签名下载 URL，再直拉 R2 密文块并强校验 SHA-256 闭合 CAS 防投毒。
+  @override
+  Future<SyncBlobTransferResult> downloadBlob({
+    required String blobHash,
+    required SyncBlobTier tier,
+  }) async {
+    if (_disposed || !isConfigured) {
+      return SyncBlobTransferResult.failure(
+        blobHash: blobHash,
+        tier: tier,
+        errorCode: 'unconfigured',
+        errorMessage: '云端同步未配置后端地址，未发起任何公网请求',
+      );
+    }
+    if (!_connected || _config == null) {
+      return SyncBlobTransferResult.failure(
+        blobHash: blobHash,
+        tier: tier,
+        errorCode: 'not_connected',
+      );
+    }
+
+    final normalizedHash = blobHash.trim().toLowerCase();
+    if (!LanAddressGuard.isValidBlobHash(normalizedHash)) {
+      return SyncBlobTransferResult.failure(
+        blobHash: blobHash,
+        tier: tier,
+        errorCode: 'invalid_blob_hash',
+      );
+    }
+
+    final presignUri = CloudEndpointValidator.buildApiUri(
+      _baseUri!,
+      CloudApiRoutes.spaceBlobsPresignPath(_config!.spaceId),
+    );
+    final reqBody = Uint8List.fromList(
+      utf8.encode(
+        jsonEncode(<String, Object?>{
+          'operation': 'get',
+          'sha256': normalizedHash,
+          'contentType': 'application/octet-stream',
+          'tier': tier.nativeWireTier,
+        }),
+      ),
+    );
+
+    try {
+      final presignResp = await _sendAuthenticatedJson(
+        method: 'POST',
+        uri: presignUri,
+        bodyBytes: reqBody,
+        category: TrafficCategory.handshake,
+      );
+      if (presignResp == null) {
+        return SyncBlobTransferResult.failure(
+          blobHash: normalizedHash,
+          tier: tier,
+          errorCode: 'unauthorized',
+        );
+      }
+      if (_handlePossibleSpaceUnboundResponse(presignResp)) {
+        return SyncBlobTransferResult.failure(
+          blobHash: normalizedHash,
+          tier: tier,
+          errorCode: RemoteUnbindSignal.errorCodeSpaceUnbound,
+          errorMessage: '对方已解除双人绑定',
+        );
+      }
+      final presignJson = presignResp.tryDecodeJsonObject();
+      if (presignResp.statusCode == 429) {
+        _recordRateLimitBackoff(presignResp.headers);
+      }
+      if (presignResp.statusCode != 200 || presignJson == null) {
+        return SyncBlobTransferResult.failure(
+          blobHash: normalizedHash,
+          tier: tier,
+          errorCode:
+              _cloudNullableTrimmedString(presignJson?['error']) ??
+              'http_${presignResp.statusCode}',
+          errorMessage: _cloudNullableTrimmedString(presignJson?['message']),
+        );
+      }
+
+      final rawSignedUrl = _cloudNullableTrimmedString(presignJson['url']);
+      final signedUri = _validatePresignedTransferUrl(rawSignedUrl);
+      if (signedUri == null) {
+        return SyncBlobTransferResult.failure(
+          blobHash: normalizedHash,
+          tier: tier,
+          errorCode: 'invalid_presigned_url',
+        );
+      }
+
+      final getResp = await _httpClient.send(
+        method: 'GET',
+        uri: signedUri,
+      );
+      if (getResp.statusCode != 200 || getResp.bodyBytes.isEmpty) {
+        return SyncBlobTransferResult.failure(
+          blobHash: normalizedHash,
+          tier: tier,
+          errorCode: 'r2_get_${getResp.statusCode}',
+        );
+      }
+
+      final actualSha256 = SyncCryptoHelper.sha256BytesHex(getResp.bodyBytes);
+      if (!SyncCryptoHelper.constantTimeEquals(
+        utf8.encode(actualSha256),
+        utf8.encode(normalizedHash),
+      )) {
+        return SyncBlobTransferResult.failure(
+          blobHash: normalizedHash,
+          tier: tier,
+          errorCode: 'blob_hash_mismatch',
+          errorMessage: '下载密文块 SHA-256 校验失败，已拦截疑似损坏或投毒数据',
+        );
+      }
+
+      _recordKnownRemoteBlob('${tier.storageValue}:$normalizedHash');
+      _emitTraffic(
+        direction: TrafficDirection.download,
+        category: tier.trafficCategory,
+        bytes: getResp.bodyBytes.length,
+      );
+      return SyncBlobTransferResult(
+        ok: true,
+        blobHash: normalizedHash,
+        tier: tier,
+        bytesTransferred: getResp.bodyBytes.length,
+        encryptedBytes: getResp.bodyBytes,
+      );
+    } catch (e) {
+      return SyncBlobTransferResult.failure(
+        blobHash: normalizedHash,
+        tier: tier,
+        errorCode: 'network_error',
+        errorMessage: _redactError(e.toString()),
+      );
+    }
+  }
+
+  /// 接口 7/7：`GET /v1/spaces/{spaceId}/quota` 查询空间配额与同步状态。
+  Future<CloudSpaceQuota?> fetchQuota() async {
+    if (_disposed || !isConfigured || !_connected || _config == null) {
+      return null;
+    }
+    final uri = CloudEndpointValidator.buildApiUri(
+      _baseUri!,
+      CloudApiRoutes.spaceQuotaPath(_config!.spaceId),
+    );
+    try {
+      final resp = await _sendAuthenticatedJson(
+        method: 'GET',
+        uri: uri,
+        category: TrafficCategory.handshake,
+      );
+      if (resp == null) return null;
+      if (_handlePossibleSpaceUnboundResponse(resp)) return null;
+      if (resp.statusCode != 200) return null;
+      final json = resp.tryDecodeJsonObject();
+      if (json == null) return null;
+      return CloudSpaceQuota.fromJson(json);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 接口 5/7：通过 WebSocket 实时房间发送严格经标准 AES-256-GCM 加密的同屏翻相册与指尖涟漪信令。
+  ///
+  /// 零明文与密钥驻留铁律：
+  /// - 严禁将空间主密钥放入 Dart 内存，也严禁退回任何未审计自研流密码或明文发送；
+  /// - 默认桥接原生 Keystore AES-256-GCM（`encryptEnvelope`），或由外部传入标准 AES-256-GCM 回调。
+  @override
+  Future<bool> sendCoViewSignal(CoViewState state) async {
+    if (_disposed ||
+        !isConfigured ||
+        !_connected ||
+        _config == null ||
+        _wsConnection == null) {
+      return false;
+    }
+    if (LanAddressGuard.containsVaultOrTraversal(state.activeAlbumId) ||
+        LanAddressGuard.containsVaultOrTraversal(state.activePhotoId) ||
+        LanAddressGuard.containsVaultOrTraversal(state.sessionId)) {
+      return false;
+    }
+
+    final nowMs = _nowMsProvider();
+    final safeDevice = _config!.deviceId.replaceAll(
+      RegExp(r'[^A-Za-z0-9_-]'),
+      '_',
+    );
+    final candidateId = 'cv_${nowMs}_$safeDevice';
+    final signalId = candidateId.length <= 64
+        ? candidateId
+        : 'cv_${nowMs}_${SyncCryptoHelper.sha256Hex(_config!.deviceId).substring(0, 16)}';
+    final plaintextJson = jsonEncode(state.toJson());
+    final encrypted = coViewEncryptor != null
+        ? await coViewEncryptor!(
+            spaceId: _config!.spaceId,
+            memberId: _config!.memberId,
+            deviceId: _config!.deviceId,
+            signalId: signalId,
+            plaintextJson: plaintextJson,
+            sentAtMs: nowMs,
+          )
+        : await NativeAesGcmCoViewCipher.encryptViaChannel(
+            _cryptoChannel,
+            spaceId: _config!.spaceId,
+            memberId: _config!.memberId,
+            deviceId: _config!.deviceId,
+            signalId: signalId,
+            plaintextJson: plaintextJson,
+            sentAtMs: nowMs,
+          );
+    if (encrypted == null || !encrypted.isValidAesGcm) {
+      return false;
+    }
+
+    final frameText = jsonEncode(<String, Object?>{
+      'type': 'co_view_signal',
+      'signalId': signalId,
+      'sentAtMs': nowMs,
+      'senderMemberId': encrypted.senderMemberId.isNotEmpty
+          ? encrypted.senderMemberId
+          : _config!.memberId,
+      'senderDeviceId': encrypted.senderDeviceId.isNotEmpty
+          ? encrypted.senderDeviceId
+          : _config!.deviceId,
+      'keyVersion': encrypted.keyVersion,
+      'nonceB64': encrypted.nonceB64,
+      'ciphertextB64': encrypted.ciphertextB64,
+      'authTagB64': encrypted.authTagB64,
+      if (encrypted.aadB64.isNotEmpty) 'aadB64': encrypted.aadB64,
+      'ttlMs': 2400,
+    });
+    try {
+      _wsConnection!.sendText(frameText);
+      _emitTraffic(
+        direction: TrafficDirection.upload,
+        category: TrafficCategory.coViewSignal,
+        bytes: utf8.encode(frameText).length,
+      );
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 计算第 [attempt] 次 WebSocket 重连退避延迟（指数退避 + 0.8~1.2 随机 Jitter，受 [maxReconnectDelay] 上限约束）。
+  Duration computeReconnectDelay(int attempt) {
+    final exp = min(attempt, 10);
+    final baseMs = baseReconnectDelay.inMilliseconds * (1 << exp);
+    final capped = min(baseMs, maxReconnectDelay.inMilliseconds);
+    final jitterFactor = 0.8 + _jitterRandom.nextDouble() * 0.4;
+    final jittered = max(1, (capped * jitterFactor).round());
+    return Duration(milliseconds: min(jittered, maxReconnectDelay.inMilliseconds));
+  }
+
+  bool _isAuthHandshakeError(Object error) {
+    final text = error.toString().toLowerCase();
+    return text.contains('401') || text.contains('unauthorized');
+  }
+
+  bool _isSpaceUnboundHandshakeError(Object error) {
+    final text = error.toString().toUpperCase();
+    return text.contains('410') ||
+        text.contains(RemoteUnbindSignal.errorCodeSpaceUnbound);
+  }
+
+  Future<void> _openWebSocket() async {
+    if (_disposed ||
+        _manualDisconnect ||
+        _openingWs ||
+        _baseUri == null ||
+        _config == null) {
+      return;
+    }
+    if (_accessToken == null || _accessToken!.isEmpty) return;
+
+    _openingWs = true;
+    final gen = ++_wsGeneration;
+    try {
+      await _closeWebSocket(incrementGeneration: false);
+      if (_disposed || _manualDisconnect || gen != _wsGeneration) return;
+
+      final wsUri = CloudEndpointValidator.buildWebSocketUri(
+        _baseUri!,
+        CloudApiRoutes.spaceWsPath(_config!.spaceId),
+      );
+      final conn = await _wsConnector
+          .connect(
+            wsUri,
+            headers: <String, String>{'Authorization': 'Bearer $_accessToken'},
+            protocols: const <String>['withyou.v1'],
+          )
+          .timeout(_wsConnectTimeout);
+      if (_disposed || _manualDisconnect || gen != _wsGeneration) {
+        try {
+          await conn.close(1000, 'superseded');
+        } catch (_) {
+          // 忽略关闭异常
+        }
+        return;
+      }
+      _wsConnection = conn;
+      _reconnectAttempt = 0;
+      _wsAuthRefreshedInCycle = false;
+
+      _wsMessageSub = conn.messages.listen(
+        _handleWsMessage,
+        onError: (_) {
+          if (gen == _wsGeneration) _scheduleReconnect();
+        },
+        onDone: () {
+          if (gen == _wsGeneration) _scheduleReconnect();
+        },
+      );
+      unawaited(
+        conn.done.then(
+          (_) {
+            if (gen == _wsGeneration) _scheduleReconnect();
+          },
+          onError: (_) {
+            if (gen == _wsGeneration) _scheduleReconnect();
+          },
+        ),
+      );
+    } catch (e) {
+      if (_disposed || _manualDisconnect || gen != _wsGeneration) return;
+      if (_isSpaceUnboundHandshakeError(e)) {
+        _manualDisconnect = true;
+        _connected = false;
+        _cancelReconnectTimer();
+        if (_config != null) {
+          _remoteUnbindController.add(
+            RemoteUnbindSignal(
+              spaceId: _config!.spaceId,
+              unboundAtMs: _nowMsProvider(),
+              viaOfflineTombstone: true,
+              statusCode: RemoteUnbindSignal.httpStatusGone,
+              sourceTransport: SyncTransportKind.cloud,
+              reason: RemoteUnbindSignal.errorCodeSpaceUnbound,
+              verifiedCryptographically: false,
+            ),
+          );
+        }
+        _setState(SyncTransportConnectionState.disconnected);
+        return;
+      }
+      if (_isAuthHandshakeError(e) &&
+          !_wsAuthRefreshedInCycle &&
+          _refreshToken != null &&
+          _refreshToken!.isNotEmpty) {
+        _wsAuthRefreshedInCycle = true;
+        final refreshed = await refreshSession();
+        if (refreshed != null &&
+            !_disposed &&
+            !_manualDisconnect &&
+            gen == _wsGeneration) {
+          _openingWs = false;
+          await _openWebSocket();
+          return;
+        }
+      }
+      _scheduleReconnect();
+    } finally {
+      _openingWs = false;
+    }
+  }
+
+  void _handleWsMessage(String rawText) {
+    if (_disposed || _config == null) return;
+    try {
+      final decoded = jsonDecode(rawText);
+      if (decoded is! Map) return;
+      final frame = <String, dynamic>{
+        for (final entry in decoded.entries)
+          entry.key.toString(): entry.value,
+      };
+
+      final type = _cloudTrimmedString(frame['type']);
+      switch (type) {
+        case 'pong':
+          _lastWsPongAtMs = _nowMsProvider();
+        case 'op_ack':
+          return;
+        case 'pairing_joined':
+          final devId = _cloudTrimmedString(frame['deviceId']);
+          final memId = _cloudTrimmedString(
+            frame['memberId'],
+            fallback: 'partner',
+          );
+          if (LanAddressGuard.isSafeIdentifier(devId)) {
+            _onlinePeers[devId] = SyncPeerPresence(
+              deviceId: devId,
+              memberId: memId,
+              deviceName: _cloudTrimmedString(
+                frame['deviceName'],
+                fallback: devId,
+              ),
+              discoveredAtMs: _nowMsProvider(),
+              isOnline: true,
+            );
+            _peersController.add(
+              List<SyncPeerPresence>.unmodifiable(_onlinePeers.values),
+            );
+          }
+        case 'error':
+          final errCode =
+              (_cloudNullableTrimmedString(frame['error']) ??
+                      _cloudNullableTrimmedString(frame['code']) ??
+                      '')
+                  .toUpperCase();
+          final statusCode = _cloudFiniteInt(frame['statusCode']);
+          if (errCode == RemoteUnbindSignal.errorCodeSpaceUnbound ||
+              statusCode == RemoteUnbindSignal.httpStatusGone) {
+            final frameSpaceId =
+                _cloudNullableTrimmedString(frame['spaceId']) ??
+                _config!.spaceId;
+            if (frameSpaceId != _config!.spaceId) return;
+            final verified =
+                _cloudBool(frame['verifiedCryptographically']) ||
+                _cloudBool(frame['unbindProofVerified']);
+            _manualDisconnect = true;
+            _connected = false;
+            _cancelReconnectTimer();
+            unawaited(_closeWebSocket());
+            _remoteUnbindController.add(
+              RemoteUnbindSignal(
+                spaceId: frameSpaceId,
+                initiatorMemberId: _cloudTrimmedString(
+                  frame['unboundByMemberId'],
+                ),
+                unboundAtMs: _cloudFiniteInt(
+                  frame['unboundAtMs'],
+                  fallback: _nowMsProvider(),
+                ),
+                viaOfflineTombstone: false,
+                statusCode: RemoteUnbindSignal.httpStatusGone,
+                sourceTransport: SyncTransportKind.cloud,
+                reason: RemoteUnbindSignal.errorCodeSpaceUnbound,
+                verifiedCryptographically: verified,
+              ),
+            );
+            _setState(SyncTransportConnectionState.disconnected);
+          } else if (errCode == 'DEVICE_REVOKED' ||
+              errCode == 'TOKEN_REUSE_DETECTED' ||
+              statusCode == 403) {
+            _manualDisconnect = true;
+            _connected = false;
+            _cancelReconnectTimer();
+            unawaited(_closeWebSocket());
+            _setState(SyncTransportConnectionState.error);
+          }
+        case 'op_broadcast':
+          final items = frame['items'];
+          if (items is List) {
+            for (final item in items) {
+              if (item is! Map) continue;
+              try {
+                final cursorStr = item['serverCursor']?.toString();
+                final rawEnv = item['envelope'];
+                if (rawEnv is! Map) continue;
+                final parsed = _fromCloudEnvelopeJson(
+                  <String, dynamic>{
+                    for (final entry in rawEnv.entries)
+                      entry.key.toString(): entry.value,
+                  },
+                  spaceId: _config!.spaceId,
+                  serverCursor: cursorStr,
+                );
+                if (parsed != null && LanAddressGuard.isSafeEnvelope(parsed)) {
+                  _emitTraffic(
+                    direction: TrafficDirection.download,
+                    category: TrafficCategory.opLog,
+                    bytes: parsed.estimatedWireBytes,
+                  );
+                  _inboundEnvelopeController.add(parsed);
+                }
+              } catch (_) {
+                // 单条坏信封隔离忽略
+              }
+            }
+          }
+        case 'co_view_signal':
+          final envelope = EncryptedCoViewEnvelope.tryFromJson(frame);
+          if (envelope == null) return;
+          unawaited(
+            _decryptAndEmitCoViewSignal(
+              envelope: envelope,
+              wireBytes: utf8.encode(rawText).length,
+              signalId: _cloudNullableTrimmedString(frame['signalId']),
+              sentAtMs: _cloudFiniteInt(frame['sentAtMs']),
+              ttlMs: _cloudFiniteInt(frame['ttlMs']),
+            ),
+          );
+        case 'space_unbound':
+          final frameSpaceId =
+              _cloudNullableTrimmedString(frame['spaceId']) ?? _config!.spaceId;
+          if (frameSpaceId != _config!.spaceId) return;
+          final verified =
+              _cloudBool(frame['verifiedCryptographically']) ||
+              _cloudBool(frame['unbindProofVerified']);
+          _manualDisconnect = true;
+          _connected = false;
+          _cancelReconnectTimer();
+          unawaited(_closeWebSocket());
+          _remoteUnbindController.add(
+            RemoteUnbindSignal(
+              spaceId: frameSpaceId,
+              initiatorMemberId: _cloudTrimmedString(
+                frame['unboundByMemberId'],
+              ),
+              unboundAtMs: _cloudFiniteInt(
+                frame['unboundAtMs'],
+                fallback: _nowMsProvider(),
+              ),
+              viaOfflineTombstone: false,
+              statusCode: RemoteUnbindSignal.httpStatusGone,
+              sourceTransport: SyncTransportKind.cloud,
+              reason: RemoteUnbindSignal.errorCodeSpaceUnbound,
+              verifiedCryptographically: verified,
+            ),
+          );
+          _setState(SyncTransportConnectionState.disconnected);
+        case 'presence':
+          final event = _cloudTrimmedString(frame['event']);
+          final devId = _cloudTrimmedString(frame['deviceId']);
+          final memId = _cloudTrimmedString(
+            frame['memberId'],
+            fallback: 'partner',
+          );
+          if (!LanAddressGuard.isSafeIdentifier(devId)) return;
+          if (event == 'disconnected') {
+            _onlinePeers.remove(devId);
+          } else {
+            _onlinePeers[devId] = SyncPeerPresence(
+              deviceId: devId,
+              memberId: memId,
+              deviceName: devId,
+              discoveredAtMs: _nowMsProvider(),
+              isOnline: true,
+            );
+          }
+          _peersController.add(
+            List<SyncPeerPresence>.unmodifiable(_onlinePeers.values),
+          );
+      }
+    } catch (_) {
+      // 全程捕获 WS 畸形载荷，绝不抛未捕获异步异常
+    }
+  }
+
+  bool _recordAndCheckCoViewReplay({
+    String? signalId,
+    int? sentAtMs,
+    int? ttlMs,
+    required CoViewState state,
+  }) {
+    final nowMs = _nowMsProvider();
+    if (sentAtMs != null && sentAtMs > 0 && ttlMs != null && ttlMs > 0) {
+      final maxWindowMs = max(ttlMs * 5, 60000);
+      if (nowMs - sentAtMs > maxWindowMs) {
+        return false;
+      }
+    }
+    final cleanSignalId = signalId?.trim() ?? '';
+    if (cleanSignalId.isNotEmpty) {
+      if (_seenCoViewSignalIds.contains(cleanSignalId)) {
+        return false;
+      }
+      _seenCoViewSignalIds.add(cleanSignalId);
+      while (_seenCoViewSignalIds.length > _maxSeenCoViewSignals) {
+        _seenCoViewSignalIds.remove(_seenCoViewSignalIds.first);
+      }
+    }
+    final leaderKey =
+        '${state.leaderMemberId}|${state.leaderDeviceId}|${state.sessionId}';
+    final lastTs = _lastCoViewUpdatedAtByLeader[leaderKey];
+    if (lastTs != null && state.updatedAtMs < lastTs) {
+      return false;
+    }
+    _lastCoViewUpdatedAtByLeader.remove(leaderKey);
+    _lastCoViewUpdatedAtByLeader[leaderKey] = state.updatedAtMs;
+    while (_lastCoViewUpdatedAtByLeader.length > _maxCoViewLeaders) {
+      _lastCoViewUpdatedAtByLeader.remove(_lastCoViewUpdatedAtByLeader.keys.first);
+    }
+    return true;
+  }
+
+  Future<void> _decryptAndEmitCoViewSignal({
+    required EncryptedCoViewEnvelope envelope,
+    required int wireBytes,
+    String? signalId,
+    int? sentAtMs,
+    int? ttlMs,
+  }) async {
+    if (_disposed || _config == null || !envelope.isValidAesGcm) return;
+    final plainJson = coViewDecryptor != null
+        ? await coViewDecryptor!(
+            spaceId: _config!.spaceId,
+            envelope: envelope,
+          )
+        : await NativeAesGcmCoViewCipher.decryptViaChannel(
+            _cryptoChannel,
+            spaceId: _config!.spaceId,
+            envelope: envelope,
+          );
+    if (_disposed || plainJson == null || plainJson.isEmpty) return;
+    try {
+      final decoded = jsonDecode(plainJson);
+      if (decoded is! Map) return;
+      final state = CoViewState.fromJson(<String, dynamic>{
+        for (final entry in decoded.entries)
+          entry.key.toString(): entry.value,
+      });
+      if (LanAddressGuard.containsVaultOrTraversal(state.activeAlbumId) ||
+          LanAddressGuard.containsVaultOrTraversal(state.activePhotoId) ||
+          LanAddressGuard.containsVaultOrTraversal(state.sessionId)) {
+        return;
+      }
+      if (!_recordAndCheckCoViewReplay(
+        signalId: signalId,
+        sentAtMs: sentAtMs,
+        ttlMs: ttlMs,
+        state: state,
+      )) {
+        return;
+      }
+      _emitTraffic(
+        direction: TrafficDirection.download,
+        category: TrafficCategory.coViewSignal,
+        bytes: wireBytes,
+      );
+      _inboundCoViewController.add(state);
+    } catch (_) {
+      // 密文验签或结构异常静默丢弃
+    }
+  }
+
+  void _scheduleReconnect() {
+    if (_disposed || _manualDisconnect || !_connected || !enableRealtimeWebSocket) {
+      return;
+    }
+    if (_reconnectTimer != null) return;
+
+    _wsMessageSub?.cancel();
+    _wsMessageSub = null;
+    _wsConnection = null;
+
+    if (_reconnectAttempt >= maxReconnectAttempts) {
+      _setState(SyncTransportConnectionState.error);
+      return;
+    }
+
+    final delay = computeReconnectDelay(_reconnectAttempt);
+    _reconnectAttempt += 1;
+    _reconnectTimer = Timer(delay, () {
+      _reconnectTimer = null;
+      if (_disposed || _manualDisconnect || !_connected) return;
+      unawaited(_openWebSocket());
+    });
+  }
+
+  void _cancelReconnectTimer() {
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+  }
+
+  Future<void> _closeWebSocket({bool incrementGeneration = true}) async {
+    if (incrementGeneration) {
+      _wsGeneration += 1;
+    }
+    final sub = _wsMessageSub;
+    _wsMessageSub = null;
+    await sub?.cancel();
+    final conn = _wsConnection;
+    _wsConnection = null;
+    if (conn != null) {
+      try {
+        await conn.close(1000, 'client_disconnect');
+      } catch (_) {
+        // 忽略关闭异常
+      }
+    }
+  }
+
+  Future<CloudHttpResponse?> _sendAuthenticatedJson({
+    required String method,
+    required Uri uri,
+    Uint8List? bodyBytes,
+    required TrafficCategory category,
+  }) async {
+    if (_accessToken == null || _accessToken!.isEmpty) {
+      final refreshed = await refreshSession();
+      if (refreshed == null) return null;
+    }
+
+    Future<CloudHttpResponse> exec() async {
+      final resp = await _httpClient.send(
+        method: method,
+        uri: uri,
+        headers: <String, String>{
+          'Authorization': 'Bearer $_accessToken',
+          'Accept': 'application/json',
+          if (bodyBytes != null) 'Content-Type': 'application/json',
+        },
+        bodyBytes: bodyBytes,
+      );
+      _emitTraffic(
+        direction: TrafficDirection.upload,
+        category: category,
+        bytes: bodyBytes?.length ?? 64,
+      );
+      _emitTraffic(
+        direction: TrafficDirection.download,
+        category: category,
+        bytes: resp.bodyBytes.length,
+      );
+      return resp;
+    }
+
+    final first = await exec();
+    if (first.statusCode == 401 && _refreshToken != null) {
+      final rotated = await refreshSession();
+      if (rotated != null) {
+        return exec();
+      }
+    }
+    return first;
+  }
+
+  Uri? _validatePresignedTransferUrl(String? rawUrl) {
+    if (rawUrl == null || rawUrl.isEmpty) return null;
+    final uri = Uri.tryParse(rawUrl);
+    if (uri == null || uri.scheme.toLowerCase() != 'https') return null;
+    if (uri.userInfo.isNotEmpty) return null;
+    // 复用 WebDavPathSpec 严格校验主机防 SSRF，允许 presign 附带合法 SigV4/HMAC query 参数
+    final hostOnlyUri = Uri(
+      scheme: uri.scheme,
+      host: uri.host,
+      port: uri.hasPort ? uri.port : null,
+      path: uri.path,
+    );
+    final hostCheck = WebDavPathSpec.validateHttpsEndpoint(
+      hostOnlyUri.toString(),
+      allowPrivateLanHttps: false,
+    );
+    return hostCheck == null ? null : uri;
+  }
+
+  Map<String, Object?> _toCloudEnvelopeJson(SyncEnvelopeV1 env) {
+    final opId = env.envelopeId.length >= 8
+        ? env.envelopeId
+        : 'op_${env.envelopeId.padLeft(8, '0')}';
+    final hlc =
+        '${env.sentAtMs.toString().padLeft(15, '0')}:000000:${env.senderDeviceId}';
+    return <String, Object?>{
+      'protocolVersion': env.protocolVersion,
+      'opId': opId,
+      'hlc': hlc,
+      'senderMemberId': env.senderMemberId,
+      'senderDeviceId': env.senderDeviceId,
+      'keyVersion': env.keyVersion,
+      'nonceB64': env.nonceB64,
+      'ciphertextB64': env.ciphertextB64,
+      if (env.aadB64.isNotEmpty) 'aadB64': env.aadB64,
+      if (env.authTagB64.isNotEmpty) 'authTagB64': env.authTagB64,
+      if (env.sentAtMs > 0) 'sentAtMs': env.sentAtMs,
+      'opCount': env.opCount,
+      if (env.contentDigest.isNotEmpty) 'contentDigest': env.contentDigest,
+    };
+  }
+
+  SyncEnvelopeV1? _fromCloudEnvelopeJson(
+    Map<String, dynamic> json, {
+    required String spaceId,
+    String? serverCursor,
+  }) {
+    final opId =
+        _cloudNullableTrimmedString(json['opId']) ??
+        _cloudNullableTrimmedString(json['envelopeId']) ??
+        '';
+    final nonceB64 = _cloudTrimmedString(json['nonceB64']);
+    final ciphertextB64 = _cloudTrimmedString(json['ciphertextB64']);
+    if (opId.isEmpty || nonceB64.isEmpty || ciphertextB64.isEmpty) return null;
+
+    return SyncEnvelopeV1(
+      protocolVersion: _cloudFiniteInt(
+        json['protocolVersion'],
+        fallback: kCoupleSyncProtocolVersion,
+      ),
+      envelopeId: opId,
+      spaceId: spaceId,
+      senderMemberId: _cloudTrimmedString(json['senderMemberId']),
+      senderDeviceId: _cloudTrimmedString(json['senderDeviceId']),
+      keyVersion: _cloudFiniteInt(json['keyVersion'], fallback: 1),
+      cursor: serverCursor,
+      sentAtMs: _cloudFiniteInt(json['sentAtMs'], fallback: _nowMsProvider()),
+      nonceB64: nonceB64,
+      ciphertextB64: ciphertextB64,
+      aadB64: _cloudTrimmedString(json['aadB64']),
+      authTagB64: _cloudTrimmedString(json['authTagB64']),
+      opCount: _cloudFiniteInt(json['opCount']),
+      contentDigest: _cloudTrimmedString(json['contentDigest']),
+    );
+  }
+
+  @override
+  Future<void> dispose() async {
+    if (_disposed) return;
+    await disconnect();
+    _knownRemoteBlobs.clear();
+    _seenCoViewSignalIds.clear();
+    _lastCoViewUpdatedAtByLeader.clear();
+    _disposed = true;
+    if (_ownsHttpClient) {
+      await _httpClient.close();
+    }
+    await _stateController.close();
+    await _inboundEnvelopeController.close();
+    await _inboundCoViewController.close();
+    await _trafficController.close();
+    await _peersController.close();
+    await _remoteUnbindController.close();
+  }
+
+  static int _defaultNowMs() => DateTime.now().millisecondsSinceEpoch;
+}

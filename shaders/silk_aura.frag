@@ -41,16 +41,20 @@ void main() {
   vec3 lightBase = mix(uColorA, silk, 0.84);
   vec3 col = mix(darkBase, lightBase, clamp(uLightMode, 0.0, 1.0));
 
-  // 柔和微光丝绸脊线
-  float ridge = pow(max(0.0, sin(r.x * 2.4 + r.y * 1.8 + t)), 4.0);
+  // 柔和微光丝绸脊线（用平方连乘替代 pow(0, y) 避免 GLES NaN 黑块）
+  float ridgeRaw = max(0.0, sin(r.x * 2.4 + r.y * 1.8 + t));
+  float ridgeSq = ridgeRaw * ridgeRaw;
+  float ridge = ridgeSq * ridgeSq;
   vec3 ridgeTint = mix(uHighlight * 0.06, vec3(1.0, 1.0, 1.0) * 0.032, uLightMode);
   col += ridgeTint * ridge;
 
-  // 丁达尔斜射体积光束（uRays 控制强度）
+  // 丁达尔斜射体积光束（uRays 控制强度，全程零 pow() 免疫 0 基底 NaN）
   if (uRays > 0.001) {
     float diag = (uv.x * 0.78 + uv.y * 0.52) - uTilt.x * 0.08;
-    float beam1 = pow(max(0.0, 1.0 - abs(diag - 0.32) * 3.4), 2.5);
-    float beam2 = pow(max(0.0, 1.0 - abs(diag - 0.58) * 4.6), 3.0);
+    float b1 = max(0.0, 1.0 - abs(diag - 0.32) * 3.4);
+    float b2 = max(0.0, 1.0 - abs(diag - 0.58) * 4.6);
+    float beam1 = b1 * b1 * sqrt(b1);
+    float beam2 = b2 * b2 * b2;
     float verticalFade = smoothstep(0.85, 0.05, uv.y);
     float rays = (beam1 * 0.65 + beam2 * 0.45) * verticalFade * uRays;
     vec3 rayColor = mix(uHighlight * 0.11, vec3(1.0, 1.0, 1.0) * 0.06, uLightMode);

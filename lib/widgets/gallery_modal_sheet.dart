@@ -1,16 +1,120 @@
 import 'dart:math' as math;
 
+import 'package:flutter/physics.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
+import '../theme/app_window_spec.dart';
 import '../theme/theme_typography.dart';
 import 'optical_surface_card.dart';
 import 'spring_pressable.dart';
 
-/// 统一呼出全站标准极净纯色底部弹层（替代散落的裸 `showModalBottomSheet`）：
-/// - `24dp` 顶部圆角 + `36×4dp` 极细居中抓手 + `0.6px` 发丝描边 + 顶缘微距受光边；
-/// - 自带安全区留白、键盘抬升支持与主题自适应暗幕。
+/// V11.0 弹层自适应呈现形态。
+enum GallerySheetPresentation {
+  /// 自动按窗口规格决策：
+  /// - 手机：底部 Sheet；
+  /// - 平板竖屏：居中限宽 `540dp` 底部 Sheet；
+  /// - 平板横屏：按语义呈现居中精装弹窗（`maxWidth: 560dp`）或右侧全高抽屉（`width: 420dp`）。
+  auto,
+
+  /// 平板下呈现居中精装弹窗（`maxWidth: 560dp`），手机仍保持底部 Sheet。
+  dialog,
+
+  /// 平板下呈现右侧全高滑入抽屉（`width: 420dp`，左缘 `0.6px` 描边），手机仍保持底部 Sheet。
+  sideDrawer,
+
+  /// 始终使用底部 Sheet（平板下自动居中限宽 `540dp`）。
+  bottomSheet;
+
+  /// V11.1 语义别名：等价于 [dialog]（平板下居中精装弹窗 `maxWidth: 560dp`）。
+  static const GallerySheetPresentation centeredDialog = dialog;
+}
+
+/// 纯函数解析最终弹层形态，便于跨端布局测试确定性校验。
+GallerySheetPresentation resolveGallerySheetPresentation({
+  required AppWindowSpec spec,
+  required GallerySheetPresentation requested,
+  double? maxHeightFactor,
+}) {
+  // 手机竖屏（含 <360dp 极窄屏与 360..599dp 标准手机）100% 保持原底部 Sheet。
+  if (!spec.isTabletDevice || spec.isPhoneLayout) {
+    return GallerySheetPresentation.bottomSheet;
+  }
+  if (!spec.useLeftNavRail) {
+    // 平板竖屏 / 方屏折叠屏：默认底部居中限宽 540dp；仅显式指定 dialog/sideDrawer 时切换。
+    if (requested == GallerySheetPresentation.dialog) {
+      return GallerySheetPresentation.dialog;
+    }
+    if (requested == GallerySheetPresentation.sideDrawer) {
+      return GallerySheetPresentation.sideDrawer;
+    }
+    return GallerySheetPresentation.bottomSheet;
+  }
+  // 平板横屏（useLeftNavRail == true）
+  return switch (requested) {
+    GallerySheetPresentation.bottomSheet =>
+      GallerySheetPresentation.bottomSheet,
+    GallerySheetPresentation.dialog => GallerySheetPresentation.dialog,
+    GallerySheetPresentation.sideDrawer => GallerySheetPresentation.sideDrawer,
+    GallerySheetPresentation.auto =>
+      (maxHeightFactor != null && maxHeightFactor >= 0.80)
+          ? GallerySheetPresentation.sideDrawer
+          : GallerySheetPresentation.dialog,
+  };
+}
+
+/// V11.1 弹层呈现上下文：向弹层内部子组件暴露当前宿主容器形态，
+/// 便于平板弹窗 / 右侧抽屉场景自动隐藏手机底部抓手、去除重复圆角/阴影套娃并释放固定高度上限。
+class GalleryModalSheetScope extends InheritedWidget {
+  const GalleryModalSheetScope({
+    super.key,
+    required this.presentation,
+    this.theme,
+    required super.child,
+  });
+
+  final GallerySheetPresentation presentation;
+
+  /// 当前宿主弹层的实时主题快照（传入 `themeListenable`/`themeResolver` 时随换肤实时更新）。
+  final AdaptivePhotoTheme? theme;
+
+  /// 当前是否承载于平板居中精装弹窗或右侧全高抽屉内。
+  bool get isDesktopModal =>
+      presentation == GallerySheetPresentation.dialog ||
+      presentation == GallerySheetPresentation.sideDrawer;
+
+  static GalleryModalSheetScope? maybeOf(BuildContext context) {
+    return context
+        .dependOnInheritedWidgetOfExactType<GalleryModalSheetScope>();
+  }
+
+  static GallerySheetPresentation presentationOf(BuildContext context) {
+    return maybeOf(context)?.presentation ??
+        GallerySheetPresentation.bottomSheet;
+  }
+
+  /// 获取宿主弹层当前最新的实时主题（未显式注入时返回 null）。
+  static AdaptivePhotoTheme? themeOf(BuildContext context) {
+    return maybeOf(context)?.theme;
+  }
+
+  /// 判断当前上下文是否位于平板弹窗或右侧全高抽屉内。
+  static bool isDesktopModalOf(BuildContext context) {
+    return maybeOf(context)?.isDesktopModal ?? false;
+  }
+
+  @override
+  bool updateShouldNotify(covariant GalleryModalSheetScope oldWidget) {
+    return oldWidget.presentation != presentation || oldWidget.theme != theme;
+  }
+}
+
+/// 统一呼出全站标准极净纯色自适应弹层（替代散落的裸 `showModalBottomSheet`）：
+/// - 手机竖屏：`24dp` 顶部圆角 + `36×4dp` 极细居中抓手 + `0.6px` 发丝描边 + 顶缘微距受光边（100% 零改动）；
+/// - 平板竖屏：居中限宽 `maxWidth: 540dp` 底部 Sheet；
+/// - 平板横屏：按 [presentation] 或语义自动呈现「居中精装弹窗（`maxWidth: 560dp`）」或「右侧全高滑入抽屉（`width: 420dp`，左缘 `0.6px` 描边）」。
+/// - 可选传入 [themeListenable] 与 [themeResolver]，让 3 种形态外框支持实时换肤同步。
 Future<T?> showGalleryModalSheet<T>({
   required BuildContext context,
   required AdaptivePhotoTheme theme,
@@ -27,31 +131,733 @@ Future<T?> showGalleryModalSheet<T>({
   EdgeInsetsGeometry? contentPadding,
   double? maxHeightFactor,
   Key? sheetKey,
+  GallerySheetPresentation presentation = GallerySheetPresentation.auto,
+  Listenable? themeListenable,
+  AdaptivePhotoTheme Function()? themeResolver,
 }) {
+  final AppWindowSpec spec = AppWindowSpec.of(context);
+  final bool reduceMotion = AppMotion.reduceMotionOf(context);
+  final GallerySheetPresentation resolved = resolveGallerySheetPresentation(
+    spec: spec,
+    requested: presentation,
+    maxHeightFactor: maxHeightFactor,
+  );
   final Color barrierColor = theme.pack.opticalShadowInk.withValues(
     alpha: theme.isLight ? 0.32 : 0.48,
   );
-  return showModalBottomSheet<T>(
+
+  Widget wrapLiveTheme(
+    BuildContext modalCtx,
+    Widget Function(AdaptivePhotoTheme activeTheme) buildShell,
+  ) {
+    if (themeListenable == null || themeResolver == null) {
+      return GalleryModalSheetScope(
+        presentation: resolved,
+        theme: theme,
+        child: buildShell(theme),
+      );
+    }
+    return AnimatedBuilder(
+      animation: themeListenable,
+      builder: (ctx, _) {
+        final AdaptivePhotoTheme activeTheme = themeResolver();
+        return GalleryModalSheetScope(
+          presentation: resolved,
+          theme: activeTheme,
+          child: buildShell(activeTheme),
+        );
+      },
+    );
+  }
+
+  if (resolved == GallerySheetPresentation.bottomSheet) {
+    final bool limitSheetWidth = spec.isTabletDevice || spec.isPhoneLandscape;
+    final BoxConstraints? sheetConstraints = limitSheetWidth
+        ? const BoxConstraints(
+            maxWidth: AppWindowSpec.tabletBottomSheetMaxWidth,
+          )
+        : null;
+    final AnimationStyle sheetAnimStyle = reduceMotion
+        ? AnimationStyle.noAnimation
+        : const AnimationStyle(
+            duration: AppMotion.quickSwitch,
+            reverseDuration: Duration(milliseconds: 210),
+          );
+    return showModalBottomSheet<T>(
+      context: context,
+      isScrollControlled: isScrollControlled,
+      isDismissible: isDismissible,
+      enableDrag: enableDrag,
+      useSafeArea: useSafeArea,
+      useRootNavigator: useRootNavigator,
+      constraints: sheetConstraints,
+      backgroundColor: Colors.transparent,
+      barrierColor: barrierColor,
+      sheetAnimationStyle: sheetAnimStyle,
+      builder: (sheetCtx) => wrapLiveTheme(
+        sheetCtx,
+        (activeTheme) => GalleryModalSheet(
+          key: sheetKey,
+          theme: activeTheme,
+          title: title,
+          subtitle: subtitle,
+          trailing: trailing,
+          showDragHandle: showDragHandle,
+          contentPadding: contentPadding,
+          maxHeightFactor: maxHeightFactor,
+          child: builder(sheetCtx),
+        ),
+      ),
+    );
+  }
+
+  final Duration transitionDuration = reduceMotion
+      ? Duration.zero
+      : (resolved == GallerySheetPresentation.sideDrawer
+            ? const Duration(milliseconds: 260)
+            : AppMotion.quickSwitch);
+
+  return showGeneralDialog<T>(
     context: context,
-    isScrollControlled: isScrollControlled,
-    isDismissible: isDismissible,
-    enableDrag: enableDrag,
-    useSafeArea: useSafeArea,
     useRootNavigator: useRootNavigator,
-    backgroundColor: Colors.transparent,
+    barrierDismissible: isDismissible,
+    barrierLabel: title ?? (resolved == GallerySheetPresentation.sideDrawer ? '右侧面板' : '弹窗'),
     barrierColor: barrierColor,
-    builder: (sheetCtx) => GalleryModalSheet(
-      key: sheetKey,
-      theme: theme,
-      title: title,
-      subtitle: subtitle,
-      trailing: trailing,
-      showDragHandle: showDragHandle,
-      contentPadding: contentPadding,
-      maxHeightFactor: maxHeightFactor,
-      child: builder(sheetCtx),
-    ),
+    transitionDuration: transitionDuration,
+    pageBuilder: (dialogCtx, _, _) {
+      if (resolved == GallerySheetPresentation.sideDrawer) {
+        return wrapLiveTheme(
+          dialogCtx,
+          (activeTheme) => _GallerySideDrawerContainer(
+            key: sheetKey,
+            theme: activeTheme,
+            title: title,
+            subtitle: subtitle,
+            trailing: trailing,
+            isDismissible: isDismissible,
+            contentPadding: contentPadding,
+            child: builder(dialogCtx),
+          ),
+        );
+      }
+      return wrapLiveTheme(
+        dialogCtx,
+        (activeTheme) => _GalleryCenteredDialogContainer(
+          key: sheetKey,
+          theme: activeTheme,
+          title: title,
+          subtitle: subtitle,
+          trailing: trailing,
+          isDismissible: isDismissible,
+          contentPadding: contentPadding,
+          maxHeightFactor: maxHeightFactor,
+          child: builder(dialogCtx),
+        ),
+      );
+    },
+    transitionBuilder: (ctx, animation, _, child) {
+      if (reduceMotion) return child;
+      return _GalleryModalDialogTransition(
+        animation: animation,
+        isSideDrawer: resolved == GallerySheetPresentation.sideDrawer,
+        child: child,
+      );
+    },
   );
+}
+
+/// 独立有状态过渡包装器：在整个弹窗生命周期内只创建 1 个 `CurvedAnimation` 并在卸载时释放，
+/// 彻底修复在 `transitionBuilder` 中每帧新建 `CurvedAnimation` 导致的监听泄漏。
+class _GalleryModalDialogTransition extends StatefulWidget {
+  const _GalleryModalDialogTransition({
+    required this.animation,
+    required this.isSideDrawer,
+    required this.child,
+  });
+
+  final Animation<double> animation;
+  final bool isSideDrawer;
+  final Widget child;
+
+  @override
+  State<_GalleryModalDialogTransition> createState() =>
+      _GalleryModalDialogTransitionState();
+}
+
+class _GalleryModalDialogTransitionState
+    extends State<_GalleryModalDialogTransition> {
+  static final Animatable<Offset> _drawerSlideTween = Tween<Offset>(
+    begin: const Offset(1.0, 0.0),
+    end: Offset.zero,
+  );
+  static final Animatable<double> _dialogScaleTween = Tween<double>(
+    begin: 0.955,
+    end: 1.0,
+  );
+
+  late CurvedAnimation _curved;
+  late Animation<Offset> _drawerOffset;
+  late Animation<double> _dialogScale;
+
+  void _initAnimations(Animation<double> parent) {
+    _curved = CurvedAnimation(
+      parent: parent,
+      curve: Curves.easeOutCubic,
+      reverseCurve: Curves.easeInCubic,
+    );
+    _drawerOffset = _drawerSlideTween.animate(_curved);
+    _dialogScale = _dialogScaleTween.animate(_curved);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _initAnimations(widget.animation);
+  }
+
+  @override
+  void didUpdateWidget(covariant _GalleryModalDialogTransition oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.animation != widget.animation) {
+      _curved.dispose();
+      _initAnimations(widget.animation);
+    }
+  }
+
+  @override
+  void dispose() {
+    _curved.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.isSideDrawer) {
+      return SlideTransition(
+        position: _drawerOffset,
+        child: widget.child,
+      );
+    }
+    return FadeTransition(
+      opacity: _curved,
+      child: ScaleTransition(
+        scale: _dialogScale,
+        child: widget.child,
+      ),
+    );
+  }
+}
+
+class _GalleryCenteredDialogContainer extends StatelessWidget {
+  const _GalleryCenteredDialogContainer({
+    super.key,
+    required this.theme,
+    required this.child,
+    this.title,
+    this.subtitle,
+    this.trailing,
+    required this.isDismissible,
+    this.contentPadding,
+    this.maxHeightFactor,
+  });
+
+  final AdaptivePhotoTheme theme;
+  final Widget child;
+  final String? title;
+  final String? subtitle;
+  final Widget? trailing;
+  final bool isDismissible;
+  final EdgeInsetsGeometry? contentPadding;
+  final double? maxHeightFactor;
+
+  @override
+  Widget build(BuildContext context) {
+    final Size screenSize = MediaQuery.sizeOf(context);
+    final double keyboardInset = MediaQuery.viewInsetsOf(context).bottom;
+    final double availableH = math.max(
+      120.0,
+      screenSize.height - keyboardInset - 48.0,
+    );
+    final double maxH = math.min(
+      availableH,
+      screenSize.height * (maxHeightFactor ?? 0.84).clamp(0.40, 0.90),
+    );
+    final double maxW = math.min(
+      AppWindowSpec.tabletDialogMaxWidth,
+      math.max(240.0, screenSize.width - 48.0),
+    );
+    final Color bg = theme.cardSurfaceBg;
+    final double radius = GalleryModalSheet.topCornerRadius;
+    final bool hasHeader =
+        title != null || subtitle != null || trailing != null;
+    final bool showFloatingClose =
+        !hasHeader && isDismissible && contentPadding != EdgeInsets.zero;
+
+    final Widget bodyColumn = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        if (hasHeader)
+          _AdaptiveModalHeader(
+            theme: theme,
+            title: title,
+            subtitle: subtitle,
+            trailing: trailing,
+            showCloseButton: isDismissible && trailing == null,
+            topPadding: 14,
+          )
+        else if (contentPadding != EdgeInsets.zero)
+          const SizedBox(height: 16),
+        Flexible(
+          child: Padding(
+            padding:
+                contentPadding ?? const EdgeInsets.fromLTRB(22, 0, 22, 20),
+            child: child,
+          ),
+        ),
+      ],
+    );
+
+    return Semantics(
+      scopesRoute: true,
+      namesRoute: true,
+      explicitChildNodes: true,
+      label: title ?? '弹窗面板',
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(24, 24, 24, 24 + keyboardInset),
+        // 契约 6：宿主消费 viewInsets.bottom 后立即剥离，彻底杜绝子表单双扣键盘。
+        child: MediaQuery.removeViewInsets(
+          context: context,
+          removeBottom: true,
+          child: Center(
+            child: RepaintBoundary(
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: maxW, maxHeight: maxH),
+                child: Container(
+                  key: const Key('gallery_modal_dialog_surface'),
+                  decoration: BoxDecoration(
+                    color: bg,
+                    borderRadius: BorderRadius.circular(radius),
+                    border: Border.all(
+                      color: theme.cardBorderColor,
+                      width: 0.6,
+                    ),
+                    boxShadow: theme.opticalCardShadows(elevation: 1.25),
+                  ),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(radius),
+                    child: OpticalRimOverlay(
+                      theme: theme,
+                      borderRadius: radius,
+                      strokeWidth: 0.65,
+                      child: Material(
+                        type: MaterialType.transparency,
+                        child: showFloatingClose
+                            ? Stack(
+                                children: <Widget>[
+                                  bodyColumn,
+                                  Positioned(
+                                    top: 6,
+                                    right: 6,
+                                    child: _ModalCloseCircleButton(
+                                      key: const Key(
+                                        'gallery_modal_floating_close_btn',
+                                      ),
+                                      theme: theme,
+                                      visualSize: 30,
+                                    ),
+                                  ),
+                                ],
+                              )
+                            : bodyColumn,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _GallerySideDrawerContainer extends StatefulWidget {
+  const _GallerySideDrawerContainer({
+    super.key,
+    required this.theme,
+    required this.child,
+    this.title,
+    this.subtitle,
+    this.trailing,
+    required this.isDismissible,
+    this.contentPadding,
+  });
+
+  final AdaptivePhotoTheme theme;
+  final Widget child;
+  final String? title;
+  final String? subtitle;
+  final Widget? trailing;
+  final bool isDismissible;
+  final EdgeInsetsGeometry? contentPadding;
+
+  @override
+  State<_GallerySideDrawerContainer> createState() =>
+      _GallerySideDrawerContainerState();
+}
+
+class _GallerySideDrawerContainerState
+    extends State<_GallerySideDrawerContainer>
+    with SingleTickerProviderStateMixin {
+  static const SpringDescription _snapBackSpring = SpringDescription(
+    mass: 1.0,
+    stiffness: 380.0,
+    damping: 31.0,
+  );
+
+  late final AnimationController _dragOffsetController;
+  bool _dismissing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _dragOffsetController = AnimationController.unbounded(
+      vsync: this,
+      value: 0.0,
+    );
+  }
+
+  @override
+  void dispose() {
+    _dragOffsetController.dispose();
+    super.dispose();
+  }
+
+  void _handleHorizontalDragStart(DragStartDetails details) {
+    if (!widget.isDismissible || _dismissing) return;
+    if (_dragOffsetController.isAnimating) {
+      _dragOffsetController.stop();
+    }
+  }
+
+  void _handleHorizontalDragUpdate(
+    DragUpdateDetails details,
+    double drawerWidth,
+  ) {
+    if (!widget.isDismissible || _dismissing || drawerWidth <= 1.0) return;
+    final double current = _dragOffsetController.value;
+    final double dx = details.delta.dx;
+    if (current <= 0.0 && dx <= 0.0) return;
+    _dragOffsetController.value = (current + dx).clamp(0.0, drawerWidth);
+  }
+
+  void _handleHorizontalDragEnd(
+    DragEndDetails details,
+    double drawerWidth,
+  ) {
+    if (!widget.isDismissible || _dismissing) return;
+    final double offset = _dragOffsetController.value;
+    if (offset <= 0.0) return;
+    final double vx = details.velocity.pixelsPerSecond.dx;
+    final bool shouldDismiss =
+        (offset >= drawerWidth * 0.28 || vx > 480.0) && vx > -200.0;
+    if (shouldDismiss) {
+      _dismissing = true;
+      Navigator.of(context).maybePop();
+      return;
+    }
+    _animateSnapBack(vx);
+  }
+
+  void _handleHorizontalDragCancel() {
+    if (!widget.isDismissible || _dismissing) return;
+    if (_dragOffsetController.value > 0.0) {
+      _animateSnapBack(0.0);
+    }
+  }
+
+  void _animateSnapBack(double velocityPxPerSec) {
+    if (!mounted) return;
+    if (AppMotion.reduceMotionOf(context)) {
+      _dragOffsetController.value = 0.0;
+      return;
+    }
+    final simulation = SpringSimulation(
+      _snapBackSpring,
+      _dragOffsetController.value,
+      0.0,
+      velocityPxPerSec.clamp(-2400.0, 2400.0),
+    );
+    _dragOffsetController.animateWith(simulation);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final Size screenSize = MediaQuery.sizeOf(context);
+    final double keyboardInset = MediaQuery.viewInsetsOf(context).bottom;
+    final double drawerWidth = math.min(
+      AppWindowSpec.tabletSideDrawerWidth,
+      screenSize.width * 0.85,
+    );
+    final Color bg = widget.theme.cardSurfaceBg;
+    const BorderRadius leftRounded = BorderRadius.horizontal(
+      left: Radius.circular(20.0),
+    );
+    final bool hasHeader =
+        widget.title != null ||
+        widget.subtitle != null ||
+        widget.trailing != null;
+    final bool showFloatingClose =
+        !hasHeader &&
+        widget.isDismissible &&
+        widget.contentPadding != EdgeInsets.zero;
+
+    final Widget drawerBody = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        if (hasHeader)
+          _AdaptiveModalHeader(
+            theme: widget.theme,
+            title: widget.title,
+            subtitle: widget.subtitle,
+            trailing: widget.trailing,
+            showCloseButton: widget.isDismissible && widget.trailing == null,
+            topPadding: 10,
+          )
+        else if (widget.contentPadding != EdgeInsets.zero)
+          const SizedBox(height: 10),
+        Flexible(
+          child: Padding(
+            padding:
+                widget.contentPadding ??
+                const EdgeInsets.fromLTRB(20, 0, 20, 18),
+            child: widget.child,
+          ),
+        ),
+      ],
+    );
+
+    final Widget drawerSurface = RepaintBoundary(
+      child: Container(
+        key: const Key('gallery_modal_side_drawer_surface'),
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: leftRounded,
+          border: Border(
+            left: BorderSide(
+              color: widget.theme.cardBorderColor,
+              width: 0.6,
+            ),
+          ),
+          boxShadow: <BoxShadow>[
+            BoxShadow(
+              color: widget.theme.pack.opticalShadowInk.withValues(
+                alpha: widget.theme.isLight ? 0.10 : 0.34,
+              ),
+              blurRadius: 28,
+              offset: const Offset(-6, 0),
+            ),
+          ],
+        ),
+        child: ClipRRect(
+          borderRadius: leftRounded,
+          child: SafeArea(
+            left: false,
+            child: Padding(
+              padding: EdgeInsets.only(bottom: keyboardInset),
+              // 契约 6：右侧抽屉消费 viewInsets.bottom 后立即剥离，彻底杜绝子表单双扣键盘。
+              child: MediaQuery.removeViewInsets(
+                context: context,
+                removeBottom: true,
+                child: Material(
+                  type: MaterialType.transparency,
+                  child: showFloatingClose
+                      ? Stack(
+                          children: <Widget>[
+                            drawerBody,
+                            Positioned(
+                              top: 6,
+                              right: 6,
+                              child: _ModalCloseCircleButton(
+                                key: const Key(
+                                  'gallery_modal_floating_close_btn',
+                                ),
+                                theme: widget.theme,
+                                visualSize: 30,
+                              ),
+                            ),
+                          ],
+                        )
+                      : drawerBody,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    return Semantics(
+      scopesRoute: true,
+      namesRoute: true,
+      explicitChildNodes: true,
+      label: widget.title ?? '右侧面板',
+      child: Align(
+        alignment: Alignment.centerRight,
+        child: GestureDetector(
+          behavior: HitTestBehavior.translucent,
+          onHorizontalDragStart:
+              widget.isDismissible ? _handleHorizontalDragStart : null,
+          onHorizontalDragUpdate: widget.isDismissible
+              ? (details) => _handleHorizontalDragUpdate(details, drawerWidth)
+              : null,
+          onHorizontalDragEnd: widget.isDismissible
+              ? (details) => _handleHorizontalDragEnd(details, drawerWidth)
+              : null,
+          onHorizontalDragCancel:
+              widget.isDismissible ? _handleHorizontalDragCancel : null,
+          child: AnimatedBuilder(
+            animation: _dragOffsetController,
+            builder: (context, child) {
+              final double dx = _dragOffsetController.value.clamp(
+                0.0,
+                drawerWidth,
+              );
+              return Transform.translate(
+                offset: Offset(dx, 0.0),
+                child: child,
+              );
+            },
+            child: SizedBox(
+              width: drawerWidth,
+              height: double.infinity,
+              child: drawerSurface,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _AdaptiveModalHeader extends StatelessWidget {
+  const _AdaptiveModalHeader({
+    required this.theme,
+    required this.title,
+    required this.subtitle,
+    required this.trailing,
+    required this.showCloseButton,
+    required this.topPadding,
+  });
+
+  final AdaptivePhotoTheme theme;
+  final String? title;
+  final String? subtitle;
+  final Widget? trailing;
+  final bool showCloseButton;
+  final double topPadding;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: EdgeInsets.fromLTRB(22, topPadding, 16, 12),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: <Widget>[
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                if (title != null)
+                  Text(
+                    title!,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.sectionHeadingStyle(
+                      color: theme.textPrimary,
+                      fontSize: 17.5,
+                    ),
+                  ),
+                if (subtitle != null &&
+                    subtitle!.trim().isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 3),
+                  Text(
+                    subtitle!,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: ThemeTypography.editorialCaptionStyle(
+                      color: theme.textSecondary,
+                      fontSize: 12.2,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          if (trailing != null) ...<Widget>[
+            const SizedBox(width: 10),
+            trailing!,
+          ] else if (showCloseButton) ...<Widget>[
+            const SizedBox(width: 4),
+            _ModalCloseCircleButton(
+              key: const Key('gallery_modal_close_btn'),
+              theme: theme,
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// 满足 >= 44×44dp 无障碍最小触控热区的克制圆形关闭按钮。
+class _ModalCloseCircleButton extends StatelessWidget {
+  const _ModalCloseCircleButton({
+    super.key,
+    required this.theme,
+    this.visualSize = 34.0,
+  });
+
+  final AdaptivePhotoTheme theme;
+  final double visualSize;
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      button: true,
+      excludeSemantics: true,
+      label: '关闭面板',
+      child: SpringPressable(
+        onTap: () => Navigator.of(context).maybePop(),
+        borderRadius: 999,
+        rippleColor: theme.accent,
+        child: SizedBox(
+          width: 44,
+          height: 44,
+          child: Center(
+            child: Container(
+              width: visualSize,
+              height: visualSize,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: theme.surfaceSecondary.withValues(
+                  alpha: theme.isLight ? 0.72 : 0.85,
+                ),
+              ),
+              child: Icon(
+                Icons.close_rounded,
+                size: visualSize <= 30.0 ? 16 : 17,
+                color: theme.textSecondary,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 /// V10.0 全站统一标准底部弹层容器：
@@ -85,9 +891,9 @@ class GalleryModalSheet extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final media = MediaQuery.of(context);
+    final double screenHeight = MediaQuery.sizeOf(context).height;
     final double maxH =
-        media.size.height * (maxHeightFactor ?? 0.90).clamp(0.35, 0.95);
+        screenHeight * (maxHeightFactor ?? 0.90).clamp(0.35, 0.95);
     final Color bg = surfaceColor ?? theme.cardSurfaceBg;
 
     Widget inner = Column(
@@ -104,7 +910,7 @@ class GalleryModalSheet extends StatelessWidget {
                 height: dragHandleSize.height,
                 decoration: BoxDecoration(
                   borderRadius: BorderRadius.circular(999),
-                  color: theme.textSecondary.withValues(alpha: 0.28),
+                  color: theme.textSecondary.withValues(alpha: 0.46),
                 ),
               ),
             ),
@@ -163,48 +969,50 @@ class GalleryModalSheet extends StatelessWidget {
       ],
     );
 
-    return Semantics(
-      scopesRoute: true,
-      namesRoute: true,
-      explicitChildNodes: true,
-      label: title ?? '底部面板',
-      child: ConstrainedBox(
-        constraints: BoxConstraints(maxHeight: maxH),
-        child: Container(
-          decoration: BoxDecoration(
-            color: bg,
-            borderRadius: const BorderRadius.vertical(
-              top: Radius.circular(topCornerRadius),
-            ),
-            border: Border(
-              top: BorderSide(
-                color: theme.cardBorderColor,
-                width: theme.cardBorderWidth,
+    return RepaintBoundary(
+      child: Semantics(
+        scopesRoute: true,
+        namesRoute: true,
+        explicitChildNodes: true,
+        label: title ?? '底部面板',
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: maxH),
+          child: Container(
+            decoration: BoxDecoration(
+              color: bg,
+              borderRadius: const BorderRadius.vertical(
+                top: Radius.circular(topCornerRadius),
               ),
-              left: BorderSide(
-                color: theme.cardBorderColor,
-                width: theme.cardBorderWidth,
+              border: Border(
+                top: BorderSide(
+                  color: theme.cardBorderColor,
+                  width: theme.cardBorderWidth,
+                ),
+                left: BorderSide(
+                  color: theme.cardBorderColor,
+                  width: theme.cardBorderWidth,
+                ),
+                right: BorderSide(
+                  color: theme.cardBorderColor,
+                  width: theme.cardBorderWidth,
+                ),
               ),
-              right: BorderSide(
-                color: theme.cardBorderColor,
-                width: theme.cardBorderWidth,
+              boxShadow: theme.opticalCardShadows(elevation: 1.15),
+            ),
+            child: ClipRRect(
+              borderRadius: const BorderRadius.vertical(
+                top: Radius.circular(topCornerRadius),
               ),
-            ),
-            boxShadow: theme.opticalCardShadows(elevation: 1.15),
-          ),
-          child: ClipRRect(
-            borderRadius: const BorderRadius.vertical(
-              top: Radius.circular(topCornerRadius),
-            ),
-            child: OpticalRimOverlay(
-              theme: theme,
-              borderRadius: topCornerRadius,
-              strokeWidth: 0.65,
-              child: SafeArea(
-                top: false,
-                child: Material(
-                  type: MaterialType.transparency,
-                  child: inner,
+              child: OpticalRimOverlay(
+                theme: theme,
+                borderRadius: topCornerRadius,
+                strokeWidth: 0.65,
+                child: SafeArea(
+                  top: false,
+                  child: Material(
+                    type: MaterialType.transparency,
+                    child: inner,
+                  ),
                 ),
               ),
             ),
@@ -242,7 +1050,6 @@ class KeyboardAwareSheetWrapper extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final double keyboardInset = MediaQuery.viewInsetsOf(context).bottom;
-    final bool reduceMotion = AppMotion.reduceMotionOf(context);
     final bool showCounter = maxLength != null && maxLength! > 0;
     final int safeLen = (currentLength ?? 0).clamp(0, 999999);
     final double ratio = showCounter ? (safeLen / maxLength!) : 0.0;
@@ -297,11 +1104,7 @@ class KeyboardAwareSheetWrapper extends StatelessWidget {
             ),
           );
 
-    Widget body = AnimatedPadding(
-      duration: reduceMotion
-          ? Duration.zero
-          : const Duration(milliseconds: 180),
-      curve: AppMotion.switchCurve,
+    final Widget body = Padding(
       padding: EdgeInsets.only(bottom: keyboardInset + extraBottomPadding),
       child: content,
     );
@@ -355,109 +1158,133 @@ class GalleryEmptyState extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: padding,
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 320),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              if (icon != null)
-                Container(
-                  width: 56,
-                  height: 56,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: theme.surfaceSecondary,
-                    border: Border.all(
-                      color: theme.cardBorderColor,
-                      width: 0.7,
-                    ),
-                  ),
-                  child: Icon(
-                    icon,
-                    size: 24,
-                    color: theme.textSecondary,
-                  ),
-                )
-              else
-                SizedBox(
-                  width: 68,
-                  height: 68,
-                  child: CustomPaint(
-                    painter: _MinimalGeometryEmptyPainter(
-                      kind: illustration,
-                      strokeColor: theme.textSecondary.withValues(alpha: 0.62),
-                      accentColor: theme.accent,
-                    ),
+    final Size screenSize = MediaQuery.sizeOf(context);
+    final bool compact = screenSize.height < 520.0;
+    final EdgeInsets resolvedPadding = padding.resolve(
+      Directionality.of(context),
+    );
+    final EdgeInsets effectivePadding = compact
+        ? EdgeInsets.fromLTRB(
+            resolvedPadding.left,
+            math.min(resolvedPadding.top, 12.0),
+            resolvedPadding.right,
+            math.min(resolvedPadding.bottom, 12.0),
+          )
+        : resolvedPadding;
+    final double iconBoxSize = compact ? 44.0 : 56.0;
+    final double artSize = compact ? 50.0 : 68.0;
+
+    final Widget core = Padding(
+      padding: effectivePadding,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 340),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            if (icon != null)
+              Container(
+                width: iconBoxSize,
+                height: iconBoxSize,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: theme.surfaceSecondary,
+                  border: Border.all(
+                    color: theme.cardBorderColor,
+                    width: 0.7,
                   ),
                 ),
-              const SizedBox(height: 14),
-              Text(
-                title,
-                textAlign: TextAlign.center,
-                style: ThemeTypography.sectionHeadingStyle(
-                  color: theme.textPrimary,
-                  fontSize: 15.5,
-                  fontWeight: FontWeight.w500,
+                child: Icon(
+                  icon,
+                  size: compact ? 20.0 : 24.0,
+                  color: theme.textSecondary,
+                ),
+              )
+            else
+              SizedBox(
+                width: artSize,
+                height: artSize,
+                child: CustomPaint(
+                  painter: _MinimalGeometryEmptyPainter(
+                    kind: illustration,
+                    strokeColor: theme.textSecondary.withValues(alpha: 0.62),
+                    accentColor: theme.accent,
+                  ),
                 ),
               ),
-              if (subtitle != null && subtitle!.trim().isNotEmpty) ...<Widget>[
-                const SizedBox(height: 6),
-                Text(
-                  subtitle!,
-                  textAlign: TextAlign.center,
-                  style: ThemeTypography.editorialCaptionStyle(
-                    color: theme.textSecondary,
-                    fontSize: 12.5,
-                    height: 1.5,
-                  ),
+            SizedBox(height: compact ? 8.0 : 14.0),
+            Text(
+              title,
+              textAlign: TextAlign.center,
+              style: ThemeTypography.sectionHeadingStyle(
+                color: theme.textPrimary,
+                fontSize: compact ? 14.5 : 15.5,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+            if (subtitle != null && subtitle!.trim().isNotEmpty) ...<Widget>[
+              SizedBox(height: compact ? 4.0 : 6.0),
+              Text(
+                subtitle!,
+                textAlign: TextAlign.center,
+                style: ThemeTypography.editorialCaptionStyle(
+                  color: theme.textSecondary,
+                  fontSize: compact ? 12.0 : 12.5,
+                  height: compact ? 1.4 : 1.5,
                 ),
-              ],
-              if (actionLabel != null && onAction != null) ...<Widget>[
-                const SizedBox(height: 18),
-                Semantics(
-                  button: true,
-                  label: actionLabel,
-                  child: SpringPressable(
-                    key: actionKey,
-                    onTap: onAction,
-                    borderRadius: 999,
-                    rippleColor: theme.accent,
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(minHeight: 48),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 22,
-                          vertical: 12,
-                        ),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(999),
-                          color: theme.controlActiveBg,
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: <Widget>[
-                            Text(
-                              actionLabel!,
-                              style: ThemeTypography.metaStyle(
-                                color: theme.controlActiveFg,
-                                fontSize: 13.5,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                          ],
+              ),
+            ],
+            if (actionLabel != null && onAction != null) ...<Widget>[
+              SizedBox(height: compact ? 12.0 : 18.0),
+              Semantics(
+                button: true,
+                excludeSemantics: true,
+                label: actionLabel,
+                child: SpringPressable(
+                  key: actionKey,
+                  onTap: onAction,
+                  borderRadius: 999,
+                  rippleColor: theme.accent,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      minHeight: compact ? 44.0 : 48.0,
+                    ),
+                    child: Container(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: 22,
+                        vertical: compact ? 10 : 12,
+                      ),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(999),
+                        color: theme.controlActiveBg,
+                      ),
+                      alignment: Alignment.center,
+                      child: Text(
+                        actionLabel!,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.center,
+                        style: ThemeTypography.metaStyle(
+                          color: theme.controlActiveFg,
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w500,
                         ),
                       ),
                     ),
                   ),
                 ),
-              ],
+              ),
             ],
-          ),
+          ],
         ),
+      ),
+    );
+
+    // 不包裹 LayoutBuilder，确保置于 SliverFillRemaining(hasScrollBody: false) 等需要
+    // intrinsic 尺寸测量的容器内零断言崩溃，同时通过 Center + SingleChildScrollView 保障矮横屏零溢出。
+    return Center(
+      child: SingleChildScrollView(
+        physics: const BouncingScrollPhysics(),
+        child: core,
       ),
     );
   }

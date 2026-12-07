@@ -1000,9 +1000,8 @@ void main() {
       );
       await _pumpFrames(tester, 400);
 
-      // 1) 启用 DeskSunlightOverlay 时，SilkShaderCanvas.tyndallIntensity 归零避免浅色三层叠白
-      final silk = tester.widget<SilkShaderCanvas>(find.byType(SilkShaderCanvas));
-      expect(silk.tyndallIntensity, 0.0);
+      // 1) V11.2 首页去 34 帧全屏 GLSL 后采用轻量渐变背景 + 0.58x 漫光裁剪避免三层叠白
+      expect(find.byType(SilkShaderCanvas), findsNothing);
 
       // 2) DeskSunlightOverlay 严格裁剪在顶部 0.58 高度，省离屏显存
       final sunlightRect = tester.getRect(find.byType(DeskSunlightOverlay));

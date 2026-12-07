@@ -29,6 +29,12 @@ object LibraryStateWalSpec {
     /** 当磁盘 JSON 文件修改时间明显新于 WAL（如整库恢复或外部文件替换）时优先 JSON 真源并回灌 WAL。 */
     const val EXTERNAL_JSON_NEWER_TOLERANCE_MS = 1500L
 
+    /**
+     * 单文档写入 SQLite WAL 的安全字节上限（1.5 MB），严格避开 Android CursorWindow 2 MB 硬限，
+     * 杜绝大相册陷入“写进 WAL -> 下次读抛 SQLiteBlobTooBigException -> 回退 JSON 再写回 WAL”死循环。
+     */
+    const val MAX_WAL_DOCUMENT_BYTES = 1_536_000
+
     data class StoredDocument(
         val docKey: String,
         val content: String,
@@ -114,8 +120,12 @@ object LibraryStateWalSpec {
     /**
      * 在 WAL 镜像与磁盘原子 JSON 之间做确定性仲裁：
      * - 校验 WAL 完整性（JSON 外形 + SHA-256）；
-     * - 若磁盘 JSON 存在且有效，且其修改时间明显新于 WAL（> 1.5s）或 WAL 缺失/损坏，则优先磁盘 JSON 并要求回灌 WAL；
-     * - 若 WAL 完整有效且不落后于磁盘 JSON，直接命中 WAL（零磁盘大文件扫描），且当磁盘 JSON 损坏或缺失时由 WAL 兜底挽救。
+     * - 若明确传入 `jsonFileExists = false`（磁盘上无该状态文件，例如整库恢复移除了可选 JSON），
+     *   严禁凭残留旧 WAL 幽灵复活，直接返回 `NONE`；
+     * - 若磁盘 JSON 存在且有效，且其内容与 WAL 不同且不旧于 WAL（消除 1.5s 墙钟宽容窗压制最新落盘漏洞），
+     *   则优先采信磁盘 JSON 并标记回灌 WAL；
+     * - 若 WAL 完整有效且内容一致或磁盘 JSON 已损坏（`jsonFileExists == true && !jsonValid`），
+     *   命中 WAL 并由健康 WAL 兜底挽救。
      */
     fun selectPreferredContent(
         walContent: String?,
@@ -124,17 +134,27 @@ object LibraryStateWalSpec {
         jsonContent: String?,
         jsonValid: Boolean,
         jsonLastModifiedMs: Long,
+        jsonFileExists: Boolean = true,
     ): StorageReadDecision {
         val walValid = walContent != null && verifyDocumentIntegrity(walContent, walSha256)
         val walCorrupted = walContent != null && !walValid
 
+        if (!jsonFileExists) {
+            return StorageReadDecision(
+                source = ReadSource.NONE,
+                content = null,
+                needsWalBackfill = false,
+                walCorrupted = walCorrupted,
+            )
+        }
+
         if (walValid) {
             val safeWalContent: String = walContent
-            val jsonLooksNewer = jsonValid &&
+            val jsonDiffersAndCurrent = jsonValid &&
                 !jsonContent.isNullOrEmpty() &&
                 jsonContent != safeWalContent &&
-                jsonLastModifiedMs > walUpdatedAtMs + EXTERNAL_JSON_NEWER_TOLERANCE_MS
-            if (jsonLooksNewer) {
+                (jsonLastModifiedMs >= walUpdatedAtMs || jsonLastModifiedMs == 0L)
+            if (jsonDiffersAndCurrent) {
                 return StorageReadDecision(
                     source = ReadSource.JSON_PRIMARY,
                     content = jsonContent,
@@ -183,6 +203,27 @@ class LibraryStateDb(context: Context) : SQLiteOpenHelper(
     null,
     LibraryStateWalSpec.DB_VERSION,
 ) {
+    companion object {
+        private val processLock = Any()
+
+        /**
+         * 进程级同步清理 WAL 状态表并执行 `wal_checkpoint(TRUNCATE)`（供备份恢复排他写锁内同步调用，绝不异步逃逸）。
+         */
+        fun clearAllForContext(context: Context, forceDeleteOnError: Boolean = true) {
+            synchronized(processLock) {
+                val helper = LibraryStateDb(context.applicationContext)
+                try {
+                    helper.clearAll(forceDeleteOnError = forceDeleteOnError)
+                } finally {
+                    try {
+                        helper.close()
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        }
+    }
+
     private val appContext = context.applicationContext
     private val walEnabled = AtomicBoolean(false)
     private val degraded = AtomicBoolean(false)
@@ -205,6 +246,10 @@ class LibraryStateDb(context: Context) : SQLiteOpenHelper(
         }
         try {
             db.rawQuery("PRAGMA busy_timeout=3000", null).use { }
+        } catch (_: Throwable) {
+        }
+        try {
+            db.rawQuery("PRAGMA secure_delete=ON", null).use { }
         } catch (_: Throwable) {
         }
     }
@@ -233,19 +278,24 @@ class LibraryStateDb(context: Context) : SQLiteOpenHelper(
         onCreate(db)
     }
 
-    @Synchronized
     fun upsertDocument(
         docKey: String,
         content: String,
         updatedAtMs: Long = System.currentTimeMillis(),
-    ): LibraryStateWalSpec.WriteReceipt {
+    ): LibraryStateWalSpec.WriteReceipt = synchronized(processLock) {
         val safeKey = docKey.trim()
         if (safeKey.isEmpty() || !LibraryStateWalSpec.looksLikeJsonObject(content)) {
-            return LibraryStateWalSpec.WriteReceipt(ok = false, revision = 0L, byteLength = 0, sha256 = "")
+            return@synchronized LibraryStateWalSpec.WriteReceipt(ok = false, revision = 0L, byteLength = 0, sha256 = "")
+        }
+        val utf8Bytes = content.toByteArray(StandardCharsets.UTF_8)
+        val byteLen = utf8Bytes.size
+        // 超过 1.5MB 时主动失效该 doc_key 的 WAL 记录，彻底避免读取触发 CursorWindow 2MB SQLiteBlobTooBigException
+        if (byteLen > LibraryStateWalSpec.MAX_WAL_DOCUMENT_BYTES) {
+            deleteDocument(safeKey)
+            return@synchronized LibraryStateWalSpec.WriteReceipt(ok = false, revision = 0L, byteLength = byteLen, sha256 = "")
         }
         val sha = LibraryStateWalSpec.computeSha256Hex(content)
-        val byteLen = content.toByteArray(StandardCharsets.UTF_8).size
-        return try {
+        try {
             val db = writableDatabase
             var nextRev = 1L
             db.beginTransactionNonExclusive()
@@ -295,13 +345,12 @@ class LibraryStateDb(context: Context) : SQLiteOpenHelper(
         }
     }
 
-    @Synchronized
     fun upsertDocumentsBatch(
         documents: Map<String, String>,
         updatedAtMs: Long = System.currentTimeMillis(),
-    ): Int {
-        if (documents.isEmpty()) return 0
-        return try {
+    ): Int = synchronized(processLock) {
+        if (documents.isEmpty()) return@synchronized 0
+        try {
             val db = writableDatabase
             var written = 0
             db.beginTransactionNonExclusive()
@@ -318,8 +367,12 @@ class LibraryStateDb(context: Context) : SQLiteOpenHelper(
                             nextRev = c.getLong(0) + 1L
                         }
                     }
-                    val sha = LibraryStateWalSpec.computeSha256Hex(content)
                     val byteLen = content.toByteArray(StandardCharsets.UTF_8).size
+                    if (byteLen > LibraryStateWalSpec.MAX_WAL_DOCUMENT_BYTES) {
+                        db.delete(LibraryStateWalSpec.TABLE_DOCUMENTS, "doc_key = ?", arrayOf(safeKey))
+                        continue
+                    }
+                    val sha = LibraryStateWalSpec.computeSha256Hex(content)
                     val values = ContentValues().apply {
                         put("doc_key", safeKey)
                         put("content", content)
@@ -354,12 +407,11 @@ class LibraryStateDb(context: Context) : SQLiteOpenHelper(
         }
     }
 
-    @Synchronized
-    fun readDocument(docKey: String): LibraryStateWalSpec.StoredDocument? {
+    fun readDocument(docKey: String): LibraryStateWalSpec.StoredDocument? = synchronized(processLock) {
         totalReads.incrementAndGet()
         val safeKey = docKey.trim()
-        if (safeKey.isEmpty()) return null
-        return try {
+        if (safeKey.isEmpty()) return@synchronized null
+        try {
             val db = readableDatabase
             db.rawQuery(
                 """
@@ -370,8 +422,8 @@ class LibraryStateDb(context: Context) : SQLiteOpenHelper(
                 """.trimIndent(),
                 arrayOf(safeKey),
             ).use { cursor ->
-                if (!cursor.moveToFirst()) return null
-                val content = cursor.getString(0) ?: return null
+                if (!cursor.moveToFirst()) return@synchronized null
+                val content = cursor.getString(0) ?: return@synchronized null
                 val sha = cursor.getString(1) ?: ""
                 val byteLen = cursor.getInt(2)
                 val revision = cursor.getLong(3)
@@ -383,7 +435,7 @@ class LibraryStateDb(context: Context) : SQLiteOpenHelper(
                         "integrity_mismatch",
                         ErrorClassifier.CODE_CORRUPT_STATE,
                     )
-                    return null
+                    return@synchronized null
                 }
                 degraded.set(false)
                 LibraryStateWalSpec.StoredDocument(
@@ -414,8 +466,29 @@ class LibraryStateDb(context: Context) : SQLiteOpenHelper(
         jsonFallbacks.incrementAndGet()
     }
 
-    @Synchronized
+    fun deleteDocument(docKey: String): Boolean = synchronized(processLock) {
+        val safeKey = docKey.trim()
+        if (safeKey.isEmpty()) return@synchronized false
+        try {
+            val db = writableDatabase
+            db.beginTransactionNonExclusive()
+            try {
+                db.delete(LibraryStateWalSpec.TABLE_DOCUMENTS, "doc_key = ?", arrayOf(safeKey))
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     fun clearAll() {
+        clearAll(forceDeleteOnError = true)
+    }
+
+    fun clearAll(forceDeleteOnError: Boolean) = synchronized(processLock) {
         try {
             val db = writableDatabase
             db.beginTransactionNonExclusive()
@@ -425,20 +498,25 @@ class LibraryStateDb(context: Context) : SQLiteOpenHelper(
             } finally {
                 db.endTransaction()
             }
-        } catch (_: Throwable) {
             try {
-                close()
+                db.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { }
             } catch (_: Throwable) {
             }
-            try {
-                appContext.deleteDatabase(LibraryStateWalSpec.DB_NAME)
-            } catch (_: Throwable) {
+        } catch (_: Throwable) {
+            if (forceDeleteOnError) {
+                try {
+                    close()
+                } catch (_: Throwable) {
+                }
+                try {
+                    appContext.deleteDatabase(LibraryStateWalSpec.DB_NAME)
+                } catch (_: Throwable) {
+                }
             }
         }
     }
 
-    @Synchronized
-    fun getEngineStats(): Map<String, Any> {
+    fun getEngineStats(): Map<String, Any> = synchronized(processLock) {
         val docs = mutableListOf<Map<String, Any>>()
         var totalDocBytes = 0L
         var isWalActive = walEnabled.get()
@@ -496,7 +574,7 @@ class LibraryStateDb(context: Context) : SQLiteOpenHelper(
         }
 
         val isDegraded = degraded.get()
-        return mapOf(
+        mapOf(
             "engine" to if (isDegraded) {
                 LibraryStateWalSpec.ENGINE_NAME_FALLBACK
             } else {

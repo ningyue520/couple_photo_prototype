@@ -614,12 +614,14 @@ class RitualsStore extends ChangeNotifier {
     return entry;
   }
 
-  /// 启封指定时光胶囊信（`early: true` 标记为「提前启封」并永久刻录印记）。
+  /// 启封指定时光胶囊信（`early: true` 标记为「提前启封」并永久刻录印记；
+  /// 若传入 [resolvedBody]，用于在启封瞬间填入经端到端解密还原的伴侣胶囊正文并清理密文封装）。
   Future<TimeCapsuleEntry?> openTimeCapsule(
     String id, {
     bool early = false,
     DateTime? now,
     AlbumLibraryStore? libraryStore,
+    String? resolvedBody,
   }) async {
     final cleanId = id.trim();
     final list = List<TimeCapsuleEntry>.of(_state.parsedTimeCapsules);
@@ -629,8 +631,10 @@ class RitualsStore extends ChangeNotifier {
     if (target.isOpened) return target;
     final openedAtMs = (now ?? DateTime.now()).millisecondsSinceEpoch;
     final updated = target.copyWith(
+      body: resolvedBody ?? target.body,
       status: early ? TimeCapsuleStatus.openedEarly : TimeCapsuleStatus.opened,
       openedAtMs: openedAtMs,
+      clearSealedCiphertext: resolvedBody != null,
     );
     list[idx] = updated;
     await _updateTimeCapsules(list, libraryStore: libraryStore);

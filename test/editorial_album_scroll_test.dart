@@ -14,6 +14,10 @@ void main() {
   testWidgets(
     'large editorial albums build photo cards as they scroll into range',
     (tester) async {
+      tester.view.physicalSize = const Size(390, 600);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
       final path = (await tester.runAsync(() async {
         final directory = await Directory.systemTemp.createTemp(
           'editorial_album_',

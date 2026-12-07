@@ -1844,31 +1844,48 @@ void main() {
       }
     });
 
-    test('main AndroidManifest.xml 显式 allowBackup="false" 与零联网声明', () {
+    test('main AndroidManifest.xml 显式 allowBackup="false" 与 V11 零信任权限白名单声明', () {
       final file = File('$repoRoot/android/app/src/main/AndroidManifest.xml');
       expect(file.existsSync(), isTrue);
       final xml = file.readAsStringSync();
       expect(xml.contains('android:allowBackup="false"'), isTrue);
       expect(xml.contains('android:fullBackupContent="false"'), isTrue);
       expect(xml.contains('android:usesCleartextTraffic="false"'), isTrue);
-      expect(
-        RegExp(
-          r'android\.permission\.INTERNET"\s+tools:node="remove"',
-        ).hasMatch(xml),
-        isTrue,
-      );
-      expect(
-        RegExp(
-          r'android\.permission\.ACCESS_NETWORK_STATE"\s+tools:node="remove"',
-        ).hasMatch(xml),
-        isTrue,
-      );
+      // V11 拍板允许双人同步按需声明的 4 项网络权限
+      for (final requiredV11Perm in const <String>[
+        'android.permission.INTERNET',
+        'android.permission.ACCESS_NETWORK_STATE',
+        'android.permission.ACCESS_WIFI_STATE',
+        'android.permission.CHANGE_WIFI_MULTICAST_STATE',
+      ]) {
+        expect(
+          xml.contains('android:name="$requiredV11Perm"'),
+          isTrue,
+          reason: 'V11 main AndroidManifest.xml 应显式声明按需同步权限 $requiredV11Perm',
+        );
+      }
+      // 硬红线：严禁前台服务，显式剥离 WorkManager 网络监听与 ML Kit 遥测上报组件
       expect(
         RegExp(
           r'android\.permission\.FOREGROUND_SERVICE"\s+tools:node="remove"',
         ).hasMatch(xml),
         isTrue,
       );
+      for (final strippedComponent in const <String>[
+        'ConstraintProxy\$NetworkStateProxy',
+        'SystemForegroundService',
+        'TransportBackendDiscovery',
+        'JobInfoSchedulerService',
+        'AlarmManagerSchedulerBroadcastReceiver',
+      ]) {
+        expect(
+          RegExp(
+            '${RegExp.escape(strippedComponent)}"\\s+tools:node="remove"',
+          ).hasMatch(xml),
+          isTrue,
+          reason: 'main AndroidManifest.xml 必须用 tools:node="remove" 剥离 $strippedComponent',
+        );
+      }
     });
 
     test('VaultMediaDataSource.kt LRU 淘汰与 close() 均对明文块与 DEK 执行 Arrays.fill 清零', () {
@@ -1883,7 +1900,7 @@ void main() {
       expect(src.contains('Arrays.fill(chunk, 0.toByte())'), isTrue);
     });
 
-    test('Release Merged Manifest 0 命中联网/遥测权限服务且含 allowBackup="false"', () {
+    test('Release Merged Manifest 严守 V11 零信任权限白名单、零前台服务/遥测且含 allowBackup="false"', () {
       final releaseManifest = File(
         '$repoRoot/build/app/intermediates/merged_manifest/release/processReleaseMainManifest/AndroidManifest.xml',
       );
@@ -1894,14 +1911,44 @@ void main() {
       );
       final xml = releaseManifest.readAsStringSync();
       final forbiddenPattern = RegExp(
-        r'INTERNET|ACCESS_NETWORK_STATE|FOREGROUND_SERVICE|TransportBackendDiscovery|JobInfoSchedulerService',
+        r'FOREGROUND_SERVICE|TransportBackendDiscovery|JobInfoSchedulerService|AlarmManagerSchedulerBroadcastReceiver|ConstraintProxy\$NetworkStateProxy|SystemForegroundService|com\.google\.android\.datatransport|com\.google\.firebase\.analytics|com\.google\.android\.gms\.ads',
       );
       expect(
         forbiddenPattern.allMatches(xml),
         isEmpty,
-        reason: 'Release Merged Manifest 发现违规联网或遥测声明',
+        reason: 'Release Merged Manifest 发现违规前台服务或遥测/广告声明',
       );
+      const v11AllowedPermissions = <String>{
+        'android.permission.VIBRATE',
+        'android.permission.USE_BIOMETRIC',
+        'android.permission.USE_FINGERPRINT',
+        'android.permission.CAMERA',
+        'android.permission.READ_MEDIA_IMAGES',
+        'android.permission.READ_MEDIA_VISUAL_USER_SELECTED',
+        'android.permission.READ_EXTERNAL_STORAGE',
+        'android.permission.WRITE_EXTERNAL_STORAGE',
+        'android.permission.POST_NOTIFICATIONS',
+        'android.permission.RECEIVE_BOOT_COMPLETED',
+        'android.permission.RECORD_AUDIO',
+        'android.permission.WAKE_LOCK',
+        'android.permission.INTERNET',
+        'android.permission.ACCESS_NETWORK_STATE',
+        'android.permission.ACCESS_WIFI_STATE',
+        'android.permission.CHANGE_WIFI_MULTICAST_STATE',
+        'com.withyou.couple_photo_prototype.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION',
+      };
+      for (final m in RegExp(
+        r'<uses-permission[^>]*android:name="([^"]+)"',
+      ).allMatches(xml)) {
+        final perm = m.group(1)!;
+        expect(
+          v11AllowedPermissions.contains(perm),
+          isTrue,
+          reason: 'Release Merged Manifest 出现 V11 白名单之外的未授权权限: $perm',
+        );
+      }
       expect(xml.contains('android:allowBackup="false"'), isTrue);
+      expect(xml.contains('android:usesCleartextTraffic="false"'), isTrue);
     });
   });
 
@@ -2210,7 +2257,7 @@ void main() {
     );
 
     test(
-      '[Reg-4] P1-6: Release Merged Manifest 严格 0 联网/0 遥测/禁云备份 & WYE1 明文头零暗室规模泄露',
+      '[Reg-4] P1-6: Release Merged Manifest 严守 V11 零前台服务/0 遥测/禁云备份/禁明文流量 & WYE1 明文头零暗室规模泄露',
       () {
         final repoRoot = Directory.current.path;
         final releaseManifest = File(
@@ -2223,12 +2270,12 @@ void main() {
         );
         final releaseXml = releaseManifest.readAsStringSync();
         final releaseForbidden = RegExp(
-          r'INTERNET|ACCESS_NETWORK_STATE|FOREGROUND_SERVICE|TransportBackendDiscovery|JobInfoSchedulerService',
+          r'FOREGROUND_SERVICE|TransportBackendDiscovery|JobInfoSchedulerService|AlarmManagerSchedulerBroadcastReceiver|ConstraintProxy\$NetworkStateProxy|SystemForegroundService|com\.google\.android\.datatransport|com\.google\.firebase\.analytics|com\.google\.android\.gms\.ads',
         );
         expect(
           releaseForbidden.allMatches(releaseXml),
           isEmpty,
-          reason: 'Release Merged Manifest 严禁出现任何联网或遥测权限/服务',
+          reason: 'Release Merged Manifest 严禁出现前台服务或遥测/广告权限与组件',
         );
         expect(releaseXml.contains('android:allowBackup="false"'), isTrue);
         expect(releaseXml.contains('android:fullBackupContent="false"'), isTrue);
@@ -2238,9 +2285,19 @@ void main() {
         );
 
         // 核验 WYE1 未加密明文头源码严禁写入 hasVault / vaultItemCount / vaultAlbumCount / trashCount
-        final backupKt = File(
-          '$repoRoot/android/app/src/main/kotlin/com/withyou/couple_photo_prototype/BackupArchiveController.kt',
-        ).readAsStringSync();
+        // （兼容 V11 领域拆骨后的 Wye1CryptoStream.kt 与 BackupArchiveController.kt）
+        final kotlinRoot =
+            '$repoRoot/android/app/src/main/kotlin/com/withyou/couple_photo_prototype';
+        final backupKt = <String>[
+          '$kotlinRoot/BackupArchiveController.kt',
+          '$kotlinRoot/BackupArchiveEngine.kt',
+          '$kotlinRoot/BackupArchivePolicy.kt',
+          '$kotlinRoot/Wye1CryptoStream.kt',
+        ]
+            .map(File.new)
+            .where((f) => f.existsSync())
+            .map((f) => f.readAsStringSync())
+            .join('\n');
         final headerMatch = RegExp(
           r'val headerObj = JSONObject\(\)\.apply \{([\s\S]*?)\n\s*\}',
         ).firstMatch(backupKt);
@@ -2662,9 +2719,27 @@ void main() {
         final kotlinRoot =
             '${Directory.current.path}/android/app/src/main/kotlin/com/withyou/couple_photo_prototype';
         final mainActivityKt = File('$kotlinRoot/MainActivity.kt').readAsStringSync();
-        final vaultKt = File('$kotlinRoot/VaultSecurityController.kt').readAsStringSync();
+        final vaultKt = <String>[
+          '$kotlinRoot/VaultSecurityController.kt',
+          '$kotlinRoot/VaultCryptoEngine.kt',
+          '$kotlinRoot/VaultCryptoPrimitives.kt',
+          '$kotlinRoot/VaultTransferJournalEngine.kt',
+        ]
+            .map(File.new)
+            .where((f) => f.existsSync())
+            .map((f) => f.readAsStringSync())
+            .join('\n');
         final postcardKt = File('$kotlinRoot/PostcardExportController.kt').readAsStringSync();
-        final backupKt = File('$kotlinRoot/BackupArchiveController.kt').readAsStringSync();
+        final backupKt = <String>[
+          '$kotlinRoot/BackupArchiveController.kt',
+          '$kotlinRoot/BackupArchiveEngine.kt',
+          '$kotlinRoot/BackupArchivePolicy.kt',
+          '$kotlinRoot/Wye1CryptoStream.kt',
+        ]
+            .map(File.new)
+            .where((f) => f.existsSync())
+            .map((f) => f.readAsStringSync())
+            .join('\n');
         final mediaImportKt = File('$kotlinRoot/MediaImportController.kt').readAsStringSync();
 
         // P0-1: 移入暗室 & 删图均同步清理 thumb_cache 明文缩略图
@@ -2835,7 +2910,16 @@ void main() {
             '${Directory.current.path}/android/app/src/main/kotlin/com/withyou/couple_photo_prototype';
         final mainActivityKt = File('$kotlinRoot/MainActivity.kt').readAsStringSync();
         final postcardKt = File('$kotlinRoot/PostcardExportController.kt').readAsStringSync();
-        final vaultKt = File('$kotlinRoot/VaultSecurityController.kt').readAsStringSync();
+        final vaultKt = <String>[
+          '$kotlinRoot/VaultSecurityController.kt',
+          '$kotlinRoot/VaultCryptoEngine.kt',
+          '$kotlinRoot/VaultCryptoPrimitives.kt',
+          '$kotlinRoot/VaultTransferJournalEngine.kt',
+        ]
+            .map(File.new)
+            .where((f) => f.existsSync())
+            .map((f) => f.readAsStringSync())
+            .join('\n');
 
         // MainActivity.storage 通道仅放行 4 个合法 JSON，严格拦截 vault_transfer_journal.json 与路径穿越
         final storageWhitelist = RegExp(

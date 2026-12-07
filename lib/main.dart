@@ -5,17 +5,26 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'models/album_model.dart';
+import 'models/couple_space_model.dart';
 import 'pages/home_shell_page.dart';
+import 'pages/viewer/viewer_display_controller.dart';
 import 'services/album_library_store.dart';
 import 'services/media_import_service.dart';
 import 'services/memory_interaction_store.dart';
 import 'services/offline_vision_service.dart';
 import 'services/photo_warmup_service.dart';
 import 'services/rituals_store.dart';
+import 'services/sync/cloud_sync_transport.dart';
+import 'services/sync/couple_library_bridge.dart';
+import 'services/sync/couple_space_store.dart';
+import 'services/sync/couple_sync_protocol.dart';
+import 'services/sync/lan_realtime_transport.dart';
+import 'services/sync/webdav_sync_transport.dart';
 import 'services/vault_store.dart';
 import 'services/voice_note_service.dart';
 import 'theme/app_motion.dart';
 import 'theme/app_theme.dart';
+import 'theme/app_window_spec.dart';
 import 'theme/gallery_theme_pack.dart';
 import 'theme/theme_typography.dart';
 import 'widgets/intro_ritual_overlay.dart';
@@ -44,12 +53,25 @@ SystemUiOverlayStyle resolveInitialSystemUiStyle(Brightness brightness) {
   );
 }
 
+void _applyTabletImageCacheBudgetIfNeeded() {
+  if (!AppWindowSpec.detectTabletFromDispatcher()) return;
+  final imageCache = PaintingBinding.instance.imageCache;
+  const int tabletMinBytes = 200 * 1024 * 1024;
+  const int tabletMinCount = 400;
+  if (imageCache.maximumSizeBytes < tabletMinBytes) {
+    imageCache.maximumSizeBytes = tabletMinBytes;
+  }
+  if (imageCache.maximumSize < tabletMinCount) {
+    imageCache.maximumSize = tabletMinCount;
+  }
+}
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   PhotoWarmupService.configureImageCache();
-  await SystemChrome.setPreferredOrientations(<DeviceOrientation>[
-    DeviceOrientation.portraitUp,
-  ]);
+  _applyTabletImageCacheBudgetIfNeeded();
+  // V11.0 屏幕方向分治：平板（shortestSide >= 600dp）全应用原生解锁四向旋转，手机保持日常竖屏锁定。
+  await ViewerDisplayController.applyAppDefaultOrientations();
   await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   final Brightness initialBrightness =
       PlatformDispatcher.instance.platformBrightness;
@@ -71,6 +93,7 @@ class CouplePhotoApp extends StatefulWidget {
     this.libraryStoreOverride,
     this.vaultStoreOverride,
     this.ritualsStoreOverride,
+    this.coupleSpaceStoreOverride,
     this.skipIntro = false,
     this.maintenanceDelay = const Duration(seconds: 3),
     this.nowOverride,
@@ -82,6 +105,7 @@ class CouplePhotoApp extends StatefulWidget {
   final AlbumLibraryStore? libraryStoreOverride;
   final VaultStore? vaultStoreOverride;
   final RitualsStore? ritualsStoreOverride;
+  final CoupleSpaceStore? coupleSpaceStoreOverride;
   final bool skipIntro;
   final Duration maintenanceDelay;
 
@@ -104,10 +128,16 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
   late final AlbumLibraryStore _libraryStore;
   late final VaultStore _vaultStore;
   late final RitualsStore _ritualsStore;
+  late final CoupleSpaceStore _coupleSpaceStore;
+  CoupleLibraryBridge? _coupleLibraryBridge;
+  late final Map<SyncTransportKind, CoupleSyncTransport Function()>
+  _syncTransportFactories;
   late final bool _ownsLibraryStore;
   late final bool _ownsVaultStore;
   late final bool _ownsRitualsStore;
+  late final bool _ownsCoupleSpaceStore;
   late Future<void> _initFuture;
+  Future<void>? _vaultReconcileFuture;
   Timer? _maintenanceTimer;
   Timer? _widgetSyncDebounceTimer;
   StreamSubscription<Object?>? _launchIntentSub;
@@ -115,8 +145,12 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
       ValueNotifier<Map<String, dynamic>?>(null);
   bool _introFinished = false;
   bool _storesLoaded = false;
+  bool _maintenanceRunning = false;
   bool _maintenanceCompleted = false;
   bool _disposed = false;
+  int _lastSyncedLibraryRevision = -1;
+  int _lastSyncedPreferencesRevision = -1;
+  bool _pendingWidgetSyncLibraryChanged = false;
 
   /// 顶层多任务栏实时模糊防窥遮罩显隐态：
   /// `_privacyShieldActive` 控制不透明度（inactive/paused 时 1.0，resumed 时丝滑淡出至 0.0）；
@@ -136,6 +170,34 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     _vaultStore = widget.vaultStoreOverride ?? VaultStore();
     _ownsRitualsStore = widget.ritualsStoreOverride == null;
     _ritualsStore = widget.ritualsStoreOverride ?? RitualsStore();
+    _ownsCoupleSpaceStore = widget.coupleSpaceStoreOverride == null;
+    final bool isTabletDevice = AppWindowSpec.detectTabletFromDispatcher();
+    _coupleSpaceStore =
+        widget.coupleSpaceStoreOverride ??
+        CoupleSpaceStore(
+          enableDiskPersistence: true,
+          allowPureMemoryCryptoFallback: false,
+          initialFormFactor: isTabletDevice
+              ? DeviceFormFactor.tablet
+              : DeviceFormFactor.phone,
+          initialDeviceName: isTabletDevice ? '我的平板' : '我的手机',
+        );
+    // 三档可插拔同步通道惰性工厂注册：严守单人未配对 0 外联红线，
+    // 绝不在启动期自动实例化或连接任何 LAN / WebDAV / Cloud 通道。
+    _syncTransportFactories =
+        Map<SyncTransportKind, CoupleSyncTransport Function()>.unmodifiable(
+          <SyncTransportKind, CoupleSyncTransport Function()>{
+            SyncTransportKind.lan: LanRealtimeTransport.live,
+            SyncTransportKind.webdav: WebDavSyncTransport.new,
+            SyncTransportKind.cloud: CloudSyncTransport.new,
+          },
+        );
+    _coupleLibraryBridge = CoupleLibraryBridge(
+      libraryStore: _libraryStore,
+      coupleSpaceStore: _coupleSpaceStore,
+      interactionStore: _interactionStore,
+      ritualsStore: _ritualsStore,
+    );
     _vaultStore.attachStores(
       libraryStore: _libraryStore,
       interactionStore: _interactionStore,
@@ -147,6 +209,34 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     _subscribeLaunchIntents();
 
     _initFuture = _loadStores();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_disposed || !mounted) return;
+      _syncDeviceOrientationsFromView();
+    });
+  }
+
+  void _syncDeviceOrientationsFromView() {
+    final Size? size = MediaQuery.maybeSizeOf(context);
+    if (size != null && size.width > 0 && size.height > 0) {
+      unawaited(ViewerDisplayController.syncDeviceLogicalSize(size));
+      return;
+    }
+    unawaited(ViewerDisplayController.applyAppDefaultOrientations());
+  }
+
+  @override
+  void didChangeMetrics() {
+    super.didChangeMetrics();
+    if (_disposed || !mounted) return;
+    final views = WidgetsBinding.instance.platformDispatcher.views;
+    if (views.isEmpty) return;
+    final view = views.first;
+    final double dpr = view.devicePixelRatio > 0 ? view.devicePixelRatio : 1.0;
+    final Size logical = Size(
+      view.physicalSize.width / dpr,
+      view.physicalSize.height / dpr,
+    );
+    unawaited(ViewerDisplayController.syncDeviceLogicalSize(logical));
   }
 
   void _subscribeLaunchIntents() {
@@ -219,18 +309,34 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
 
   void _onLibraryChangedForWidgetSync() {
     if (_disposed || !_storesLoaded || _isStorageFrozen) return;
+    final int curLibRev = _libraryStore.libraryRevision;
+    final int curPrefRev = _libraryStore.preferencesRevision;
+    final bool libraryChanged = curLibRev != _lastSyncedLibraryRevision;
+    final bool prefsChanged = curPrefRev != _lastSyncedPreferencesRevision;
+    if (!libraryChanged && !prefsChanged) return;
+    _lastSyncedLibraryRevision = curLibRev;
+    _lastSyncedPreferencesRevision = curPrefRev;
+    if (libraryChanged) {
+      _pendingWidgetSyncLibraryChanged = true;
+    }
     _widgetSyncDebounceTimer?.cancel();
     _widgetSyncDebounceTimer = Timer(const Duration(milliseconds: 600), () {
       _widgetSyncDebounceTimer = null;
       if (_disposed || _isStorageFrozen) return;
+      final bool shouldSyncVision = _pendingWidgetSyncLibraryChanged;
+      _pendingWidgetSyncLibraryChanged = false;
       unawaited(
         _ritualsStore.syncFromLibrary(_libraryStore).catchError((Object _) {}),
       );
-      unawaited(
-        OfflineVisionService.instance
-            .syncSearchIndex(_libraryStore, _interactionStore)
-            .catchError((Object _) => (ok: false, indexedCount: 0, engine: 'plain')),
-      );
+      if (shouldSyncVision) {
+        unawaited(
+          OfflineVisionService.instance
+              .syncSearchIndex(_libraryStore, _interactionStore)
+              .catchError(
+                (Object _) => (ok: false, indexedCount: 0, engine: 'plain'),
+              ),
+        );
+      }
     });
   }
 
@@ -238,12 +344,44 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     unawaited(
       _vaultStore.refreshStatus().then<void>((_) {}).catchError((Object _) {}),
     );
+    // 严格先等待本地三大核心仓库全部加载完毕，再异步装载双人空间快照与按需续连，
+    // 既彻底消除冷启动期 CoupleSpaceStore 提前回调覆盖未加载图库的竞态，
+    // 又不阻塞首帧 0 秒瞬入画廊与无原生 couple_sync 插件的测试环境。
     await Future.wait<void>(<Future<void>>[
       _interactionStore.load(),
       _libraryStore.load(initialSeedAlbum: widget.albumOverride),
       _ritualsStore.load().catchError((Object _) {}),
     ]);
+    _lastSyncedLibraryRevision = _libraryStore.libraryRevision;
+    _lastSyncedPreferencesRevision = _libraryStore.preferencesRevision;
     _storesLoaded = true;
+    unawaited(
+      _coupleSpaceStore
+          .load()
+          .then<void>((_) {
+            if (_disposed || _isStorageFrozen) return;
+            final DeviceFormFactor actualFormFactor =
+                AppWindowSpec.detectTabletFromDispatcher()
+                    ? DeviceFormFactor.tablet
+                    : DeviceFormFactor.phone;
+            unawaited(
+              _coupleSpaceStore
+                  .normalizeLocalDeviceFormFactor(
+                    actualFormFactor: actualFormFactor,
+                  )
+                  .catchError((Object _) => false),
+            );
+            if (_coupleSpaceStore.isPaired &&
+                _coupleSpaceStore.activeTransport == null) {
+              unawaited(
+                _coupleSpaceStore
+                    .autoReconnectFromSavedMeta(_syncTransportFactories)
+                    .catchError((Object _) => false),
+              );
+            }
+          })
+          .catchError((Object _) {}),
+    );
     // 将桌面小组件快照同步与原生冷启动意图拉取推迟至首帧渲染完成后执行，避免与首页首帧构建争抢主线程与 Binder。
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_disposed || _isStorageFrozen) return;
@@ -252,19 +390,20 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
       );
       unawaited(_consumeInitialLaunchIntent());
     });
-    unawaited(
-      _vaultStore
-          .reconcilePendingTransfersOnStartup(
-            libraryStore: _libraryStore,
-            interactionStore: _interactionStore,
-          )
-          .catchError((Object _) {}),
-    );
+    _vaultReconcileFuture = _vaultStore
+        .reconcilePendingTransfersOnStartup(
+          libraryStore: _libraryStore,
+          interactionStore: _interactionStore,
+        )
+        .catchError((Object _) {});
+    unawaited(_vaultReconcileFuture);
     _scheduleStartupMaintenance();
   }
 
   void _scheduleStartupMaintenance() {
-    if (!mounted || _disposed || _maintenanceCompleted) return;
+    if (!mounted || _disposed || _maintenanceCompleted || _maintenanceRunning) {
+      return;
+    }
     _maintenanceTimer?.cancel();
     _maintenanceTimer = Timer(widget.maintenanceDelay, () {
       _maintenanceTimer = null;
@@ -275,119 +414,145 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
   bool get _isStorageFrozen =>
       _libraryStore.isStorageFrozen ||
       _interactionStore.isStorageFrozen ||
-      _ritualsStore.isStorageFrozen;
+      _ritualsStore.isStorageFrozen ||
+      _coupleSpaceStore.isStorageFrozen;
 
-  /// 冷启动延迟 3 秒后静默执行低优先级维护队列（排他冻结期自动跳过）。
+  /// 冷启动延迟 3 秒后静默执行低优先级维护队列（排他冻结期自动跳过且不锁死后续补跑）。
   Future<void> _runStartupMaintenance() async {
-    if (!mounted || _disposed || _maintenanceCompleted || _isStorageFrozen) {
+    if (!mounted ||
+        _disposed ||
+        _maintenanceCompleted ||
+        _maintenanceRunning ||
+        _isStorageFrozen) {
       return;
     }
-    _maintenanceCompleted = true;
-
-    // 1. 按原生设备内存分档动态配置图片解码缓存上限。
+    _maintenanceRunning = true;
     try {
-      final tierInfo = await MediaImportService.instance.getDeviceMemoryTier();
-      if (!mounted || _disposed) return;
-      PhotoWarmupService.configureImageCacheForTier(tierInfo.tier);
-    } catch (_) {}
+      // 0. 严格等待暗室冷启未完成迁移事务对账收尾，避免维护清理与暗室回滚并发竞态。
+      final reconcile = _vaultReconcileFuture;
+      if (reconcile != null) {
+        try {
+          await reconcile;
+        } catch (_) {}
+      }
+      if (!mounted || _disposed || _isStorageFrozen) return;
 
-    if (!mounted || _disposed || _isStorageFrozen) return;
-
-    // 2. 静默清理超过 30 天宽限期的回收站到期条目。
-    try {
-      await _libraryStore.purgeExpiredTrashIfNeeded(
-        interactionStore: _interactionStore,
-      );
-    } catch (_) {}
-
-    if (!mounted || _disposed || _isStorageFrozen) return;
-
-    // 3. 延迟孤儿互动对账（完整保留公开相册与回收站内的心动及短句）。
-    try {
-      final validPhotoIds = _libraryStore.collectAllValidPhotoIds();
-      await _interactionStore.reconcileOrphans(validPhotoIds);
-    } catch (_) {}
-
-    if (!mounted || _disposed || _isStorageFrozen) return;
-
-    // 3.5 孤儿离线语音文件清理（合并公开照片留声与时光胶囊伴信语音引用白名单）。
-    try {
-      final referencedVoiceFiles = <String>{
-        ..._interactionStore.allVoiceFileNames,
-        ..._ritualsStore.allCapsuleVoiceFileNames,
-      };
-      await VoiceNoteService.instance.pruneOrphanVoiceFiles(
-        referencedVoiceFiles,
-      );
-    } catch (_) {}
-
-    if (!mounted || _disposed || _isStorageFrozen) return;
-
-    // 4. 7 天宽限期孤儿媒体文件安全 GC（合并时光胶囊附图白名单，防止伴侣寄来的胶囊附图被误删）。
-    try {
-      final activeMediaPaths = <String>{
-        ..._libraryStore.collectAllActiveMediaPaths(),
-        ..._ritualsStore.collectAllReferencedMediaPaths(),
-      };
-      await MediaImportService.instance.purgeOrphanMedia(activeMediaPaths);
-    } catch (_) {}
-
-    if (!mounted || _disposed || _isStorageFrozen) return;
-
-    // 5. 静默检查未认领导入批次（listPendingImports）与临时暂存残余（getPendingImportFiles），
-    // 汇总写入 notifier 供首页轻提示恢复或清理。
-    try {
-      final activeMediaPaths = <String>{
-        ..._libraryStore.collectAllActiveMediaPaths(),
-        ..._ritualsStore.collectAllReferencedMediaPaths(),
-      };
-      final pendingPaths = <String>{};
+      // 1. 按原生设备内存分档动态配置图片解码缓存上限（平板端保持至少 200MB / 400 张预算）。
       try {
-        final pendingBatches = await MediaImportService.instance
-            .listPendingImports();
-        for (final batch in pendingBatches) {
-          for (final photo in batch.photos) {
-            final path = photo.path.trim();
-            if (path.isNotEmpty && !activeMediaPaths.contains(path)) {
-              pendingPaths.add(path);
+        final tierInfo = await MediaImportService.instance.getDeviceMemoryTier();
+        if (!mounted || _disposed) return;
+        PhotoWarmupService.configureImageCacheForTier(tierInfo.tier);
+        _applyTabletImageCacheBudgetIfNeeded();
+      } catch (_) {}
+
+      if (!mounted || _disposed || _isStorageFrozen) return;
+
+      // 2. 静默清理超过 30 天宽限期的回收站到期条目。
+      try {
+        await _libraryStore.purgeExpiredTrashIfNeeded(
+          interactionStore: _interactionStore,
+        );
+      } catch (_) {}
+
+      if (!mounted || _disposed || _isStorageFrozen) return;
+
+      // 3. 延迟孤儿互动对账（合并公开相册、回收站与双人同步引擎照片及别名白名单，防止远端照互动被误清）。
+      try {
+        final validPhotoIds = <String>{
+          ..._libraryStore.collectAllValidPhotoIds(),
+        };
+        for (final record in _coupleSpaceStore.mergeEngine.photos.values) {
+          validPhotoIds.add(record.photoId);
+          validPhotoIds.addAll(record.aliasPhotoIds);
+        }
+        await _interactionStore.reconcileOrphans(validPhotoIds);
+      } catch (_) {}
+
+      if (!mounted || _disposed || _isStorageFrozen) return;
+
+      // 3.5 孤儿离线语音文件清理（合并公开照片留声与时光胶囊伴信语音引用白名单）。
+      try {
+        final referencedVoiceFiles = <String>{
+          ..._interactionStore.allVoiceFileNames,
+          ..._ritualsStore.allCapsuleVoiceFileNames,
+        };
+        await VoiceNoteService.instance.pruneOrphanVoiceFiles(
+          referencedVoiceFiles,
+        );
+      } catch (_) {}
+
+      if (!mounted || _disposed || _isStorageFrozen) return;
+
+      // 4. 7 天宽限期孤儿媒体文件安全 GC（合并时光胶囊附图白名单，防止伴侣寄来的胶囊附图被误删）。
+      try {
+        final activeMediaPaths = <String>{
+          ..._libraryStore.collectAllActiveMediaPaths(),
+          ..._ritualsStore.collectAllReferencedMediaPaths(),
+        };
+        await MediaImportService.instance.purgeOrphanMedia(activeMediaPaths);
+      } catch (_) {}
+
+      if (!mounted || _disposed || _isStorageFrozen) return;
+
+      // 5. 静默检查未认领导入批次（listPendingImports）与临时暂存残余（getPendingImportFiles），
+      // 汇总写入 notifier 供首页轻提示恢复或清理。
+      try {
+        final activeMediaPaths = <String>{
+          ..._libraryStore.collectAllActiveMediaPaths(),
+          ..._ritualsStore.collectAllReferencedMediaPaths(),
+        };
+        final pendingPaths = <String>{};
+        try {
+          final pendingBatches = await MediaImportService.instance
+              .listPendingImports();
+          for (final batch in pendingBatches) {
+            for (final photo in batch.photos) {
+              final path = photo.path.trim();
+              if (path.isNotEmpty && !activeMediaPaths.contains(path)) {
+                pendingPaths.add(path);
+              }
             }
           }
+        } catch (_) {}
+        final stagedFiles = await MediaImportService.instance
+            .getPendingImportFiles();
+        for (final file in stagedFiles) {
+          final path = file.trim();
+          if (path.isNotEmpty) {
+            pendingPaths.add(path);
+          }
+        }
+        if (mounted && !_disposed && pendingPaths.isNotEmpty) {
+          _libraryStore.pendingImportFilesNotifier.value =
+              List<String>.unmodifiable(pendingPaths);
         }
       } catch (_) {}
-      final stagedFiles = await MediaImportService.instance
-          .getPendingImportFiles();
-      for (final file in stagedFiles) {
-        final path = file.trim();
-        if (path.isNotEmpty) {
-          pendingPaths.add(path);
-        }
-      }
-      if (mounted && !_disposed && pendingPaths.isNotEmpty) {
-        _libraryStore.pendingImportFilesNotifier.value =
-            List<String>.unmodifiable(pendingPaths);
-      }
-    } catch (_) {}
 
-    if (!mounted || _disposed || _isStorageFrozen) return;
+      if (!mounted || _disposed || _isStorageFrozen) return;
 
-    // 6. 低优重算旧版色板（paletteVersion < 2）。
-    try {
-      await _libraryStore.upgradeLegacyPalettes();
-    } catch (_) {}
+      // 6. 低优重算旧版色板（paletteVersion < 2）。
+      try {
+        await _libraryStore.upgradeLegacyPalettes();
+      } catch (_) {}
 
-    if (!mounted || _disposed || _isStorageFrozen) return;
+      if (!mounted || _disposed || _isStorageFrozen) return;
 
-    // 7. 空闲期低优调度 100% 离线端侧识图与原生 SQLite WAL/FTS 检索索引（严禁触碰回收站与暗室）。
-    unawaited(
-      OfflineVisionService.instance
-          .scheduleIdleIndexing(_libraryStore, _interactionStore)
-          .catchError((Object _) {}),
-    );
+      // 7. 空闲期低优调度 100% 离线端侧识图与原生 SQLite WAL/FTS 检索索引（严禁触碰回收站与暗室）。
+      unawaited(
+        OfflineVisionService.instance
+            .scheduleIdleIndexing(_libraryStore, _interactionStore)
+            .catchError((Object _) {}),
+      );
 
-    if (!mounted || _disposed || _isStorageFrozen) return;
+      if (!mounted || _disposed || _isStorageFrozen) return;
 
-    // 8. 空闲期低优分批补读历史旧照 EXIF 经纬度（仅限公开活跃相册本地文件，严禁触碰暗室与回收站）。
-    unawaited(_backfillLegacyPhotoGpsOnIdle());
+      // 8. 空闲期低优分批补读历史旧照 EXIF 经纬度（仅限公开活跃相册本地文件，严禁触碰暗室与回收站）。
+      unawaited(_backfillLegacyPhotoGpsOnIdle());
+
+      _maintenanceCompleted = true;
+    } finally {
+      _maintenanceRunning = false;
+    }
   }
 
   Future<void> _backfillLegacyPhotoGpsOnIdle() async {
@@ -404,8 +569,11 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
         final path = photo.assetPath.trim();
         final lower = path.toLowerCase();
         if (path.isEmpty ||
+            lower.startsWith('sync://') ||
             lower.contains('private_vault') ||
-            lower.endsWith('.wyv')) {
+            lower.contains('vault_staging') ||
+            lower.endsWith('.wyv') ||
+            lower.endsWith('.wyvm')) {
           continue;
         }
         if (seen.add(path)) {
@@ -450,8 +618,15 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
   void _releasePrivacyShield() {
     if (!_privacyShieldActive && !_privacyShieldMounted) return;
     if (mounted) {
+      final disableAnim =
+          MediaQuery.maybeDisableAnimationsOf(context) ??
+          PlatformDispatcher.instance.accessibilityFeatures.disableAnimations;
       setState(() {
         _privacyShieldActive = false;
+        if (disableAnim) {
+          // 减少动效模式下 Duration.zero 可能跳过 AnimatedOpacity.onEnd，主动卸载避免毛玻璃遮罩常驻。
+          _privacyShieldMounted = false;
+        }
       });
     }
   }
@@ -463,25 +638,57 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
         // 多任务卡片/控制中心拉起瞬间立即覆膜防窥（暗室未锁定强制覆盖，普通态随开关生效）。
         _activatePrivacyShieldIfNeeded();
       case AppLifecycleState.hidden:
-      case AppLifecycleState.paused:
-      case AppLifecycleState.detached:
-        // 先激活防窥遮罩再通知暗室上锁，确保最近任务缩略图截帧绝不泄露一帧暗室明文。
+        // 过渡隐藏态保持防窥覆膜并刷盘，但等待真正退至后台 paused/detached 再锁暗室以对齐原生 onStop。
         _activatePrivacyShieldIfNeeded();
         _savePendingState();
+      case AppLifecycleState.paused:
+      case AppLifecycleState.detached:
+        // 先激活防窥遮罩再暂停同步传输与暗室上锁，确保最近任务截帧不泄明文且退后台不空耗 LAN/WS。
+        _activatePrivacyShieldIfNeeded();
+        _savePendingState();
+        unawaited(
+          _coupleSpaceStore
+              .pauseTransportForBackground()
+              .catchError((Object _) {}),
+        );
         unawaited(_vaultStore.onAppBackgrounded());
         unawaited(OfflineVisionService.instance.pause());
       case AppLifecycleState.resumed:
         _releasePrivacyShield();
         unawaited(OfflineVisionService.instance.resume());
         unawaited(_consumeInitialLaunchIntent());
+        if (_storesLoaded && !_maintenanceCompleted && !_maintenanceRunning) {
+          _scheduleStartupMaintenance();
+        }
+        if (_storesLoaded && _coupleSpaceStore.isPaired && !_isStorageFrozen) {
+          if (_coupleSpaceStore.activeTransport == null) {
+            unawaited(
+              _coupleSpaceStore
+                  .autoReconnectFromSavedMeta(_syncTransportFactories)
+                  .catchError((Object _) => false),
+            );
+          } else {
+            unawaited(
+              _coupleSpaceStore.syncNow().catchError(
+                (Object _) => const CoupleSyncRunSummary(executed: false),
+              ),
+            );
+          }
+        }
     }
   }
 
   void _savePendingState() {
+    if (_disposed || _isStorageFrozen) return;
     // A failed snapshot stays dirty so a later save can retry it.
     unawaited(_libraryStore.flushChanges().catchError((Object _) {}));
     unawaited(_interactionStore.flush());
     unawaited(_ritualsStore.flushChanges().catchError((Object _) {}));
+    if (_ownsCoupleSpaceStore || _coupleSpaceStore.enableDiskPersistence) {
+      unawaited(
+        _coupleSpaceStore.flushChanges().catchError((Object _) => false),
+      );
+    }
   }
 
   @override
@@ -496,6 +703,11 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     _widgetSyncDebounceTimer = null;
     _libraryStore.removeListener(_onLibraryChangedForWidgetSync);
     WidgetsBinding.instance.removeObserver(this);
+    _coupleLibraryBridge?.dispose();
+    _coupleLibraryBridge = null;
+    if (_ownsCoupleSpaceStore) {
+      _coupleSpaceStore.dispose();
+    }
     _interactionStore.dispose();
     if (_ownsLibraryStore) {
       _libraryStore.dispose();
@@ -593,12 +805,24 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
               libraryStore: _libraryStore,
               interactionStore: _interactionStore,
               ritualsStore: _ritualsStore,
+              coupleSpaceStore: _coupleSpaceStore,
+              coupleLibraryBridge: _coupleLibraryBridge,
+              syncTransportFactories: _syncTransportFactories,
               launchIntentListenable: _pendingLaunchIntent,
               onConsumeLaunchIntent: _clearPendingLaunchIntent,
             ),
             if (shouldShowIntro)
               IntroRitualOverlay(
-                coupleLabel: _libraryStore.coupleLabel,
+                isPaired: _coupleSpaceStore.isPaired,
+                coupleLabel: _libraryStore.displayProfileLabel(
+                  isPaired: _coupleSpaceStore.isPaired,
+                  selfNameOverride: _coupleSpaceStore.isPaired
+                      ? _coupleSpaceStore.space.me?.displayName
+                      : null,
+                  partnerNameOverride: _coupleSpaceStore.isPaired
+                      ? _coupleSpaceStore.space.partner?.displayName
+                      : null,
+                ),
                 theme: AdaptivePhotoTheme.fromGalleryTheme(
                   themeId: _libraryStore.effectiveGalleryTheme(),
                   ambientTintEnabled: false,
@@ -623,7 +847,7 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     return VaultScope(
       notifier: _vaultStore,
       child: AnimatedBuilder(
-        animation: _libraryStore,
+        animation: _libraryStore.themeSelectionNotifier,
         child: homeChild,
         builder: (context, child) {
           final activePack = GalleryThemePack.of(
@@ -632,6 +856,7 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
           return MaterialApp(
             title: '与你同框',
             debugShowCheckedModeBanner: false,
+            themeAnimationDuration: Duration.zero,
             locale: const Locale('zh', 'CN'),
             supportedLocales: const <Locale>[
               Locale('zh', 'CN'),

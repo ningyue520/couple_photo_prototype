@@ -565,7 +565,7 @@ void main() {
 
       await tester.tap(find.byKey(const Key('today_scan_select_all_btn')));
       await _pumpFrames(tester, 150);
-      expect(find.text('导入(1)'), findsOneWidget);
+      expect(find.text('导入 1'), findsOneWidget);
 
       await tester.tap(find.byKey(const Key('today_scan_import_btn')));
       await _pumpFrames(tester, 400);

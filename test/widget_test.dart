@@ -171,11 +171,11 @@ void main() {
       ),
     );
     await pumpFrames(tester, 250);
-    expect(find.text('只属于两个人的光影画册'), findsOneWidget);
+    expect(find.text('珍藏此刻的光影画册'), findsOneWidget);
 
     await tester.tapAt(const Offset(195, 422));
     await pumpFrames(tester, 350);
-    expect(find.text('只属于两个人的光影画册'), findsNothing);
+    expect(find.text('珍藏此刻的光影画册'), findsNothing);
     expect(store1.hasSeenIntro, isTrue);
     await store1.flush();
 
@@ -191,7 +191,7 @@ void main() {
       ),
     );
     await pumpFrames(tester, 300);
-    expect(find.text('只属于两个人的光影画册'), findsNothing);
+    expect(find.text('珍藏此刻的光影画册'), findsNothing);
     expect(
       find.descendant(
         of: find.byKey(const Key('desk_main_frame_stage')),
@@ -296,8 +296,8 @@ void main() {
     await pumpFrames(tester, 350);
     expect(find.byKey(const Key('theme_palette_sheet')), findsNothing);
 
-    // 6. 打开瘦身版 B 轻分段半屏面板，验证中文日期选择器并保存签名
-    await tester.tap(find.textContaining('小满 & 阿泽'));
+    // 6. 打开瘦身版 B 轻分段半屏面板（V11.1 单人未配对态顶栏展示「我的画册」），验证中文日期选择器并保存签名
+    await tester.tap(find.text('我的画册'));
     await pumpFrames(tester, 350);
     expect(find.byKey(const Key('couple_anniversary_sheet')), findsOneWidget);
     expect(find.byKey(const Key('couple_tab_profile')), findsOneWidget);

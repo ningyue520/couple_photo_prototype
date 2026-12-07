@@ -4,7 +4,7 @@ import 'dart:convert';
 import 'dart:io' show Platform;
 import 'dart:isolate';
 
-import 'package:flutter/foundation.dart' show kIsWeb, listEquals;
+import 'package:flutter/foundation.dart' show ValueListenable, kIsWeb, listEquals;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -15,9 +15,10 @@ import '../models/trash_item_model.dart';
 import '../models/vision_cluster_model.dart';
 import '../theme/app_theme.dart';
 import '../theme/gallery_theme_pack.dart';
+import '../utils/couple_label_parser.dart';
 import '../utils/image_providers.dart';
-import '../utils/lunar_calendar.dart';
 import '../utils/offline_pinyin_helper.dart';
+import 'album_crud_helper.dart';
 import 'diagnostic_log_service.dart';
 import 'library_query_selector.dart';
 import 'library_theme_preferences.dart';
@@ -26,6 +27,20 @@ import 'memory_interaction_store.dart';
 import 'photo_palette_extractor.dart';
 
 export '../models/anniversary_item.dart';
+export 'album_crud_helper.dart'
+    show
+        AlbumCrudHelper,
+        AlbumSoftDeleteDiff,
+        LocalLibraryMutationEvent,
+        LocalLibraryMutationKind,
+        LocalLibraryMutationListener,
+        MemoriesCapsuleKind,
+        MemoriesCapsulePayload,
+        PhotoDedupeResult,
+        PhotoMovePlan,
+        SoftDeletePhotoBatchPlan,
+        SyncedAlbumMutation,
+        SyncedAlbumMutationKind;
 export 'library_maintenance_helper.dart'
     show
         LibraryMaintenanceHelper,
@@ -40,36 +55,6 @@ export 'library_query_selector.dart'
         PhotoColorTone,
         PhotoSearchFilter;
 export 'library_theme_preferences.dart' show LibraryThemePreferences;
-
-/// 首页「往年今日 / 相爱里程碑」时光胶囊类型。
-enum MemoriesCapsuleKind { onThisDay, milestone, combined }
-
-/// 首页时光胶囊聚合结果（支持跨多年往年今日、闰年回退、整天数与精确日历周年里程碑）。
-class MemoriesCapsulePayload {
-  const MemoriesCapsulePayload({
-    required this.kind,
-    required this.badgeLabel,
-    required this.title,
-    required this.subtitle,
-    required this.entries,
-    required this.yearsSpanned,
-    required this.isLeapDayFallback,
-    required this.milestoneDays,
-    required this.anniversaryYears,
-    required this.dateKey,
-  });
-
-  final MemoriesCapsuleKind kind;
-  final String badgeLabel;
-  final String title;
-  final String subtitle;
-  final List<LibraryPhotoEntry> entries;
-  final List<int> yearsSpanned;
-  final bool isLeapDayFallback;
-  final int? milestoneDays;
-  final int? anniversaryYears;
-  final String dateKey;
-}
 
 /// 暗室批量原子移出至公开图库的单条恢复描述（含目标相册与可选专属 BGM）。
 class VaultRestorePhotoEntry {
@@ -184,6 +169,7 @@ class AlbumLibraryStore extends ChangeNotifier {
       ValueNotifier<String?>(null);
   final ValueNotifier<List<String>> pendingImportFilesNotifier =
       ValueNotifier<List<String>>(const <String>[]);
+  final ValueNotifier<int> _themeSelectionNotifier = ValueNotifier<int>(0);
   final Map<String, int> _pendingFileDeletions = <String, int>{};
   final Map<String, ({String path, bool isLocal, int version})>
   _pendingInteractionCleanups =
@@ -259,6 +245,115 @@ class AlbumLibraryStore extends ChangeNotifier {
   final Set<String> _recentlyAddedPhotoIds = <String>{};
   String? _recentlyAddedAlbumId;
   final List<VoidCallback> _snapshotSyncListeners = <VoidCallback>[];
+  LocalLibraryMutationListener? onLocalLibraryMutation;
+  final List<LocalLibraryMutationListener> _localMutationListeners =
+      <LocalLibraryMutationListener>[];
+
+  /// 暗室迁入落盘提交后回调，通知同步桥接层将已入暗室照片与双人同步隔离（不破坏 `LocalLibraryMutationKind` 枚举）。
+  void Function(List<String> photoIds)? onPhotosTransferredToVault;
+  final List<void Function(List<String> photoIds)> _vaultTransferListeners =
+      <void Function(List<String> photoIds)>[];
+  bool _suppressLocalMutationNotifications = false;
+
+  bool get _hasLocalMutationListeners =>
+      !_disposed &&
+      !_storageFrozen &&
+      !_suppressLocalMutationNotifications &&
+      (onLocalLibraryMutation != null || _localMutationListeners.isNotEmpty);
+
+  /// 注册本地图库变更观察者（供 `CoupleLibraryBridge` 按需桥接，单人未注册态零开销）。
+  void addLocalMutationListener(LocalLibraryMutationListener listener) {
+    if (!_localMutationListeners.contains(listener)) {
+      _localMutationListeners.add(listener);
+    }
+  }
+
+  /// 移除通过 [addLocalMutationListener] 注册的监听器。
+  void removeLocalMutationListener(LocalLibraryMutationListener listener) {
+    _localMutationListeners.remove(listener);
+  }
+
+  /// 注册暗室迁入隔离观察者（支持多观察者安全挂接，互不覆盖）。
+  void addPhotosTransferredToVaultListener(
+    void Function(List<String> photoIds) listener,
+  ) {
+    if (!_vaultTransferListeners.contains(listener)) {
+      _vaultTransferListeners.add(listener);
+    }
+  }
+
+  /// 移除通过 [addPhotosTransferredToVaultListener] 注册的监听器。
+  void removePhotosTransferredToVaultListener(
+    void Function(List<String> photoIds) listener,
+  ) {
+    _vaultTransferListeners.remove(listener);
+  }
+
+  void _emitLocalMutation(LocalLibraryMutationEvent event) {
+    if (!_hasLocalMutationListeners) return;
+    final direct = onLocalLibraryMutation;
+    if (direct != null) {
+      try {
+        direct(event);
+      } catch (_) {
+        DiagnosticLogService.instance.record(
+          module: 'library_store',
+          action: 'emit_local_mutation',
+          code: 'listener_error',
+        );
+      }
+    }
+    if (_localMutationListeners.isNotEmpty) {
+      final listeners = List<LocalLibraryMutationListener>.of(
+        _localMutationListeners,
+      );
+      for (final listener in listeners) {
+        try {
+          listener(event);
+        } catch (_) {
+          DiagnosticLogService.instance.record(
+            module: 'library_store',
+            action: 'emit_local_mutation',
+            code: 'listener_error',
+          );
+        }
+      }
+    }
+  }
+
+  void _emitPhotosTransferredToVault(List<String> photoIds) {
+    if (_disposed || _storageFrozen || photoIds.isEmpty) return;
+    final direct = onPhotosTransferredToVault;
+    if (direct == null && _vaultTransferListeners.isEmpty) return;
+    final safeIds = List<String>.unmodifiable(photoIds);
+    if (direct != null) {
+      try {
+        direct(safeIds);
+      } catch (_) {
+        DiagnosticLogService.instance.record(
+          module: 'library_store',
+          action: 'vault_transfer_listener',
+          code: 'listener_error',
+        );
+      }
+    }
+    if (_vaultTransferListeners.isNotEmpty) {
+      final listeners = List<void Function(List<String>)>.of(
+        _vaultTransferListeners,
+      );
+      for (final listener in listeners) {
+        try {
+          listener(safeIds);
+        } catch (_) {
+          DiagnosticLogService.instance.record(
+            module: 'library_store',
+            action: 'vault_transfer_listener',
+            code: 'listener_error',
+          );
+        }
+      }
+    }
+  }
 
   /// 注册图库/外观变动监听器（用于同步脱敏桌面小组件快照与离线提醒调度）。
   void addSnapshotSyncListener(VoidCallback listener) {
@@ -349,6 +444,7 @@ class AlbumLibraryStore extends ChangeNotifier {
   bool get hasUnheldPendingFileDeletions => _hasUnheldPendingFileDeletions;
   int get preferencesRevision => _preferencesRevision;
   int get libraryRevision => _libraryRevision;
+  ValueListenable<int> get themeSelectionNotifier => _themeSelectionNotifier;
 
   Set<String> _collectHeldVaultDeletionPaths() {
     if (_heldVaultDeletions.isEmpty) return const <String>{};
@@ -461,7 +557,9 @@ class AlbumLibraryStore extends ChangeNotifier {
       final start = _parseDate(_anniversaryDate);
       if (start != null) {
         final targetDay =
-            (!_isLeapYear(today.year) && start.month == 2 && start.day == 29)
+            (!AlbumCrudHelper.isLeapYear(today.year) &&
+                start.month == 2 &&
+                start.day == 29)
             ? 28
             : start.day;
         if (today.year >= start.year &&
@@ -548,6 +646,17 @@ class AlbumLibraryStore extends ChangeNotifier {
     }
   }
 
+  /// 仅通知主题/氛围/昼夜策略变更：递增 `preferencesRevision` 与 `themeSelectionNotifier`，
+  /// 绝不递增 `libraryRevision` 或使图库查询缓存失效，供顶层主题壳精准刷新。
+  void _notifyThemeSelectionChanged() {
+    _preferencesRevision++;
+    if (!_disposed) {
+      _themeSelectionNotifier.value = _themeSelectionNotifier.value + 1;
+      super.notifyListeners();
+      _notifySnapshotSyncListeners();
+    }
+  }
+
   /// 通知图库内容（相册、照片、回收站、分类等）发生变更，使查询缓存失效并递增版本号。
   void _notifyLibraryDataChanged() {
     _libraryRevision++;
@@ -563,358 +672,49 @@ class AlbumLibraryStore extends ChangeNotifier {
     return civilDayCount(_anniversaryDate, DateTime.now());
   }
 
-  static int? civilDayCount(String date, DateTime now) {
-    final parsed = _parseDate(date);
-    if (parsed == null) return null;
-    final today = DateTime.utc(now.year, now.month, now.day);
-    final diff = today.difference(parsed).inDays;
-    if (diff < 0) return null;
-    return diff + 1;
-  }
+  static int? civilDayCount(String date, DateTime now) =>
+      AlbumCrudHelper.civilDayCount(date, now);
 
   /// 计算距离下一个百天或周年纪念日的友好摘要。
   String? get nextMilestoneSummary => nextMilestoneSummaryOn(DateTime.now());
 
-  String? nextMilestoneSummaryOn(DateTime now) {
-    final days = civilDayCount(_anniversaryDate, now);
-    final start = _parseDate(_anniversaryDate);
-    if (days == null || start == null) return null;
-    final today = DateTime.utc(now.year, now.month, now.day);
+  String? nextMilestoneSummaryOn(DateTime now) =>
+      AlbumCrudHelper.nextMilestoneSummaryOn(_anniversaryDate, now);
 
-    final nextHundred = ((days ~/ 100) + 1) * 100;
-    final hundredLeft = nextHundred - days;
-
-    int nextYearNum = today.year - start.year;
-    if (nextYearNum < 1) nextYearNum = 1;
-    DateTime anniversary(int year) {
-      final lastDay = DateTime.utc(year, start.month + 1, 0).day;
-      return DateTime.utc(year, start.month, start.day.clamp(1, lastDay));
-    }
-
-    DateTime nextAnniv = anniversary(start.year + nextYearNum);
-    if (!nextAnniv.isAfter(today)) {
-      nextYearNum += 1;
-      nextAnniv = anniversary(start.year + nextYearNum);
-    }
-    final annivLeft = nextAnniv.difference(today).inDays;
-
-    if (annivLeft <= hundredLeft) {
-      return '距 $nextYearNum 周年还有 $annivLeft 天';
-    }
-    return '距 $nextHundred 天还有 $hundredLeft 天';
-  }
-
-  static DateTime? _parseDate(String raw) {
-    final trimmed = raw.trim();
-    if (trimmed.isEmpty) return null;
-    final parts = trimmed.split(RegExp(r'[./-]'));
-    if (parts.length != 3) return null;
-    final y = int.tryParse(parts[0]);
-    final m = int.tryParse(parts[1]);
-    final d = int.tryParse(parts[2]);
-    if (y == null || y < 1 || y > 9999 || m == null || d == null) return null;
-    if (m < 1 || m > 12 || d < 1 || d > 31) return null;
-    final dt = DateTime.utc(y, m, d);
-    if (dt.year != y || dt.month != m || dt.day != d) return null;
-    return dt;
-  }
+  static DateTime? _parseDate(String raw) => AlbumCrudHelper.parseDate(raw);
 
   /// 校验并格式化纪念日日期为 `YYYY.MM.DD`；非法日期（如 `2023.02.29`）返回 `null`。
-  static String? normalizeAnniversaryDate(String raw) {
-    final parsed = _parseDate(raw);
-    if (parsed == null) return null;
-    final y = parsed.year.toString().padLeft(4, '0');
-    final m = parsed.month.toString().padLeft(2, '0');
-    final d = parsed.day.toString().padLeft(2, '0');
-    return '$y.$m.$d';
-  }
+  static String? normalizeAnniversaryDate(String raw) =>
+      AlbumCrudHelper.normalizeAnniversaryDate(raw);
 
   /// 计算主纪念日对应的公历日期串（公历直接返回原串，农历自动换算为对应公历串以兼容相伴天数统计）。
-  static String _resolvePrimarySolarDateString(AnniversaryItem item) {
-    if (item.isSolar) return item.date;
-    final lunar = item.parsedLunarDate;
-    if (lunar == null) return '';
-    final solar = LunarCalendar.lunarToSolar(
-      lunar.year,
-      lunar.month,
-      lunar.day,
-      isLeapMonth: lunar.isLeapMonth,
-    );
-    if (solar == null) return '';
-    return '${solar.year.toString().padLeft(4, '0')}.'
-        '${solar.month.toString().padLeft(2, '0')}.'
-        '${solar.day.toString().padLeft(2, '0')}';
-  }
-
-  ResolvedAnniversary? _resolveSingleAnniversary(
-    AnniversaryItem item,
-    DateTime today,
-    DateTime todayUtc,
-  ) {
-    if (item.isLunar) {
-      return _resolveSingleLunarAnniversary(item, today, todayUtc);
-    }
-    final originUtc = _parseDate(item.date);
-    if (originUtc == null) return null;
-
-    final elapsedDiff = todayUtc.difference(originUtc).inDays;
-    final int? elapsedDays = elapsedDiff >= 0 ? elapsedDiff + 1 : null;
-
-    DateTime nextOccurrence;
-    int daysUntil;
-    int? anniversaryNumber;
-
-    if (item.repeatYearly) {
-      if (originUtc.isAfter(todayUtc)) {
-        // 未来年份的每年循环纪念日以起始日为下界，严禁时空倒流提前 1 年触发
-        nextOccurrence = DateTime(
-          originUtc.year,
-          originUtc.month,
-          originUtc.day,
-        );
-        daysUntil = originUtc.difference(todayUtc).inDays;
-        anniversaryNumber = null;
-      } else {
-        DateTime occurrenceForYear(int year) {
-          final lastDay = DateTime.utc(year, originUtc.month + 1, 0).day;
-          return DateTime(year, originUtc.month, originUtc.day.clamp(1, lastDay));
-        }
-
-        var candidate = occurrenceForYear(today.year);
-        var candidateUtc = DateTime.utc(
-          candidate.year,
-          candidate.month,
-          candidate.day,
-        );
-        if (candidateUtc.isBefore(todayUtc)) {
-          candidate = occurrenceForYear(today.year + 1);
-          candidateUtc = DateTime.utc(
-            candidate.year,
-            candidate.month,
-            candidate.day,
-          );
-        }
-        nextOccurrence = candidate;
-        daysUntil = candidateUtc.difference(todayUtc).inDays;
-        anniversaryNumber = nextOccurrence.year > originUtc.year
-            ? (nextOccurrence.year - originUtc.year)
-            : null;
-      }
-    } else {
-      nextOccurrence = DateTime(
-        originUtc.year,
-        originUtc.month,
-        originUtc.day,
-      );
-      daysUntil = originUtc.difference(todayUtc).inDays;
-      anniversaryNumber = null;
-    }
-
-    return ResolvedAnniversary(
-      item: item,
-      nextOccurrence: nextOccurrence,
-      daysUntil: daysUntil,
-      anniversaryNumber: anniversaryNumber,
-      elapsedDays: elapsedDays,
-    );
-  }
-
-  ResolvedAnniversary? _resolveSingleLunarAnniversary(
-    AnniversaryItem item,
-    DateTime today,
-    DateTime todayUtc,
-  ) {
-    final originLunar = item.parsedLunarDate;
-    if (originLunar == null) return null;
-    final originSolar = LunarCalendar.lunarToSolar(
-      originLunar.year,
-      originLunar.month,
-      originLunar.day,
-      isLeapMonth: originLunar.isLeapMonth,
-    );
-    if (originSolar == null) return null;
-
-    final originUtc = DateTime.utc(
-      originSolar.year,
-      originSolar.month,
-      originSolar.day,
-    );
-    final elapsedDiff = todayUtc.difference(originUtc).inDays;
-    final int? elapsedDays = elapsedDiff >= 0 ? elapsedDiff + 1 : null;
-
-    if (!item.repeatYearly || originUtc.isAfter(todayUtc)) {
-      return ResolvedAnniversary(
-        item: item,
-        nextOccurrence: originSolar,
-        daysUntil: originUtc.difference(todayUtc).inDays,
-        anniversaryNumber: null,
-        elapsedDays: elapsedDays,
-        effectiveLunarDate: originLunar,
-      );
-    }
-
-    final todayLunar = LunarCalendar.solarToLunar(today);
-    if (todayLunar == null) return null;
-
-    ResolvedLunarOccurrence? chosen;
-    for (var yearOffset = 0; yearOffset <= 2; yearOffset++) {
-      final candidateYear = todayLunar.year + yearOffset;
-      final resolved = LunarCalendar.resolveOccurrenceInLunarYear(
-        lunarYear: candidateYear,
-        targetMonth: originLunar.month,
-        targetDay: originLunar.day,
-        targetIsLeapMonth: originLunar.isLeapMonth,
-      );
-      if (resolved == null) continue;
-      final candidateUtc = DateTime.utc(
-        resolved.solarDate.year,
-        resolved.solarDate.month,
-        resolved.solarDate.day,
-      );
-      if (!candidateUtc.isBefore(todayUtc)) {
-        chosen = resolved;
-        break;
-      }
-    }
-    if (chosen == null) return null;
-
-    final nextUtc = DateTime.utc(
-      chosen.solarDate.year,
-      chosen.solarDate.month,
-      chosen.solarDate.day,
-    );
-    final years = chosen.actualLunarDate.year > originLunar.year
-        ? (chosen.actualLunarDate.year - originLunar.year)
-        : null;
-
-    return ResolvedAnniversary(
-      item: item,
-      nextOccurrence: chosen.solarDate,
-      daysUntil: nextUtc.difference(todayUtc).inDays,
-      anniversaryNumber: years,
-      elapsedDays: elapsedDays,
-      isLeapMonthFallback: chosen.isLeapMonthFallback,
-      isLunarDayClamped: chosen.isDayClamped,
-      effectiveLunarDate: chosen.actualLunarDate,
-    );
-  }
+  static String _resolvePrimarySolarDateString(AnniversaryItem item) =>
+      AlbumCrudHelper.resolvePrimarySolarDateString(item);
 
   /// 查询指定公历年月内落在每一天的公/农历纪念日（供「拾光」手账月历高亮使用）。
   Map<int, List<ResolvedAnniversary>> resolveAnniversariesInMonth(
     int year,
     int month,
-  ) {
-    if (_anniversaries.isEmpty || month < 1 || month > 12) {
-      return const <int, List<ResolvedAnniversary>>{};
-    }
-    final daysInMonth = DateTime(year, month + 1, 0).day;
-    final byDay = <int, List<ResolvedAnniversary>>{};
-    for (var day = 1; day <= daysInMonth; day++) {
-      final probe = DateTime(year, month, day);
-      final probeUtc = DateTime.utc(year, month, day);
-      for (final item in _anniversaries) {
-        final resolved = _resolveSingleAnniversary(item, probe, probeUtc);
-        if (resolved != null && resolved.daysUntil == 0) {
-          byDay.putIfAbsent(day, () => <ResolvedAnniversary>[]).add(resolved);
-        }
-      }
-    }
-    return byDay;
-  }
+  ) => AlbumCrudHelper.resolveAnniversariesInMonth(_anniversaries, year, month);
 
-  static int _compareResolvedAnniversary(
-    ResolvedAnniversary a,
-    int aIndex,
-    ResolvedAnniversary b,
-    int bIndex,
-  ) {
-    final aUpcoming = a.daysUntil >= 0;
-    final bUpcoming = b.daysUntil >= 0;
-    if (aUpcoming != bUpcoming) {
-      return aUpcoming ? -1 : 1;
-    }
-    final daysCmp = aUpcoming
-        ? a.daysUntil.compareTo(b.daysUntil)
-        : b.daysUntil.compareTo(a.daysUntil);
-    if (daysCmp != 0) return daysCmp;
-    if (a.item.isPrimary != b.item.isPrimary) {
-      return a.item.isPrimary ? -1 : 1;
-    }
-    return aIndex.compareTo(bIndex);
-  }
-
-  /// 按「离 `now` 最近」规则计算并排序全部纪念日：
-  /// 1. 未到期（`daysUntil >= 0`）永远排在已过期（`daysUntil < 0`）之前；
-  /// 2. 未到期按 `daysUntil` 升序（`0` = 今天最优先），同天并列优先 `isPrimary`，再保序；
-  /// 3. 已过期按 `daysUntil` 降序（刚过 1 天排在刚过 30 天前面），同天并列优先 `isPrimary`，再保序。
-  List<ResolvedAnniversary> resolveAnniversariesOn(DateTime now) {
-    if (_anniversaries.isEmpty) return const <ResolvedAnniversary>[];
-    final today = DateTime(now.year, now.month, now.day);
-    final todayUtc = DateTime.utc(today.year, today.month, today.day);
-
-    final scored = <({ResolvedAnniversary resolved, int originalIndex})>[];
-    for (var i = 0; i < _anniversaries.length; i++) {
-      final resolved = _resolveSingleAnniversary(
-        _anniversaries[i],
-        today,
-        todayUtc,
-      );
-      if (resolved != null) {
-        scored.add((resolved: resolved, originalIndex: i));
-      }
-    }
-
-    scored.sort(
-      (a, b) => _compareResolvedAnniversary(
-        a.resolved,
-        a.originalIndex,
-        b.resolved,
-        b.originalIndex,
-      ),
-    );
-
-    return List<ResolvedAnniversary>.unmodifiable(
-      scored.map((e) => e.resolved),
-    );
-  }
+  /// 按「离 `now` 最近」规则计算并排序全部纪念日。
+  List<ResolvedAnniversary> resolveAnniversariesOn(DateTime now) =>
+      AlbumCrudHelper.resolveAnniversariesOn(_anniversaries, now);
 
   /// O(K) 单遍扫描返回相对于 `now` 最近的一条纪念日；若无纪念日则返回 `null`。
-  ResolvedAnniversary? resolveNearestAnniversaryOn(DateTime now) {
-    if (_anniversaries.isEmpty) return null;
-    final today = DateTime(now.year, now.month, now.day);
-    final todayUtc = DateTime.utc(today.year, today.month, today.day);
-
-    ResolvedAnniversary? best;
-    var bestIndex = -1;
-    for (var i = 0; i < _anniversaries.length; i++) {
-      final resolved = _resolveSingleAnniversary(
-        _anniversaries[i],
-        today,
-        todayUtc,
-      );
-      if (resolved == null) continue;
-      if (best == null ||
-          _compareResolvedAnniversary(resolved, i, best, bestIndex) < 0) {
-        best = resolved;
-        bestIndex = i;
-      }
-    }
-    return best;
-  }
+  ResolvedAnniversary? resolveNearestAnniversaryOn(DateTime now) =>
+      AlbumCrudHelper.resolveNearestAnniversaryOn(_anniversaries, now);
 
   List<String> get categories => List<String>.unmodifiable(_categories);
+
+  /// 统计各分类下的相册数与照片数（委托纯逻辑 [AlbumCrudHelper.computeCategoryStats]）。
+  Map<String, ({int albumCount, int photoCount})> categoryStats() =>
+      AlbumCrudHelper.computeCategoryStats(albums, _categories);
 
   List<AlbumModel> get albums {
     final cached = _sortedAlbumsCache;
     if (cached != null) return cached;
-    final sorted = List<AlbumModel>.from(_albums);
-    sorted.sort((a, b) {
-      if (a.isPinned != b.isPinned) {
-        return a.isPinned ? -1 : 1;
-      }
-      return b.createdAtMs.compareTo(a.createdAtMs);
-    });
-    return _sortedAlbumsCache = List<AlbumModel>.unmodifiable(sorted);
+    return _sortedAlbumsCache = AlbumCrudHelper.sortAlbums(_albums);
   }
 
   bool isRecentlyAddedPhoto(String photoId) =>
@@ -1466,6 +1266,7 @@ class AlbumLibraryStore extends ChangeNotifier {
       _scheduleWrite();
     }
     if (!_disposed) {
+      _themeSelectionNotifier.value = _themeSelectionNotifier.value + 1;
       super.notifyListeners();
       unawaited(_hydratePalettes());
       if (_pendingFileDeletions.isNotEmpty ||
@@ -2343,11 +2144,13 @@ class AlbumLibraryStore extends ChangeNotifier {
     return ids;
   }
 
-  /// 收集当前全部有效本地私有媒体路径（含公开相册与 30 天回收站的主图、实况视频与专属 BGM）。
+  /// 收集当前全部有效本地私有媒体路径（含公开相册与 30 天回收站的主图、实况视频与专属 BGM；排除虚拟 `sync://` URI）。
   Set<String> collectAllActiveMediaPaths() {
     final paths = <String>{};
     for (final path in (_mediaPathCache ??= _buildMediaPathCache())) {
-      if (path.isNotEmpty && !path.startsWith('assets/')) {
+      if (path.isNotEmpty &&
+          !path.startsWith('assets/') &&
+          !path.startsWith('sync://')) {
         paths.add(path);
       }
     }
@@ -2433,88 +2236,15 @@ class AlbumLibraryStore extends ChangeNotifier {
   }
 
   /// 将 `yyyy.MM.dd` 与 `HH:mm` 合成毫秒级本地拍摄时间戳；日期无效时返回 null。
-  static int? composeTakenAtMs(String dateLabel, String timeLabel) {
-    final date = _parseDate(dateLabel);
-    if (date == null) return null;
-    var hour = 0;
-    var minute = 0;
-    final parts = timeLabel.trim().split(':');
-    if (parts.length == 2) {
-      final h = int.tryParse(parts[0]);
-      final m = int.tryParse(parts[1]);
-      if (h != null && h >= 0 && h <= 23 && m != null && m >= 0 && m <= 59) {
-        hour = h;
-        minute = m;
-      }
-    }
-    return DateTime(date.year, date.month, date.day, hour, minute)
-        .millisecondsSinceEpoch;
-  }
+  static int? composeTakenAtMs(String dateLabel, String timeLabel) =>
+      AlbumCrudHelper.composeTakenAtMs(dateLabel, timeLabel);
 
-  int _sortTimestampFor(PhotoItem photo) {
-    if (photo.effectiveTakenAtMs > 0) return photo.effectiveTakenAtMs;
-    return composeTakenAtMs(photo.dateLabel, photo.timeLabel) ?? 0;
-  }
-
-  List<LibraryPhotoEntry> _buildOrderedPhotoEntries() {
-    final list = <LibraryPhotoEntry>[];
-    for (final album in albums) {
-      for (final photo in album.photos) {
-        list.add(LibraryPhotoEntry(album: album, photo: photo));
-      }
-    }
-    list.sort((a, b) {
-      final tsCmp = _sortTimestampFor(b.photo).compareTo(_sortTimestampFor(a.photo));
-      if (tsCmp != 0) return tsCmp;
-      final dateCmp = b.photo.dateLabel.compareTo(a.photo.dateLabel);
-      if (dateCmp != 0) return dateCmp;
-      return b.photo.timeLabel.compareTo(a.photo.timeLabel);
-    });
-    return List<LibraryPhotoEntry>.unmodifiable(list);
-  }
+  List<LibraryPhotoEntry> _buildOrderedPhotoEntries() =>
+      AlbumCrudHelper.buildOrderedPhotoEntries(albums);
 
   List<({String dateLabel, List<LibraryPhotoEntry> entries})>
-  groupedAllPhotosByDate() {
-    final entries = allPhotoEntries();
-    final map = <String, List<LibraryPhotoEntry>>{};
-    for (final entry in entries) {
-      map
-          .putIfAbsent(entry.photo.dateLabel, () => <LibraryPhotoEntry>[])
-          .add(entry);
-    }
-    return map.entries
-        .map((e) => (dateLabel: e.key, entries: e.value))
-        .toList(growable: false);
-  }
-
-  static const Set<String> _trustedTakenTimeSources = <String>{
-    'exif',
-    'media_store',
-    'manual',
-  };
-  static const Set<int> _fixedMilestoneDays = <int>{100, 200, 520, 1000, 1314};
-
-  static bool _isLeapYear(int year) =>
-      (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
-
-  static ({int year, int month, int day})? _resolveTrustedPhotoDate(
-    PhotoItem photo,
-  ) {
-    final source = photo.takenTimeSource?.trim();
-    if (source == null || !_trustedTakenTimeSources.contains(source)) {
-      return null;
-    }
-    final parsed = _parseDate(photo.dateLabel);
-    if (parsed != null) {
-      return (year: parsed.year, month: parsed.month, day: parsed.day);
-    }
-    final takenAtMs = photo.takenAtMs;
-    if (takenAtMs != null && takenAtMs > 0) {
-      final local = DateTime.fromMillisecondsSinceEpoch(takenAtMs);
-      return (year: local.year, month: local.month, day: local.day);
-    }
-    return null;
-  }
+  groupedAllPhotosByDate() =>
+      AlbumCrudHelper.groupEntriesByDate(allPhotoEntries());
 
   /// 聚合当日「往年今日 + 相爱里程碑」时光胶囊（严格过滤未知拍摄时间，支持平年 2/28 承接 2/29 与精确日历周年）。
   MemoriesCapsulePayload? resolveTodayCapsule({
@@ -2544,7 +2274,9 @@ class AlbumLibraryStore extends ChangeNotifier {
       return _capsuleInteractiveCache;
     }
 
-    final payload = _computeTodayCapsule(
+    final payload = AlbumCrudHelper.computeTodayCapsule(
+      orderedEntries: orderedPhotoEntries,
+      anniversaryDate: _anniversaryDate,
       today: today,
       dateKey: dateKey,
       heartCountFor: heartCountFor,
@@ -2565,171 +2297,6 @@ class AlbumLibraryStore extends ChangeNotifier {
       _hasCapsuleInteractiveCache = true;
     }
     return payload;
-  }
-
-  MemoriesCapsulePayload? _computeTodayCapsule({
-    required DateTime today,
-    required String dateKey,
-    int Function(PhotoItem photo)? heartCountFor,
-    int Function(PhotoItem photo)? whisperCountFor,
-  }) {
-    final entries = orderedPhotoEntries;
-    final isCommonFeb28 =
-        !_isLeapYear(today.year) && today.month == 2 && today.day == 28;
-
-    final matchedWithYear = <({int year, LibraryPhotoEntry entry})>[];
-    final yearsSet = <int>{};
-    var isLeapDayFallback = false;
-
-    for (final entry in entries) {
-      final date = _resolveTrustedPhotoDate(entry.photo);
-      if (date == null || date.year >= today.year) continue;
-      final isExactMatch = date.month == today.month && date.day == today.day;
-      final isLeapFallbackMatch =
-          isCommonFeb28 && date.month == 2 && date.day == 29;
-      if (!isExactMatch && !isLeapFallbackMatch) continue;
-      if (isLeapFallbackMatch) {
-        isLeapDayFallback = true;
-      }
-      yearsSet.add(date.year);
-      matchedWithYear.add((year: date.year, entry: entry));
-    }
-
-    matchedWithYear.sort((a, b) {
-      final yearCmp = b.year.compareTo(a.year);
-      if (yearCmp != 0) return yearCmp;
-      return _sortTimestampFor(b.entry.photo)
-          .compareTo(_sortTimestampFor(a.entry.photo));
-    });
-    final onThisDayEntries = List<LibraryPhotoEntry>.unmodifiable(
-      matchedWithYear.map((item) => item.entry),
-    );
-    final yearsSpanned = List<int>.unmodifiable(
-      yearsSet.toList()..sort((a, b) => b.compareTo(a)),
-    );
-
-    int? milestoneDays;
-    int? anniversaryYears;
-    final start = _parseDate(_anniversaryDate);
-    if (start != null) {
-      final days = civilDayCount(_anniversaryDate, today);
-      if (days != null &&
-          (_fixedMilestoneDays.contains(days) ||
-              (days >= 2000 && days % 1000 == 0))) {
-        milestoneDays = days;
-      }
-      if (today.year > start.year) {
-        final anniversaryDay =
-            (!_isLeapYear(today.year) && start.month == 2 && start.day == 29)
-            ? 28
-            : start.day;
-        if (today.month == start.month && today.day == anniversaryDay) {
-          anniversaryYears = today.year - start.year;
-        }
-      }
-    }
-
-    final hasOnThisDay = onThisDayEntries.isNotEmpty;
-    final hasMilestone = milestoneDays != null || anniversaryYears != null;
-    if (!hasOnThisDay && !hasMilestone) return null;
-
-    String buildMilestoneBadge() {
-      if (anniversaryYears != null && milestoneDays != null) {
-        return '相爱 $anniversaryYears 周年 · 相伴 $milestoneDays 天';
-      }
-      if (anniversaryYears != null) {
-        return '相爱 $anniversaryYears 周年';
-      }
-      return '相伴 $milestoneDays 天';
-    }
-
-    String buildMilestoneTitle() {
-      if (anniversaryYears != null) {
-        return '相爱 $anniversaryYears 周年纪念';
-      }
-      return '相伴 $milestoneDays 天纪念';
-    }
-
-    String buildOnThisDaySummary() {
-      final count = onThisDayEntries.length;
-      final base = yearsSpanned.length > 1
-          ? '跨越 ${yearsSpanned.length} 年 · $count 帧回忆'
-          : '${today.year - yearsSpanned.first} 年前的今天 · $count 帧回忆';
-      return isLeapDayFallback ? '$base · 2.29 · 闰年记忆' : base;
-    }
-
-    if (hasOnThisDay && hasMilestone) {
-      final milestoneBadge = buildMilestoneBadge();
-      return MemoriesCapsulePayload(
-        kind: MemoriesCapsuleKind.combined,
-        badgeLabel: '$milestoneBadge · 往年今日',
-        title: buildMilestoneTitle(),
-        subtitle: buildOnThisDaySummary(),
-        entries: onThisDayEntries,
-        yearsSpanned: yearsSpanned,
-        isLeapDayFallback: isLeapDayFallback,
-        milestoneDays: milestoneDays,
-        anniversaryYears: anniversaryYears,
-        dateKey: dateKey,
-      );
-    }
-
-    if (hasOnThisDay) {
-      final title = isLeapDayFallback
-          ? '2.29 · 闰年记忆'
-          : (yearsSpanned.length > 1
-                ? '跨越 ${yearsSpanned.length} 年的今天'
-                : '${today.year - yearsSpanned.first} 年前的今天');
-      return MemoriesCapsulePayload(
-        kind: MemoriesCapsuleKind.onThisDay,
-        badgeLabel: '往年今日',
-        title: title,
-        subtitle: buildOnThisDaySummary(),
-        entries: onThisDayEntries,
-        yearsSpanned: yearsSpanned,
-        isLeapDayFallback: isLeapDayFallback,
-        milestoneDays: null,
-        anniversaryYears: null,
-        dateKey: dateKey,
-      );
-    }
-
-    int scoreHearts(PhotoItem photo) =>
-        heartCountFor?.call(photo) ?? photo.initialHearts;
-
-    int scoreWhispers(PhotoItem photo) =>
-        whisperCountFor?.call(photo) ?? photo.presetWhispers.length;
-
-    final ranked = List<LibraryPhotoEntry>.of(entries)
-      ..sort((a, b) {
-        final hasWhisperA = scoreWhispers(a.photo) > 0 ? 1 : 0;
-        final hasWhisperB = scoreWhispers(b.photo) > 0 ? 1 : 0;
-        if (hasWhisperA != hasWhisperB) {
-          return hasWhisperB.compareTo(hasWhisperA);
-        }
-        final heartsCmp = scoreHearts(b.photo).compareTo(scoreHearts(a.photo));
-        if (heartsCmp != 0) return heartsCmp;
-        final whispersCmp = scoreWhispers(
-          b.photo,
-        ).compareTo(scoreWhispers(a.photo));
-        if (whispersCmp != 0) return whispersCmp;
-        return _sortTimestampFor(b.photo).compareTo(_sortTimestampFor(a.photo));
-      });
-    final selected = List<LibraryPhotoEntry>.unmodifiable(ranked.take(16));
-    return MemoriesCapsulePayload(
-      kind: MemoriesCapsuleKind.milestone,
-      badgeLabel: buildMilestoneBadge(),
-      title: buildMilestoneTitle(),
-      subtitle: selected.isEmpty
-          ? '今天是属于你们的特别纪念日'
-          : '为你精选 ${selected.length} 帧高光回忆',
-      entries: selected,
-      yearsSpanned: const <int>[],
-      isLeapDayFallback: false,
-      milestoneDays: milestoneDays,
-      anniversaryYears: anniversaryYears,
-      dateKey: dateKey,
-    );
   }
 
   bool isCapsuleDismissedOn(DateTime now) =>
@@ -2791,37 +2358,37 @@ class AlbumLibraryStore extends ChangeNotifier {
     if (_lastPlatformIsDark == isDark) return;
     _lastPlatformIsDark = isDark;
     if (notify && _prefs.themeScheduleMode == ThemeScheduleMode.system) {
-      _notifyPreferencesChanged();
+      _notifyThemeSelectionChanged();
     }
   }
 
-  /// 昼夜随光定时边界到达时调用：递增 `_preferencesRevision` 并通知全部监听页面同步切换主题。
+  /// 昼夜随光定时边界到达时调用：递增 `_preferencesRevision` 与 `themeSelectionNotifier` 并通知全部监听页面同步切换主题。
   void notifyThemeScheduleBoundaryChanged() {
-    _notifyPreferencesChanged();
+    _notifyThemeSelectionChanged();
   }
 
   void setThemeScheduleMode(ThemeScheduleMode mode) {
     final next = _prefs.withThemeScheduleMode(mode);
     if (identical(next, _prefs)) return;
     _prefs = next;
-    _notifyPreferencesChanged();
-    _scheduleWrite();
+    _notifyThemeSelectionChanged();
+    _scheduleWrite(delay: const Duration(milliseconds: 650));
   }
 
   void setDayThemeId(GalleryThemeId id) {
     final next = _prefs.withDayThemeId(id);
     if (identical(next, _prefs)) return;
     _prefs = next;
-    _notifyPreferencesChanged();
-    _scheduleWrite();
+    _notifyThemeSelectionChanged();
+    _scheduleWrite(delay: const Duration(milliseconds: 650));
   }
 
   void setNightThemeId(GalleryThemeId id) {
     final next = _prefs.withNightThemeId(id);
     if (identical(next, _prefs)) return;
     _prefs = next;
-    _notifyPreferencesChanged();
-    _scheduleWrite();
+    _notifyThemeSelectionChanged();
+    _scheduleWrite(delay: const Duration(milliseconds: 650));
   }
 
   void setThemeScheduleMinutes({
@@ -2834,31 +2401,31 @@ class AlbumLibraryStore extends ChangeNotifier {
     );
     if (identical(next, _prefs)) return;
     _prefs = next;
-    _notifyPreferencesChanged();
-    _scheduleWrite();
+    _notifyThemeSelectionChanged();
+    _scheduleWrite(delay: const Duration(milliseconds: 650));
   }
 
   void setThemeAtmosphere(ThemeAtmosphere mode) {
     final next = _prefs.withThemeAtmosphere(mode);
     if (identical(next, _prefs)) return;
     _prefs = next;
-    _notifyPreferencesChanged();
-    _scheduleWrite();
+    _notifyThemeSelectionChanged();
+    _scheduleWrite(delay: const Duration(milliseconds: 650));
   }
 
   void setGalleryTheme(GalleryThemeId id) {
     final next = _prefs.withGalleryTheme(id);
     if (identical(next, _prefs)) return;
     _prefs = next;
-    _notifyPreferencesChanged();
-    _scheduleWrite();
+    _notifyThemeSelectionChanged();
+    _scheduleWrite(delay: const Duration(milliseconds: 650));
   }
 
   void setAmbientTintEnabled(bool enabled) {
     if (_prefs.ambientTintEnabled == enabled) return;
     _prefs = _prefs.copyWith(ambientTintEnabled: enabled);
-    _notifyPreferencesChanged();
-    _scheduleWrite();
+    _notifyThemeSelectionChanged();
+    _scheduleWrite(delay: const Duration(milliseconds: 650));
   }
 
   ThemeAtmosphere cycleThemeAtmosphere() {
@@ -2879,6 +2446,7 @@ class AlbumLibraryStore extends ChangeNotifier {
     String? anniversaryDate,
     String? signature,
   }) {
+    if (_disposed || _storageFrozen) return;
     if (anniversaryDate != null &&
         anniversaryDate.trim().isNotEmpty &&
         _parseDate(anniversaryDate) == null) {
@@ -2886,6 +2454,8 @@ class AlbumLibraryStore extends ChangeNotifier {
     }
     var albumsChanged = false;
     var prefsChanged = false;
+    var anniversaryChanged = false;
+    var profileChanged = false;
     if (coupleLabel != null) {
       final trimmed = coupleLabel.trim();
       if (trimmed.isNotEmpty && trimmed != _coupleLabel) {
@@ -2894,6 +2464,7 @@ class AlbumLibraryStore extends ChangeNotifier {
           _albums[i] = _albums[i].copyWith(coupleLabel: _coupleLabel);
         }
         albumsChanged = true;
+        profileChanged = true;
       }
     }
     if (anniversaryDate != null) {
@@ -2903,6 +2474,7 @@ class AlbumLibraryStore extends ChangeNotifier {
           _anniversaryDate = '';
           _invalidateCapsuleCache();
           prefsChanged = true;
+          anniversaryChanged = true;
         }
         final primaryIdx = _anniversaries.indexWhere((e) => e.isPrimary);
         if (primaryIdx >= 0) {
@@ -2916,6 +2488,7 @@ class AlbumLibraryStore extends ChangeNotifier {
           }
           _invalidateCapsuleCache();
           prefsChanged = true;
+          anniversaryChanged = true;
         }
       } else {
         final normalized = normalizeAnniversaryDate(trimmed)!;
@@ -2923,6 +2496,7 @@ class AlbumLibraryStore extends ChangeNotifier {
           _anniversaryDate = normalized;
           _invalidateCapsuleCache();
           prefsChanged = true;
+          anniversaryChanged = true;
         }
         final primaryIdx = _anniversaries.indexWhere((e) => e.isPrimary);
         if (primaryIdx >= 0) {
@@ -2932,6 +2506,7 @@ class AlbumLibraryStore extends ChangeNotifier {
             );
             _invalidateCapsuleCache();
             prefsChanged = true;
+            anniversaryChanged = true;
           }
         } else {
           final hasDefaultId = _anniversaries.any(
@@ -2948,14 +2523,17 @@ class AlbumLibraryStore extends ChangeNotifier {
           );
           _invalidateCapsuleCache();
           prefsChanged = true;
+          anniversaryChanged = true;
         }
       }
     }
     if (signature != null) {
       final trimmed = signature.trim();
-      if (trimmed != _coupleSignature) {
-        _coupleSignature = trimmed.isEmpty ? '把并肩看过的光影，都收进私人画册' : trimmed;
+      final nextSig = trimmed.isEmpty ? '把并肩看过的光影，都收进私人画册' : trimmed;
+      if (nextSig != _coupleSignature) {
+        _coupleSignature = nextSig;
         prefsChanged = true;
+        profileChanged = true;
       }
     }
     if (!albumsChanged && !prefsChanged) return;
@@ -2965,6 +2543,92 @@ class AlbumLibraryStore extends ChangeNotifier {
       _notifyPreferencesChanged();
     }
     _scheduleWrite();
+    if (anniversaryChanged) {
+      _emitLocalMutation(
+        LocalLibraryMutationEvent(
+          kind: LocalLibraryMutationKind.anniversaryUpdated,
+          payload: <String, Object?>{
+            'anniversaries': _anniversaries
+                .map((a) => a.toJson())
+                .toList(growable: false),
+            'primaryAnniversaryDate': _anniversaryDate,
+          },
+        ),
+      );
+    }
+    if (profileChanged) {
+      _emitLocalMutation(
+        LocalLibraryMutationEvent(
+          kind: LocalLibraryMutationKind.coupleProfileUpdated,
+          payload: <String, Object?>{
+            'coupleLabel': _coupleLabel,
+            'coupleSignature': _coupleSignature,
+          },
+        ),
+      );
+    }
+  }
+
+  /// 按当前单人/双人模式返回展示用档案标题（单人态绝不透出默认「我 & 你」）。
+  String displayProfileLabel({
+    required bool isPaired,
+    String? selfNameOverride,
+    String? partnerNameOverride,
+    String soloFallback = '我的画册',
+  }) {
+    return CoupleLabelParser.displayLabelForMode(
+      _coupleLabel,
+      isPaired: isPaired,
+      selfNameOverride: selfNameOverride,
+      partnerNameOverride: partnerNameOverride,
+      soloFallback: soloFallback,
+    );
+  }
+
+  /// 返回单人称呼（未自定义时返回 `'我'`）。
+  String soloDisplayName() => CoupleLabelParser.soloNameOf(_coupleLabel);
+
+  /// 单人模式更新个人称呼与扉页签名：
+  /// 仅更新左名与签名，完整保留既有右名与连接符，便于后续扫码配对平滑过渡。
+  void updateSoloProfile({
+    required String selfName,
+    required String signature,
+  }) {
+    final parsed = CoupleLabelParser.parse(_coupleLabel);
+    final cleanSelf = selfName.trim().isEmpty
+        ? CoupleLabelParser.defaultSelfName
+        : selfName.trim();
+    final nextLabel = CoupleLabelParser.format(
+      selfName: cleanSelf,
+      partnerName: parsed.partnerName,
+      connector: parsed.connector,
+    );
+    updateCoupleProfile(coupleLabel: nextLabel, signature: signature);
+  }
+
+  /// 从双人空间同步最新双方昵称回本地档案，保留现有连接符与扉页签名。
+  void syncCoupleProfileFromSpace({
+    required String selfName,
+    required String partnerName,
+  }) {
+    if (_disposed || _storageFrozen || !_loaded) return;
+    final parsed = CoupleLabelParser.parse(_coupleLabel);
+    final nextSelf = selfName.trim().isEmpty ? parsed.selfName : selfName.trim();
+    final nextPartner = partnerName.trim().isEmpty
+        ? parsed.partnerName
+        : partnerName.trim();
+    final nextLabel = CoupleLabelParser.format(
+      selfName: nextSelf,
+      partnerName: nextPartner,
+      connector: parsed.connector,
+    );
+    final previousSuppressed = _suppressLocalMutationNotifications;
+    _suppressLocalMutationNotifications = true;
+    try {
+      updateCoupleProfile(coupleLabel: nextLabel);
+    } finally {
+      _suppressLocalMutationNotifications = previousSuppressed;
+    }
   }
 
   /// 捕获当前纪念日列表与主日期快照，用于在落盘失败时原子回滚内存状态。
@@ -2988,6 +2652,7 @@ class AlbumLibraryStore extends ChangeNotifier {
       int version,
     }) snapshot,
   ) {
+    if (_disposed) return;
     _anniversaries
       ..clear()
       ..addAll(snapshot.items);
@@ -2999,6 +2664,17 @@ class AlbumLibraryStore extends ChangeNotifier {
       _version = snapshot.version;
     }
     notifyListeners();
+    _emitLocalMutation(
+      LocalLibraryMutationEvent(
+        kind: LocalLibraryMutationKind.anniversaryUpdated,
+        payload: <String, Object?>{
+          'anniversaries': _anniversaries
+              .map((a) => a.toJson())
+              .toList(growable: false),
+          'primaryAnniversaryDate': _anniversaryDate,
+        },
+      ),
+    );
   }
 
   /// 新增一条纪念日记录并自动持久化；严格尊重调用方显式传入的 `isPrimary`，
@@ -3013,6 +2689,9 @@ class AlbumLibraryStore extends ChangeNotifier {
     List<int>? leadDays,
     bool reminderEnabled = false,
   }) {
+    if (_disposed || _storageFrozen) {
+      throw StateError('Storage is frozen or disposed during addAnniversary');
+    }
     final cleanTitle = title.trim();
     if (cleanTitle.isEmpty) {
       throw ArgumentError.value(title, 'title', 'Anniversary title is empty');
@@ -3052,6 +2731,17 @@ class AlbumLibraryStore extends ChangeNotifier {
     _anniversaries.add(item);
     notifyListeners();
     _scheduleWrite();
+    _emitLocalMutation(
+      LocalLibraryMutationEvent(
+        kind: LocalLibraryMutationKind.anniversaryUpdated,
+        payload: <String, Object?>{
+          'anniversaries': _anniversaries
+              .map((a) => a.toJson())
+              .toList(growable: false),
+          'primaryAnniversaryDate': _anniversaryDate,
+        },
+      ),
+    );
     return item;
   }
 
@@ -3067,6 +2757,7 @@ class AlbumLibraryStore extends ChangeNotifier {
     List<int>? leadDays,
     bool? reminderEnabled,
   }) {
+    if (_disposed || _storageFrozen) return false;
     final idx = _anniversaries.indexWhere((e) => e.id == id);
     if (idx < 0) return false;
     final current = _anniversaries[idx];
@@ -3135,11 +2826,23 @@ class AlbumLibraryStore extends ChangeNotifier {
     _anniversaries[idx] = updated;
     notifyListeners();
     _scheduleWrite();
+    _emitLocalMutation(
+      LocalLibraryMutationEvent(
+        kind: LocalLibraryMutationKind.anniversaryUpdated,
+        payload: <String, Object?>{
+          'anniversaries': _anniversaries
+              .map((a) => a.toJson())
+              .toList(growable: false),
+          'primaryAnniversaryDate': _anniversaryDate,
+        },
+      ),
+    );
     return true;
   }
 
   /// 删除指定纪念日；允许删至 0 条并平滑清空主纪念日日期。
   bool deleteAnniversary(String id) {
+    if (_disposed || _storageFrozen) return false;
     final idx = _anniversaries.indexWhere((e) => e.id == id);
     if (idx < 0) return false;
     final removed = _anniversaries.removeAt(idx);
@@ -3148,6 +2851,17 @@ class AlbumLibraryStore extends ChangeNotifier {
     }
     notifyListeners();
     _scheduleWrite();
+    _emitLocalMutation(
+      LocalLibraryMutationEvent(
+        kind: LocalLibraryMutationKind.anniversaryUpdated,
+        payload: <String, Object?>{
+          'anniversaries': _anniversaries
+              .map((a) => a.toJson())
+              .toList(growable: false),
+          'primaryAnniversaryDate': _anniversaryDate,
+        },
+      ),
+    );
     return true;
   }
 
@@ -3243,6 +2957,7 @@ class AlbumLibraryStore extends ChangeNotifier {
       _webpKeywordPattern.hasMatch(q);
 
   bool addCategory(String name) {
+    if (_disposed || _storageFrozen) return false;
     final trimmed = name.trim();
     if (trimmed.isEmpty || trimmed == '全部' || _categories.contains(trimmed)) {
       return false;
@@ -3255,6 +2970,7 @@ class AlbumLibraryStore extends ChangeNotifier {
   }
 
   bool renameCategory(String oldName, String newName) {
+    if (_disposed || _storageFrozen) return false;
     final trimmed = newName.trim();
     if (trimmed.isEmpty ||
         trimmed == '全部' ||
@@ -3282,6 +2998,7 @@ class AlbumLibraryStore extends ChangeNotifier {
   }
 
   void deleteCategory(String name) {
+    if (_disposed || _storageFrozen) return;
     if (!_categories.contains(name)) return;
     _categories.remove(name);
     for (var i = 0; i < _albums.length; i++) {
@@ -3295,6 +3012,7 @@ class AlbumLibraryStore extends ChangeNotifier {
   }
 
   void reorderCategories(int oldIndex, int newIndex) {
+    if (_disposed || _storageFrozen) return;
     if (oldIndex < 0 || oldIndex >= _categories.length) return;
     var targetIndex = newIndex;
     if (targetIndex > oldIndex) {
@@ -3318,10 +3036,13 @@ class AlbumLibraryStore extends ChangeNotifier {
     bool isPinned = false,
     String? bgmPath,
     String? bgmTitle,
+    bool emitSyncEvent = true,
   }) {
-    final cleanTitle = title.trim().isEmpty ? '新的回忆相册' : title.trim();
-    final rawCat = category.trim();
-    final cleanCat = (rawCat.isEmpty || rawCat == '全部') ? '' : rawCat;
+    if (_disposed || _storageFrozen) {
+      throw StateError('Storage is frozen or disposed during createAlbum');
+    }
+    final cleanTitle = AlbumCrudHelper.sanitizeAlbumTitle(title);
+    final cleanCat = AlbumCrudHelper.sanitizeCategory(category);
     if (cleanCat.isNotEmpty && !_categories.contains(cleanCat)) {
       _categories.add(cleanCat);
     }
@@ -3363,6 +3084,17 @@ class AlbumLibraryStore extends ChangeNotifier {
     notifyListeners();
     _scheduleWrite();
     unawaited(_hydratePalettes());
+    if (emitSyncEvent) {
+      _emitLocalMutation(
+        LocalLibraryMutationEvent(
+          kind: LocalLibraryMutationKind.albumCreated,
+          albumId: id,
+          album: album,
+          photos: photos,
+          photoIds: photos.map((p) => p.id).toList(growable: false),
+        ),
+      );
+    }
     return album;
   }
 
@@ -3378,6 +3110,7 @@ class AlbumLibraryStore extends ChangeNotifier {
     String? bgmTitle,
     bool clearBgm = false,
   }) {
+    if (_disposed || _storageFrozen) return;
     final idx = _albums.indexWhere((a) => a.albumId == albumId);
     if (idx < 0) return;
     final String? trimmedCat = category?.trim();
@@ -3427,6 +3160,13 @@ class AlbumLibraryStore extends ChangeNotifier {
         oldBgmPath != _albums[idx].bgmPath;
     notifyListeners();
     _scheduleWrite();
+    _emitLocalMutation(
+      LocalLibraryMutationEvent(
+        kind: LocalLibraryMutationKind.albumUpdated,
+        albumId: albumId,
+        album: _albums[idx],
+      ),
+    );
     if (replacedLocalBgm) {
       _pendingFileDeletions[oldBgmPath] = _version;
       unawaited(_cleanupPendingFilesAfterCommit());
@@ -3454,13 +3194,21 @@ class AlbumLibraryStore extends ChangeNotifier {
     String albumId, {
     bool deleteLocalFiles = true,
   }) async {
+    if (_disposed || _storageFrozen) {
+      throw AlbumDeletionException(
+        committed: false,
+        cause: StateError('Storage is frozen or disposed during deleteAlbum'),
+        message: '当前正在同步或恢复数据，暂时无法删除相册，请稍后重试',
+      );
+    }
     final idx = _albums.indexWhere((a) => a.albumId == albumId);
     if (idx < 0) return;
     final removed = _albums.removeAt(idx);
     _scheduleWrite();
     if (deleteLocalFiles &&
         removed.hasCustomBgm &&
-        !removed.bgmPath!.startsWith('assets/')) {
+        !removed.bgmPath!.startsWith('assets/') &&
+        !removed.bgmPath!.startsWith('sync://')) {
       _pendingFileDeletions[removed.bgmPath!] = _version;
     }
     for (final photo in removed.photos) {
@@ -3479,7 +3227,25 @@ class AlbumLibraryStore extends ChangeNotifier {
       }
     }
     notifyListeners();
-    await _finishDeletion();
+    var deletionCommitted = false;
+    try {
+      await _finishDeletion();
+      deletionCommitted = true;
+    } on AlbumDeletionException catch (error) {
+      deletionCommitted = error.committed;
+      rethrow;
+    } finally {
+      if (deletionCommitted) {
+        _emitLocalMutation(
+          LocalLibraryMutationEvent(
+            kind: LocalLibraryMutationKind.albumDeleted,
+            albumId: albumId,
+            album: removed,
+            photoIds: removed.photos.map((p) => p.id).toList(growable: false),
+          ),
+        );
+      }
+    }
   }
 
   /// 仅撤回尚未持久化成功的内存新建草稿相册，绝不清理本地导入文件。
@@ -3503,59 +3269,19 @@ class AlbumLibraryStore extends ChangeNotifier {
     if (records.isEmpty || albumById(albumId) == null) {
       return const <PhotoItem>[];
     }
-    final items = <PhotoItem>[];
-    final batchPaths = <String>{};
     final baseTs = DateTime.now().millisecondsSinceEpoch;
-    for (var i = 0; i < records.length; i++) {
-      final r = records[i];
-      if (!batchPaths.add(r.path) ||
-          (r.operationId != null && containsPhotoPath(r.path))) {
-        continue;
-      }
-      final geoFromGps =
-          r.latitude != null && r.longitude != null
-          ? OfflineGeoCatalog.resolveFromLatLng(r.latitude!, r.longitude!)
-          : null;
-      items.add(
-        PhotoItem(
-          id: r.stablePhotoId ?? 'u_${baseTs}_$i',
-          assetPath: r.path,
-          timeLabel: r.timeLabel,
-          dateLabel: r.dateLabel,
-          caption: '此刻的光影碎片',
-          aspectHint: r.aspectHint,
-          location: geoFromGps != null ? geoFromGps.displayLabel : '此刻所在',
-          weatherTag: '日常记录',
-          exifTag: '${r.width}×${r.height} · Digital',
-          initialHearts: 1,
-          createdAtMs: r.createdAtMs,
-          takenAtMs: r.takenAtMs,
-          capturedAtEpochMs: r.takenAtMs,
-          takenTimeSource: r.takenTimeSource ?? 'unknown',
-          exifSummary: r.exifSummary,
-          mediaType: r.mediaType,
-          motionVideoPath: r.motionVideoPath,
-          motionDurationMs: r.motionDurationMs,
-          hasMotionAudio: r.hasMotionAudio,
-          sha256: r.sha256,
-          dHash: r.dHash,
-          fileSizeBytes: r.fileSizeBytes,
-          motionWidth: r.motionWidth,
-          motionHeight: r.motionHeight,
-          motionRotation: r.motionRotation,
-          latitude: r.latitude,
-          longitude: r.longitude,
-          resolvedCity: geoFromGps?.name,
-          resolvedProvince: geoFromGps?.province,
-        ),
-      );
-    }
+    final items = AlbumCrudHelper.buildPhotoItemsFromImportedRecords(
+      records: records,
+      baseTs: baseTs,
+      containsPhotoPath: containsPhotoPath,
+    );
     final attachable = items.where(_canAttachPhoto).toList(growable: false);
     addPhotoItemsToAlbum(albumId, attachable);
     return attachable;
   }
 
   void addPhotoItemsToAlbum(String albumId, List<PhotoItem> items) {
+    if (_disposed || _storageFrozen) return;
     final attachable = items.where(_canAttachPhoto).toList(growable: false);
     if (attachable.isEmpty) return;
     final idx = _albums.indexWhere((a) => a.albumId == albumId);
@@ -3576,9 +3302,19 @@ class AlbumLibraryStore extends ChangeNotifier {
     notifyListeners();
     _scheduleWrite();
     unawaited(_hydratePalettes());
+    _emitLocalMutation(
+      LocalLibraryMutationEvent(
+        kind: LocalLibraryMutationKind.photosAdded,
+        albumId: albumId,
+        album: _albums[idx],
+        photos: attachable,
+        photoIds: attachable.map((p) => p.id).toList(growable: false),
+      ),
+    );
   }
 
   void setAlbumCover({required String albumId, required String photoId}) {
+    if (_disposed || _storageFrozen) return;
     final idx = _albums.indexWhere((a) => a.albumId == albumId);
     if (idx < 0) return;
     final current = _albums[idx];
@@ -3592,10 +3328,19 @@ class AlbumLibraryStore extends ChangeNotifier {
     );
     notifyListeners();
     _scheduleWrite();
+    _emitLocalMutation(
+      LocalLibraryMutationEvent(
+        kind: LocalLibraryMutationKind.albumUpdated,
+        albumId: albumId,
+        album: _albums[idx],
+        payload: <String, Object?>{'coverPhotoId': photoId},
+      ),
+    );
   }
 
   /// 开关指定相册的「按天分章」展示模式并持久化。
   void setAlbumChapterByDayEnabled(String albumId, bool enabled) {
+    if (_disposed || _storageFrozen) return;
     final idx = _albums.indexWhere((a) => a.albumId == albumId);
     if (idx < 0) return;
     final current = _albums[idx];
@@ -3607,6 +3352,7 @@ class AlbumLibraryStore extends ChangeNotifier {
 
   /// 设置或移除指定相册某一自然日章节的自定义小标题（trim 后最多 24 字，空串移除键）。
   void setAlbumDayChapterTitle(String albumId, String dateKey, String title) {
+    if (_disposed || _storageFrozen) return;
     final idx = _albums.indexWhere((a) => a.albumId == albumId);
     if (idx < 0) return;
     final cleanKey = dateKey.trim();
@@ -3646,6 +3392,7 @@ class AlbumLibraryStore extends ChangeNotifier {
     required double alignmentY,
     required double scale,
   }) {
+    if (_disposed || _storageFrozen) return;
     final idx = _albums.indexWhere((a) => a.albumId == albumId);
     if (idx < 0) return;
     final current = _albums[idx];
@@ -3691,6 +3438,7 @@ class AlbumLibraryStore extends ChangeNotifier {
     int? takenAtMs,
     String? takenTimeSource,
   }) {
+    if (_disposed || _storageFrozen) return;
     final ai = _albums.indexWhere((a) => a.albumId == albumId);
     if (ai < 0) return;
     final album = _albums[ai];
@@ -3721,11 +3469,25 @@ class AlbumLibraryStore extends ChangeNotifier {
     _albums[ai] = album.copyWith(photos: photos);
     notifyListeners();
     _scheduleWrite();
+    _emitLocalMutation(
+      LocalLibraryMutationEvent(
+        kind: LocalLibraryMutationKind.photoMetaUpdated,
+        albumId: albumId,
+        photoIds: <String>[photoId],
+        photos: <PhotoItem>[photos[pi]],
+        payload: <String, Object?>{
+          'caption': ?caption?.trim(),
+          'location': ?location?.trim(),
+          'dateLabel': ?nextDate,
+        },
+      ),
+    );
   }
 
   /// 一键校正单张照片的拍摄时间戳（供看图页 EXIF 暗房卡调用），
   /// 同步更新 `dateLabel` / `timeLabel` / `takenAtMs` / `capturedAtEpochMs` 并标记 `takenTimeSource = 'manual'`。
   bool updatePhotoTakenAt(String albumId, String photoId, int takenAtMs) {
+    if (_disposed || _storageFrozen) return false;
     if (takenAtMs <= 0) return false;
     final ai = _albums.indexWhere((a) => a.albumId == albumId);
     if (ai < 0) return false;
@@ -3747,28 +3509,54 @@ class AlbumLibraryStore extends ChangeNotifier {
     _albums[ai] = album.copyWith(photos: List<PhotoItem>.unmodifiable(photos));
     notifyListeners();
     _scheduleWrite();
+    _emitLocalMutation(
+      LocalLibraryMutationEvent(
+        kind: LocalLibraryMutationKind.photoMetaUpdated,
+        albumId: albumId,
+        photoIds: <String>[photoId],
+        photos: <PhotoItem>[photos[pi]],
+        payload: <String, Object?>{'dateLabel': nextDateLabel},
+      ),
+    );
     return true;
   }
 
   /// 相册内照片拖拽排序：将 [oldIndex] 处的照片移动至目标槽位 [newIndex]（超出长度自动钳位至末尾），
   /// 并标记 `AlbumModel.customOrderEnabled = true` 持久化保存。
   bool reorderAlbumPhotos(String albumId, int oldIndex, int newIndex) {
+    if (_disposed || _storageFrozen) return false;
     final ai = _albums.indexWhere((a) => a.albumId == albumId);
     if (ai < 0) return false;
     final album = _albums[ai];
-    final count = album.photos.length;
-    if (count < 2 || oldIndex < 0 || oldIndex >= count) return false;
-    final targetIndex = newIndex.clamp(0, count - 1);
-    if (oldIndex == targetIndex && album.customOrderEnabled) return false;
-    final photos = List<PhotoItem>.of(album.photos);
-    final moved = photos.removeAt(oldIndex);
-    photos.insert(targetIndex, moved);
+    final reordered = AlbumCrudHelper.reorderPhotoList(
+      album.photos,
+      oldIndex,
+      newIndex,
+      alreadyCustomOrdered: album.customOrderEnabled,
+    );
+    if (reordered == null) return false;
+    final targetIndex = newIndex.clamp(0, album.photos.length - 1);
+    final movedPhoto = reordered[targetIndex];
     _albums[ai] = album.copyWith(
-      photos: List<PhotoItem>.unmodifiable(photos),
+      photos: reordered,
       customOrderEnabled: true,
     );
     notifyListeners();
     _scheduleWrite();
+    _emitLocalMutation(
+      LocalLibraryMutationEvent(
+        kind: LocalLibraryMutationKind.photosReordered,
+        albumId: albumId,
+        album: _albums[ai],
+        photoIds: <String>[movedPhoto.id],
+        payload: <String, Object?>{
+          'movedPhotoId': movedPhoto.id,
+          'oldIndex': oldIndex,
+          'newIndex': targetIndex,
+          'orderedPhotoIds': reordered.map((p) => p.id).toList(growable: false),
+        },
+      ),
+    );
     return true;
   }
 
@@ -3777,33 +3565,33 @@ class AlbumLibraryStore extends ChangeNotifier {
     String albumId, {
     bool ascending = true,
   }) {
+    if (_disposed || _storageFrozen) return false;
     final ai = _albums.indexWhere((a) => a.albumId == albumId);
     if (ai < 0) return false;
     final album = _albums[ai];
-    final sorted = List<PhotoItem>.of(album.photos)
-      ..sort((a, b) {
-        final tsA = _sortTimestampFor(a);
-        final tsB = _sortTimestampFor(b);
-        var cmp = tsA.compareTo(tsB);
-        if (cmp == 0) cmp = a.dateLabel.compareTo(b.dateLabel);
-        if (cmp == 0) cmp = a.timeLabel.compareTo(b.timeLabel);
-        if (cmp == 0) cmp = a.id.compareTo(b.id);
-        return ascending ? cmp : -cmp;
-      });
-    var orderChanged = false;
-    for (var i = 0; i < sorted.length; i++) {
-      if (sorted[i].id != album.photos[i].id) {
-        orderChanged = true;
-        break;
-      }
-    }
-    if (!orderChanged && !album.customOrderEnabled) return false;
+    final result = AlbumCrudHelper.sortAlbumPhotosChronologically(
+      album.photos,
+      ascending: ascending,
+    );
+    if (!result.orderChanged && !album.customOrderEnabled) return false;
     _albums[ai] = album.copyWith(
-      photos: List<PhotoItem>.unmodifiable(sorted),
+      photos: result.sorted,
       customOrderEnabled: false,
     );
     notifyListeners();
     _scheduleWrite();
+    _emitLocalMutation(
+      LocalLibraryMutationEvent(
+        kind: LocalLibraryMutationKind.photosReordered,
+        albumId: albumId,
+        album: _albums[ai],
+        payload: <String, Object?>{
+          'resetChronological': true,
+          'orderedPhotoIds':
+              result.sorted.map((p) => p.id).toList(growable: false),
+        },
+      ),
+    );
     return true;
   }
 
@@ -3813,6 +3601,7 @@ class AlbumLibraryStore extends ChangeNotifier {
     String? location,
     String? dateLabel,
   }) {
+    if (_disposed || _storageFrozen) return 0;
     final cleanLocation = location?.trim();
     final cleanDate = dateLabel?.trim();
     final hasLocation = cleanLocation != null && cleanLocation.isNotEmpty;
@@ -3821,6 +3610,7 @@ class AlbumLibraryStore extends ChangeNotifier {
       return 0;
     }
     var updatedCount = 0;
+    final updatedByAlbum = <String, List<PhotoItem>>{};
     for (final entry in albumPhotoIds.entries) {
       if (entry.value.isEmpty) continue;
       final ai = _albums.indexWhere((a) => a.albumId == entry.key);
@@ -3828,6 +3618,7 @@ class AlbumLibraryStore extends ChangeNotifier {
       final album = _albums[ai];
       final idSet = entry.value.toSet();
       final photos = List<PhotoItem>.from(album.photos);
+      final mutatedInAlbum = <PhotoItem>[];
       var albumChanged = false;
       for (var i = 0; i < photos.length; i++) {
         final photo = photos[i];
@@ -3835,22 +3626,42 @@ class AlbumLibraryStore extends ChangeNotifier {
         final nextTakenAt = hasDate
             ? (composeTakenAtMs(cleanDate, photo.timeLabel) ?? photo.takenAtMs)
             : null;
-        photos[i] = photo.copyWith(
+        final nextPhoto = photo.copyWith(
           location: hasLocation ? cleanLocation : null,
           dateLabel: hasDate ? cleanDate : null,
           takenAtMs: nextTakenAt,
           takenTimeSource: hasDate ? 'manual' : null,
         );
+        photos[i] = nextPhoto;
+        mutatedInAlbum.add(nextPhoto);
         albumChanged = true;
         updatedCount++;
       }
       if (albumChanged) {
         _albums[ai] = album.copyWith(photos: photos);
+        updatedByAlbum[album.albumId] = mutatedInAlbum;
       }
     }
     if (updatedCount > 0) {
       notifyListeners();
       _scheduleWrite();
+      final payload = <String, Object?>{
+        if (hasLocation) 'location': cleanLocation,
+        if (hasDate) 'dateLabel': cleanDate,
+      };
+      for (final entry in updatedByAlbum.entries) {
+        _emitLocalMutation(
+          LocalLibraryMutationEvent(
+            kind: LocalLibraryMutationKind.photoMetaUpdated,
+            albumId: entry.key,
+            photoIds: List<String>.unmodifiable(
+              entry.value.map((p) => p.id),
+            ),
+            photos: List<PhotoItem>.unmodifiable(entry.value),
+            payload: payload,
+          ),
+        );
+      }
     }
     return updatedCount;
   }
@@ -3860,58 +3671,32 @@ class AlbumLibraryStore extends ChangeNotifier {
     required String toAlbumId,
     required List<String> photoIds,
   }) {
+    if (_disposed || _storageFrozen) return;
     if (fromAlbumId == toAlbumId || photoIds.isEmpty) return;
     final fromIdx = _albums.indexWhere((a) => a.albumId == fromAlbumId);
     final toIdx = _albums.indexWhere((a) => a.albumId == toAlbumId);
     if (fromIdx < 0 || toIdx < 0) return;
 
-    final idSet = photoIds.toSet();
-    final fromAlbum = _albums[fromIdx];
-    final toAlbum = _albums[toIdx];
-
-    final moved = fromAlbum.photos
-        .where((p) => idSet.contains(p.id))
-        .toList(growable: false);
-    if (moved.isEmpty) return;
-
-    final remaining = fromAlbum.photos
-        .where((p) => !idSet.contains(p.id))
-        .toList(growable: false);
-    final nextFromCover = remaining.any((p) => p.id == fromAlbum.coverPhotoId)
-        ? fromAlbum.coverPhotoId
-        : (remaining.isNotEmpty ? remaining.first.id : '');
-
-    final existingTargetIds = toAlbum.photos.map((p) => p.id).toSet();
-    final mergedTarget = <PhotoItem>[
-      ...toAlbum.photos,
-      ...moved.where((p) => !existingTargetIds.contains(p.id)),
-    ];
-    final nextToCover = toAlbum.coverPhotoId.isNotEmpty
-        ? toAlbum.coverPhotoId
-        : (mergedTarget.isNotEmpty ? mergedTarget.first.id : '');
-
-    final resetFromCrop =
-        remaining.isEmpty || nextFromCover != fromAlbum.coverPhotoId;
-    final resetToCrop =
-        mergedTarget.isEmpty || nextToCover != toAlbum.coverPhotoId;
-    _albums[fromIdx] = fromAlbum.copyWith(
-      photos: remaining,
-      coverPhotoId: nextFromCover,
-      coverAlignmentX: resetFromCrop ? 0.0 : null,
-      coverAlignmentY: resetFromCrop ? 0.0 : null,
-      coverScale: resetFromCrop ? 1.0 : null,
-      closingLine: '那天一共 ${remaining.length} 张，下一次去哪呢',
+    final plan = AlbumCrudHelper.planMovePhotos(
+      fromAlbum: _albums[fromIdx],
+      toAlbum: _albums[toIdx],
+      photoIds: photoIds.toSet(),
     );
-    _albums[toIdx] = toAlbum.copyWith(
-      photos: mergedTarget,
-      coverPhotoId: nextToCover,
-      coverAlignmentX: resetToCrop ? 0.0 : null,
-      coverAlignmentY: resetToCrop ? 0.0 : null,
-      coverScale: resetToCrop ? 1.0 : null,
-      closingLine: '那天一共 ${mergedTarget.length} 张，下一次去哪呢',
-    );
+    if (plan == null) return;
+
+    _albums[fromIdx] = plan.updatedFromAlbum;
+    _albums[toIdx] = plan.updatedToAlbum;
     notifyListeners();
     _scheduleWrite();
+    _emitLocalMutation(
+      LocalLibraryMutationEvent(
+        kind: LocalLibraryMutationKind.photosMoved,
+        albumId: fromAlbumId,
+        secondaryAlbumId: toAlbumId,
+        photos: plan.movedPhotos,
+        photoIds: plan.movedPhotos.map((p) => p.id).toList(growable: false),
+      ),
+    );
   }
 
   Future<void> deletePhotos({
@@ -3935,6 +3720,13 @@ class AlbumLibraryStore extends ChangeNotifier {
     Map<String, List<String>> groups,
     bool deleteLocalFiles,
   ) async {
+    if (_disposed || _storageFrozen) {
+      throw AlbumDeletionException(
+        committed: false,
+        cause: StateError('Storage is frozen or disposed during deletePhotos'),
+        message: '当前正在同步或恢复数据，暂时无法删除照片，请稍后重试',
+      );
+    }
     final updates = <int, AlbumModel>{};
     final paths = <String>{};
     final removedPhotos = <PhotoItem>[];
@@ -3991,7 +3783,27 @@ class AlbumLibraryStore extends ChangeNotifier {
       _pendingFileDeletions[path] = _version;
     }
     notifyListeners();
-    await _finishDeletion();
+    var deletionCommitted = false;
+    try {
+      await _finishDeletion();
+      deletionCommitted = true;
+    } on AlbumDeletionException catch (error) {
+      deletionCommitted = error.committed;
+      rethrow;
+    } finally {
+      if (deletionCommitted) {
+        for (final group in groups.entries) {
+          if (group.value.isEmpty) continue;
+          _emitLocalMutation(
+            LocalLibraryMutationEvent(
+              kind: LocalLibraryMutationKind.photosDeleted,
+              albumId: group.key,
+              photoIds: List<String>.unmodifiable(group.value),
+            ),
+          );
+        }
+      }
+    }
   }
 
   /// 串行化全部回收站变更，确保并发软删/恢复/永久删除/清空按序提交，写盘失败回滚互不踩踏。
@@ -4084,89 +3896,28 @@ class AlbumLibraryStore extends ChangeNotifier {
     }
     final current = now ?? DateTime.now();
     final nowMs = current.millisecondsSinceEpoch;
-    final expiresAtMs = nowMs + TrashItemModel.defaultRetentionMs;
     final batchId = 'trash_batch_${nowMs}_${_idSeq++}';
-    final createdTrash = <TrashItemModel>[];
-    final albumDiffs =
-        <
-          ({
-            String albumId,
-            List<({int index, PhotoItem photo})> removed,
-            String previousCoverPhotoId,
-            String mutatedCoverPhotoId,
-            double previousCoverAlignmentX,
-            double previousCoverAlignmentY,
-            double previousCoverScale,
-            String previousClosingLine,
-            String mutatedClosingLine,
-          })
-        >[];
+    final plan = AlbumCrudHelper.planSoftDeletePhotoBatch(
+      albums: _albums,
+      groups: groups,
+      nowMs: nowMs,
+      batchId: batchId,
+      nextTrashId: () => 'tr_${nowMs}_${_idSeq++}',
+    );
+    if (plan.isEmpty) return null;
 
-    for (final entry in groups.entries) {
-      if (entry.value.isEmpty) continue;
-      final ai = _albums.indexWhere((a) => a.albumId == entry.key);
-      if (ai < 0) continue;
-      final album = _albums[ai];
-      final idSet = entry.value.toSet();
-      final removedWithIndices = <({int index, PhotoItem photo})>[];
-      final remaining = <PhotoItem>[];
-      for (var i = 0; i < album.photos.length; i++) {
-        final photo = album.photos[i];
-        if (idSet.contains(photo.id)) {
-          removedWithIndices.add((index: i, photo: photo));
-        } else {
-          remaining.add(photo);
-        }
-      }
-      if (removedWithIndices.isEmpty) continue;
-      final nextCover = remaining.any((p) => p.id == album.coverPhotoId)
-          ? album.coverPhotoId
-          : (remaining.isEmpty ? '' : remaining.first.id);
-      final resetCrop = remaining.isEmpty || nextCover != album.coverPhotoId;
-      final nextClosingLine = '那天一共 ${remaining.length} 张，下一次去哪呢';
-      albumDiffs.add((
-        albumId: album.albumId,
-        removed: removedWithIndices,
-        previousCoverPhotoId: album.coverPhotoId,
-        mutatedCoverPhotoId: nextCover,
-        previousCoverAlignmentX: album.coverAlignmentX,
-        previousCoverAlignmentY: album.coverAlignmentY,
-        previousCoverScale: album.coverScale,
-        previousClosingLine: album.closingLine,
-        mutatedClosingLine: nextClosingLine,
-      ));
-      _albums[ai] = album.copyWith(
-        photos: remaining,
-        coverPhotoId: nextCover,
-        coverAlignmentX: resetCrop ? 0.0 : null,
-        coverAlignmentY: resetCrop ? 0.0 : null,
-        coverScale: resetCrop ? 1.0 : null,
-        closingLine: nextClosingLine,
-      );
-      for (final item in removedWithIndices) {
-        createdTrash.add(
-          TrashItemModel(
-            id: 'tr_${nowMs}_${_idSeq++}',
-            kind: TrashItemKind.photo,
-            deletedAtEpochMs: nowMs,
-            expiresAtEpochMs: expiresAtMs,
-            originalAlbumId: album.albumId,
-            originalAlbumTitle: album.title,
-            originalAlbumCategory: album.category,
-            photo: item.photo,
-            batchId: batchId,
-          ),
-        );
-      }
+    for (final entry in plan.updatedAlbumsByIndex.entries) {
+      _albums[entry.key] = entry.value;
     }
-    if (createdTrash.isEmpty) return null;
 
-    final createdTrashIds = createdTrash.map((item) => item.id).toSet();
+    final createdTrashIds = plan.createdTrashItems
+        .map((item) => item.id)
+        .toSet();
     final reloadEpoch = _reloadEpoch;
     final previousVersion = _version;
     final previousPersistedVersion = _persistedVersion;
 
-    _trashItems.addAll(createdTrash);
+    _trashItems.addAll(plan.createdTrashItems);
     _notifyLibraryDataChanged();
     _scheduleWrite();
     final targetVersion = _version;
@@ -4179,49 +3930,12 @@ class AlbumLibraryStore extends ChangeNotifier {
     } catch (error) {
       if (reloadEpoch == _reloadEpoch) {
         _trashItems.removeWhere((item) => createdTrashIds.contains(item.id));
-        for (final diff in albumDiffs) {
+        for (final diff in plan.albumDiffs) {
           final curIdx = _albums.indexWhere((a) => a.albumId == diff.albumId);
           if (curIdx < 0) continue;
-          final currentAlbum = _albums[curIdx];
-          final restoredPhotos = List<PhotoItem>.of(currentAlbum.photos);
-          final existingIds = restoredPhotos.map((p) => p.id).toSet();
-          for (final removedItem in diff.removed) {
-            if (existingIds.contains(removedItem.photo.id)) continue;
-            final insertAt = removedItem.index.clamp(0, restoredPhotos.length);
-            restoredPhotos.insert(insertAt, removedItem.photo);
-            existingIds.add(removedItem.photo.id);
-          }
-          final restoredCover =
-              (currentAlbum.coverPhotoId == diff.mutatedCoverPhotoId &&
-                  (diff.previousCoverPhotoId.isEmpty ||
-                      existingIds.contains(diff.previousCoverPhotoId)))
-              ? diff.previousCoverPhotoId
-              : (currentAlbum.coverPhotoId.isNotEmpty
-                    ? currentAlbum.coverPhotoId
-                    : (restoredPhotos.isNotEmpty
-                          ? restoredPhotos.first.id
-                          : ''));
-          final restoredClosingLine =
-              currentAlbum.closingLine == diff.mutatedClosingLine
-              ? (restoredPhotos.length ==
-                        currentAlbum.photos.length + diff.removed.length
-                    ? diff.previousClosingLine
-                    : '那天一共 ${restoredPhotos.length} 张，下一次去哪呢')
-              : currentAlbum.closingLine;
-          final restoreOriginalCrop =
-              restoredCover == diff.previousCoverPhotoId &&
-              currentAlbum.coverPhotoId == diff.mutatedCoverPhotoId;
-          _albums[curIdx] = currentAlbum.copyWith(
-            photos: restoredPhotos,
-            coverPhotoId: restoredCover,
-            coverAlignmentX: restoreOriginalCrop
-                ? diff.previousCoverAlignmentX
-                : null,
-            coverAlignmentY: restoreOriginalCrop
-                ? diff.previousCoverAlignmentY
-                : null,
-            coverScale: restoreOriginalCrop ? diff.previousCoverScale : null,
-            closingLine: restoredClosingLine,
+          _albums[curIdx] = AlbumCrudHelper.rollbackSoftDeleteAlbumDiff(
+            _albums[curIdx],
+            diff,
           );
         }
         _rollbackUncommittedVersion(
@@ -4235,6 +3949,17 @@ class AlbumLibraryStore extends ChangeNotifier {
         committed: false,
         cause: error,
         message: _buildTrashPersistenceErrorMessage('未能移入回收站'),
+      );
+    }
+    for (final diff in plan.albumDiffs) {
+      _emitLocalMutation(
+        LocalLibraryMutationEvent(
+          kind: LocalLibraryMutationKind.photosSoftDeleted,
+          albumId: diff.albumId,
+          photos: diff.removed.map((e) => e.photo).toList(growable: false),
+          photoIds: diff.removed.map((e) => e.photo.id).toList(growable: false),
+          payload: <String, Object?>{'batchId': batchId},
+        ),
       );
     }
     return batchId;
@@ -4265,17 +3990,11 @@ class AlbumLibraryStore extends ChangeNotifier {
     final current = now ?? DateTime.now();
     final nowMs = current.millisecondsSinceEpoch;
     final batchId = 'trash_batch_${nowMs}_${_idSeq++}';
-    final createdItem = TrashItemModel(
-      id: 'tr_${nowMs}_${_idSeq++}',
-      kind: TrashItemKind.album,
-      deletedAtEpochMs: nowMs,
-      expiresAtEpochMs: nowMs + TrashItemModel.defaultRetentionMs,
-      originalAlbumId: removed.albumId,
-      originalAlbumTitle: removed.title,
-      originalAlbumCategory: removed.category,
-      originalBgmPath: removed.bgmPath,
+    final createdItem = AlbumCrudHelper.buildTrashItemForAlbum(
       album: removed,
+      nowMs: nowMs,
       batchId: batchId,
+      trashId: 'tr_${nowMs}_${_idSeq++}',
     );
 
     final reloadEpoch = _reloadEpoch;
@@ -4312,6 +4031,15 @@ class AlbumLibraryStore extends ChangeNotifier {
         message: _buildTrashPersistenceErrorMessage('未能将相册移入回收站'),
       );
     }
+    _emitLocalMutation(
+      LocalLibraryMutationEvent(
+        kind: LocalLibraryMutationKind.albumSoftDeleted,
+        albumId: albumId,
+        album: removed,
+        photoIds: removed.photos.map((p) => p.id).toList(growable: false),
+        payload: <String, Object?>{'batchId': batchId},
+      ),
+    );
     return batchId;
   }
 
@@ -4558,6 +4286,16 @@ class AlbumLibraryStore extends ChangeNotifier {
         );
       }
       unawaited(_hydratePalettes());
+      for (final entry in addedPhotoIdsByAlbum.entries) {
+        if (entry.value.isEmpty) continue;
+        _emitLocalMutation(
+          LocalLibraryMutationEvent(
+            kind: LocalLibraryMutationKind.trashRestored,
+            albumId: entry.key,
+            photoIds: entry.value.toList(growable: false),
+          ),
+        );
+      }
     }
     return restoredCount;
   }
@@ -4917,7 +4655,12 @@ class AlbumLibraryStore extends ChangeNotifier {
       var queuedNewPaths = false;
       final nextPaths = pendingPlaintextDeletions
           .map((p) => p.trim())
-          .where((p) => p.isNotEmpty && !p.startsWith('assets/'))
+          .where(
+            (p) =>
+                p.isNotEmpty &&
+                !p.startsWith('assets/') &&
+                !p.startsWith('sync://'),
+          )
           .toList(growable: false);
       if (nextPaths.isNotEmpty) {
         final toAdd = <String>[];
@@ -5022,7 +4765,9 @@ class AlbumLibraryStore extends ChangeNotifier {
     final normalizedPendingPaths = <String>[];
     for (final rawPath in pendingPlaintextDeletions) {
       final path = rawPath.trim();
-      if (path.isNotEmpty && !path.startsWith('assets/')) {
+      if (path.isNotEmpty &&
+          !path.startsWith('assets/') &&
+          !path.startsWith('sync://')) {
         _pendingFileDeletions[path] = _version;
         normalizedPendingPaths.add(path);
       }
@@ -5055,6 +4800,9 @@ class AlbumLibraryStore extends ChangeNotifier {
       _notifyLibraryDataChanged();
       rethrow;
     }
+    _emitPhotosTransferredToVault(
+      removed.map((p) => p.id).toList(growable: false),
+    );
     if (!deferFileCleanup && normalizedPendingPaths.isNotEmpty) {
       await flushPendingFileDeletionsNow();
     }
@@ -5139,6 +4887,11 @@ class AlbumLibraryStore extends ChangeNotifier {
         ..addAll(previousAlbums);
       _notifyLibraryDataChanged();
       rethrow;
+    }
+    if (removed.photos.isNotEmpty) {
+      _emitPhotosTransferredToVault(
+        removed.photos.map((p) => p.id).toList(growable: false),
+      );
     }
     return removed;
   }
@@ -5543,6 +5296,15 @@ class AlbumLibraryStore extends ChangeNotifier {
       }
       if (entry.value > _persistedVersion) continue;
       if (heldPaths.contains(entry.key)) continue;
+      // 历史残留的 sync:// 虚拟路径绝不调用原生 deleteLocalFile，直接从队列自愈移除。
+      if (entry.key.startsWith(PhotoImageProviders.syncBlobScheme) ||
+          entry.key.startsWith('sync://')) {
+        if (_pendingFileDeletions[entry.key] == entry.value) {
+          _pendingFileDeletions.remove(entry.key);
+          changed = true;
+        }
+        continue;
+      }
       if (!containsMediaPath(entry.key)) {
         var deleted = false;
         try {
@@ -5774,6 +5536,490 @@ class AlbumLibraryStore extends ChangeNotifier {
     }
   }
 
+  /// 远端双人同步确定性回放入口（供 `CoupleLibraryBridge` 调用）。
+  ///
+  /// 执行期间强制抑制本地 [onLocalLibraryMutation] 派发，彻底杜绝远端回放再次触发外发死循环；
+  /// 照片合入自动基于 [AlbumCrudHelper.deduplicatePhotosBySha256AndId] 按 `sha256` 编年去重。
+  bool applySyncedAlbumMutation(SyncedAlbumMutation mutation) {
+    if (_disposed || _storageFrozen) return false;
+    final previousSuppressed = _suppressLocalMutationNotifications;
+    _suppressLocalMutationNotifications = true;
+    var mutated = false;
+    try {
+      switch (mutation.kind) {
+        case SyncedAlbumMutationKind.upsertAlbum:
+          mutated = _applySyncedUpsertAlbum(mutation);
+        case SyncedAlbumMutationKind.upsertPhoto:
+          mutated = _applySyncedUpsertPhoto(mutation);
+        case SyncedAlbumMutationKind.updatePhotoFields:
+          mutated = _applySyncedPhotoFields(mutation);
+        case SyncedAlbumMutationKind.reorderAlbumByPhotoIds:
+          mutated = _applySyncedReorderAlbum(mutation);
+        case SyncedAlbumMutationKind.softTrashPhoto:
+          mutated = _applySyncedSoftTrashPhoto(mutation);
+        case SyncedAlbumMutationKind.restoreTrashedPhoto:
+          mutated = _applySyncedRestoreTrashedPhoto(mutation);
+        case SyncedAlbumMutationKind.syncAnniversaries:
+          mutated = _applySyncedAnniversaries(mutation);
+      }
+      if (mutated) {
+        notifyListeners();
+        _scheduleWrite();
+        if (mutation.kind == SyncedAlbumMutationKind.upsertPhoto ||
+            mutation.kind == SyncedAlbumMutationKind.restoreTrashedPhoto) {
+          unawaited(_hydratePalettes());
+        }
+      }
+    } finally {
+      _suppressLocalMutationNotifications = previousSuppressed;
+    }
+    return mutated;
+  }
+
+  bool _applySyncedUpsertAlbum(SyncedAlbumMutation m) {
+    final albumId = m.albumId.trim();
+    if (albumId.isEmpty) return false;
+    final cleanCat = m.albumCategory == null
+        ? null
+        : AlbumCrudHelper.sanitizeCategory(m.albumCategory!);
+    if (cleanCat != null &&
+        cleanCat.isNotEmpty &&
+        !_categories.contains(cleanCat)) {
+      _categories.add(cleanCat);
+    }
+    final idx = _albums.indexWhere((a) => a.albumId == albumId);
+    if (idx >= 0) {
+      final cur = _albums[idx];
+      final nextTitle =
+          (m.albumTitle != null && m.albumTitle!.trim().isNotEmpty)
+          ? m.albumTitle!.trim()
+          : cur.title;
+      final nextSubtitle =
+          (m.albumSubtitle != null && m.albumSubtitle!.trim().isNotEmpty)
+          ? m.albumSubtitle!.trim()
+          : cur.subtitle;
+      final nextCat = cleanCat ?? cur.category;
+      final candidateCover = m.albumCoverPhotoId?.trim();
+      final String nextCover;
+      if (candidateCover != null &&
+          candidateCover.isNotEmpty &&
+          cur.photos.any((p) => p.id == candidateCover)) {
+        nextCover = candidateCover;
+      } else if (cur.coverPhotoId.isNotEmpty &&
+          cur.photos.any((p) => p.id == cur.coverPhotoId)) {
+        nextCover = cur.coverPhotoId;
+      } else {
+        nextCover = cur.photos.isNotEmpty ? cur.photos.first.id : '';
+      }
+      final coverChanged = nextCover != cur.coverPhotoId;
+      if (nextTitle == cur.title &&
+          nextSubtitle == cur.subtitle &&
+          nextCat == cur.category &&
+          !coverChanged) {
+        return false;
+      }
+      _albums[idx] = cur.copyWith(
+        title: nextTitle,
+        subtitle: nextSubtitle,
+        category: nextCat,
+        coverPhotoId: nextCover,
+        coverAlignmentX: coverChanged ? 0.0 : null,
+        coverAlignmentY: coverChanged ? 0.0 : null,
+        coverScale: coverChanged ? 1.0 : null,
+      );
+      return true;
+    }
+
+    final now = DateTime.now();
+    _albums.add(
+      AlbumModel(
+        albumId: albumId,
+        title: AlbumCrudHelper.sanitizeAlbumTitle(m.albumTitle ?? ''),
+        date: _formatDate(now),
+        subtitle: (m.albumSubtitle != null && m.albumSubtitle!.trim().isNotEmpty)
+            ? m.albumSubtitle!.trim()
+            : '双人共管回忆相册',
+        coupleLabel: _coupleLabel,
+        // 新建空册不写入悬空 coverPhotoId，待首张同步照入册后自动补位。
+        coverPhotoId: '',
+        closingLine: '这一次拍了 0 张，下一次去哪呢',
+        photos: const <PhotoItem>[],
+        category: cleanCat ?? '',
+        createdAtMs: now.millisecondsSinceEpoch,
+      ),
+    );
+    return true;
+  }
+
+  bool _applySyncedUpsertPhoto(SyncedAlbumMutation m) {
+    final photo = m.photo;
+    final albumId = m.albumId.trim();
+    if (photo == null || albumId.isEmpty) return false;
+    if (!_canAttachPhoto(photo)) return false;
+    var idx = _albums.indexWhere((a) => a.albumId == albumId);
+    if (idx < 0) {
+      _applySyncedUpsertAlbum(
+        SyncedAlbumMutation(
+          kind: SyncedAlbumMutationKind.upsertAlbum,
+          albumId: albumId,
+          albumTitle: m.albumTitle,
+        ),
+      );
+      idx = _albums.indexWhere((a) => a.albumId == albumId);
+      if (idx < 0) return false;
+    }
+    final album = _albums[idx];
+    final origShaById = <String, String?>{
+      for (final p in album.photos) p.id: p.sha256,
+    };
+    final dedupe = AlbumCrudHelper.deduplicatePhotosBySha256AndId(
+      existing: album.photos,
+      incoming: <PhotoItem>[photo],
+    );
+    if (dedupe.addedPhotos.isEmpty) {
+      // 同 ID 或同 sha256 已存在时，若对端补全了 sha256 或带来了非空配文/地点则融合更新。
+      final canonicalId =
+          dedupe.canonicalIdByIncomingId[photo.id] ?? photo.id;
+      final photos = List<PhotoItem>.of(dedupe.mergedPhotos);
+      final pi = photos.indexWhere((p) => p.id == canonicalId);
+      if (pi >= 0) {
+        final cur = photos[pi];
+        final origSha = origShaById[canonicalId];
+        final updated = cur.copyWith(
+          caption: photo.caption.isNotEmpty ? photo.caption : null,
+          location: photo.location.isNotEmpty ? photo.location : null,
+          dateLabel: photo.dateLabel.isNotEmpty ? photo.dateLabel : null,
+          weatherTag: photo.weatherTag.isNotEmpty ? photo.weatherTag : null,
+        );
+        if (updated.caption != cur.caption ||
+            updated.location != cur.location ||
+            updated.dateLabel != cur.dateLabel ||
+            updated.weatherTag != cur.weatherTag ||
+            dedupe.sha256Backfilled ||
+            origSha != cur.sha256) {
+          photos[pi] = updated;
+          _albums[idx] = album.copyWith(
+            photos: List<PhotoItem>.unmodifiable(photos),
+          );
+          return true;
+        }
+      }
+      return false;
+    }
+
+    final hasValidCover =
+        album.coverPhotoId.isNotEmpty &&
+        dedupe.mergedPhotos.any((p) => p.id == album.coverPhotoId);
+    final coverId = hasValidCover
+        ? album.coverPhotoId
+        : dedupe.mergedPhotos.first.id;
+    final coverChanged = coverId != album.coverPhotoId;
+    _albums[idx] = album.copyWith(
+      photos: dedupe.mergedPhotos,
+      coverPhotoId: coverId,
+      coverAlignmentX: coverChanged ? 0.0 : null,
+      coverAlignmentY: coverChanged ? 0.0 : null,
+      coverScale: coverChanged ? 1.0 : null,
+      closingLine: '那天一共 ${dedupe.mergedPhotos.length} 张，下一次去哪呢',
+    );
+    return true;
+  }
+
+  bool _applySyncedPhotoFields(SyncedAlbumMutation m) {
+    final targetPhotoId = m.photoId.trim();
+    if (targetPhotoId.isEmpty || m.photoFields.isEmpty) return false;
+    var albumIdx = m.albumId.isNotEmpty
+        ? _albums.indexWhere((a) => a.albumId == m.albumId)
+        : -1;
+    var photoIdx = -1;
+    if (albumIdx >= 0) {
+      photoIdx = _albums[albumIdx].photos.indexWhere(
+        (p) => p.id == targetPhotoId,
+      );
+    }
+    if (photoIdx < 0) {
+      for (var ai = 0; ai < _albums.length; ai++) {
+        final pi = _albums[ai].photos.indexWhere((p) => p.id == targetPhotoId);
+        if (pi >= 0) {
+          albumIdx = ai;
+          photoIdx = pi;
+          break;
+        }
+      }
+    }
+    if (albumIdx < 0 || photoIdx < 0) return false;
+
+    final album = _albums[albumIdx];
+    final photos = List<PhotoItem>.of(album.photos);
+    final cur = photos[photoIdx];
+    final nextCaption = m.photoFields['caption'];
+    final nextLocation = m.photoFields['location'];
+    final nextDate = m.photoFields['dateLabel'];
+    final nextWeather = m.photoFields['weatherTag'];
+    final next = cur.copyWith(
+      caption: nextCaption,
+      location: nextLocation,
+      dateLabel: nextDate,
+      weatherTag: nextWeather,
+    );
+    if (next.caption == cur.caption &&
+        next.location == cur.location &&
+        next.dateLabel == cur.dateLabel &&
+        next.weatherTag == cur.weatherTag) {
+      return false;
+    }
+    photos[photoIdx] = next;
+    _albums[albumIdx] = album.copyWith(
+      photos: List<PhotoItem>.unmodifiable(photos),
+    );
+    return true;
+  }
+
+  bool _applySyncedReorderAlbum(SyncedAlbumMutation m) {
+    final albumId = m.albumId.trim();
+    if (albumId.isEmpty || m.orderedPhotoIds.isEmpty) return false;
+    final ai = _albums.indexWhere((a) => a.albumId == albumId);
+    if (ai < 0) return false;
+    final album = _albums[ai];
+    if (album.photos.length < 2) return false;
+
+    final rank = <String, int>{};
+    for (var i = 0; i < m.orderedPhotoIds.length; i++) {
+      rank[m.orderedPhotoIds[i]] = i;
+    }
+    final nextPhotos = List<PhotoItem>.of(album.photos)
+      ..sort((a, b) {
+        final ra = rank[a.id] ?? 1 << 20;
+        final rb = rank[b.id] ?? 1 << 20;
+        if (ra != rb) return ra.compareTo(rb);
+        return a.id.compareTo(b.id);
+      });
+
+    var changed = !album.customOrderEnabled;
+    if (!changed) {
+      for (var i = 0; i < nextPhotos.length; i++) {
+        if (nextPhotos[i].id != album.photos[i].id) {
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (!changed) return false;
+    _albums[ai] = album.copyWith(
+      photos: List<PhotoItem>.unmodifiable(nextPhotos),
+      customOrderEnabled: true,
+    );
+    return true;
+  }
+
+  bool _applySyncedSoftTrashPhoto(SyncedAlbumMutation m) {
+    final targetId = m.photoId.trim();
+    if (targetId.isEmpty) return false;
+    var ai = m.albumId.isNotEmpty
+        ? _albums.indexWhere((a) => a.albumId == m.albumId)
+        : -1;
+    var pi = ai >= 0
+        ? _albums[ai].photos.indexWhere((p) => p.id == targetId)
+        : -1;
+    if (pi < 0) {
+      for (var i = 0; i < _albums.length; i++) {
+        final found = _albums[i].photos.indexWhere((p) => p.id == targetId);
+        if (found >= 0) {
+          ai = i;
+          pi = found;
+          break;
+        }
+      }
+    }
+    if (ai < 0 || pi < 0) return false;
+    final album = _albums[ai];
+    final removed = album.photos[pi];
+    final remaining = List<PhotoItem>.of(album.photos)..removeAt(pi);
+    final nextCover = remaining.any((p) => p.id == album.coverPhotoId)
+        ? album.coverPhotoId
+        : (remaining.isEmpty ? '' : remaining.first.id);
+    final resetCrop = remaining.isEmpty || nextCover != album.coverPhotoId;
+    _albums[ai] = album.copyWith(
+      photos: List<PhotoItem>.unmodifiable(remaining),
+      coverPhotoId: nextCover,
+      coverAlignmentX: resetCrop ? 0.0 : null,
+      coverAlignmentY: resetCrop ? 0.0 : null,
+      coverScale: resetCrop ? 1.0 : null,
+      closingLine: '那天一共 ${remaining.length} 张，下一次去哪呢',
+    );
+    final nowMs = m.trashedAtMs ?? DateTime.now().millisecondsSinceEpoch;
+    if (!_trashItems.any(
+      (item) => item.kind == TrashItemKind.photo && item.photo?.id == targetId,
+    )) {
+      _trashItems.add(
+        TrashItemModel(
+          id: 'tr_sync_${nowMs}_${_idSeq++}',
+          kind: TrashItemKind.photo,
+          deletedAtEpochMs: nowMs,
+          expiresAtEpochMs: nowMs + TrashItemModel.defaultRetentionMs,
+          originalAlbumId: album.albumId,
+          originalAlbumTitle: album.title,
+          originalAlbumCategory: album.category,
+          photo: removed,
+        ),
+      );
+    }
+    return true;
+  }
+
+  bool _applySyncedRestoreTrashedPhoto(SyncedAlbumMutation m) {
+    final targetId = m.photoId.trim();
+    if (targetId.isEmpty) return false;
+    final ti = _trashItems.indexWhere(
+      (item) => item.kind == TrashItemKind.photo && item.photo?.id == targetId,
+    );
+    if (ti < 0) return false;
+    final entry = _trashItems[ti];
+    final photo = entry.photo;
+    if (photo == null) {
+      // 损坏的空条目直接清除并返回 true，确保刷新缓存与写盘一致。
+      _trashItems.removeAt(ti);
+      return true;
+    }
+    if (!_canAttachPhoto(photo)) return false;
+    final rawTargetAlbumId = m.albumId.trim().isNotEmpty
+        ? m.albumId.trim()
+        : entry.originalAlbumId.trim();
+    final targetAlbumId = rawTargetAlbumId.isNotEmpty
+        ? rawTargetAlbumId
+        : recoveredMemoriesAlbumId;
+    final targetAlbumTitle = rawTargetAlbumId.isNotEmpty
+        ? entry.originalAlbumTitle
+        : recoveredMemoriesAlbumTitle;
+    _applySyncedUpsertPhoto(
+      SyncedAlbumMutation(
+        kind: SyncedAlbumMutationKind.upsertPhoto,
+        albumId: targetAlbumId,
+        albumTitle: targetAlbumTitle,
+        photo: photo,
+      ),
+    );
+    final normalizedSha = photo.sha256?.trim().toLowerCase();
+    final presentInTarget = _albums.any(
+      (a) =>
+          a.albumId == targetAlbumId &&
+          a.photos.any(
+            (p) =>
+                p.id == photo.id ||
+                (normalizedSha != null &&
+                    normalizedSha.isNotEmpty &&
+                    p.sha256?.trim().toLowerCase() == normalizedSha),
+          ),
+    );
+    if (!presentInTarget) return false;
+    final currentTrashIdx = _trashItems.indexWhere((item) => item.id == entry.id);
+    if (currentTrashIdx >= 0) {
+      _trashItems.removeAt(currentTrashIdx);
+      return true;
+    }
+    return false;
+  }
+
+  bool _applySyncedAnniversaries(SyncedAlbumMutation m) {
+    final incoming = m.anniversaries;
+    if (incoming == null) {
+      final rawPrimary = m.primaryAnniversaryDate;
+      if (rawPrimary == null) return false;
+      final trimmed = rawPrimary.trim();
+      final nextDate = trimmed.isEmpty ? '' : normalizeAnniversaryDate(trimmed);
+      if (nextDate == null || nextDate == _anniversaryDate) return false;
+      _anniversaryDate = nextDate;
+      return true;
+    }
+
+    // 1. 逐条校验合法日期与字段并按 id 去重，保持远端权威快照（支持删除同步）
+    final dedupedById = <String, AnniversaryItem>{};
+    for (final rawItem in incoming) {
+      final cleanId = rawItem.id.trim();
+      final cleanTitle = rawItem.title.trim();
+      if (cleanId.isEmpty || cleanTitle.isEmpty) continue;
+      final normalizedCalendar = AnniversaryItem.normalizeCalendarType(
+        rawItem.calendarType,
+      );
+      final effectiveIsLeap =
+          normalizedCalendar == AnniversaryItem.calendarTypeLunar &&
+          rawItem.isLeapMonth;
+      final normalizedDate =
+          normalizedCalendar == AnniversaryItem.calendarTypeLunar
+          ? AnniversaryItem.normalizeLunarDate(
+              rawItem.date,
+              isLeapMonth: effectiveIsLeap,
+            )
+          : normalizeAnniversaryDate(rawItem.date);
+      if (normalizedDate == null) continue;
+      dedupedById[cleanId] = rawItem.copyWith(
+        id: cleanId,
+        title: cleanTitle,
+        date: normalizedDate,
+        calendarType: normalizedCalendar,
+        isLeapMonth: effectiveIsLeap,
+        leadDays: AnniversaryItem.normalizeLeadDays(rawItem.leadDays),
+      );
+    }
+
+    // 2. 强制规范化唯一 isPrimary == true，杜绝出现双主纪念日
+    final normalizedList = dedupedById.values.toList();
+    final primaryIndices = <int>[];
+    for (var i = 0; i < normalizedList.length; i++) {
+      if (normalizedList[i].isPrimary) {
+        primaryIndices.add(i);
+      }
+    }
+    final normalizedHintPrimaryDate = m.primaryAnniversaryDate == null
+        ? null
+        : (m.primaryAnniversaryDate!.trim().isEmpty
+              ? ''
+              : normalizeAnniversaryDate(m.primaryAnniversaryDate!));
+    int? keptPrimaryIdx;
+    if (primaryIndices.length == 1) {
+      keptPrimaryIdx = primaryIndices.first;
+    } else if (primaryIndices.length > 1) {
+      if (normalizedHintPrimaryDate != null &&
+          normalizedHintPrimaryDate.isNotEmpty) {
+        for (final idx in primaryIndices) {
+          if (_resolvePrimarySolarDateString(normalizedList[idx]) ==
+              normalizedHintPrimaryDate) {
+            keptPrimaryIdx = idx;
+            break;
+          }
+        }
+      }
+      keptPrimaryIdx ??= primaryIndices.first;
+      for (final idx in primaryIndices) {
+        if (idx != keptPrimaryIdx) {
+          normalizedList[idx] = normalizedList[idx].copyWith(isPrimary: false);
+        }
+      }
+    }
+
+    // 3. 依据唯一主纪念日或校验后的 primaryAnniversaryDate 计算权威主日期
+    final String nextPrimaryDate;
+    if (keptPrimaryIdx != null) {
+      nextPrimaryDate = _resolvePrimarySolarDateString(
+        normalizedList[keptPrimaryIdx],
+      );
+    } else if (normalizedHintPrimaryDate != null) {
+      nextPrimaryDate = normalizedHintPrimaryDate;
+    } else {
+      nextPrimaryDate = '';
+    }
+
+    if (listEquals(_anniversaries, normalizedList) &&
+        _anniversaryDate == nextPrimaryDate) {
+      return false;
+    }
+    _anniversaries
+      ..clear()
+      ..addAll(normalizedList);
+    _anniversaryDate = nextPrimaryDate;
+    return true;
+  }
+
   @override
   void notifyListeners() {
     _libraryRevision++;
@@ -5785,10 +6031,15 @@ class AlbumLibraryStore extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    onLocalLibraryMutation = null;
+    _localMutationListeners.clear();
+    onPhotosTransferredToVault = null;
+    _vaultTransferListeners.clear();
     _snapshotSyncListeners.clear();
     unawaited(flush().catchError((Object _) {}));
     lastPersistenceErrorNotifier.dispose();
     pendingImportFilesNotifier.dispose();
+    _themeSelectionNotifier.dispose();
     super.dispose();
   }
 }

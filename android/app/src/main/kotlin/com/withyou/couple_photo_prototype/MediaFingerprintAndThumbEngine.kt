@@ -13,6 +13,12 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.security.MessageDigest
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
 /**
@@ -104,6 +110,68 @@ internal object MediaFingerprintAndThumbEngine {
     const val DEFAULT_THUMB_SHORT_EDGE = 480
     const val THUMB_WEBP_QUALITY = 82
     const val MAX_THUMB_CACHE_BYTES = 120L * 1024L * 1024L
+    private const val MAX_THUMB_DECODE_PIXELS = 16_000_000L
+    private const val LRU_WRITE_THRESHOLD = 20
+    private const val LRU_MIN_INTERVAL_MS = 30_000L
+    private const val RECENT_FILE_PROTECT_MS = 5_000L
+    private const val ORPHAN_TMP_EXPIRE_MS = 60_000L
+
+    private val lruWriteCounter = AtomicInteger(0)
+    private val lastLruRunAtNs = AtomicLong(0L)
+    private val lruScheduled = AtomicBoolean(false)
+    private val lruExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "withyou-thumb-lru").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY
+        }
+    }
+
+    private fun normalizeValidSha256(raw: String?): String? {
+        val normalized = raw?.trim()?.lowercase(Locale.US) ?: return null
+        if (normalized.length != 64) return null
+        return if (normalized.all { it in '0'..'9' || it in 'a'..'f' }) normalized else null
+    }
+
+    private fun isDirectChildOfCanonicalDir(file: File, canonicalDir: File): Boolean = try {
+        file.canonicalFile.parentFile == canonicalDir
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun atomicReplaceFile(source: File, target: File): Boolean {
+        try {
+            val osClass = Class.forName("android.system.Os")
+            val renameMethod = osClass.getMethod("rename", String::class.java, String::class.java)
+            renameMethod.invoke(null, source.absolutePath, target.absolutePath)
+            return true
+        } catch (_: Throwable) {
+        }
+        return source.renameTo(target)
+    }
+
+    private fun scheduleThrottledLru(cacheDir: File, maxBytes: Long = MAX_THUMB_CACHE_BYTES) {
+        val count = lruWriteCounter.incrementAndGet()
+        val nowNs = System.nanoTime()
+        val lastNs = lastLruRunAtNs.get()
+        val elapsedMs = if (lastNs == 0L) Long.MAX_VALUE else (nowNs - lastNs) / 1_000_000L
+        val shouldRun = count >= LRU_WRITE_THRESHOLD || elapsedMs >= LRU_MIN_INTERVAL_MS
+        if (!shouldRun) return
+        if (!lruScheduled.compareAndSet(false, true)) return
+        lruWriteCounter.set(0)
+        lastLruRunAtNs.set(nowNs)
+        try {
+            lruExecutor.execute {
+                try {
+                    enforceThumbCacheLru(cacheDir, maxBytes)
+                } catch (_: Throwable) {
+                } finally {
+                    lruScheduled.set(false)
+                }
+            }
+        } catch (_: Throwable) {
+            lruScheduled.set(false)
+        }
+    }
 
     data class ThumbAndHashResult(
         val thumbPath: String?,
@@ -139,9 +207,9 @@ internal object MediaFingerprintAndThumbEngine {
         targetEdge: Int = DEFAULT_THUMB_SHORT_EDGE,
     ): ThumbAndHashResult {
         if (!sourceFile.isFile || sourceFile.length() <= 0L) {
-            return ThumbAndHashResult(null, null, knownSha256)
+            return ThumbAndHashResult(null, null, normalizeValidSha256(knownSha256))
         }
-        val sha256 = knownSha256?.trim()?.takeIf { it.length == 64 }
+        val sha256 = normalizeValidSha256(knownSha256)
             ?: try {
                 MediaFingerprintMath.computeSha256(sourceFile)
             } catch (_: Exception) {
@@ -150,8 +218,16 @@ internal object MediaFingerprintAndThumbEngine {
 
         val edge = targetEdge.coerceIn(160, 720)
         val cacheDir = thumbCacheDir(context)
+        val canonicalCacheDir = try {
+            cacheDir.canonicalFile
+        } catch (_: Exception) {
+            return ThumbAndHashResult(null, null, sha256)
+        }
         val prefix = sha256.substring(0, 16)
-        val thumbFile = File(cacheDir, "${prefix}_${edge}.webp")
+        val thumbFile = File(canonicalCacheDir, "${prefix}_${edge}.webp")
+        if (!isDirectChildOfCanonicalDir(thumbFile, canonicalCacheDir)) {
+            return ThumbAndHashResult(null, null, sha256)
+        }
 
         // 若磁盘缩略图已命中，触摸 mtime 维护 LRU 并顺手补算 dHash（轻量解码小缩略图 < 2ms）
         if (thumbFile.isFile && thumbFile.length() > 0L) {
@@ -162,7 +238,10 @@ internal object MediaFingerprintAndThumbEngine {
 
         var decoded: Bitmap? = null
         var oriented: Bitmap? = null
-        val tempFile = File(cacheDir, "${prefix}_${edge}.tmp")
+        val tempFile = File(canonicalCacheDir, "${prefix}_${edge}.${UUID.randomUUID()}.tmp")
+        if (!isDirectChildOfCanonicalDir(tempFile, canonicalCacheDir)) {
+            return ThumbAndHashResult(null, null, sha256)
+        }
         return try {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(sourceFile.absolutePath, bounds)
@@ -173,8 +252,15 @@ internal object MediaFingerprintAndThumbEngine {
             }
 
             val shortRaw = minOf(rawW, rawH)
+            val longRaw = maxOf(rawW, rawH)
+            val maxLongAllowed = edge * 3
             var sampleSize = 1
-            while (shortRaw / (sampleSize * 2) >= edge) {
+            while (shortRaw / (sampleSize * 2) >= edge || longRaw / (sampleSize * 2) >= maxLongAllowed) {
+                sampleSize *= 2
+            }
+            while ((rawW.toLong() / sampleSize) * (rawH.toLong() / sampleSize) > MAX_THUMB_DECODE_PIXELS &&
+                sampleSize < 64
+            ) {
                 sampleSize *= 2
             }
             val decodeOpts = BitmapFactory.Options().apply {
@@ -213,16 +299,17 @@ internal object MediaFingerprintAndThumbEngine {
                     return ThumbAndHashResult(null, dHash, sha256)
                 }
                 out.flush()
+                try {
+                    out.fd.sync()
+                } catch (_: Exception) {
+                }
             }
-            if (thumbFile.exists()) {
-                thumbFile.delete()
-            }
-            val committedPath = if (tempFile.renameTo(thumbFile)) {
-                enforceThumbCacheLru(cacheDir, MAX_THUMB_CACHE_BYTES)
+            val committedPath = if (atomicReplaceFile(tempFile, thumbFile)) {
+                scheduleThrottledLru(canonicalCacheDir, MAX_THUMB_CACHE_BYTES)
                 thumbFile.absolutePath
             } else {
                 tempFile.delete()
-                null
+                if (thumbFile.isFile && thumbFile.length() > 0L) thumbFile.absolutePath else null
             }
             ThumbAndHashResult(committedPath, dHash, sha256)
         } catch (_: Throwable) {
@@ -259,42 +346,68 @@ internal object MediaFingerprintAndThumbEngine {
         }
     }
 
-    /** 离线备份恢复成功后必须调用，防止同路径照片命中旧缩略图脏缓存。 */
+    /** 离线备份恢复成功后必须调用，同步清空旧 `thumb_cache/` 与新 `thumb_pyramid_v11/`，防止脏缓存。 */
     fun clearThumbCache(context: Context): Long {
-        val dir = File(context.cacheDir, THUMB_CACHE_DIR_NAME)
-        if (!dir.isDirectory) return 0L
         var reclaimed = 0L
-        dir.listFiles()?.forEach { file ->
-            if (file.isFile) {
-                val len = file.length()
-                if (file.delete()) reclaimed += len
+        val dir = File(context.cacheDir, THUMB_CACHE_DIR_NAME)
+        if (dir.isDirectory) {
+            dir.listFiles()?.forEach { file ->
+                if (file.isFile) {
+                    val len = file.length()
+                    if (file.delete()) reclaimed += len
+                }
+            }
+        }
+        val pyramidDir = File(context.cacheDir, "thumb_pyramid_v11")
+        if (pyramidDir.isDirectory) {
+            pyramidDir.listFiles()?.forEach { file ->
+                if (file.isFile) {
+                    val len = file.length()
+                    if (file.delete()) reclaimed += len
+                }
             }
         }
         return reclaimed
     }
 
-    /** 按 SHA-256 前缀精确清除对应照片的全部明文缩略图缓存（删图/移入暗室前必须调用）。 */
+    /** 按 SHA-256 精确清除对应照片的全部明文缩略图缓存（含旧 `thumb_cache/` 与新 `thumb_pyramid_v11/`）。 */
     fun evictThumbnailForSha256(context: Context, sha256: String?): Int {
-        val normalized = sha256?.trim()?.lowercase() ?: return 0
+        val normalized = sha256?.trim()?.lowercase(Locale.US) ?: return 0
         if (normalized.length < 16) return 0
         val prefix = normalized.substring(0, 16)
         if (!prefix.all { it in '0'..'9' || it in 'a'..'f' }) return 0
-        val dir = File(context.cacheDir, THUMB_CACHE_DIR_NAME)
-        if (!dir.isDirectory) return 0
-        val filePrefix = "${prefix}_"
         var removed = 0
-        dir.listFiles()?.forEach { file ->
-            if (file.isFile &&
-                file.name.startsWith(filePrefix) &&
-                (file.name.endsWith(".webp") || file.name.endsWith(".tmp"))
-            ) {
-                if (file.delete()) removed++
+        val dir = File(context.cacheDir, THUMB_CACHE_DIR_NAME)
+        if (dir.isDirectory) {
+            val filePrefix = "${prefix}_"
+            dir.listFiles()?.forEach { file ->
+                if (file.isFile &&
+                    file.name.startsWith(filePrefix) &&
+                    (file.name.endsWith(".webp") || file.name.endsWith(".tmp"))
+                ) {
+                    if (file.delete()) removed++
+                }
+            }
+        }
+        val fullSha = normalizeValidSha256(normalized)
+        if (fullSha != null) {
+            val pyramidDir = File(context.cacheDir, "thumb_pyramid_v11")
+            if (pyramidDir.isDirectory) {
+                val fullPrefix = "${fullSha}_"
+                pyramidDir.listFiles()?.forEach { file ->
+                    if (file.isFile &&
+                        file.name.startsWith(fullPrefix) &&
+                        (file.name.endsWith(".webp") || file.name.endsWith(".tmp"))
+                    ) {
+                        if (file.delete()) removed++
+                    }
+                }
             }
         }
         return removed
     }
 
-    /** 计算源图 SHA-256 并同步清除 `cacheDir/thumb_cache/${sha16}_*.webp` 明文缩略图。 */
+    /** 计算源图 SHA-256 并同步清除旧 `thumb_cache/` 与新 `thumb_pyramid_v11/` 明文缩略图。 */
     fun evictThumbnailForFile(context: Context, sourceFile: File?): Int {
         if (sourceFile == null || !sourceFile.isFile || !sourceFile.canRead()) return 0
         val sha256 = try {
@@ -305,10 +418,20 @@ internal object MediaFingerprintAndThumbEngine {
         return evictThumbnailForSha256(context, sha256)
     }
 
-    fun currentThumbCacheBytes(context: Context): Long {
-        val dir = File(context.cacheDir, THUMB_CACHE_DIR_NAME)
+    fun currentThumbPyramidBytes(context: Context): Long {
+        val dir = File(context.cacheDir, "thumb_pyramid_v11")
         if (!dir.isDirectory) return 0L
         return dir.listFiles()?.filter { it.isFile }?.sumOf { it.length() } ?: 0L
+    }
+
+    fun currentThumbCacheBytes(context: Context): Long {
+        val legacyDir = File(context.cacheDir, THUMB_CACHE_DIR_NAME)
+        val legacyBytes = if (legacyDir.isDirectory) {
+            legacyDir.listFiles()?.filter { it.isFile }?.sumOf { it.length() } ?: 0L
+        } else {
+            0L
+        }
+        return legacyBytes + currentThumbPyramidBytes(context)
     }
 
     fun getDeviceMemoryTier(context: Context): DeviceMemoryTierInfo {
@@ -331,16 +454,30 @@ internal object MediaFingerprintAndThumbEngine {
         )
     }
 
-    /** LRU 磁盘淘汰：总大小超过 [maxBytes] 时按 lastModified 最旧优先淘汰至 85% 水位。 */
+    /** LRU 磁盘淘汰：总大小超过 [maxBytes] 时按 lastModified 最旧优先淘汰至 85% 水位，保护最近 5s 写入文件并顺带回收陈旧 .tmp。 */
     internal fun enforceThumbCacheLru(cacheDir: File, maxBytes: Long = MAX_THUMB_CACHE_BYTES): Long {
-        val files = cacheDir.listFiles()?.filter { it.isFile && !it.name.endsWith(".tmp") } ?: return 0L
-        var total = files.sumOf { it.length() }
-        if (total <= maxBytes) return 0L
-        val targetBytes = (maxBytes * 85L) / 100L
-        val sortedOldestFirst = files.sortedBy { it.lastModified() }
+        val nowMs = System.currentTimeMillis()
+        val allEntries = cacheDir.listFiles()?.filter { it.isFile } ?: return 0L
         var reclaimed = 0L
+        val webpFiles = ArrayList<File>(allEntries.size)
+        for (entry in allEntries) {
+            if (entry.name.endsWith(".tmp")) {
+                val ageMs = nowMs - entry.lastModified()
+                if (ageMs >= ORPHAN_TMP_EXPIRE_MS) {
+                    val len = entry.length()
+                    if (entry.delete()) reclaimed += len
+                }
+            } else {
+                webpFiles.add(entry)
+            }
+        }
+        var total = webpFiles.sumOf { it.length() }
+        if (total <= maxBytes) return reclaimed
+        val targetBytes = (maxBytes * 85L) / 100L
+        val sortedOldestFirst = webpFiles.sortedBy { it.lastModified() }
         for (file in sortedOldestFirst) {
             if (total <= targetBytes) break
+            if (nowMs - file.lastModified() < RECENT_FILE_PROTECT_MS) continue
             val len = file.length()
             if (file.delete()) {
                 total -= len

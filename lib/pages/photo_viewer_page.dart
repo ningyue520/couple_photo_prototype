@@ -11,6 +11,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/album_model.dart';
+import '../models/couple_space_model.dart';
 import '../models/voice_note_model.dart';
 import '../services/album_library_store.dart';
 import '../services/diagnostic_log_service.dart';
@@ -19,23 +20,29 @@ import '../services/memory_interaction_store.dart';
 import '../services/motion_player_service.dart';
 import '../services/rituals_store.dart';
 import '../services/sound_service.dart';
-import '../services/tilt_sensor_service.dart';
+import '../services/sync/couple_space_store.dart';
 import '../services/vault_service.dart';
 import '../services/vault_store.dart';
 import '../services/voice_note_service.dart';
 import '../theme/app_motion.dart';
 import '../theme/app_theme.dart';
+import '../theme/app_window_spec.dart';
+import '../theme/theme_typography.dart';
 import '../utils/couple_label_parser.dart';
 import '../utils/image_providers.dart';
 import '../widgets/album_action_sheets.dart';
+import '../widgets/couple_co_view_overlay.dart';
+import '../widgets/couple_postcard_exchange_panel.dart';
 import '../widgets/gallery_modal_sheet.dart';
 import '../widgets/gallery_page_route.dart';
 import '../widgets/glass_toast.dart';
 import '../widgets/memory_search_sheet.dart';
+import '../widgets/photo_pin_notes_overlay.dart';
 import '../widgets/photo_zoom_route.dart';
 import '../widgets/postcard_export_sheet.dart';
 import '../widgets/silk_shader_canvas.dart';
 import '../widgets/sparkle_burst_overlay.dart';
+import '../widgets/spring_pressable.dart';
 import '../widgets/viewer_exif_darkroom_sheet.dart';
 import '../widgets/viewer_filmstrip_scrubber.dart';
 import 'love_bucket_list_page.dart';
@@ -62,6 +69,11 @@ class PhotoViewerPage extends StatefulWidget {
     this.onRequestEditPhoto,
     this.onRequestMovePhoto,
     this.followRelocatedEntries,
+    this.coViewOverlayBuilder,
+    this.pinNotesOverlayBuilder,
+    this.customPostcardBackBuilder,
+    this.coupleSpaceStore,
+    this.initialCoViewing = false,
   });
 
   final List<LibraryPhotoEntry> entries;
@@ -79,9 +91,41 @@ class PhotoViewerPage extends StatefulWidget {
   onRequestMovePhoto;
   final bool? followRelocatedEntries;
 
+  /// V11.0 预留双人同屏（Co-View）浮层槽位（`pureMode` 为真时应隐去非核心控件）。
+  final Widget Function(
+    BuildContext context,
+    LibraryPhotoEntry entry,
+    bool pureMode,
+  )?
+  coViewOverlayBuilder;
+
+  /// V11.0 预留图钉便签（Pin Notes）叠层槽位（挂于正面照片上层）。
+  final Widget Function(
+    BuildContext context,
+    LibraryPhotoEntry entry,
+    bool pureMode,
+  )?
+  pinNotesOverlayBuilder;
+
+  /// V11.0 预留自定义明信片背面（如双人同步手记）槽位。
+  final Widget Function(
+    BuildContext context,
+    LibraryPhotoEntry entry,
+    bool embeddedSpreadMode,
+  )?
+  customPostcardBackBuilder;
+
+  /// V11.0 可选双人实时共管仓库（未注入或单人未配对态 100% 零视觉变动）。
+  final CoupleSpaceStore? coupleSpaceStore;
+
+  /// V11.0 初始是否开启「双人同屏一起翻看」浮层（仅在已配对态生效）。
+  final bool initialCoViewing;
+
   @override
   State<PhotoViewerPage> createState() => _PhotoViewerPageState();
 }
+
+enum _ViewerSpreadSideTab { postcard, exif }
 
 class _PullTransformState {
   const _PullTransformState(this.offset, this.scale);
@@ -178,6 +222,7 @@ class _MotionPlaybackState {
 class _PhotoViewerPageState extends State<PhotoViewerPage>
     with TickerProviderStateMixin, WidgetsBindingObserver {
   static final ValueNotifier<bool> _neverHideFallback = ValueNotifier<bool>(false);
+  static SystemUiMode? _lastAppliedSystemUiMode;
   late final ExtendedPageController _pageController;
   final Map<String, GlobalKey<ExtendedImageGestureState>> _gestureKeys =
       <String, GlobalKey<ExtendedImageGestureState>>{};
@@ -223,6 +268,19 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       ValueNotifier<bool>(false);
   bool _viewerVoiceSessionRequested = false;
 
+  // 缓存 _liveEntries，按 libraryRevision 惰性刷新，避免每次 build O(N) 重建
+  int _liveEntriesCacheRev = -1;
+  List<LibraryPhotoEntry>? _liveEntriesSourceRef;
+  bool? _liveEntriesFollowCache;
+  List<LibraryPhotoEntry>? _liveEntriesCache;
+
+  // 入场动画完成门控：延后 HDR 色域切换、邻页预热、尺寸解析与 372dp 右侧栏挂载至转场落定
+  Animation<double>? _trackedRouteAnimation;
+  bool _routeEntranceCompleted = false;
+  bool _deferredPostEntranceStarted = false;
+  bool _hdrAcquired = false;
+  bool _landscapeSupportAcquired = false;
+
   // 缓存配对原图结果，避免 build 内全库 O(N) 扫描
   int _pairedOriginLibraryRev = -1;
   String? _pairedOriginPhotoId;
@@ -244,6 +302,20 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   bool _darkroomSheetOpen = false;
   bool _wideSpreadSnapshot = false;
   double _frontStageWidth = 0.0;
+  _ViewerSpreadSideTab _spreadSideTab = _ViewerSpreadSideTab.postcard;
+  bool _spreadSidePaneCollapsed = false;
+  bool _coViewingEnabled = false;
+  late final String _coViewSessionId;
+  String? _applyingRemoteCoViewPhotoId;
+  bool _exchangeVoiceBusy = false;
+  Completer<void>? _activeExchangeVoiceCompleter;
+  final ValueNotifier<Rect?> _livePhotoContentRectNotifier =
+      ValueNotifier<Rect?>(null);
+  late final Listenable _exchangePostcardListenable;
+  late final Listenable _purePlaybackListenable;
+  final FocusNode _keyboardFocusNode = FocusNode(
+    debugLabel: 'photo_viewer_keyboard',
+  );
 
   late int _currentIndex;
   late bool _followRelocatedEntries;
@@ -301,6 +373,14 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   }
 
   List<LibraryPhotoEntry> get _liveEntries {
+    final int libRev = widget.libraryStore.libraryRevision;
+    final List<LibraryPhotoEntry>? cached = _liveEntriesCache;
+    if (cached != null &&
+        _liveEntriesCacheRev == libRev &&
+        identical(_liveEntriesSourceRef, widget.entries) &&
+        _liveEntriesFollowCache == _followRelocatedEntries) {
+      return cached;
+    }
     // 跟随仓库同步最新元数据、移册与删除变化
     final List<LibraryPhotoEntry> synced = <LibraryPhotoEntry>[];
     Map<String, LibraryPhotoEntry>? globalByPhotoId;
@@ -329,7 +409,14 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
         synced.add(relocated);
       }
     }
-    return synced;
+    final List<LibraryPhotoEntry> result = List<LibraryPhotoEntry>.unmodifiable(
+      synced,
+    );
+    _liveEntriesCache = result;
+    _liveEntriesCacheRev = libRev;
+    _liveEntriesSourceRef = widget.entries;
+    _liveEntriesFollowCache = _followRelocatedEntries;
+    return result;
   }
 
   AdaptivePhotoTheme _resolveViewerTheme(PhotoItem photo) {
@@ -344,6 +431,10 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   void initState() {
     super.initState();
     _motionOwnerToken = MotionPlayerService.instance.acquireOwnerToken();
+    _coViewSessionId =
+        'coview_${DateTime.now().millisecondsSinceEpoch}';
+    _coViewingEnabled =
+        widget.initialCoViewing && (widget.coupleSpaceStore?.isPaired ?? false);
     _currentIndex = widget.initialIndex.clamp(
       0,
       math.max(0, widget.entries.length - 1),
@@ -369,9 +460,6 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       value: 0.0,
     );
 
-    unawaited(ViewerDisplayController.acquireHdrColorMode(mode: 'hdr'));
-    unawaited(ViewerDisplayController.acquireLandscapeSupport());
-
     _isRouteHidingNotifier = ValueNotifier<bool>(
       widget.hideViewerPhotoNotifier?.value ?? false,
     );
@@ -382,33 +470,96 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
       _isRouteHidingNotifier,
       _isAppResumedNotifier,
     ]);
+    _exchangePostcardListenable = Listenable.merge(<Listenable>[
+      widget.interactionStore,
+      VoiceNoteService.instance.playbackStateNotifier,
+      VoiceNoteService.instance.recordStateNotifier,
+    ]);
+    _purePlaybackListenable = Listenable.merge(<Listenable>[
+      _motionState,
+      _isCurrentVoicePlayingNotifier,
+    ]);
     widget.hideViewerPhotoNotifier?.addListener(_onHideViewerPhotoChanged);
     VoiceNoteService.instance.playbackStateNotifier.addListener(
       _syncCurrentVoicePlaying,
     );
     widget.interactionStore.addListener(_syncCurrentVoicePlaying);
+    widget.coupleSpaceStore?.addListener(_onCoupleCoViewUpdated);
     WidgetsBinding.instance.addObserver(this);
     _motionEventSub = MotionPlayerService.instance.events.listen(
       _onMotionPlayerEvent,
       onError: (_) {},
     );
 
-    TiltSensorService.instance.attach();
     _restoreSystemUi();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      _syncZoomHandle(_currentIndex);
-      _precacheNeighbors(_currentIndex);
-      _scheduleFlipPeekIfNeeded();
-      _maybeAutoPlayCurrentLivePhoto();
-      if (!_isRouteHidingNotifier.value &&
-          !_motionState.value.isLivePlaying &&
-          _currentPhotoOrNull()?.isLivePhoto == true) {
-        _scheduleAutoPlayCurrentLivePhoto(
-          delay: const Duration(milliseconds: 60),
-        );
+      _syncZoomHandle(
+        _currentIndex,
+        resolveAspect: _routeEntranceCompleted,
+      );
+      if (_routeEntranceCompleted) {
+        _startDeferredPostEntranceWork();
       }
     });
+  }
+
+  void _attachRouteEntranceObserver() {
+    final Animation<double>? routeAnim = ModalRoute.of(context)?.animation;
+    if (!identical(_trackedRouteAnimation, routeAnim)) {
+      _trackedRouteAnimation?.removeStatusListener(_onRouteAnimationStatus);
+      _trackedRouteAnimation = routeAnim;
+      routeAnim?.addStatusListener(_onRouteAnimationStatus);
+    }
+    if (!_routeEntranceCompleted &&
+        (routeAnim == null ||
+            routeAnim.status == AnimationStatus.completed ||
+            AppMotion.reduceMotionOf(context))) {
+      _completeRouteEntrance(scheduleRebuild: false);
+    }
+  }
+
+  void _onRouteAnimationStatus(AnimationStatus status) {
+    if (!mounted) return;
+    if (status == AnimationStatus.completed && !_routeEntranceCompleted) {
+      _completeRouteEntrance(scheduleRebuild: true);
+    }
+  }
+
+  void _completeRouteEntrance({required bool scheduleRebuild}) {
+    if (_routeEntranceCompleted) return;
+    _routeEntranceCompleted = true;
+    if (!_hdrAcquired) {
+      _hdrAcquired = true;
+      unawaited(ViewerDisplayController.acquireHdrColorMode(mode: 'hdr'));
+    }
+    if (!_landscapeSupportAcquired) {
+      _landscapeSupportAcquired = true;
+      unawaited(ViewerDisplayController.acquireLandscapeSupport());
+    }
+    if (scheduleRebuild && mounted) {
+      setState(() {});
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _isPopping) return;
+      _startDeferredPostEntranceWork();
+    });
+  }
+
+  void _startDeferredPostEntranceWork() {
+    if (!mounted || _isPopping || _deferredPostEntranceStarted) return;
+    _deferredPostEntranceStarted = true;
+    _syncZoomHandle(_currentIndex, resolveAspect: true);
+    _precacheNeighbors(_currentIndex);
+    _scheduleFlipPeekIfNeeded();
+    _maybeAutoPlayCurrentLivePhoto();
+    if (!_isRouteHidingNotifier.value &&
+        !_motionState.value.isLivePlaying &&
+        _currentPhotoOrNull()?.isLivePhoto == true) {
+      _scheduleAutoPlayCurrentLivePhoto(
+        delay: const Duration(milliseconds: 60),
+      );
+    }
   }
 
   @override
@@ -433,11 +584,16 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
         }
       }
     }
+    if (!identical(oldWidget.coupleSpaceStore, widget.coupleSpaceStore)) {
+      oldWidget.coupleSpaceStore?.removeListener(_onCoupleCoViewUpdated);
+      widget.coupleSpaceStore?.addListener(_onCoupleCoViewUpdated);
+    }
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _attachRouteEntranceObserver();
     if (AppMotion.reduceMotionOf(context)) {
       _stopLivePhotoPlayback();
     }
@@ -490,10 +646,46 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     unawaited(_motionEventSub?.cancel().catchError((Object _) {}));
     _motionEventSub = null;
     _stopViewerVoiceSession();
+    final activeVoiceCompleter = _activeExchangeVoiceCompleter;
+    _activeExchangeVoiceCompleter = null;
+    if (activeVoiceCompleter != null && !activeVoiceCompleter.isCompleted) {
+      activeVoiceCompleter.complete();
+    }
+    if (_coViewingEnabled) {
+      _coViewingEnabled = false;
+      final coupleStore = widget.coupleSpaceStore;
+      final currentEntry = _liveEntries.isNotEmpty
+          ? _liveEntries[_currentIndex.clamp(0, _liveEntries.length - 1)]
+          : null;
+      if (coupleStore != null && coupleStore.isPaired && currentEntry != null) {
+        final String sessionId =
+            coupleStore.coViewState?.sessionId ?? _coViewSessionId;
+        final String albumId = currentEntry.album.albumId;
+        final String photoId = currentEntry.photo.id;
+        scheduleMicrotask(() {
+          try {
+            if (!coupleStore.isPaired) return;
+            unawaited(
+              coupleStore
+                  .broadcastCoViewState(
+                    sessionId: sessionId,
+                    activeAlbumId: albumId,
+                    activePhotoId: photoId,
+                    isFollowing: false,
+                  )
+                  .catchError((Object _) => false),
+            );
+          } catch (_) {
+            // 仓库已释放时安全忽略，绝不在 dispose 期间同步触发 notifyListeners。
+          }
+        });
+      }
+    }
     VoiceNoteService.instance.playbackStateNotifier.removeListener(
       _syncCurrentVoicePlaying,
     );
     widget.interactionStore.removeListener(_syncCurrentVoicePlaying);
+    widget.coupleSpaceStore?.removeListener(_onCoupleCoViewUpdated);
     widget.hideViewerPhotoNotifier?.removeListener(_onHideViewerPhotoChanged);
     WidgetsBinding.instance.removeObserver(this);
     unawaited(
@@ -502,20 +694,29 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
         _motionOwnerToken,
       ),
     );
+    _trackedRouteAnimation?.removeStatusListener(_onRouteAnimationStatus);
+    _trackedRouteAnimation = null;
     _precacheQueue.clear();
-    TiltSensorService.instance.detach();
-    unawaited(ViewerDisplayController.releaseHdrColorMode());
-    unawaited(ViewerDisplayController.releaseLandscapeSupport());
+    if (_hdrAcquired) {
+      _hdrAcquired = false;
+      unawaited(ViewerDisplayController.releaseHdrColorMode());
+    }
+    if (_landscapeSupportAcquired) {
+      _landscapeSupportAcquired = false;
+      unawaited(ViewerDisplayController.releaseLandscapeSupport());
+    }
     _restoreSystemUi();
     if (_doubleTapZoomListener != null) {
       _doubleTapZoomController.removeListener(_doubleTapZoomListener!);
       _doubleTapZoomListener = null;
     }
     _doubleTapZoomController.dispose();
+    _keyboardFocusNode.dispose();
     _flipController.dispose();
     _peekController.dispose();
     _pullResetController.dispose();
     _pullState.dispose();
+    _livePhotoContentRectNotifier.dispose();
     _isPullingDownNotifier.dispose();
     _motionState.dispose();
     _isZoomedNotifier.dispose();
@@ -532,7 +733,86 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     super.dispose();
   }
 
+  void _onCoupleCoViewUpdated() {
+    if (!mounted || !_coViewingEnabled || _isPopping) return;
+    final coupleStore = widget.coupleSpaceStore;
+    if (coupleStore == null || !coupleStore.isPaired) return;
+    final coState = coupleStore.coViewState;
+    if (coState == null ||
+        !coState.isFollowing ||
+        coState.activePhotoId.trim().isEmpty) {
+      return;
+    }
+    // 只跟随伴侣发出的翻页信令（不自激回环）
+    if (coState.leaderDeviceId == coupleStore.myDeviceId) return;
+    final entries = _liveEntries;
+    if (entries.isEmpty) return;
+    final safeIdx = _currentIndex.clamp(0, entries.length - 1);
+    final currentCanonical = coupleStore.mergeEngine.resolveCanonicalPhotoId(
+      entries[safeIdx].photo.id,
+    );
+    if (entries[safeIdx].photo.id == coState.activePhotoId ||
+        currentCanonical == coState.activePhotoId) {
+      return;
+    }
+    final targetIdx = entries.indexWhere((e) {
+      if (e.photo.id == coState.activePhotoId) return true;
+      return coupleStore.mergeEngine.resolveCanonicalPhotoId(e.photo.id) ==
+          coState.activePhotoId;
+    });
+    if (targetIdx < 0 || !_pageController.hasClients) return;
+    final targetPhotoId = entries[targetIdx].photo.id;
+    _applyingRemoteCoViewPhotoId = targetPhotoId;
+    final duration = AppMotion.reduceMotionOf(context)
+        ? Duration.zero
+        : const Duration(milliseconds: 240);
+    unawaited(
+      _pageController
+          .animateToPage(
+            targetIdx,
+            duration: duration,
+            curve: Curves.easeOutCubic,
+          )
+          .whenComplete(() {
+            if (_applyingRemoteCoViewPhotoId == targetPhotoId) {
+              _applyingRemoteCoViewPhotoId = null;
+            }
+          }),
+    );
+  }
+
+  Rect _estimatePhotoContentRect(Size stageSize, PhotoItem photo) {
+    if (stageSize.isEmpty) return Offset.zero & stageSize;
+    final Rect? liveRect = _livePhotoContentRectNotifier.value;
+    if (liveRect != null &&
+        !liveRect.isEmpty &&
+        liveRect.width.isFinite &&
+        liveRect.height.isFinite) {
+      return liveRect;
+    }
+    final gestureDetails = _gestureKeys[photo.id]?.currentState?.gestureDetails;
+    final Rect? destRect = gestureDetails?.destinationRect;
+    if (destRect != null &&
+        !destRect.isEmpty &&
+        destRect.width.isFinite &&
+        destRect.height.isFinite) {
+      return destRect;
+    }
+    return PhotoZoomRoute.computeContainedPhotoRect(
+      screenSize: stageSize,
+      photo: photo,
+      aspectOverride: _resolvedAspects[photo.id],
+    );
+  }
+
   List<String> _authorOptions() {
+    final paired = widget.coupleSpaceStore?.isPaired ?? false;
+    if (!paired) {
+      final self = CoupleLabelParser.primarySender(
+        widget.libraryStore.coupleLabel,
+      );
+      return <String>[self];
+    }
     return CoupleLabelParser.authorOptions(widget.libraryStore.coupleLabel);
   }
 
@@ -548,11 +828,14 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   }
 
   void _scheduleFlipPeekIfNeeded() {
+    _flipPeekTimer?.cancel();
+    _flipPeekTimer = null;
     if (widget.interactionStore.hasDiscoveredFlip ||
         AppMotion.reduceMotionOf(context)) {
       return;
     }
     _flipPeekTimer = Timer(const Duration(milliseconds: 900), () async {
+      _flipPeekTimer = null;
       if (!mounted ||
           _isFlipped ||
           _isPopping ||
@@ -589,10 +872,13 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   void _setSystemImmersive(bool immersive) {
     if (_isPureModeImmersive == immersive) return;
     _isPureModeImmersive = immersive;
+    final SystemUiMode targetMode = immersive
+        ? SystemUiMode.immersiveSticky
+        : SystemUiMode.edgeToEdge;
+    if (_lastAppliedSystemUiMode == targetMode) return;
+    _lastAppliedSystemUiMode = targetMode;
     try {
-      SystemChrome.setEnabledSystemUIMode(
-        immersive ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge,
-      );
+      SystemChrome.setEnabledSystemUIMode(targetMode);
     } catch (_) {
       // 测试环境忽略
     }
@@ -600,6 +886,8 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
 
   void _restoreSystemUi() {
     _isPureModeImmersive = false;
+    if (_lastAppliedSystemUiMode == SystemUiMode.edgeToEdge) return;
+    _lastAppliedSystemUiMode = SystemUiMode.edgeToEdge;
     try {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     } catch (_) {
@@ -762,28 +1050,31 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     _scheduleAutoPlayCurrentLivePhoto();
   }
 
-  void _syncZoomHandle(int index) {
+  void _syncZoomHandle(int index, {bool resolveAspect = true}) {
     final entries = _liveEntries;
     if (entries.isEmpty || index < 0 || index >= entries.length) return;
     final photo = entries[index].photo;
-    final media = MediaQuery.of(context);
+    final Size screenSize = MediaQuery.sizeOf(context);
+    final double dpr = MediaQuery.devicePixelRatioOf(context);
     final provider = photo.isAnimatedImage
         ? PhotoImageProviders.stillFullScreen(
             photo.assetPath,
-            logicalScreenWidth: media.size.width,
-            devicePixelRatio: media.devicePixelRatio,
+            logicalScreenWidth: screenSize.width,
+            devicePixelRatio: dpr,
           )
         : PhotoImageProviders.fullScreen(
             photo.assetPath,
-            logicalScreenWidth: media.size.width,
-            devicePixelRatio: media.devicePixelRatio,
+            logicalScreenWidth: screenSize.width,
+            devicePixelRatio: dpr,
           );
     if (widget.zoomHandle != null) {
       widget.zoomHandle!.activePhoto = photo;
       widget.zoomHandle!.activeProvider = provider;
       widget.zoomHandle!.activeAspectRatio = _resolvedAspects[photo.id];
     }
-    _resolvePhotoAspect(photo, provider);
+    if (resolveAspect) {
+      _resolvePhotoAspect(photo, provider);
+    }
   }
 
   void _resolvePhotoAspect(PhotoItem photo, ImageProvider provider) {
@@ -1200,19 +1491,31 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
 
   void _handleGestureDetailsChanged(String photoId, GestureDetails? details) {
     if (!mounted || photoId != _currentPhotoOrNull()?.id) return;
+    final Rect? destRect = details?.destinationRect;
+    final Rect? nextLiveRect = (destRect != null &&
+            !destRect.isEmpty &&
+            destRect.width.isFinite &&
+            destRect.height.isFinite)
+        ? destRect
+        : null;
     final double scale = details?.totalScale ?? 1.0;
     final bool zoomed = scale > 1.04;
-    final bool highZoom = scale > 1.80;
+    final bool highZoom = scale > 1.35;
     if (zoomed) {
       _stopLivePhotoPlayback();
     }
-    if (_isZoomedNotifier.value == zoomed &&
+    final bool rectChanged = _livePhotoContentRectNotifier.value != nextLiveRect;
+    if (!rectChanged &&
+        _isZoomedNotifier.value == zoomed &&
         _isHighZoomNotifier.value == highZoom) {
       return;
     }
     final phase = SchedulerBinding.instance.schedulerPhase;
     if (phase == SchedulerPhase.idle ||
         phase == SchedulerPhase.postFrameCallbacks) {
+      if (rectChanged) {
+        _livePhotoContentRectNotifier.value = nextLiveRect;
+      }
       if (_isZoomedNotifier.value != zoomed) {
         _isZoomedNotifier.value = zoomed;
       }
@@ -1222,9 +1525,12 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     } else {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
+        if (_livePhotoContentRectNotifier.value != nextLiveRect) {
+          _livePhotoContentRectNotifier.value = nextLiveRect;
+        }
         final double latestScale = _currentImageScale();
         final latestZoomed = latestScale > 1.04;
-        final latestHighZoom = latestScale > 1.80;
+        final latestHighZoom = latestScale > 1.35;
         if (_isZoomedNotifier.value != latestZoomed) {
           _isZoomedNotifier.value = latestZoomed;
         }
@@ -1386,7 +1692,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
         doubleTapPosition: globalOrigin,
       );
       _isZoomedNotifier.value = endScale > 1.04;
-      _isHighZoomNotifier.value = endScale > 1.80;
+      _isHighZoomNotifier.value = endScale > 1.35;
       return;
     }
 
@@ -1400,7 +1706,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
         doubleTapPosition: globalOrigin,
       );
       final bool zoomed = nextScale > 1.04;
-      final bool highZoom = nextScale > 1.80;
+      final bool highZoom = nextScale > 1.35;
       if (_isZoomedNotifier.value != zoomed) {
         _isZoomedNotifier.value = zoomed;
       }
@@ -1424,7 +1730,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
         doubleTapPosition: globalOrigin,
       );
       _isZoomedNotifier.value = endScale > 1.04;
-      _isHighZoomNotifier.value = endScale > 1.80;
+      _isHighZoomNotifier.value = endScale > 1.35;
     });
   }
 
@@ -1478,6 +1784,182 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     }
   }
 
+  Future<void> _handleCalibratePhotoTakenAt(
+    LibraryPhotoEntry entry,
+    AdaptivePhotoTheme theme,
+    DateTime calibratedDateTime,
+  ) async {
+    final ok = widget.libraryStore.updatePhotoTakenAt(
+      entry.album.albumId,
+      entry.photo.id,
+      calibratedDateTime.millisecondsSinceEpoch,
+    );
+    if (!mounted) return;
+    if (ok) {
+      HapticsService.instance.trigger(HapticCue.detentSnap);
+      GlassToast.show(
+        context,
+        '已校准拍摄时间',
+        theme: theme,
+        icon: Icons.schedule_rounded,
+      );
+    }
+  }
+
+  void _handleDarkroomColorSwatchTap(
+    DarkroomColorSwatch swatch,
+    AdaptivePhotoTheme theme,
+  ) {
+    if (!mounted) return;
+    unawaited(
+      showMemorySearchSheet(
+        context,
+        libraryStore: widget.libraryStore,
+        interactionStore: widget.interactionStore,
+        theme: theme,
+        initialColorToneKey: swatch.toneKey,
+        onOpenAlbum: (album) {
+          if (!mounted) return;
+          final latest = widget.libraryStore.albumById(album.albumId) ?? album;
+          if (latest.photos.isEmpty) {
+            GlassToast.show(
+              context,
+              '《${latest.title}》暂无可查看的照片',
+              theme: theme,
+              icon: Icons.photo_album_outlined,
+            );
+            return;
+          }
+          final albumEntries = latest.photos
+              .map((photo) => LibraryPhotoEntry(album: latest, photo: photo))
+              .toList(growable: false);
+          Navigator.of(context).push<void>(
+            GalleryPageRoute<void>(
+              builder: (_) => PhotoViewerPage(
+                entries: albumEntries,
+                initialIndex: 0,
+                interactionStore: widget.interactionStore,
+                libraryStore: widget.libraryStore,
+                thumbnailProviders: widget.thumbnailProviders,
+                ritualsStore: widget.ritualsStore,
+                coupleSpaceStore: widget.coupleSpaceStore,
+              ),
+            ),
+          );
+        },
+        onOpenPhoto: (searchEntries, searchIndex) {
+          if (!mounted || searchEntries.isEmpty) return;
+          final safeTarget = searchIndex.clamp(
+            0,
+            searchEntries.length - 1,
+          );
+          final targetPhotoId = searchEntries[safeTarget].photo.id;
+          final localIdx = _liveEntries.indexWhere(
+            (e) => e.photo.id == targetPhotoId,
+          );
+          if (localIdx >= 0) {
+            _jumpToIndexFromFilmstrip(localIdx, immediate: true);
+            return;
+          }
+          Navigator.of(context).push<void>(
+            GalleryPageRoute<void>(
+              builder: (_) => PhotoViewerPage(
+                entries: searchEntries,
+                initialIndex: safeTarget,
+                interactionStore: widget.interactionStore,
+                libraryStore: widget.libraryStore,
+                thumbnailProviders: widget.thumbnailProviders,
+                ritualsStore: widget.ritualsStore,
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  KeyEventResult _handleViewerKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent || _isPopping) {
+      return KeyEventResult.ignored;
+    }
+    if (ModalRoute.of(context)?.isCurrent != true) {
+      return KeyEventResult.ignored;
+    }
+    final FocusNode? primary = FocusManager.instance.primaryFocus;
+    final BuildContext? primaryCtx = primary?.context;
+    final bool editingText =
+        _whisperFocusNode.hasFocus ||
+        (primary != null &&
+            primary != _keyboardFocusNode &&
+            primaryCtx != null &&
+            (primaryCtx.widget is EditableText ||
+                primaryCtx.findAncestorWidgetOfExactType<EditableText>() !=
+                    null));
+    if (editingText) {
+      if (event.logicalKey == LogicalKeyboardKey.escape) {
+        primary?.unfocus();
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+    if (_isFlipped) {
+      if (event.logicalKey == LogicalKeyboardKey.escape) {
+        _snapFlipTo(false);
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+    if (_isZoomedNotifier.value &&
+        (event.logicalKey == LogicalKeyboardKey.arrowLeft ||
+            event.logicalKey == LogicalKeyboardKey.arrowRight)) {
+      return KeyEventResult.ignored;
+    }
+    final entries = _liveEntries;
+    if (entries.isEmpty) return KeyEventResult.ignored;
+    final int safeIdx = _currentIndex.clamp(0, entries.length - 1);
+    final PhotoItem currentPhoto = entries[safeIdx].photo;
+
+    if (event.logicalKey == LogicalKeyboardKey.arrowLeft) {
+      if (safeIdx > 0) {
+        _jumpToIndexFromFilmstrip(safeIdx - 1, immediate: false);
+      }
+      return KeyEventResult.handled;
+    }
+    if (event.logicalKey == LogicalKeyboardKey.arrowRight) {
+      if (safeIdx < entries.length - 1) {
+        _jumpToIndexFromFilmstrip(safeIdx + 1, immediate: false);
+      }
+      return KeyEventResult.handled;
+    }
+    if (event.logicalKey == LogicalKeyboardKey.escape) {
+      _exitViewerWithCurrentRect();
+      return KeyEventResult.handled;
+    }
+    if (event.logicalKey == LogicalKeyboardKey.space) {
+      if (currentPhoto.isMotion) {
+        final motion = _motionState.value;
+        final bool playing =
+            motion.isLivePlaying && motion.photoId == currentPhoto.id;
+        if (playing) {
+          _stopLivePhotoPlayback(
+            clearAutoPlayMark: true,
+            resetAnimatedImagePause: false,
+          );
+        } else {
+          unawaited(
+            _startLivePhotoPlayback(currentPhoto, isManualReplay: true),
+          );
+        }
+        return KeyEventResult.handled;
+      }
+      if (widget.interactionStore.hasVoiceNote(currentPhoto.id)) {
+        unawaited(_toggleCurrentPhotoVoice(currentPhoto));
+        return KeyEventResult.handled;
+      }
+    }
+    return KeyEventResult.ignored;
+  }
+
   Future<void> _openExifDarkroomSheet(
     LibraryPhotoEntry entry,
     AdaptivePhotoTheme theme, {
@@ -1497,63 +1979,10 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
         whispers: whispers,
         voiceNote: voiceNote,
         hdrActive: ViewerDisplayController.currentColorMode != 'default',
-        onCalibrateTakenAt: (calibratedDateTime) async {
-          final ok = widget.libraryStore.updatePhotoTakenAt(
-            entry.album.albumId,
-            entry.photo.id,
-            calibratedDateTime.millisecondsSinceEpoch,
-          );
-          if (!mounted) return;
-          if (ok) {
-            HapticsService.instance.trigger(HapticCue.detentSnap);
-            GlassToast.show(
-              context,
-              '已校准拍摄时间',
-              theme: theme,
-              icon: Icons.schedule_rounded,
-            );
-          }
-        },
-        onColorSwatchTap: (swatch) {
-          if (!mounted) return;
-          unawaited(
-            showMemorySearchSheet(
-              context,
-              libraryStore: widget.libraryStore,
-              interactionStore: widget.interactionStore,
-              theme: theme,
-              initialColorToneKey: swatch.toneKey,
-              onOpenAlbum: (_) {},
-              onOpenPhoto: (searchEntries, searchIndex) {
-                if (!mounted || searchEntries.isEmpty) return;
-                final safeTarget = searchIndex.clamp(
-                  0,
-                  searchEntries.length - 1,
-                );
-                final targetPhotoId = searchEntries[safeTarget].photo.id;
-                final localIdx = _liveEntries.indexWhere(
-                  (e) => e.photo.id == targetPhotoId,
-                );
-                if (localIdx >= 0) {
-                  _jumpToIndexFromFilmstrip(localIdx, immediate: true);
-                  return;
-                }
-                Navigator.of(context).push<void>(
-                  GalleryPageRoute<void>(
-                    builder: (_) => PhotoViewerPage(
-                      entries: searchEntries,
-                      initialIndex: safeTarget,
-                      interactionStore: widget.interactionStore,
-                      libraryStore: widget.libraryStore,
-                      thumbnailProviders: widget.thumbnailProviders,
-                      ritualsStore: widget.ritualsStore,
-                    ),
-                  ),
-                );
-              },
-            ),
-          );
-        },
+        onCalibrateTakenAt: (calibratedDateTime) =>
+            _handleCalibratePhotoTakenAt(entry, theme, calibratedDateTime),
+        onColorSwatchTap: (swatch) =>
+            _handleDarkroomColorSwatchTap(swatch, theme),
         onFlipToPostcardTap:
             (isWideSpread || _isFlipped) ? null : () => _snapFlipTo(true),
       );
@@ -2074,6 +2503,15 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     V3HapticsBridge.trigger('light_tap');
     SoundService.instance.playSfx(AppSoundEffect.sparkle);
     widget.interactionStore.addHearts(photo.id);
+    final coupleStore = widget.coupleSpaceStore;
+    if (coupleStore != null && coupleStore.isPaired) {
+      final likedNow = coupleStore.dualHeartStateOf(photo.id).includesMine;
+      if (!likedNow) {
+        unawaited(
+          coupleStore.toggleDualHeart(photoId: photo.id, liked: true),
+        );
+      }
+    }
 
     Offset burstPoint = origin ?? MediaQuery.sizeOf(context).center(Offset.zero);
     if (origin == null) {
@@ -2158,6 +2596,22 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
+                  if (widget.coupleSpaceStore != null &&
+                      widget.coupleSpaceStore!.isPaired)
+                    ViewerSheetActionTile(
+                      key: const Key('viewer_coview_toggle_tile'),
+                      icon: _coViewingEnabled
+                          ? Icons.stop_screen_share_outlined
+                          : Icons.group_outlined,
+                      label: _coViewingEnabled
+                          ? '退出双人同屏一起看'
+                          : '开启双人同屏一起看',
+                      theme: theme,
+                      onTap: () {
+                        Navigator.of(sheetContext).pop();
+                        _toggleCoViewing(entry);
+                      },
+                    ),
                   ViewerSheetActionTile(
                     key: const Key('viewer_exif_darkroom_tile'),
                     icon: Icons.tune_rounded,
@@ -2488,6 +2942,88 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     LibraryPhotoEntry entry,
     AdaptivePhotoTheme theme,
   ) async {
+    final coupleStore = widget.coupleSpaceStore;
+    if (coupleStore != null && coupleStore.isPaired) {
+      final dualState = coupleStore.dualHeartStateOf(entry.photo.id);
+      if (dualState == DualHeartState.mutual ||
+          dualState == DualHeartState.partnerOnly) {
+        final action = await showGalleryModalSheet<String>(
+          context: context,
+          theme: theme,
+          presentation: GallerySheetPresentation.centeredDialog,
+          title: dualState == DualHeartState.mutual
+              ? '这是一张双人共同挚爱'
+              : '伴侣点亮了这张照片',
+          subtitle: '建议优先仅在你的视野中隐藏，不打扰对方的珍藏',
+          builder: (sheetCtx) => Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              SpringPressable(
+                onTap: () => Navigator.of(sheetCtx).pop('hide_mine'),
+                borderRadius: 14,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 12,
+                  ),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(14),
+                    color: theme.controlActiveBg,
+                  ),
+                  alignment: Alignment.center,
+                  child: Text(
+                    '仅在我这里隐藏（推荐）',
+                    style: ThemeTypography.bodyStyle(
+                      color: theme.controlActiveFg,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              SpringPressable(
+                onTap: () => Navigator.of(sheetCtx).pop('trash_both'),
+                borderRadius: 14,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 12,
+                  ),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(14),
+                    color: theme.surfaceSecondary,
+                  ),
+                  alignment: Alignment.center,
+                  child: Text(
+                    '仍移入 30 天共同回收站',
+                    style: ThemeTypography.bodyStyle(
+                      color: theme.dangerColor,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+        if (!mounted || action == null) return;
+        if (action == 'hide_mine') {
+          await coupleStore.hidePhotoForMeOnly(
+            photoId: entry.photo.id,
+            hidden: true,
+          );
+          if (!mounted) return;
+          GlassToast.show(
+            context,
+            '已仅在你的视野中隐藏，伴侣端完整保留',
+            theme: theme,
+            icon: Icons.visibility_off_outlined,
+          );
+          return;
+        }
+      }
+    }
     if (_isTrashBusy || _deletingPhoto) return;
     _isTrashBusy = true;
     _deletingPhoto = true;
@@ -2594,8 +3130,13 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     final Size screenSize = MediaQuery.sizeOf(context);
     final double devicePixelRatio = MediaQuery.devicePixelRatioOf(context);
     final reduceMotion = AppMotion.reduceMotionOf(context);
+    final AppWindowSpec windowSpec = AppWindowSpec.of(context);
 
-    return PopScope(
+    return Focus(
+      focusNode: _keyboardFocusNode,
+      autofocus: true,
+      onKeyEvent: _handleViewerKeyEvent,
+      child: PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop) {
@@ -2606,6 +3147,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
         listenable: Listenable.merge(<Listenable>[
           widget.interactionStore,
           widget.libraryStore,
+          ?widget.coupleSpaceStore,
         ]),
         builder: (context, _) {
           final entries = _liveEntries;
@@ -2679,14 +3221,23 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
               '${(safeIdx + 1).toString().padLeft(2, '0')} / ${entries.length.toString().padLeft(2, '0')}';
 
           final AdaptivePhotoTheme theme = _resolveViewerTheme(currentPhoto);
-          final bool isWideSpread = screenSize.width >= 600.0;
+          final CoupleSpaceStore? coupleStore = widget.coupleSpaceStore;
+          final bool isCouplePaired =
+              coupleStore != null && coupleStore.isPaired;
+          final bool isWideSpread = windowSpec.useLeftNavRail;
+          final bool isTabletPortraitCard =
+              windowSpec.isTabletDevice && !isWideSpread;
           _wideSpreadSnapshot = isWideSpread;
-          final double spreadRightWidth = (screenSize.width * 0.38).clamp(
-            288.0,
-            396.0,
-          );
+          final double spreadRightWidth = screenSize.width >= 1024.0
+              ? 372.0
+              : (screenSize.width * 0.40).clamp(320.0, 368.0);
           final bool showSpreadSidePane =
-              isWideSpread && _showOverlay && !_isPopping;
+              isWideSpread &&
+              _showOverlay &&
+              !_isPopping &&
+              !_spreadSidePaneCollapsed;
+          final bool mountSpreadSideContent =
+              showSpreadSidePane && _routeEntranceCompleted;
           _frontStageWidth = showSpreadSidePane
               ? (screenSize.width - spreadRightWidth)
               : screenSize.width;
@@ -2706,17 +3257,25 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                 builder: (backCtx) {
                   final media = MediaQuery.of(backCtx);
                   final double keyboardBottom = media.viewInsets.bottom;
-                  // 始终保持固定不变的 MediaQuery -> Padding -> FloatingCrystalPostcard 树拓扑，
+                  // 始终保持固定不变的 MediaQuery -> Padding -> 卡片树拓扑，
                   // 防止键盘拉起时根节点类型切换触发 TextField 销毁重建导致输入法秒关。
                   final authorOptions = _authorOptions();
                   final effectiveAuthor = _resolvedActiveAuthor(authorOptions);
-                  return MediaQuery(
-                    data: keyboardBottom > 0
-                        ? media.removePadding(removeBottom: true)
-                        : media,
-                    child: Padding(
-                      padding: EdgeInsets.only(bottom: keyboardBottom),
-                      child: FloatingCrystalPostcard(
+                  final Widget backCard =
+                      widget.customPostcardBackBuilder?.call(
+                        backCtx,
+                        currentEntry,
+                        embeddedSpreadMode,
+                      ) ??
+                      (isCouplePaired
+                          ? _buildCoupleExchangePostcard(
+                              coupleStore: coupleStore,
+                              theme: theme,
+                              entry: currentEntry,
+                              photo: currentPhoto,
+                              embeddedSpreadMode: embeddedSpreadMode,
+                            )
+                          : FloatingCrystalPostcard(
                         photo: currentPhoto,
                         whispers: whispers,
                         activeAuthor: effectiveAuthor,
@@ -2735,13 +3294,15 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                         },
                         onSubmit: () => _submitWhisper(currentPhoto),
                         onFlipBack: () => _snapFlipTo(false),
-                        onDarkroomInfoTap: () => unawaited(
-                          _openExifDarkroomSheet(
-                            currentEntry,
-                            theme,
-                            isWideSpread: isWideSpread,
-                          ),
-                        ),
+                        onDarkroomInfoTap: embeddedSpreadMode
+                            ? null
+                            : () => unawaited(
+                                _openExifDarkroomSheet(
+                                  currentEntry,
+                                  theme,
+                                  isWideSpread: isWideSpread,
+                                ),
+                              ),
                         onExportPostcard: () => showPostcardExportSheet(
                           context,
                           entry: currentEntry,
@@ -2761,7 +3322,26 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                         topHandleZoneKey: _backTopHandleKey,
                         voiceBarZoneKey: _backVoiceZoneKey,
                         inputBarZoneKey: _backInputZoneKey,
-                      ),
+                      ));
+                  final Widget boundedBackCard =
+                      (!embeddedSpreadMode && isTabletPortraitCard)
+                      ? Center(
+                          child: ConstrainedBox(
+                            key: const Key(
+                              'viewer_tablet_portrait_postcard_bounds',
+                            ),
+                            constraints: const BoxConstraints(maxWidth: 560.0),
+                            child: backCard,
+                          ),
+                        )
+                      : backCard;
+                  return MediaQuery(
+                    data: keyboardBottom > 0
+                        ? media.removePadding(removeBottom: true)
+                        : media,
+                    child: Padding(
+                      padding: EdgeInsets.only(bottom: keyboardBottom),
+                      child: boundedBackCard,
                     ),
                   );
                 },
@@ -2924,7 +3504,55 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                 ),
               ),
 
-              // 顶部极净透明返回、页码、暗房参数与更多管理菜单
+              // V11.1 图钉便签叠层（精确绑定实时缩放/平移后的照片 contentRect）
+              if (widget.pinNotesOverlayBuilder != null &&
+                  (isWideSpread || !_isFlipped))
+                Positioned.fill(
+                  child: widget.pinNotesOverlayBuilder!(
+                    context,
+                    currentEntry,
+                    !_showOverlay || _isPopping,
+                  ),
+                )
+              else if (isCouplePaired && (isWideSpread || !_isFlipped))
+                Positioned.fill(
+                  child: LayoutBuilder(
+                    builder: (context, constraints) {
+                      final mediaPad = MediaQuery.paddingOf(context);
+                      final double bottomSafeChrome = !baseOverlayVisible
+                          ? 0.0
+                          : (showSpreadSidePane
+                                ? mediaPad.bottom +
+                                      (entries.length > 1 ? 108.0 : 64.0)
+                                : mediaPad.bottom +
+                                      (entries.length > 1 ? 204.0 : 148.0));
+                      final double pinPillBottomInset = _coViewingEnabled
+                          ? bottomSafeChrome + 48.0
+                          : bottomSafeChrome;
+                      return ValueListenableBuilder<Rect?>(
+                        valueListenable: _livePhotoContentRectNotifier,
+                        builder: (context, _, _) {
+                          final rect = _estimatePhotoContentRect(
+                            constraints.biggest,
+                            currentPhoto,
+                          );
+                          return PhotoPinNotesOverlay(
+                            key: const Key('viewer_couple_pin_notes_overlay'),
+                            store: coupleStore,
+                            theme: theme,
+                            photoId: currentPhoto.id,
+                            contentRect: rect,
+                            isChromeVisible: _showOverlay && !_isPopping,
+                            requireExplicitPinMode: true,
+                            bottomInset: pinPillBottomInset,
+                          );
+                        },
+                      );
+                    },
+                  ),
+                ),
+
+              // 顶部极净透明返回、页码、暗房参数与更多管理菜单（平板横屏整合旋转锁与展开侧栏为整齐单行）
               Positioned(
                 top: 0,
                 left: 0,
@@ -2932,19 +3560,83 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                 child: ValueListenableBuilder<bool>(
                   valueListenable: _isPullingDownNotifier,
                   builder: (context, isPulling, _) {
+                    final List<Widget> landscapeExtras = <Widget>[
+                      if (isWideSpread && !_isPopping && baseOverlayVisible)
+                        ViewerOrientationLockPill(
+                          key: const Key('viewer_orientation_lock_pill'),
+                          buttonKey: const Key('viewer_orientation_lock_btn'),
+                          lockMode: _orientationLockMode,
+                          theme: theme,
+                          onTap: () => unawaited(_toggleOrientationLock(theme)),
+                        ),
+                      if (isWideSpread &&
+                          _spreadSidePaneCollapsed &&
+                          !_isPopping)
+                        Semantics(
+                          button: true,
+                          label: '展开明信片与 EXIF 侧栏',
+                          child: SpringPressable(
+                            key: const Key('viewer_spread_expand_btn'),
+                            onTap: () {
+                              HapticsService.instance.trigger(
+                                HapticCue.lightTap,
+                              );
+                              setState(() => _spreadSidePaneCollapsed = false);
+                            },
+                            borderRadius: 999,
+                            rippleColor: theme.accent,
+                            child: Container(
+                              height: 36,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 11,
+                              ),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(999),
+                                color: theme.glassFillElevated,
+                                border: Border.all(
+                                  color: theme.cardBorderColor,
+                                  width: theme.cardBorderWidth,
+                                ),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  Icon(
+                                    Icons.keyboard_double_arrow_left_rounded,
+                                    size: 15,
+                                    color: theme.accent,
+                                  ),
+                                  const SizedBox(width: 4),
+                                  Text(
+                                    '侧栏',
+                                    style: ThemeTypography.metaStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: theme.textPrimary,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                    ];
                     return ViewerTopOverlayBar(
                       visible: baseOverlayVisible && !isPulling,
                       isFlipped: !isWideSpread && _isFlipped,
                       indexText: indexText,
                       theme: theme,
                       onBackTap: _exitViewerWithCurrentRect,
-                      onDarkroomInfoTap: () => unawaited(
-                        _openExifDarkroomSheet(
-                          currentEntry,
-                          theme,
-                          isWideSpread: isWideSpread,
-                        ),
-                      ),
+                      onDarkroomInfoTap: showSpreadSidePane
+                          ? null
+                          : () => unawaited(
+                              _openExifDarkroomSheet(
+                                currentEntry,
+                                theme,
+                                isWideSpread: isWideSpread,
+                              ),
+                            ),
+                      extraTrailingActions: landscapeExtras,
                       onMoreTap: () => _openMoreActions(currentEntry, theme),
                     );
                   },
@@ -2990,11 +3682,98 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                                 ),
                               ),
                             ),
+                          if (isCouplePaired && overlayVisible)
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+                              child: Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: <Widget>[
+                                  DualFavoriteHeartButton(
+                                    key: const Key(
+                                      'viewer_dual_favorite_heart_btn',
+                                    ),
+                                    theme: theme,
+                                    store: coupleStore,
+                                    photoId: currentPhoto.id,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Semantics(
+                                    button: true,
+                                    selected: _coViewingEnabled,
+                                    label: _coViewingEnabled
+                                        ? '退出同屏一起看'
+                                        : '开启同屏一起看',
+                                    child: GestureDetector(
+                                      key: const Key(
+                                        'viewer_toggle_coview_btn',
+                                      ),
+                                      behavior: HitTestBehavior.opaque,
+                                      onTap: () =>
+                                          _toggleCoViewing(currentEntry),
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 10,
+                                          vertical: 6,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          borderRadius: BorderRadius.circular(
+                                            999,
+                                          ),
+                                          color: _coViewingEnabled
+                                              ? theme.controlActiveBg
+                                              : theme.paperFrameBg.withValues(
+                                                  alpha: 0.92,
+                                                ),
+                                          border: Border.all(
+                                            color: _coViewingEnabled
+                                                ? theme.controlActiveBg
+                                                : theme.cardBorderColor,
+                                            width: theme.cardBorderWidth,
+                                          ),
+                                        ),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: <Widget>[
+                                            Icon(
+                                              Icons.group_outlined,
+                                              size: 14,
+                                              color: _coViewingEnabled
+                                                  ? theme.controlActiveFg
+                                                  : theme.accent,
+                                            ),
+                                            const SizedBox(width: 4),
+                                            Text(
+                                              _coViewingEnabled
+                                                  ? '同屏中'
+                                                  : '同屏看',
+                                              style: ThemeTypography.metaStyle(
+                                                color: _coViewingEnabled
+                                                    ? theme.controlActiveFg
+                                                    : theme.textPrimary,
+                                                fontSize: 11.4,
+                                                fontWeight: FontWeight.w600,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
                           if (entries.length > 1)
                             KeyedSubtree(
                               key: _filmstripZoneKey,
                               child: Padding(
-                                padding: const EdgeInsets.only(bottom: 4),
+                                padding: EdgeInsets.only(
+                                  bottom: showSpreadSidePane
+                                      ? math.max(
+                                          MediaQuery.paddingOf(context).bottom,
+                                          12.0,
+                                        )
+                                      : 4.0,
+                                ),
                                 child: ViewerFilmstripScrubber(
                                   key: const Key('viewer_filmstrip_scrubber'),
                                   entries: entries,
@@ -3029,66 +3808,68 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                                 ),
                               ),
                             ),
-                          ValueListenableBuilder<bool>(
-                            valueListenable: _isCurrentVoicePlayingNotifier,
-                            builder: (context, isVoicePlaying, _) {
-                              final photoVoice = widget.interactionStore
-                                  .voiceNoteFor(currentPhoto.id);
-                              return ViewerBottomOverlayBar(
-                                visible: overlayVisible,
-                                photo: currentPhoto,
-                                whisperCount: whispers.length,
-                                extraHeartListenable: widget.interactionStore
-                                    .extraHeartListenableFor(currentPhoto.id),
-                                heartButtonKey: _heartButtonKey,
-                                theme: theme,
-                                flipHintAnimation: _peekController,
-                                hasVoiceNote: photoVoice != null,
-                                isVoicePlaying:
-                                    photoVoice != null && isVoicePlaying,
-                                showFlipHint: true,
-                                onInfoCardTap: () => unawaited(
-                                  _openExifDarkroomSheet(
-                                    currentEntry,
-                                    theme,
-                                    isWideSpread: isWideSpread,
+                          // 平板横屏右侧明信片侧板已展开时，左侧彻底隐藏手机版底部白卡信息岛与「上滑翻面」按钮，告别元素遮挡重叠！
+                          if (!showSpreadSidePane)
+                            ValueListenableBuilder<bool>(
+                              valueListenable: _isCurrentVoicePlayingNotifier,
+                              builder: (context, isVoicePlaying, _) {
+                                final photoVoice = widget.interactionStore
+                                    .voiceNoteFor(currentPhoto.id);
+                                return ViewerBottomOverlayBar(
+                                  visible: overlayVisible,
+                                  photo: currentPhoto,
+                                  whisperCount: whispers.length,
+                                  extraHeartListenable: widget.interactionStore
+                                      .extraHeartListenableFor(currentPhoto.id),
+                                  heartButtonKey: _heartButtonKey,
+                                  theme: theme,
+                                  flipHintAnimation: _peekController,
+                                  hasVoiceNote: photoVoice != null,
+                                  isVoicePlaying:
+                                      photoVoice != null && isVoicePlaying,
+                                  showFlipHint: !isWideSpread,
+                                  onInfoCardTap: () => unawaited(
+                                    _openExifDarkroomSheet(
+                                      currentEntry,
+                                      theme,
+                                      isWideSpread: isWideSpread,
+                                    ),
                                   ),
-                                ),
-                                onVoiceTap: photoVoice == null
-                                    ? null
-                                    : () => _toggleCurrentPhotoVoice(
-                                        currentPhoto,
-                                      ),
-                                onHeartTap: () =>
-                                    _triggerHeartSparkle(currentPhoto),
-                                onFlipToBackTap: isWideSpread
-                                    ? () => unawaited(
-                                        _openExifDarkroomSheet(
-                                          currentEntry,
-                                          theme,
-                                          isWideSpread: isWideSpread,
+                                  onVoiceTap: photoVoice == null
+                                      ? null
+                                      : () => _toggleCurrentPhotoVoice(
+                                          currentPhoto,
                                         ),
-                                      )
-                                    : () => _snapFlipTo(true),
-                              );
-                            },
-                          ),
+                                  onHeartTap: () =>
+                                      _triggerHeartSparkle(currentPhoto),
+                                  onFlipToBackTap: isWideSpread
+                                      ? () => setState(
+                                          () => _spreadSidePaneCollapsed = false,
+                                        )
+                                      : () => _snapFlipTo(true),
+                                );
+                              },
+                            ),
                         ],
                       );
                     },
                   ),
                 ),
 
-              // 右上角「自动旋转 / 锁定方向」小胶囊：
-              // - 仅在非纯净看图态可见，或在纯净态旋转瞬间短暂浮现 2.5s 自动淡出；
-              // - 静态纯净模式彻底隐藏，确保 100% 满屏只有照片本身。
-              if ((isWideSpread || !_isFlipped) &&
-                  !_isPopping &&
-                  (baseOverlayVisible || (!_showOverlay && _showPureRotationHint)))
+              // 手机端或平板纯净态旋转提示下的「自动旋转 / 锁定方向」小胶囊
+              // （平板展开铬条时已整齐收束至顶部工具栏单行，不再悬空遮挡画面）
+              if (((!isWideSpread && !_isFlipped) &&
+                      !_isPopping &&
+                      (baseOverlayVisible ||
+                          (!_showOverlay && _showPureRotationHint))) ||
+                  (isWideSpread &&
+                      !_isPopping &&
+                      !_showOverlay &&
+                      _showPureRotationHint))
                 Positioned(
                   top:
                       MediaQuery.paddingOf(context).top +
-                      (baseOverlayVisible ? 54.0 : 10.0),
+                      (baseOverlayVisible && !isWideSpread ? 54.0 : 10.0),
                   right: 12,
                   child: RepaintBoundary(
                     child: ValueListenableBuilder<bool>(
@@ -3133,10 +3914,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                             return const SizedBox.shrink();
                           }
                           return ListenableBuilder(
-                            listenable: Listenable.merge(<Listenable>[
-                              _motionState,
-                              _isCurrentVoicePlayingNotifier,
-                            ]),
+                            listenable: _purePlaybackListenable,
                             builder: (context, _) {
                               final motion = _motionState.value;
                               final bool isLiveActive =
@@ -3164,6 +3942,79 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                         },
                       ),
                     ),
+                  ),
+                ),
+
+              // V11.1 双人同屏（Co-View）叠层：置于顶/底栏之上避免操作按钮被盖死；
+              // 纯净态隐藏（除解绑温柔提示过渡帧外），解绑瞬间保持挂载让温柔提示稳定弹出再自动收尾。
+              if (widget.coViewOverlayBuilder != null)
+                Positioned.fill(
+                  child: widget.coViewOverlayBuilder!(
+                    context,
+                    currentEntry,
+                    !_showOverlay || _isPopping,
+                  ),
+                )
+              else if (coupleStore != null &&
+                  _coViewingEnabled &&
+                  !_isPopping &&
+                  (isWideSpread || !_isFlipped) &&
+                  ((isCouplePaired && _showOverlay) ||
+                      coupleStore.hasUnreadPartnerUnboundNotice))
+                Positioned.fill(
+                  child: LayoutBuilder(
+                    builder: (context, constraints) {
+                      final mediaPad = MediaQuery.paddingOf(context);
+                      final double coViewTopInset = baseOverlayVisible
+                          ? mediaPad.top + 64.0
+                          : 0.0;
+                      final double coViewBottomInset = !baseOverlayVisible
+                          ? 0.0
+                          : (showSpreadSidePane
+                                ? mediaPad.bottom +
+                                      (entries.length > 1 ? 108.0 : 64.0)
+                                : mediaPad.bottom +
+                                      (entries.length > 1 ? 204.0 : 148.0));
+                      return ValueListenableBuilder<Rect?>(
+                        valueListenable: _livePhotoContentRectNotifier,
+                        builder: (context, _, _) {
+                          final rect = _estimatePhotoContentRect(
+                            constraints.biggest,
+                            currentPhoto,
+                          );
+                          return CoupleCoViewOverlay(
+                            key: const Key('viewer_couple_co_view_overlay'),
+                            store: coupleStore,
+                            theme: theme,
+                            activeAlbumId: currentEntry.album.albumId,
+                            activePhotoId: currentPhoto.id,
+                            sessionId:
+                                coupleStore.coViewState?.sessionId ??
+                                _coViewSessionId,
+                            contentRect: rect,
+                            topInset: coViewTopInset,
+                            bottomInset: coViewBottomInset,
+                            onExitCoView: () {
+                              if (coupleStore.isPaired) {
+                                unawaited(
+                                  coupleStore.broadcastCoViewState(
+                                    sessionId:
+                                        coupleStore.coViewState?.sessionId ??
+                                        _coViewSessionId,
+                                    activeAlbumId: currentEntry.album.albumId,
+                                    activePhotoId: currentPhoto.id,
+                                    isFollowing: false,
+                                  ),
+                                );
+                              }
+                              if (mounted) {
+                                setState(() => _coViewingEnabled = false);
+                              }
+                            },
+                          );
+                        },
+                      );
+                    },
                   ),
                 ),
             ],
@@ -3206,19 +4057,39 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                               livePage.floor().clamp(0, entries.length - 1);
                           final int nextIdx =
                               livePage.ceil().clamp(0, entries.length - 1);
-                          final double frac = (livePage - firstIdx).clamp(0.0, 1.0);
-                          final AdaptivePhotoTheme liveBgTheme = firstIdx == nextIdx
+                          final double frac =
+                              (livePage - firstIdx).clamp(0.0, 1.0);
+                          final AdaptivePhotoTheme liveBgTheme =
+                              firstIdx == nextIdx
                               ? _resolveViewerTheme(entries[firstIdx].photo)
                               : AdaptivePhotoTheme.lerp(
                                   _resolveViewerTheme(entries[firstIdx].photo),
                                   _resolveViewerTheme(entries[nextIdx].photo),
                                   frac,
                                 );
+                          final bool isActivelyPaging =
+                              (livePage - livePage.round()).abs() > 0.002 ||
+                              _isScrubbingFilmstrip;
+                          // 翻页/滑条期间停跑全屏 GLSL，改用零开销原生渐变底确保 120Hz 零掉帧；
+                          // 静止态保留质感流光且彻底停用 30Hz 陀螺仪重绘（tiltListenable: null）。
+                          if (isActivelyPaging) {
+                            return DecoratedBox(
+                              decoration: BoxDecoration(
+                                gradient: LinearGradient(
+                                  begin: Alignment.topLeft,
+                                  end: Alignment.bottomRight,
+                                  colors: <Color>[
+                                    liveBgTheme.canvasBase,
+                                    liveBgTheme.surfaceSecondary,
+                                  ],
+                                ),
+                              ),
+                            );
+                          }
                           return SilkShaderCanvas(
                             theme: liveBgTheme,
                             animate: false,
-                            tiltListenable:
-                                reduceMotion ? null : TiltSensorService.instance.tilt,
+                            tiltListenable: null,
                             tyndallIntensity: _isFlipped ? 0.56 : 0.42,
                           );
                         },
@@ -3244,22 +4115,53 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: <Widget>[
                           Expanded(child: mainStageStack),
-                          if (showSpreadSidePane)
-                            SizedBox(
-                              key: _wideSpreadBackKey,
-                              width: spreadRightWidth,
-                              child: DecoratedBox(
-                                decoration: BoxDecoration(
-                                  border: Border(
-                                    left: BorderSide(
-                                      color: theme.cardBorderColor,
-                                      width: theme.cardBorderWidth,
-                                    ),
+                          if (isWideSpread)
+                            TweenAnimationBuilder<double>(
+                              tween: Tween<double>(
+                                begin: showSpreadSidePane ? 1.0 : 0.0,
+                                end: showSpreadSidePane ? 1.0 : 0.0,
+                              ),
+                              duration: reduceMotion
+                                  ? Duration.zero
+                                  : (showSpreadSidePane
+                                        ? const Duration(milliseconds: 240)
+                                        : const Duration(milliseconds: 210)),
+                              curve: Curves.easeOutCubic,
+                              builder: (context, widthFactor, sideChild) {
+                                if (widthFactor <= 0.01) {
+                                  return const SizedBox.shrink();
+                                }
+                                return ClipRect(
+                                  child: Align(
+                                    alignment: Alignment.centerLeft,
+                                    widthFactor: widthFactor,
+                                    child: sideChild,
                                   ),
-                                ),
-                                child: buildBackPostcard(
-                                  embeddedSpreadMode: true,
-                                ),
+                                );
+                              },
+                              child: SizedBox(
+                                key: _wideSpreadBackKey,
+                                width: spreadRightWidth,
+                                child: mountSpreadSideContent
+                                    ? _buildWideSpreadSidePanel(
+                                        theme: theme,
+                                        entry: currentEntry,
+                                        whispers: whispers,
+                                        postcardChild: buildBackPostcard(
+                                          embeddedSpreadMode: true,
+                                        ),
+                                      )
+                                    : DecoratedBox(
+                                        decoration: BoxDecoration(
+                                          color: theme.surfacePrimary,
+                                          border: Border(
+                                            left: BorderSide(
+                                              color: theme.cardBorderColor,
+                                              width: theme.cardBorderWidth,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
                               ),
                             ),
                           if (isWideSpread)
@@ -3281,6 +4183,656 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
             ),
           );
         },
+      ),
+      ),
+    );
+  }
+
+  void _toggleCoViewing(LibraryPhotoEntry entry) {
+    final coupleStore = widget.coupleSpaceStore;
+    if (coupleStore == null || !coupleStore.isPaired) return;
+    HapticsService.instance.trigger(HapticCue.lightTap);
+    final next = !_coViewingEnabled;
+    setState(() => _coViewingEnabled = next);
+    unawaited(
+      coupleStore.broadcastCoViewState(
+        sessionId: coupleStore.coViewState?.sessionId ?? _coViewSessionId,
+        activeAlbumId: entry.album.albumId,
+        activePhotoId: entry.photo.id,
+        isFollowing: next,
+      ),
+    );
+  }
+
+  String _exchangeVoiceRecordTargetKey(String photoId) =>
+      'photo_exchange_rec_$photoId';
+
+  Future<void> _handleToggleCoupleExchangeVoiceRecord({
+    required CoupleSpaceStore coupleStore,
+    required AdaptivePhotoTheme theme,
+    required PhotoItem photo,
+  }) async {
+    if (_exchangeVoiceBusy) return;
+    _exchangeVoiceBusy = true;
+    try {
+      final service = VoiceNoteService.instance;
+      final recKey = _exchangeVoiceRecordTargetKey(photo.id);
+      final recState = service.recordStateNotifier.value;
+      final myName = coupleStore.space.me?.displayName.trim().isNotEmpty == true
+          ? coupleStore.space.me!.displayName.trim()
+          : widget.libraryStore.soloDisplayName();
+
+      if (recState.isRecording && recState.activeTargetKey == recKey) {
+        final stopRes = await service.stopRecording(authorLabel: myName);
+        if (!mounted) return;
+        if (!stopRes.ok || stopRes.note == null) {
+          final message = switch (stopRes.errorCode) {
+            'too_short' => '留声不足 1 秒，请多说一句再保存',
+            'unsupported' => '当前环境暂不支持离线留声录制',
+            _ => '留声保存未完成，请重试',
+          };
+          GlassToast.show(
+            context,
+            message,
+            theme: theme,
+            icon: Icons.mic_off_outlined,
+          );
+          return;
+        }
+        final savedNote = stopRes.note!;
+        _handleSavePhotoVoiceNote(photo, savedNote);
+        await coupleStore.appendExchangeDiary(
+          photoId: photo.id,
+          text: '',
+          voiceBlobHash: savedNote.voiceFileName,
+          voiceDurationMs: savedNote.durationMs,
+          waveformBars: savedNote.waveformBars,
+        );
+        if (!mounted) return;
+        GlassToast.show(
+          context,
+          '真实语音留声已贴上明信片背面',
+          theme: theme,
+          icon: Icons.graphic_eq_rounded,
+        );
+        return;
+      }
+
+      if (recState.isRecording) {
+        await service.cancelRecording();
+      }
+      if (_motionState.value.isLivePlaying) {
+        _stopLivePhotoPlayback();
+      }
+      var granted = await service.checkPermission();
+      if (!granted) {
+        granted = await service.requestPermission();
+      }
+      if (!mounted) return;
+      if (!granted) {
+        GlassToast.show(
+          context,
+          '请先授予麦克风权限后再录制语音留声',
+          theme: theme,
+          icon: Icons.mic_off_outlined,
+        );
+        return;
+      }
+      final startRes = await service.startRecording(
+        targetKey: recKey,
+        authorLabel: myName,
+      );
+      if (!mounted) return;
+      if (!startRes.ok) {
+        final msg = startRes.errorCode == 'unsupported'
+            ? '当前环境暂不支持离线留声录制'
+            : '无法启动麦克风录音，请稍后重试';
+        GlassToast.show(
+          context,
+          msg,
+          theme: theme,
+          icon: Icons.mic_off_outlined,
+        );
+        return;
+      }
+      GlassToast.show(
+        context,
+        '开始录音 · 再次点击停止按钮保存并同步',
+        theme: theme,
+        icon: Icons.mic_rounded,
+      );
+    } catch (_) {
+      if (mounted) {
+        GlassToast.show(
+          context,
+          '语音留声操作未完成，请稍后重试',
+          theme: theme,
+          icon: Icons.error_outline_rounded,
+        );
+      }
+    } finally {
+      _exchangeVoiceBusy = false;
+    }
+  }
+
+  Future<void> _handlePlayCoupleExchangeVoiceEntry({
+    required ExchangeDiaryEntry entry,
+    required AdaptivePhotoTheme theme,
+  }) async {
+    final service = VoiceNoteService.instance;
+    final fileName = entry.voiceBlobHash.trim();
+    if (!VoiceNoteAttachment.isValidFileName(fileName)) {
+      if (mounted) {
+        GlassToast.show(
+          context,
+          '这段远端留声音频暂未落盘，稍后同步完成即可聆听',
+          theme: theme,
+          icon: Icons.graphic_eq_rounded,
+        );
+      }
+      return;
+    }
+
+    if (_motionState.value.isLivePlaying) {
+      _stopLivePhotoPlayback();
+    }
+    final targetKey = 'photo_exchange_play_${entry.entryId}';
+    final attachment = VoiceNoteAttachment(
+      voiceFileName: fileName,
+      durationMs: entry.voiceDurationMs,
+      waveformBars: VoiceNoteAttachment.normalizeWaveform(entry.waveformBars),
+      recordedAtMs: entry.createdAtMs,
+    );
+    _viewerVoiceSessionRequested = true;
+    final started = await service.play(attachment, targetKey: targetKey);
+    if (!started) {
+      if (mounted) {
+        GlassToast.show(
+          context,
+          '暂无法播放该段语音留声',
+          theme: theme,
+          icon: Icons.volume_off_outlined,
+        );
+      }
+      return;
+    }
+
+    final prevCompleter = _activeExchangeVoiceCompleter;
+    if (prevCompleter != null && !prevCompleter.isCompleted) {
+      prevCompleter.complete();
+    }
+    final completer = Completer<void>();
+    _activeExchangeVoiceCompleter = completer;
+    Timer? guardTimer;
+    void onPlaybackUpdate() {
+      final pb = service.playbackStateNotifier.value;
+      if (!mounted ||
+          !pb.isPlaying ||
+          pb.activeTargetKey != targetKey ||
+          pb.playingFileName != fileName) {
+        if (!completer.isCompleted) {
+          completer.complete();
+        }
+      }
+    }
+
+    service.playbackStateNotifier.addListener(onPlaybackUpdate);
+    final timeoutMs = math.max(2500, entry.voiceDurationMs + 2500);
+    guardTimer = Timer(Duration(milliseconds: timeoutMs), () {
+      if (!completer.isCompleted) {
+        completer.complete();
+      }
+    });
+    onPlaybackUpdate();
+    try {
+      await completer.future;
+    } finally {
+      guardTimer.cancel();
+      service.playbackStateNotifier.removeListener(onPlaybackUpdate);
+      if (identical(_activeExchangeVoiceCompleter, completer)) {
+        _activeExchangeVoiceCompleter = null;
+      }
+      _syncCurrentVoicePlaying();
+    }
+  }
+
+  /// V11.0 已配对双人明信片交换日记面板容器（单人未配对不调用，保持原明信片零改动）。
+  Widget _buildCoupleExchangePostcard({
+    required CoupleSpaceStore coupleStore,
+    required AdaptivePhotoTheme theme,
+    required LibraryPhotoEntry entry,
+    required PhotoItem photo,
+    required bool embeddedSpreadMode,
+  }) {
+    final double topPad = embeddedSpreadMode
+        ? 8.0
+        : MediaQuery.paddingOf(context).top + 10.0;
+    final recTargetKey = _exchangeVoiceRecordTargetKey(photo.id);
+    final legacyVoiceTargetKey = _voiceTargetKeyFor(photo.id);
+
+    return Container(
+      key: const Key('viewer_couple_exchange_postcard'),
+      color: theme.surfacePrimary,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          if (!embeddedSpreadMode)
+            Padding(
+              key: _backTopHandleKey,
+              padding: EdgeInsets.fromLTRB(16, topPad, 16, 6),
+              child: Row(
+                children: <Widget>[
+                  Expanded(
+                    child: Text(
+                      '双人交换明信片',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.sectionHeadingStyle(
+                        color: theme.textPrimary,
+                        fontSize: 15.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Semantics(
+                    button: true,
+                    label: '导出精装明信片',
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () => showPostcardExportSheet(
+                        context,
+                        entry: entry,
+                        libraryStore: widget.libraryStore,
+                        interactionStore: widget.interactionStore,
+                        theme: theme,
+                      ),
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(minHeight: 40),
+                        child: Center(
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 5,
+                            ),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(999),
+                              color: theme.cardSurfaceBg,
+                              border: Border.all(
+                                color: theme.cardBorderColor,
+                                width: theme.cardBorderWidth,
+                              ),
+                            ),
+                            child: Text(
+                              '导出明信片',
+                              style: ThemeTypography.metaStyle(
+                                color: theme.accent,
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Semantics(
+                    button: true,
+                    label: '翻回照片正面',
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () => _snapFlipTo(false),
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(minHeight: 40),
+                        child: Center(
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 5,
+                            ),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(999),
+                              color: theme.cardSurfaceBg,
+                              border: Border.all(
+                                color: theme.cardBorderColor,
+                                width: theme.cardBorderWidth,
+                              ),
+                            ),
+                            child: Text(
+                              '翻回照片',
+                              style: ThemeTypography.metaStyle(
+                                color: theme.textPrimary,
+                                fontSize: 11.5,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            )
+          else
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 8, 14, 2),
+              child: Row(
+                children: <Widget>[
+                  const Spacer(),
+                  Semantics(
+                    button: true,
+                    label: '导出精装明信片',
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () => showPostcardExportSheet(
+                        context,
+                        entry: entry,
+                        libraryStore: widget.libraryStore,
+                        interactionStore: widget.interactionStore,
+                        theme: theme,
+                      ),
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(minHeight: 36),
+                        child: Center(
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 4,
+                            ),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(999),
+                              color: theme.cardSurfaceBg,
+                              border: Border.all(
+                                color: theme.cardBorderColor,
+                                width: theme.cardBorderWidth,
+                              ),
+                            ),
+                            child: Text(
+                              '导出明信片',
+                              style: ThemeTypography.metaStyle(
+                                color: theme.accent,
+                                fontSize: 11.2,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          Expanded(
+            child: SingleChildScrollView(
+              controller: embeddedSpreadMode ? null : _whisperScrollController,
+              physics: !embeddedSpreadMode && _isDraggingFlipDown
+                  ? const NeverScrollableScrollPhysics()
+                  : const BouncingScrollPhysics(
+                      parent: AlwaysScrollableScrollPhysics(),
+                    ),
+              padding: embeddedSpreadMode
+                  ? EdgeInsets.only(
+                      bottom: MediaQuery.paddingOf(context).bottom,
+                    )
+                  : EdgeInsets.fromLTRB(
+                      14,
+                      6,
+                      14,
+                      MediaQuery.paddingOf(context).bottom + 20,
+                    ),
+              child: AnimatedBuilder(
+                animation: _exchangePostcardListenable,
+                builder: (context, _) {
+                  final legacyWhispers =
+                      widget.interactionStore.whispersFor(photo);
+                  final legacyVoice =
+                      widget.interactionStore.voiceNoteFor(photo.id);
+                  final pb =
+                      VoiceNoteService.instance.playbackStateNotifier.value;
+                  final rec =
+                      VoiceNoteService.instance.recordStateNotifier.value;
+                  final bool isLegacyPlaying =
+                      legacyVoice != null &&
+                      pb.isPlaying &&
+                      pb.activeTargetKey == legacyVoiceTargetKey &&
+                      pb.playingFileName == legacyVoice.voiceFileName;
+                  final bool isRecordingExchangeVoice =
+                      rec.isRecording && rec.activeTargetKey == recTargetKey;
+
+                  return CouplePostcardExchangePanel(
+                    key: const Key('viewer_couple_exchange_panel'),
+                    store: coupleStore,
+                    theme: theme,
+                    photoId: photo.id,
+                    embeddedSpreadMode: embeddedSpreadMode,
+                    legacyWhispers: legacyWhispers,
+                    legacyVoiceNote: legacyVoice,
+                    isLegacyVoicePlaying: isLegacyPlaying,
+                    onToggleLegacyVoice: legacyVoice == null
+                        ? null
+                        : () => unawaited(_toggleCurrentPhotoVoice(photo)),
+                    isRecordingVoice: isRecordingExchangeVoice,
+                    useSimulatedPlaybackFallback: false,
+                    onRecordVoice: () => _handleToggleCoupleExchangeVoiceRecord(
+                      coupleStore: coupleStore,
+                      theme: theme,
+                      photo: photo,
+                    ),
+                    onPlayVoiceEntry: (entry) =>
+                        _handlePlayCoupleExchangeVoiceEntry(
+                          entry: entry,
+                          theme: theme,
+                        ),
+                    onStopVoice: () =>
+                        unawaited(VoiceNoteService.instance.stopPlayback()),
+                  );
+                },
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// V11.0 平板横屏右侧纯色对开侧板：顶部轻切换「明信片手记 / EXIF 参数」，支持一键收起。
+  Widget _buildWideSpreadSidePanel({
+    required AdaptivePhotoTheme theme,
+    required LibraryPhotoEntry entry,
+    required List<WhisperNote> whispers,
+    required Widget postcardChild,
+  }) {
+    final double topInset = MediaQuery.paddingOf(context).top;
+    return DecoratedBox(
+      key: const Key('viewer_wide_spread_side_panel'),
+      decoration: BoxDecoration(
+        color: theme.surfacePrimary,
+        border: Border(
+          left: BorderSide(
+            color: theme.cardBorderColor,
+            width: theme.cardBorderWidth,
+          ),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          // 原生暗房检查器顶栏：总高 topInset + 54.0 与左侧 ViewerTopOverlayBar 100% 中心齐平，
+          // 去除生硬通宽底边框，靠干净留白与顶部胶囊呼吸区隔。
+          Container(
+            height: topInset + 54.0,
+            padding: EdgeInsets.fromLTRB(18, topInset + 9, 14, 9),
+            color: theme.surfacePrimary,
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: <Widget>[
+                Expanded(
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Container(
+                      padding: const EdgeInsets.all(2.5),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(999),
+                        color: theme.cardSurfaceBg,
+                        border: Border.all(
+                          color: theme.cardBorderColor,
+                          width: theme.cardBorderWidth,
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          _buildSpreadSideTabChip(
+                            key: const Key('viewer_spread_tab_postcard'),
+                            label: '明信片手记',
+                            active:
+                                _spreadSideTab ==
+                                _ViewerSpreadSideTab.postcard,
+                            theme: theme,
+                            onTap: () {
+                              if (_spreadSideTab ==
+                                  _ViewerSpreadSideTab.postcard) {
+                                return;
+                              }
+                              HapticsService.instance.trigger(
+                                HapticCue.lightTap,
+                              );
+                              setState(
+                                () => _spreadSideTab =
+                                    _ViewerSpreadSideTab.postcard,
+                              );
+                            },
+                          ),
+                          _buildSpreadSideTabChip(
+                            key: const Key('viewer_spread_tab_exif'),
+                            label: 'EXIF 参数',
+                            active:
+                                _spreadSideTab == _ViewerSpreadSideTab.exif,
+                            theme: theme,
+                            onTap: () {
+                              if (_spreadSideTab ==
+                                  _ViewerSpreadSideTab.exif) {
+                                return;
+                              }
+                              HapticsService.instance.trigger(
+                                HapticCue.lightTap,
+                              );
+                              setState(
+                                () => _spreadSideTab =
+                                    _ViewerSpreadSideTab.exif,
+                              );
+                            },
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Semantics(
+                  button: true,
+                  label: '收起侧栏',
+                  child: SpringPressable(
+                    key: const Key('viewer_spread_collapse_btn'),
+                    onTap: () {
+                      HapticsService.instance.trigger(HapticCue.lightTap);
+                      setState(() => _spreadSidePaneCollapsed = true);
+                    },
+                    borderRadius: 999,
+                    rippleColor: theme.accent,
+                    child: Container(
+                      width: 36,
+                      height: 36,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: theme.surfaceSecondary.withValues(
+                          alpha: theme.isLight ? 0.65 : 0.72,
+                        ),
+                      ),
+                      child: Center(
+                        child: Icon(
+                          Icons.keyboard_double_arrow_right_rounded,
+                          size: 18,
+                          color: theme.textSecondary,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: IndexedStack(
+              index: _spreadSideTab == _ViewerSpreadSideTab.postcard ? 0 : 1,
+              children: <Widget>[
+                postcardChild,
+                KeyedSubtree(
+                  key: const Key('viewer_spread_exif_panel'),
+                  child: ViewerExifDarkroomSheet(
+                    entry: entry,
+                    theme: theme,
+                    whispers: whispers,
+                    voiceNote: widget.interactionStore.voiceNoteFor(
+                      entry.photo.id,
+                    ),
+                    hdrActive:
+                        ViewerDisplayController.currentColorMode != 'default',
+                    embeddedSpreadMode: true,
+                    onCalibrateTakenAt: (calibratedDateTime) =>
+                        _handleCalibratePhotoTakenAt(
+                          entry,
+                          theme,
+                          calibratedDateTime,
+                        ),
+                    onColorSwatchTap: (swatch) =>
+                        _handleDarkroomColorSwatchTap(swatch, theme),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSpreadSideTabChip({
+    required Key key,
+    required String label,
+    required bool active,
+    required AdaptivePhotoTheme theme,
+    required VoidCallback onTap,
+  }) {
+    return Semantics(
+      button: true,
+      selected: active,
+      label: label,
+      child: GestureDetector(
+        key: key,
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          curve: Curves.easeOutCubic,
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(999),
+            color: active ? theme.controlActiveBg : Colors.transparent,
+          ),
+          child: Text(
+            label,
+            maxLines: 1,
+            softWrap: false,
+            style: ThemeTypography.metaStyle(
+              fontSize: 11.8,
+              fontWeight: active ? FontWeight.w600 : FontWeight.w500,
+              color: active ? theme.controlActiveFg : theme.textSecondary,
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -3437,6 +4989,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
             _stopViewerVoiceSession();
             _isZoomedNotifier.value = false;
             _isHighZoomNotifier.value = false;
+            _livePhotoContentRectNotifier.value = null;
             if (_isPullingDown || _isPullResetting || !_pullState.value.isZero) {
               _cancelPullReset();
               _isPullingDown = false;
@@ -3454,6 +5007,32 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
             _syncCurrentVoicePlaying();
             _precacheNeighbors(index);
             _scheduleAutoPlayCurrentLivePhoto();
+            final coupleStore = widget.coupleSpaceStore;
+            if (_coViewingEnabled &&
+                coupleStore != null &&
+                coupleStore.isPaired &&
+                index >= 0 &&
+                index < entries.length) {
+              final nextEntry = entries[index];
+              if (_applyingRemoteCoViewPhotoId == nextEntry.photo.id) {
+                _applyingRemoteCoViewPhotoId = null;
+              } else {
+                final existingCoState = coupleStore.coViewState;
+                final bool isCurrentLeader =
+                    existingCoState == null ||
+                    !existingCoState.isFollowing ||
+                    existingCoState.leaderDeviceId == coupleStore.myDeviceId;
+                if (isCurrentLeader) {
+                  unawaited(
+                    coupleStore.broadcastCoViewState(
+                      sessionId: existingCoState?.sessionId ?? _coViewSessionId,
+                      activeAlbumId: nextEntry.album.albumId,
+                      activePhotoId: nextEntry.photo.id,
+                    ),
+                  );
+                }
+              }
+            }
           },
           itemBuilder: (context, index) {
             final photo = entries[index].photo;
@@ -3581,10 +5160,9 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
                   final bool useSharpZoom =
                       isHighZoom && index == _currentIndex;
                   final ImageProvider provider = useSharpZoom
-                      ? PhotoImageProviders.forTier(
+                      ? PhotoImageProviders.fullZoomable(
                           photo.assetPath,
-                          tier: PhotoDecodeTier.fullZoomable,
-                          logicalScreenWidth: screenSize.width * 1.25,
+                          logicalScreenWidth: screenSize.width,
                           devicePixelRatio: devicePixelRatio,
                         )
                       : PhotoImageProviders.fullScreen(

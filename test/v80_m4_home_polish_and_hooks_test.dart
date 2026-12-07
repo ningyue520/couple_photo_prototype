@@ -439,7 +439,7 @@ void main() {
           find.byKey(const Key('desk_subcategory_create_album_card')),
           findsOneWidget,
         );
-        expect(find.text('新建旅行分册'), findsOneWidget);
+        expect(find.text('新建「旅行」相册'), findsOneWidget);
         // 旅行分类绝不出现纪念日倒数与全局纪念日卡
         expect(
           find.byKey(const Key('desk_anniversary_category_countdown')),

@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
@@ -1121,6 +1123,40 @@ class MediaImportService {
       return false;
     }
   }
+  /// 获取原生应用沙盒导出缓存目录（Android 走 `MainActivity.kt` 的 `getExportCacheDir` 返回 `cacheDir/shared_postcards`，
+  /// 单元测试无原生插件时安全回退至测试临时子目录，零 `Directory.systemTemp` 裸依赖）。
+  Future<Directory> resolveExportCacheDirectory() async {
+    String? nativePath;
+    try {
+      final raw = await _channel.invokeMethod<Object?>('getExportCacheDir');
+      if (raw is String && raw.trim().isNotEmpty) {
+        nativePath = raw.trim();
+      }
+    } on MissingPluginException {
+      nativePath = null;
+    } on PlatformException {
+      nativePath = null;
+    }
+    final Directory dir;
+    if (nativePath != null) {
+      dir = Directory(nativePath);
+    } else {
+      final env = Platform.environment;
+      final base =
+          env['TMP'] ??
+          env['TEMP'] ??
+          env['TMPDIR'] ??
+          Directory.current.path;
+      dir = Directory(
+        '$base${Platform.pathSeparator}withyou_export_cache${Platform.pathSeparator}shared_postcards',
+      );
+    }
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+    }
+    return dir;
+  }
+
   /// 低优批量仅读 EXIF 头补全历史旧照经纬度（原生层拦截暗室与路径穿越）。
   Future<Map<String, ({double latitude, double longitude})>>
   backfillPhotoGpsBatch(List<String> paths) async {
